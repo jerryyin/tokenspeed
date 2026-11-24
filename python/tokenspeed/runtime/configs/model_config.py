@@ -50,7 +50,11 @@ from tokenspeed.runtime.utils.hf_transformers_utils import (
     model_loader_architectures,
     resolve_architecture,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs, kernel_override_env_key
+from tokenspeed.runtime.utils.server_args import (
+    DEFAULT_CHUNKED_PREFILL_SIZE,
+    ServerArgs,
+    kernel_override_env_key,
+)
 from tokenspeed.runtime.utils.spec_block_geometry import (
     BLOCK_SPEC_ALGORITHMS,
     count_dspark_stages,
@@ -481,6 +485,52 @@ def _apply_beam_moe_default(model_config, server_args: ServerArgs) -> None:
     )
     if backend is not None:
         server_args.moe_backend = backend
+
+
+def _resolve_chunked_prefill_size(model_config, server_args: ServerArgs) -> None:
+    """Fill an unset --chunked-prefill-size for this model, then validate it.
+
+    With Gluon Petit the default is capped at its per-rank capacity, and an
+    explicit size or a decode batch above that capacity is refused.
+    """
+    from tokenspeed.runtime.layers.moe.utils import (
+        decode_tokens_per_rank,
+        gluon_petit_model_capacity,
+    )
+
+    capacity = gluon_petit_model_capacity(model_config, server_args)
+    if capacity is not None:
+        fits = (
+            f"Gluon Petit MegaMoE fits at most {capacity.max_tokens_per_rank} "
+            f"tokens per rank for {capacity.profile} at "
+            f"EP{server_args.mapping.moe.ep_size}"
+        )
+        decode_tokens = decode_tokens_per_rank(
+            server_args.max_num_seqs,
+            server_args.mapping.attn.dp_size,
+            server_args.speculative_algorithm,
+            server_args.speculative_num_draft_tokens,
+        )
+        if decode_tokens > capacity.max_tokens_per_rank:
+            raise ValueError(
+                f"{fits}; the decode batch needs {decode_tokens} per rank; "
+                "reduce --max-num-seqs or --speculative-num-draft-tokens"
+            )
+    if server_args.chunked_prefill_size is None:
+        server_args.chunked_prefill_size = (
+            DEFAULT_CHUNKED_PREFILL_SIZE
+            if capacity is None
+            else min(DEFAULT_CHUNKED_PREFILL_SIZE, capacity.max_tokens_per_rank)
+        )
+        # ServerArgs.validate ran before the size was filled in.
+        server_args.validate_chunked_prefill_size()
+    elif (
+        capacity is not None
+        and server_args.chunked_prefill_size > capacity.max_tokens_per_rank
+    ):
+        raise ValueError(
+            f"--chunked-prefill-size {server_args.chunked_prefill_size}: {fits}"
+        )
 
 
 def _beam_checkpoint_format(model_config) -> str | None:
@@ -1118,6 +1168,8 @@ class ModelConfig:
             # After the checkpoint's quantization is known. A draft of Beam
             # resolves to BeamForCausalLMNextN and is not asked.
             _apply_beam_moe_default(self, server_args)
+        if server_args is not None and not is_draft_worker:
+            _resolve_chunked_prefill_size(self, server_args)
 
         # Cache attributes
         self.hf_eos_token_id = self.get_hf_eos_token_id()

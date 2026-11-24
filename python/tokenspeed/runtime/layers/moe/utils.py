@@ -21,8 +21,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
+
+from tokenspeed_kernel.platform import current_platform
+from transformers import PretrainedConfig
+
+from tokenspeed.runtime.utils.hf_transformers_utils import resolve_architecture
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -237,3 +244,134 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         DEEPEP_MODE = DeepEPMode.AUTO
     return DEEPEP_MODE
+
+
+def decode_tokens_per_rank(
+    max_num_seqs: int,
+    attn_dp_size: int,
+    speculative_algorithm: str | None,
+    speculative_num_draft_tokens: int | None,
+) -> int:
+    """Tokens one attention-DP rank feeds a full decode step: its share of
+    --max-num-seqs, each request at the speculative verify width."""
+    verify_tokens = (
+        speculative_num_draft_tokens if speculative_algorithm is not None else 1
+    )
+    return max_num_seqs // attn_dp_size * verify_tokens
+
+
+@dataclass(frozen=True)
+class PetitMoeShape:
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    intermediate_size: int
+
+
+def _petit_shape_deepseek_v41(text: PretrainedConfig) -> PetitMoeShape:
+    return PetitMoeShape(
+        text.n_routed_experts,
+        text.num_experts_per_tok,
+        text.hidden_size,
+        text.moe_intermediate_size,
+    )
+
+
+def _petit_shape_kimi_k3(text: PretrainedConfig) -> PetitMoeShape:
+    # Latent MoE: routed experts run at routed_expert_hidden_size.
+    return PetitMoeShape(
+        text.num_experts,
+        text.num_experts_per_token,
+        (
+            text.routed_expert_hidden_size
+            if text.routed_expert_hidden_size is not None
+            else text.hidden_size
+        ),
+        text.moe_intermediate_size,
+    )
+
+
+def _petit_shape_muse_spark(text: PretrainedConfig) -> PetitMoeShape:
+    return PetitMoeShape(
+        text.num_local_experts,
+        text.num_experts_per_tok,
+        text.moe_hidden_size,
+        text.moe_intermediate_size,
+    )
+
+
+def _petit_shape_gpt_oss(text: PretrainedConfig) -> PetitMoeShape:
+    return PetitMoeShape(
+        text.num_local_experts,
+        text.num_experts_per_tok,
+        text.hidden_size,
+        text.intermediate_size,
+    )
+
+
+# Architectures that serve Gluon Petit, and the routed-expert shape each passes
+# to MoELayer.
+_PETIT_TARGET_SHAPES: dict[str, Callable[[PretrainedConfig], PetitMoeShape]] = {
+    "DeepseekV41ForCausalLM": _petit_shape_deepseek_v41,
+    "KimiK3ForConditionalGeneration": _petit_shape_kimi_k3,
+    # Kimi K3.1 adds a DSA indexer to K3's attention and keeps its MoE.
+    "KimiK31ForConditionalGeneration": _petit_shape_kimi_k3,
+    "MuseSparkForConditionalGeneration": _petit_shape_muse_spark,
+    "GptOssForCausalLM": _petit_shape_gpt_oss,
+}
+
+
+def petit_moe_shapes(
+    model_config, speculative_algorithm: str | None
+) -> tuple[PetitMoeShape, ...] | None:
+    """The routed-expert shapes a Petit server builds for ``model_config``.
+
+    Returns the target's shape, then the DSpark draft's when it speculates with
+    DSpark (other drafts reuse the target's MoE); None for an architecture not
+    in ``_PETIT_TARGET_SHAPES``.
+    """
+    read = _PETIT_TARGET_SHAPES.get(resolve_architecture(model_config.hf_config))
+    if read is None:
+        return None
+    text = model_config.hf_text_config
+    shapes = (read(text),)
+    if speculative_algorithm == "DSPARK" and read is _petit_shape_deepseek_v41:
+        # DeepseekV41ForCausalLMDSpark swaps in the dspark_* expert counts.
+        shapes += (
+            PetitMoeShape(
+                text.dspark_n_routed_experts,
+                text.dspark_num_experts_per_tok,
+                text.hidden_size,
+                text.moe_intermediate_size,
+            ),
+        )
+    return shapes
+
+
+def gluon_petit_model_capacity(model_config, server_args: ServerArgs):
+    """Gluon Petit's per-rank token capacity for this checkpoint, or None.
+
+    The smallest capacity among the checkpoint's routed-expert shapes at this
+    EP size. None without Petit on CDNA4, or for a model or EP size Petit does
+    not serve.
+    """
+    if server_args.all2all_backend != "gluon_petit" or not current_platform().is_cdna4:
+        return None
+    # A capacity query for the selected backend, not a kernel call: no plan to
+    # select through the registry exists before the model is built.
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+
+    shapes = petit_moe_shapes(model_config, server_args.speculative_algorithm)
+    capacities = [
+        gluon_petit_capacity(
+            shape.num_experts,
+            shape.top_k,
+            shape.hidden_size,
+            shape.intermediate_size,
+            server_args.mapping.moe.ep_size,
+        )
+        for shape in shapes or ()
+    ]
+    if not capacities or None in capacities:
+        return None
+    return min(capacities, key=lambda capacity: capacity.max_tokens_per_rank)
