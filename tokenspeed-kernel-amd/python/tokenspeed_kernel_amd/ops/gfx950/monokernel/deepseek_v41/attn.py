@@ -1,0 +1,316 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""K2's selected sparse attention: ``attn_split`` and ``attn_combine``.
+
+TokenSpeed's regular gfx950 decode runs the selected attention of
+``DeepseekV41Attention`` (``selected_attention_rope``, inverse RoPE in the
+epilogue) as two kernels of ``ops/gfx950/attention/dsv41/selected.py``:
+
+* ``gluon_dsv41_selected_attention_gfx950`` over the grid
+  ``(tokens, splits, head_blocks)``: program ``(t, s, b)`` reads the SWA
+  window (E4M3 / UE8M0, 528 B records) and the global selection (E2M1 /
+  E4M3, 288 B records) of row ``t`` from the paged caches, takes the ``s``-th
+  contiguous share ``[s * tiles // splits, (s + 1) * tiles // splits)`` of
+  the row's 64-row tiles (SWA tiles first), runs one online softmax over it
+  for up to four 16-head groups (zero-query groups take the row-sum
+  shortcut), and writes the split's partial state;
+* ``gluon_dsv41_selected_attention_reduce_gfx950`` over
+  ``(tokens, heads / 16, 512 / 64)``: merges the splits in split order, four
+  at a time, adds the sink once, rotates the RoPE tail back and writes BF16.
+
+The two stages here run exactly those programs: ``selected.py`` keeps each
+kernel's body as a ``@gluon.jit`` function (``selected_split_program``,
+``selected_reduce_program``) that its kernel calls with its program ids and
+these stages call with their task's ids, so the arithmetic, the split
+boundaries and the merge order are the regular kernels' by construction.
+The split count and head grouping come from ``selected_attention_grid``,
+the regular launcher's own formula, at the launch's row count.
+
+* ``attn_split``, ``rows x splits x head_blocks`` tasks (at 64 heads and a
+  128 + 512 selection ``min(10, 256 // rows)`` splits: 10 up to 25 rows, 5
+  at 43-48; 2 on an SWA-only layer; one head block):
+  task ``t`` is program ``(t // (S HB), (t // HB) % S, t % HB)``; the
+  partials (``part_*``) are written through (``.wt``) and flag ``t`` of
+  ``attn_part`` is raised.
+* ``attn_combine``, ``rows x heads / 16 x 8`` tasks: polls the row's
+  ``S x HB`` ``attn_part`` flags, then the reduce program reads the
+  partials past the caches (``.cv``) and writes the output
+  ``[R, heads, 512]``. With one split (``R x head_blocks > 128``) the split
+  program writes the output itself and the plan has no ``attn_combine``.
+
+Cache modifiers do not change values. The query and the cache records come
+from K1, the previous launch, so they are read as the regular kernel reads
+them. Launch with ``num_warps=NUM_WARPS`` (the regular kernels' 4 waves,
+whose layouts the programs assume).
+
+Technique (flash-decoding on an engine's own KV records inside a
+persistent launch, split partials merged by a consumer stage after a flag),
+as the design table (``README.md``, stages 3a / 3b) attributes it: vLLM
+``vllm/models/deepseek_v41/amd/mono/`` at
+e719b41e2233db39041ba78a70ac8f425a7f03e1 (Apache-2.0) and ATOM
+``atom/models/deepseek_v41/mono/kernels/attn_post.py`` at
+380aeb8a094e6506ae08d31f6e0189af302420c5 (MIT). No code of either is used:
+the stages call ``selected.py``'s programs.
+"""
+
+from __future__ import annotations
+
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+    _BLOCK_H,
+    _HEAD_DIM,
+    _MAX_SPLITS,
+    _REDUCE_DIM_BLOCK,
+    _TILE_K,
+    selected_attention_grid,
+    selected_reduce_program,
+    selected_split_program,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    MAX_ROWS,
+    ROPE_DIM,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+
+NUM_WARPS = 4  # the regular selected-attention kernels' waves
+MAX_HEAD_BLOCKS = 2  # 128 padded heads; 64 (every TP of this model) is 1
+DIM_BLOCKS = _HEAD_DIM // _REDUCE_DIM_BLOCK  # 8 reduce tasks a 16-head group
+# The same and selected.py's constants, for the stages.
+DIMB = gl.constexpr(DIM_BLOCKS)
+BLOCK_H = gl.constexpr(_BLOCK_H)
+TILE_K = gl.constexpr(_TILE_K)
+D = gl.constexpr(_HEAD_DIM)
+SPLITS_CAP = gl.constexpr(_MAX_SPLITS)
+DIM_BLOCK = gl.constexpr(_REDUCE_DIM_BLOCK)
+ROPE = gl.constexpr(ROPE_DIM)
+# One flag a split task, polled in row 0's copy.
+REGIONS = (("attn_part", MAX_ROWS * _MAX_SPLITS * MAX_HEAD_BLOCKS),)
+
+
+def grid(rows: int, heads: int, swa_width: int, global_width: int):
+    """``(head_groups, head_blocks, splits)`` of the regular launch at
+    ``rows`` rows (``selected.py`` ``selected_attention_grid``)."""
+    head_groups, head_blocks, splits = selected_attention_grid(
+        rows, heads, swa_width, global_width
+    )
+    if head_blocks > MAX_HEAD_BLOCKS or rows > MAX_ROWS:
+        raise ValueError(f"unsupported attention shape: {rows} rows, {heads} heads")
+    return head_groups, head_blocks, splits
+
+
+def stages(
+    bases: dict[str, int], rows: int, heads: int, swa_width: int, global_width: int
+) -> tuple[Stage, ...]:
+    """``attn_split`` and, with more than one split, ``attn_combine`` at
+    ``bases``."""
+    _, head_blocks, splits = grid(rows, heads, swa_width, global_width)
+    first_split, first_combine = placement(bases, ("attn_split", "attn_combine"))
+    split = Stage(
+        "attn_split", rows * splits * head_blocks, first_split, writes=("attn_part",)
+    )
+    if splits == 1:
+        return (split,)
+    combine_tasks = rows * (-(-heads // _BLOCK_H)) * DIM_BLOCKS
+    return (
+        split,
+        Stage("attn_combine", combine_tasks, first_combine, reads=("attn_part",)),
+    )
+
+
+@aggregate
+class AttnOperands:
+    """The selected attention's tensors (``R`` rows, ``HQ`` padded heads)."""
+
+    q: gl.tensor  # BF16 [R, HQ, 512]: K1's padded query
+    swa_cache: gl.tensor  # uint8 [pages, 64, 528]: the layer's SWA pages
+    swa_slots: gl.tensor  # int32 [R, swa_width]
+    swa_lens: gl.tensor  # int32 [R]
+    global_cache: gl.tensor  # uint8 [pages, 64, 288] (the SWA cache if absent)
+    global_slots: gl.tensor  # int32 [R, global_width] (swa_slots if absent)
+    global_lens: gl.tensor  # int32 [R] (swa_lens if absent)
+    attn_sink: gl.tensor  # FP32 [HQ]: sinks, -inf on padded heads
+    out: gl.tensor  # BF16 [R, HQ, 512]
+    part_stats: gl.tensor  # FP32 [R, S, HQ, 2] (launch scratch)
+    part_acc: gl.tensor  # FP32 [R, S, HQ, 512]
+    part_row_sum: gl.tensor  # FP32 [R, S, 512]
+    part_count: gl.tensor  # int32 [R, S]
+    part_active: gl.tensor  # int32 [R, head_blocks]
+    rope_positions: gl.tensor  # int [R]: the rows' positions
+    rope_cos_sin: gl.tensor  # FP32 [positions, 64]: the inverse table
+
+
+@aggregate
+class AttnShape:
+    """The regular kernel's runtime scalars, passed as it passes them."""
+
+    stride_q_t: gl.tensor
+    stride_q_h: gl.tensor
+    swa_page_stride: gl.tensor
+    swa_slot_stride: gl.tensor
+    swa_width: gl.tensor
+    global_page_stride: gl.tensor
+    global_slot_stride: gl.tensor
+    global_width: gl.tensor
+    stride_o_t: gl.tensor
+    stride_o_h: gl.tensor
+    softmax_scale: gl.tensor
+    swa_capacity: gl.tensor
+    global_capacity: gl.tensor
+    num_heads: gl.tensor
+    stride_rope: gl.tensor
+
+
+@gluon.jit
+def attn_split_stage(
+    mb,
+    task,
+    ops,
+    shp,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    HAS_GLOBAL: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Program ``(task // (S HB), (task // HB) % S, task % HB)`` of
+    ``gluon_dsv41_selected_attention_gfx950``; raises flag ``task``."""
+    mb.stamp(STAGE, trace.START)
+    gl.static_assert(gl.num_warps() == 4)
+    mb.stamp(STAGE, trace.READY)
+    selected_split_program(
+        task // (SPLITS * HEAD_BLOCKS),
+        (task // HEAD_BLOCKS) % SPLITS,
+        SPLITS,
+        task % HEAD_BLOCKS,
+        HEAD_BLOCKS,
+        ops.q,
+        ops.swa_cache,
+        ops.swa_slots,
+        ops.swa_lens,
+        ops.global_cache,
+        ops.global_slots,
+        ops.global_lens,
+        ops.attn_sink,
+        ops.out,
+        ops.part_stats,
+        ops.part_acc,
+        ops.part_row_sum,
+        ops.part_count,
+        ops.part_active,
+        shp.stride_q_t,
+        shp.stride_q_h,
+        shp.swa_page_stride,
+        shp.swa_slot_stride,
+        shp.swa_width,
+        shp.global_page_stride,
+        shp.global_slot_stride,
+        shp.global_width,
+        shp.stride_o_t,
+        shp.stride_o_h,
+        shp.softmax_scale,
+        shp.swa_capacity,
+        shp.global_capacity,
+        shp.num_heads,
+        ops.rope_positions,
+        ops.rope_cos_sin,
+        shp.stride_rope,
+        HAS_GLOBAL,
+        HEAD_GROUPS,
+        BLOCK_H,
+        TILE_K,
+        D,
+        ROPE,
+        ".wt",
+    )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.raise_flag("attn_part", task)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def attn_combine_stage(
+    mb,
+    task,
+    ops,
+    shp,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    GROUPS16: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Program ``(task // (G 8), (task // 8) % G, task % 8)`` of
+    ``gluon_dsv41_selected_attention_reduce_gfx950`` (``G`` 16-head groups),
+    after the row's split flags."""
+    mb.stamp(STAGE, trace.START)
+    NW: gl.constexpr = gl.num_warps()
+    PER_ROW: gl.constexpr = GROUPS16 * DIMB
+    COUNT: gl.constexpr = SPLITS * HEAD_BLOCKS
+    token = task // PER_ROW
+    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags(
+        "attn_part", token * COUNT + gl.minimum(gl.arange(0, 64, flags), COUNT - 1)
+    )
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    selected_reduce_program(
+        token,
+        (task // DIMB) % GROUPS16,
+        task % DIMB,
+        ops.part_stats,
+        ops.part_acc,
+        ops.part_row_sum,
+        ops.part_count,
+        ops.part_active,
+        ops.attn_sink,
+        ops.out,
+        shp.stride_o_t,
+        shp.stride_o_h,
+        shp.num_heads,
+        SPLITS,
+        HEAD_BLOCKS,
+        ops.rope_positions,
+        ops.rope_cos_sin,
+        shp.stride_rope,
+        BLOCK_H,
+        HEAD_GROUPS,
+        SPLITS_CAP,
+        D,
+        DIM_BLOCK,
+        ROPE,
+        ".cv",
+    )
+    mb.stamp(STAGE, trace.END)
+
+
+__all__ = [
+    "AttnOperands",
+    "AttnShape",
+    "DIM_BLOCKS",
+    "MAX_HEAD_BLOCKS",
+    "NUM_WARPS",
+    "REGIONS",
+    "attn_combine_stage",
+    "attn_split_stage",
+    "grid",
+    "stages",
+]
