@@ -51,6 +51,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (  # noqa: E402
     rope_pad_query,
     swa_rope_scatter,
 )
+from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     rmsnorm_quantize_fp8_group32,
 )
@@ -316,3 +317,33 @@ def test_k1_equals_regular_chain(rows):
         assert torch.equal(mixes[1], ref_mixes[1])
         assert torch.equal(mixes[2].view(rows, 4, 4), ref_mixes[2])
         _check_front(out, cache, ref, ref_cache, heads)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 48])
+def test_mm_selects_the_decode_gemm(rows):
+    """The reference above calls ``launch_gluon_mm_mxfp8_decode_gfx950``,
+    the kernel r0003-k1's trace shows for ``wq_a_wkv`` and ``wq_b``. This
+    checks that ``mm(quant="mxfp8")``, the entry the model's FP8 linear
+    takes, gives the same bits at these row counts (so the reference is the
+    regular path's), for both shapes of the front at TP4. A failure here
+    means the regular path runs another kernel at that row count, not that
+    a stage is wrong."""
+    g = torch.Generator().manual_seed(77 + rows)
+    for n, k in ((front.QKV_N, HIDDEN), (16 * HEAD_DIM, Q_RANK)):
+        a = _fp8((rows, k), 64.0, g).cuda()
+        a_scales = torch.randint(118, 126, (rows, k // 32), generator=g)
+        w = _fp8((n, k), 32.0, g).cuda()
+        w_scales = torch.randint(110, 118, (n, k // 32), generator=g)
+        a_scales = a_scales.to(torch.uint8).cuda()
+        w_scales = w_scales.to(torch.uint8).cuda()
+        expected = _gemm(a, a_scales, w, w_scales)
+        got = mm(
+            a,
+            w,
+            A_scales=a_scales,
+            B_scales=w_scales,
+            out_dtype=torch.bfloat16,
+            quant="mxfp8",
+            block_size=[1, 32],
+        )
+        assert torch.equal(got, expected)
