@@ -40,7 +40,14 @@ result, wo_b's input. Two stages run it, equal bit for bit:
 * ``wo_a_quant``, one task a row: polls every ``wo_a`` flag, sums the row's
   partials in split order from split 0 (as the regular kernel's last split
   does), rounds to BF16 and quantizes each 32 columns as its ``QUANT_OUT``
-  epilogue does.
+  epilogue does; codes and scales are written through (``.wt``) and flag
+  ``row`` of ``wo_a_row`` raised.
+
+In the chained K2 launch (``k2.attn_wo_kernel``) a ``wo_a`` task first
+polls the ``attn_out`` flags of every row's dim blocks of its 16-head group
+(``attn_combine``'s output, written through), and a ``wo_b`` task polls
+every row's ``wo_a_row`` flag after issuing its weights. Launched alone
+(``ATTN_PER_ROW`` 0, ``POLL_ROWS`` false) the host supplies those inputs.
 
 TokenSpeed's regular gfx950 decode runs ``wo_b`` (``DeepseekV41Attention``,
 ``models/deepseek_v41.py``) as ``gluon_mm_mxfp8_decode_gfx950``
@@ -79,7 +86,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _choose_config
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, front
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     HIDDEN,
     MAX_ROWS,
@@ -101,6 +108,7 @@ WOA_MAX_SPLITS = 4
 REGIONS = (
     ("wo_b_part", HIDDEN // 16 * MAX_SPLITS),
     ("wo_a_part", WOA_MAX_GROUPS * WOA_N // 16 * WOA_MAX_SPLITS),
+    ("wo_a_row", MAX_ROWS),  # one flag a row: wo_a_quant -> wo_b
 )
 
 assert HIDDEN % 1024 == 0
@@ -143,13 +151,26 @@ def wo_a_tasks(rows: int, groups: int) -> int:
 
 
 def wo_a_plan_stages(
-    bases: dict[str, int], rows: int, groups: int
+    bases: dict[str, int], rows: int, groups: int, chained: bool = False
 ) -> tuple[Stage, ...]:
-    """``wo_a`` and ``wo_a_quant`` at ``bases``."""
+    """``wo_a`` and ``wo_a_quant`` at ``bases``; ``chained``: ``wo_a`` polls
+    ``attn_combine``'s ``attn_out`` flags."""
     first, first_q = placement(bases, ("wo_a", "wo_a_quant"))
     return (
-        Stage("wo_a", wo_a_tasks(rows, groups), first, writes=("wo_a_part",)),
-        Stage("wo_a_quant", rows, first_q, reads=("wo_a_part",)),
+        Stage(
+            "wo_a",
+            wo_a_tasks(rows, groups),
+            first,
+            reads=("attn_out",) if chained else (),
+            writes=("wo_a_part",),
+        ),
+        Stage(
+            "wo_a_quant",
+            rows,
+            first_q,
+            reads=("wo_a_part",),
+            writes=("wo_a_row",),
+        ),
     )
 
 
@@ -157,16 +178,19 @@ def wo_b_tasks(rows: int, k: int) -> int:
     return HIDDEN // front.gemv_tile(rows)[1] * wo_b_splits(rows, k)
 
 
-def stages(bases: dict[str, int], rows: int, k: int) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], rows: int, k: int, chained: bool = False
+) -> tuple[Stage, ...]:
     """``wo_b`` (and ``wo_b_sum`` when the regular GEMM splits K) at
-    ``bases``."""
+    ``bases``; ``chained``: ``wo_b`` polls ``wo_a_quant``'s row flags."""
     splits = wo_b_splits(rows, k)
+    reads = ("wo_a_row",) if chained else ()
     if splits == 1:
         (first,) = placement({"wo_b": bases["wo_b"]}, ("wo_b",))
-        return (Stage("wo_b", wo_b_tasks(rows, k), first),)
+        return (Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads),)
     first, first_sum = placement(bases, ("wo_b", "wo_b_sum"))
     return (
-        Stage("wo_b", wo_b_tasks(rows, k), first, writes=("wo_b_part",)),
+        Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads, writes=("wo_b_part",)),
         Stage("wo_b_sum", rows, first_sum, reads=("wo_b_part",)),
     )
 
@@ -203,10 +227,14 @@ def wo_a_stage(
     X_ROW: gl.constexpr,
     BLOCK_K: gl.constexpr,
     SPLITS: gl.constexpr,
+    ATTN_PER_ROW: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Split ``s`` of column tile ``tile`` of group ``g`` (``task = (s x
-    GROUPS + g) x tiles + tile``) of ``wo_a`` for every row."""
+    GROUPS + g) x tiles + tile``) of ``wo_a`` for every row. With
+    ``ATTN_PER_ROW`` (``attn_combine``'s tasks a row) the task first polls
+    the ``attn_out`` flags of every row's dim blocks of 16-head group
+    ``g // 2`` (its 8 heads)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RT: gl.constexpr = front._rt(R)
@@ -220,6 +248,15 @@ def wo_a_stage(
     tile = task % TILES
     g = (task // TILES) % GROUPS
     split = task // (TILES * GROUPS)
+    if ATTN_PER_ROW > 0:
+        gl.static_assert(R * attn.DIMB <= 512, "attn_out poll covers 512 flags")
+        NW: gl.constexpr = gl.num_warps()
+        lanes = gl.arange(0, 512, gl.BlockedLayout([1], [64], [NW], [0]))
+        r = gl.minimum(lanes // attn.DIMB, R - 1)
+        mb.poll_flags(
+            "attn_out", r * ATTN_PER_ROW + (g // 2) * attn.DIMB + lanes % attn.DIMB
+        )
+        gl.barrier()
     ra = gl.arange(0, RT, gl.SliceLayout(1, dot_a))
     ka = gl.arange(0, BLOCK_K, gl.SliceLayout(0, dot_a))
     a_off = gl.minimum(ra, R - 1)[:, None] * X_ROW + g * WK + ka[None, :]
@@ -277,11 +314,16 @@ def wo_a_quant_stage(
         inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
         codes = gl.reshape((values * inverse[:, None]).to(gl.float8e4nv), [2048])
         codes = gl.convert_layout(codes, layout)
-        gl.amd.cdna4.buffer_store(codes, ops.codes, row * COLS + col)
+        gl.amd.cdna4.buffer_store(codes, ops.codes, row * COLS + col, cache=".wt")
         grp = gl.arange(0, 64, gl.SliceLayout(1, values.type.layout))
         gl.amd.cdna4.buffer_store(
-            exponent.to(gl.uint8), ops.scales, row * (COLS // 32) + b * 64 + grp
+            exponent.to(gl.uint8),
+            ops.scales,
+            row * (COLS // 32) + b * 64 + grp,
+            cache=".wt",
         )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.raise_flag("wo_a_row", row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -294,12 +336,24 @@ def wo_a_stages(
     X_ROW: gl.constexpr,
     BLOCK_K: gl.constexpr,
     SPLITS: gl.constexpr,
+    ATTN_PER_ROW: gl.constexpr,
 ):
-    """The ``wo_a`` rounds, then the row quantization."""
+    """The ``wo_a`` rounds, then the row quantization (``ATTN_PER_ROW``:
+    ``wo_a_stage``)."""
     G: gl.constexpr = schedule.grid(PLAN)
     first, rounds = schedule.stage_rounds(PLAN, "wo_a")
     for i in range(rounds):
-        wo_a_stage(mb, first + i * G, ops, GROUPS, X_ROW, BLOCK_K, SPLITS, "wo_a")
+        wo_a_stage(
+            mb,
+            first + i * G,
+            ops,
+            GROUPS,
+            X_ROW,
+            BLOCK_K,
+            SPLITS,
+            ATTN_PER_ROW,
+            "wo_a",
+        )
     task, active = schedule.stage_task(PLAN, "wo_a_quant")
     if active:
         wo_a_quant_stage(mb, task, ops, GROUPS, SPLITS, "wo_a_quant")
@@ -325,14 +379,27 @@ def wo_b_weights(task, ops, K: gl.constexpr, SPLITS: gl.constexpr, R: gl.constex
 
 @gluon.jit
 def wo_b_stage(
-    mb, task, ops, weights, K: gl.constexpr, SPLITS: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    task,
+    ops,
+    weights,
+    K: gl.constexpr,
+    SPLITS: gl.constexpr,
+    POLL_ROWS: gl.constexpr,
+    STAGE: gl.constexpr,
 ):
     """Split ``task // tiles`` of column tile ``task % tiles`` of ``wo_b``
-    for every row, on the ``weights`` ``wo_b_weights(task)`` issued."""
+    for every row, on the ``weights`` ``wo_b_weights(task)`` issued; with
+    ``POLL_ROWS`` after every row's ``wo_a_row`` flag."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     GROUPS: gl.constexpr = K // GROUP // SPLITS
     TILES: gl.constexpr = N // front._ct(R)
+    if POLL_ROWS:
+        NW: gl.constexpr = gl.num_warps()
+        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [NW], [0]))
+        mb.poll_flags("wo_a_row", gl.minimum(lanes, R - 1))
+        gl.barrier()
     mb.stamp(STAGE, trace.READY)
     split = task // TILES
     mfma: gl.constexpr = front._gemv_layouts(R)
@@ -384,8 +451,16 @@ def wo_b_sum_stage(mb, row, ops, SPLITS: gl.constexpr, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def wo_b_stages(mb, ops, PLAN: gl.constexpr, K: gl.constexpr, SPLITS: gl.constexpr):
-    """Every round's weights first, then the rounds, then the split sum."""
+def wo_b_stages(
+    mb,
+    ops,
+    PLAN: gl.constexpr,
+    K: gl.constexpr,
+    SPLITS: gl.constexpr,
+    POLL_ROWS: gl.constexpr,
+):
+    """Every round's weights first, then the rounds, then the split sum
+    (``POLL_ROWS``: ``wo_b_stage``)."""
     G: gl.constexpr = schedule.grid(PLAN)
     R: gl.constexpr = schedule.rows(PLAN)
     TASKS: gl.constexpr = schedule.stage_tasks(PLAN, "wo_b")
@@ -397,7 +472,7 @@ def wo_b_stages(mb, ops, PLAN: gl.constexpr, K: gl.constexpr, SPLITS: gl.constex
         w += (wo_b_weights(t, ops, K, SPLITS, R),)
     for i in gl.static_range(ROUNDS):
         if i < rounds:
-            wo_b_stage(mb, first + i * G, ops, w[i], K, SPLITS, "wo_b")
+            wo_b_stage(mb, first + i * G, ops, w[i], K, SPLITS, POLL_ROWS, "wo_b")
     if SPLITS > 1:
         task, active = schedule.stage_task(PLAN, "wo_b_sum")
         if active:

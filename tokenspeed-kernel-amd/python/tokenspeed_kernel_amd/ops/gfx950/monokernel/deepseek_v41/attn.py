@@ -53,7 +53,9 @@ the regular launcher's own formula, at the launch's row count.
 * ``attn_combine``, ``rows x heads / 16 x 8`` tasks: polls the row's
   ``S x HB`` ``attn_part`` flags, then the reduce program reads the
   partials past the caches (``.cv``) and writes the output
-  ``[R, heads, 512]``. With one split (``R x head_blocks > 128``) the split
+  ``[R, heads, 512]`` through (``.wt``: K2's ``wo_a`` reads it on other
+  CTAs of the same launch), then raises flag ``t`` of ``attn_out``
+  (``wo_a`` polls the flags of its 16-head group). With one split (``R x head_blocks > 128``) the split
   program writes the output itself and the plan has no ``attn_combine``.
 
 Cache modifiers do not change values. The query and the cache records come
@@ -103,7 +105,12 @@ SPLITS_CAP = gl.constexpr(_MAX_SPLITS)
 DIM_BLOCK = gl.constexpr(_REDUCE_DIM_BLOCK)
 ROPE = gl.constexpr(ROPE_DIM)
 # One flag a split task, polled in row 0's copy.
-REGIONS = (("attn_part", MAX_ROWS * _MAX_SPLITS * MAX_HEAD_BLOCKS),)
+# One flag a combine task (row, 16-head group, dim block), row 0's copy.
+MAX_GROUPS16 = MAX_HEAD_BLOCKS * 4
+REGIONS = (
+    ("attn_part", MAX_ROWS * _MAX_SPLITS * MAX_HEAD_BLOCKS),
+    ("attn_out", MAX_ROWS * MAX_GROUPS16 * DIM_BLOCKS),
+)
 
 
 def grid(rows: int, heads: int, swa_width: int, global_width: int):
@@ -132,7 +139,13 @@ def stages(
     combine_tasks = rows * (-(-heads // _BLOCK_H)) * DIM_BLOCKS
     return (
         split,
-        Stage("attn_combine", combine_tasks, first_combine, reads=("attn_part",)),
+        Stage(
+            "attn_combine",
+            combine_tasks,
+            first_combine,
+            reads=("attn_part",),
+            writes=("attn_out",),
+        ),
     )
 
 
@@ -298,7 +311,10 @@ def attn_combine_stage(
         DIM_BLOCK,
         ROPE,
         ".cv",
+        ".wt",
     )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.raise_flag("attn_out", task)
     mb.stamp(STAGE, trace.END)
 
 
@@ -306,6 +322,7 @@ __all__ = [
     "AttnOperands",
     "AttnShape",
     "DIM_BLOCKS",
+    "MAX_GROUPS16",
     "MAX_HEAD_BLOCKS",
     "NUM_WARPS",
     "REGIONS",

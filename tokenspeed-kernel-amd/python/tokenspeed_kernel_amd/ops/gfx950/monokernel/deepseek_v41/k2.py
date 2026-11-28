@@ -32,6 +32,18 @@
   FP8 input quantization, equal to the regular grouped decode GEMM with its
   quantizing epilogue bit for bit.
 
+* ``attn_wo_kernel`` / ``attn_wo_plan``: the three chained in one launch,
+  ``attn_split`` -> ``attn_combine`` -> ``wo_a`` -> ``wo_a_quant`` ->
+  ``wo_b`` (-> ``wo_b_sum``): ``wo_a`` polls ``attn_combine``'s
+  ``attn_out`` flags, ``wo_b`` polls ``wo_a_quant``'s ``wo_a_row`` flags;
+  every hand-off is written through and read past the caches. The output
+  is the rank's BF16 ``wo_b`` partial ``[R, 5120]`` the attention
+  all-reduce sums, equal to the regular ``selected_attention_rope`` ->
+  grouped ``wo_a`` (``quantize=True``) -> ``gluon_mm_mxfp8_decode_gfx950``
+  chain bit for bit. TP4 (2 ``wo_a`` groups a rank) and launches with an
+  ``attn_combine`` (more than one attention split: every row count up to
+  ``MAX_ROWS``).
+
 The attention all-reduce, the FFN seam and the MoE join
 this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
@@ -174,7 +186,7 @@ def wo_b_kernel(
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = wo.WoOperands(*operands)
-    wo.wo_b_stages(mb, ops, PLAN, K, SPLITS)
+    wo.wo_b_stages(mb, ops, PLAN, K, SPLITS, False)
     trace.flush(table, trace_buf)
 
 
@@ -206,7 +218,7 @@ def wo_a_kernel(
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = wo.WoaOperands(*operands)
-    wo.wo_a_stages(mb, ops, PLAN, GROUPS, X_ROW, BLOCK_K, SPLITS)
+    wo.wo_a_stages(mb, ops, PLAN, GROUPS, X_ROW, BLOCK_K, SPLITS, 0)
     trace.flush(table, trace_buf)
 
 
@@ -221,11 +233,162 @@ def wo_a_plan(rows: int, groups: int) -> Plan:
     )
 
 
+@gluon.jit
+def attn_wo_kernel(
+    scratch,
+    step,
+    operands,
+    woa_operands,
+    wo_operands,
+    trace_buf,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    swa_page_stride: tl.int64,
+    swa_slot_stride: tl.int64,
+    swa_width,
+    global_page_stride: tl.int64,
+    global_slot_stride: tl.int64,
+    global_width,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    softmax_scale: tl.float32,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    stride_rope: tl.int64,
+    PLAN: gl.constexpr,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    GROUPS16: gl.constexpr,
+    HAS_GLOBAL: gl.constexpr,
+    GROUPS: gl.constexpr,
+    X_ROW: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    WOA_SPLITS: gl.constexpr,
+    K: gl.constexpr,
+    WO_SPLITS: gl.constexpr,
+):
+    """Attention, ``wo_a`` and ``wo_b`` of one layer in one launch:
+    ``attn_kernel``'s scalars, ``wo_a_kernel``'s and ``wo_b_kernel``'s
+    constants (``attn_wo_constants``). ``woa_operands.x`` is the attention
+    output ``operands.out`` (row stride ``X_ROW`` = ``stride_o_t``) and
+    ``wo_operands.codes`` / ``scales`` are ``woa_operands.codes`` /
+    ``scales``. Launch with ``num_warps=attn.NUM_WARPS`` (= ``wo``'s)."""
+    gl.static_assert(SPLITS > 1, "the chained K2 needs attn_combine")
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = attn.AttnOperands(*operands)
+    shp = attn.AttnShape(
+        stride_q_t,
+        stride_q_h,
+        swa_page_stride,
+        swa_slot_stride,
+        swa_width,
+        global_page_stride,
+        global_slot_stride,
+        global_width,
+        stride_o_t,
+        stride_o_h,
+        softmax_scale,
+        swa_capacity,
+        global_capacity,
+        num_heads,
+        stride_rope,
+    )
+    G: gl.constexpr = schedule.grid(PLAN)
+    first, rounds = schedule.stage_rounds(PLAN, "attn_split")
+    for i in range(rounds):
+        attn.attn_split_stage(
+            mb,
+            first + i * G,
+            ops,
+            shp,
+            SPLITS,
+            HEAD_BLOCKS,
+            HEAD_GROUPS,
+            HAS_GLOBAL,
+            "attn_split",
+        )
+    first, rounds = schedule.stage_rounds(PLAN, "attn_combine")
+    for i in range(rounds):
+        attn.attn_combine_stage(
+            mb,
+            first + i * G,
+            ops,
+            shp,
+            SPLITS,
+            HEAD_BLOCKS,
+            HEAD_GROUPS,
+            GROUPS16,
+            "attn_combine",
+        )
+    wo.wo_a_stages(
+        mb,
+        wo.WoaOperands(*woa_operands),
+        PLAN,
+        GROUPS,
+        X_ROW,
+        BLOCK_K,
+        WOA_SPLITS,
+        GROUPS16 * attn.DIMB,
+    )
+    wo.wo_b_stages(mb, wo.WoOperands(*wo_operands), PLAN, K, WO_SPLITS, True)
+    trace.flush(table, trace_buf)
+
+
+def attn_wo_constants(
+    rows: int, heads: int, swa_width: int, global_width: int, groups: int, k: int
+) -> dict[str, int]:
+    """``attn_wo_kernel``'s compile-time constants: the attention's
+    (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
+    (``wo.wo_a_config``) and wo_b's split count (``wo.wo_b_splits``)."""
+    block_k, woa_splits = wo.wo_a_config(rows, groups)
+    return {
+        **attn_constants(rows, heads, swa_width, global_width),
+        "GROUPS": groups,
+        "X_ROW": heads * 512,
+        "BLOCK_K": block_k,
+        "WOA_SPLITS": woa_splits,
+        "K": k,
+        "WO_SPLITS": wo.wo_b_splits(rows, k),
+    }
+
+
+def attn_wo_plan(
+    rows: int, heads: int, swa_width: int, global_width: int, groups: int, k: int
+) -> Plan:
+    """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
+    with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
+    its split sum on 160..). Every CTA runs the stages in this order and
+    each polls only earlier stages, so all 256 resident CTAs cannot
+    deadlock."""
+    att = attn.stages(
+        {"attn_split": 0, "attn_combine": 0}, rows, heads, swa_width, global_width
+    )
+    if len(att) != 2:
+        raise ValueError(f"no attn_combine at {rows} rows: one attention split")
+    return Plan(
+        grid=GRID,
+        stages=att
+        + wo.wo_a_plan_stages(
+            {"wo_a": 0, "wo_a_quant": 160}, rows, groups, chained=True
+        )
+        + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True),
+        regions=attn.REGIONS + wo.REGIONS,
+        rows=rows,
+        chain=1,
+    )
+
+
 __all__ = [
     "GRID",
     "attn_constants",
     "attn_kernel",
     "attn_plan",
+    "attn_wo_constants",
+    "attn_wo_kernel",
+    "attn_wo_plan",
     "wo_a_kernel",
     "wo_a_plan",
     "wo_b_kernel",

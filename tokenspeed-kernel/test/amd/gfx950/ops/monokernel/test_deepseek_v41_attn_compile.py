@@ -170,6 +170,32 @@ def compile_wo_a(rows: int) -> dict[str, int]:
     return counts
 
 
+def compile_attn_wo(rows: int, global_width: int, k: int = 2048) -> dict[str, int]:
+    """attn_wo_kernel (attention -> wo_a -> wo_b in one launch) at ``rows``,
+    TP4 (2 wo_a groups, wo_b K ``k``): no VGPR spill, no scratch (SGPR
+    spills to VGPR lanes are allowed, as for attn_kernel)."""
+    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k)
+    signature = {
+        "scratch": "*i64",
+        "step": "*i32",
+        "operands": ATTN_TYPES,
+        "woa_operands": WOA_TYPES,
+        "wo_operands": WO_TYPES,
+        **SCALARS,
+        "stride_rope": "i64",
+    }
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        **k2.attn_wo_constants(rows, HEADS, 128, global_width, 2, k),
+    }
+    options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
+    counts = _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
+    assert counts["vgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
 def regular_isa(module, rows: int, global_width: int) -> tuple[str, str]:
     """AMDGCN of ``module``'s regular main and reduce kernels at a decode
     shape with inverse RoPE (``selected_attention_rope``'s launch)."""
@@ -329,6 +355,32 @@ def test_wo_a_kernel_compiles(rows):
     compile_wo_a(rows)
 
 
+ATTN_WO_SHAPES = [(r, 512) for r in (1, 6, 8, 16, 32, 48)] + [(6, 0), (48, 0)]
+
+
+@pytest.mark.parametrize(("rows", "global_width"), ATTN_WO_SHAPES)
+def test_attn_wo_kernel_compiles(rows, global_width):
+    compile_attn_wo(rows, global_width)
+
+
+def test_attn_wo_plan_chains_the_stages():
+    """Program order attention -> wo_a -> wo_a_quant -> wo_b (-> wo_b_sum),
+    each polling only earlier stages (Plan checks reads)."""
+    plan = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048)
+    assert [(s.name, s.tasks, s.reads) for s in plan.stages] == [
+        ("attn_split", 60, ()),
+        ("attn_combine", 6 * 4 * 8, ("attn_part",)),
+        ("wo_a", wo.wo_a_tasks(6, 2), ("attn_out",)),
+        ("wo_a_quant", 6, ("wo_a_part",)),
+        ("wo_b", wo.wo_b_tasks(6, 2048), ("wo_a_row",)),
+    ]
+    plan = k2.attn_wo_plan(48, HEADS, 128, 512, 2, 2048)
+    assert [s.name for s in plan.stages][-2:] == ["wo_b", "wo_b_sum"]
+    # The stand-alone plans still poll nothing from the host's inputs.
+    assert k2.wo_a_plan(6, 2).stages[0].reads == ()
+    assert k2.wo_b_plan(6, 2048).stages[0].reads == ()
+
+
 @pytest.mark.parametrize("global_width", [512, 0])
 def test_regular_kernels_compile(global_width):
     for asm in regular_isa(selected, 6, global_width):
@@ -364,3 +416,8 @@ if __name__ == "__main__":
             print(f"wo_b_kernel rows={rows} k={k} compiled {compile_wo_b(rows, k)}")
     for rows in (1, 6, 8, 16, 32, 48):
         print(f"wo_a_kernel rows={rows} compiled {compile_wo_a(rows)}")
+    test_attn_wo_plan_chains_the_stages()
+    print("attn_wo plan ok")
+    for rows, global_width in ATTN_WO_SHAPES:
+        counts = compile_attn_wo(rows, global_width)
+        print(f"attn_wo_kernel rows={rows} global={global_width} compiled {counts}")
