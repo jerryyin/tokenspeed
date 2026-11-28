@@ -74,7 +74,7 @@ is TokenSpeed's own regular kernels'.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _choose_config
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front
@@ -259,7 +259,7 @@ def act_stage(
     mb.poll_flags("sh_gu_part", gl.minimum(gl.arange(0, GU_FLAGS, flags), TASKS - 1))
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
-    IB: gl.constexpr = triton_next_pow2(INTER)
+    IB: gl.constexpr = triton.next_power_of_2(INTER)
     gl.static_assert(IB >= 64 * NW)
     layout: gl.constexpr = gl.BlockedLayout([IB // (64 * NW)], [64], [NW], [0])
     col = gl.arange(0, IB, layout)
@@ -401,11 +401,6 @@ def shared_stages(
         act_stage(mb, task, ops, INTER, SPLITS, LIMIT, "sh_act")
     if d_active:
         down_stage(mb, d_task, ops, w_down, INTER, TAIL, "sh_down")
-
-
-@gluon.constexpr_function
-def triton_next_pow2(n):
-    return 1 << (int(n) - 1).bit_length()
 
 
 __all__ = [
