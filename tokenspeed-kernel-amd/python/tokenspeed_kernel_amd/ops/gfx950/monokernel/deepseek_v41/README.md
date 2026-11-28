@@ -18,10 +18,11 @@ and 1c as `mix` + `gate`), equal to the regular `mhc_post` /
 (`test_deepseek_v41_seam_gfx950.py`). The K1 attention front
 (`front.py`: `qkv_a`, `q_norm`, `kv_insert`, `wq_b`) and the K1 launches
 (`k1.py`: the front alone, and the seam + front as the K1 of an SWA layer)
-are written to the same bit target against the regular front kernels
-(`test_deepseek_v41_front_gfx950.py`); they compile for gfx950
-(`test_deepseek_v41_front_compile.py`, no GPU needed) and their GPU test
-is pending. The other stages are the plan, in the order of
+equal the regular front kernels bit for bit on GPU
+(`test_deepseek_v41_front_gfx950.py`, 25 tests; the compile check
+`test_deepseek_v41_front_compile.py` needs no GPU). The K1 launch is not
+yet faster than the kernels it replaces (see [Build order](#build-order),
+step 3). The other stages are the plan, in the order of
 [Build order](#build-order).
 
 ## Why two launches, not one
@@ -270,11 +271,21 @@ Each step lands with its tests passing, TP4 first:
    mixes kernel's decode K splits) and `gate` (one task a row, its split
    reduction and Sinkhorn).
 3. K1 front: `qkv_a`, `q_norm`, `kv_insert`, `wq_b`; the whole K1 of an SWA
-   layer (0, 1, 3) against the regular attention front. Written
-   (`front.py`, `k1.py`; compiles for gfx950), GPU test pending
-   (`test_deepseek_v41_front_gfx950.py`: the front at 1/6/8/48 rows and
-   16/32 heads, alternating 6/48-row launches, and the seam + front K1, all
-   `torch.equal`). The K1 launch writes the SWA record to the cache only:
+   layer (0, 1, 3) against the regular attention front. Done
+   (`front.py`, `k1.py`; `test_deepseek_v41_front_gfx950.py` passes on
+   GPU: the front at 1/6/8/48 rows and 16/32 heads, alternating 6/48-row
+   launches, and the seam + front K1, all `torch.equal`). First timing
+   (`tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/
+   k1_bench.py`, one GPU, CUDA graphs, 16 layers' weights rotating): the K1
+   launch takes about 84 us at 6 rows and 98 us at 48, against about 36 and
+   48 us for the regular kernels it replaces run in series. Its trace puts
+   the time in the two GEMV stages: about 10 us a `qkv_a` task (560 tasks,
+   3 rounds at 6 rows) and 11 us a `wq_b` task (2 rounds; the RoPE-tail
+   tasks, which run the chain twice, about 20 us), while the seam ends by
+   about 14 us and `q_norm` / `kv_insert` take about 2 us. Wide loads
+   staged through LDS one chunk ahead did not shorten a task (bits
+   unchanged), so the next step profiles the GEMV task (one wave a SIMD)
+   before tuning it. The K1 launch writes the SWA record to the cache only:
    K2 is the next launch, so the record is visible to its attention without
    a mailbox copy; a verify's own rows reach K2 through the cache.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
