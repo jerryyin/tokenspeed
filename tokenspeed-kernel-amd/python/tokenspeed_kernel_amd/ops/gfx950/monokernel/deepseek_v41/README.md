@@ -358,8 +358,28 @@ Each step lands with its tests passing, TP4 first:
    order on every CTA (`wo_a` from CTA 0, `wo_a_quant` and `wo_b_sum` on
    160..), each polling only earlier ones. Not yet placed for overlap
    (`wo_a` / `wo_b` weights are issued only after the attention) and not
-   timed. Next: the peer push and `attn_reduce` in the Iris order above.
-5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
+   timed. The attention all-reduce joins the same launch at `world` > 1
+   (`attn_wo_plan(world=)`, r0003-d6, GPU test pending: 4 GPUs,
+   `test_attn_wo_all_reduce_equals_iris`, against the model's producer
+   all-reduce `iris_all_reduce_symmetric`): the partial's producer (`wo_b`
+   unsplit, `wo_b_sum` split) puts BF16 pairs to every rank's `attn_red`
+   copy and raises `attn_red_flag` there; `attn_reduce` (160 tasks of 32
+   columns, CTAs 0-159) sums in the one-shot order below 16 rows at 4 ranks
+   and the two-shot `gl.sum` from 16 (`wo.attn_reduce_two_shot`), writes
+   `reduced` through and raises `attn_sum` per task, so FFN `slice` task
+   `t` (columns 32 t ..) can poll exactly `attn_sum` flag `t`. 449-457
+   VGPRs at 4 ranks offline, no VGPR spill.
+5. Router and route built alone (r0003-d6, GPU test pending:
+   `test_deepseek_v41_route_gfx950.py`, 14 tests; `route.py`,
+   `k2.router_kernel`): `router`, 60 tasks of 64 experts x one 512-wide K
+   split (each wave the regular router GEMV program's `mfma` of a
+   `[16, 512] x [512, 16]` tile from zero), partials written through, then
+   `route`, one task a row, running the regular top-k kernel's own body
+   (`sqrt_softplus_topk_program`, moved out of
+   `gluon_sqrt_softplus_topk_gfx950` with byte-identical gfx950
+   instructions) on the partials read past the caches; bias and hash
+   routing. Its input is the host's until the FFN seam joins K2.
+   K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
    the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
    SWA and ratio-2 non-index layers, and the 5-layer test.
