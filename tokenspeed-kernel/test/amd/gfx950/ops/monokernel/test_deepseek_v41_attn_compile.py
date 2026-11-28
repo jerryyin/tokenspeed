@@ -40,9 +40,13 @@ from tokenspeed_kernel_amd._triton import gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
 if __name__ == "__main__" and sys.argv[1:2] in (["--isa"], ["--compare"]):
-    attn = k2 = None  # --isa builds only selected.py's kernels (any revision)
+    attn = k2 = wo = None  # --isa builds only selected.py's kernels (any revision)
 else:
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, k2
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        attn,
+        k2,
+        wo,
+    )
 
 TARGET = triton.backends.compiler.GPUTarget("hip", "gfx950", 64)
 HEADS = 64  # rope_pad_query's padded heads at every TP of this model
@@ -115,6 +119,28 @@ def compile_attn(rows: int, swa_width: int, global_width: int) -> dict[str, int]
     # No VGPR spill and no scratch. SGPR spills go to VGPR lanes, not
     # memory; the regular main kernel spills about as many (150 at 6 rows).
     assert counts["vgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
+# WoOperands' field types, in order.
+WO_TYPES = ("*fp8e4nv", "*u8", "*fp8e4nv", "*u8", "*fp32", "*bf16")
+
+
+def compile_wo_b(rows: int, k: int) -> dict[str, int]:
+    """wo_b_kernel at ``rows`` and K ``k``: no spill of any kind, no
+    scratch."""
+    plan = k2.wo_b_plan(rows, k)
+    signature = {"scratch": "*i64", "step": "*i32", "operands": WO_TYPES}
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        "K": k,
+        "SPLITS": wo.wo_b_splits(rows, k),
+    }
+    options = {"num_warps": wo.NUM_WARPS, **extern_compile_options()}
+    counts = _isa_counts(_build(k2.wo_b_kernel, signature, constants, options))
+    assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
     assert counts["scratch_bytes"] == 0, counts
     return counts
 
@@ -267,6 +293,12 @@ def test_attn_grid_follows_the_regular_launcher():
     ]
 
 
+@pytest.mark.parametrize("k", [2048, 4096])
+@pytest.mark.parametrize("rows", [1, 6, 8, 32, 48])
+def test_wo_b_kernel_compiles(rows, k):
+    compile_wo_b(rows, k)
+
+
 @pytest.mark.parametrize("global_width", [512, 0])
 def test_regular_kernels_compile(global_width):
     for asm in regular_isa(selected, 6, global_width):
@@ -297,3 +329,6 @@ if __name__ == "__main__":
     for rows, swa_width, global_width in SHAPES:
         counts = compile_attn(rows, swa_width, global_width)
         print(f"attn_kernel rows={rows} global={global_width} compiled {counts}")
+    for rows in (1, 6, 8, 32, 48):
+        for k in (2048, 4096):
+            print(f"wo_b_kernel rows={rows} k={k} compiled {compile_wo_b(rows, k)}")
