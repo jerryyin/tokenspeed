@@ -41,7 +41,12 @@ import math
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
-__all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
+__all__ = [
+    "launch_gluon_dsv41_selected_attention_gfx950",
+    "selected_attention_grid",
+    "selected_reduce_program",
+    "selected_split_program",
+]
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
@@ -289,8 +294,13 @@ def _selected_attention_reduce_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(launch_metadata=_selected_attention_metadata)
-def gluon_dsv41_selected_attention_gfx950(
+@gluon.jit
+def selected_split_program(
+    token_idx,
+    split_idx,
+    num_splits,
+    head_block,
+    head_blocks,
     q,
     swa_cache,
     swa_slots,
@@ -328,7 +338,17 @@ def gluon_dsv41_selected_attention_gfx950(
     TILE_K: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    PART_CACHE: gl.constexpr,
 ):
+    """Program ``(token_idx, split_idx, head_block)`` of the selected attention
+    over ``num_splits`` splits and ``head_blocks`` head blocks (``None``:
+    the grid's third dimension): the body of
+    ``gluon_dsv41_selected_attention_gfx950``, which calls it with its program
+    ids. The decode monokernel's ``attn_split`` stage
+    (``monokernel/deepseek_v41/attn.py``) calls it with its task's ids.
+    ``PART_CACHE`` is the split partials' store cache modifier: ``""`` in the
+    regular kernel, ``".wt"`` where another CTA of the same launch reads
+    them."""
     # Program (t, s, b) covers query row t, the s-th contiguous share of its
     # selected tiles (SWA tiles first, then global tiles) and head block b.
     # With one split it adds the sink and writes the output; otherwise it
@@ -363,10 +383,6 @@ def gluon_dsv41_selected_attention_gfx950(
         operand_index=0, parent=mfma, k_width=8
     )
 
-    token_idx = gl.program_id(axis=0)
-    split_idx = gl.program_id(axis=1)
-    num_splits = gl.num_programs(axis=1)
-    head_block = gl.program_id(axis=2)
     head_base = head_block * (HEAD_GROUPS * BLOCK_H)
     single = num_splits == 1
     swa_len = gl.minimum(gl.maximum(gl.load(swa_lens + token_idx), 0), swa_width)
@@ -676,14 +692,22 @@ def gluon_dsv41_selected_attention_gfx950(
                     )
                 else:
                     stats = part_stats + (part_row * num_heads + score_heads) * 2
-                    gl.store(stats, max_value, mask=valid_heads)
-                    gl.store(stats + 1, denominator, mask=valid_heads)
+                    gl.store(
+                        stats, max_value, mask=valid_heads, cache_modifier=PART_CACHE
+                    )
+                    gl.store(
+                        stats + 1,
+                        denominator,
+                        mask=valid_heads,
+                        cache_modifier=PART_CACHE,
+                    )
                     gl.store(
                         part_acc
                         + (part_row * num_heads + heads[:, None]) * HEAD_DIM
                         + q_dims[None, :],
                         gl.convert_layout(accumulator, q_layout),
                         mask=(heads < num_heads)[:, None],
+                        cache_modifier=PART_CACHE,
                     )
 
     if need_row_sum:
@@ -729,32 +753,278 @@ def gluon_dsv41_selected_attention_gfx950(
                 + q_heads[:, None] * 0,
                 gl.convert_layout(row_sum, q_layout),
                 mask=(q_heads == 0)[:, None],
+                cache_modifier=PART_CACHE,
             )
-            gl.store(part_count + part_row, row_count)
+            gl.store(part_count + part_row, row_count, cache_modifier=PART_CACHE)
     if not single:
         if split_idx == 0:
+            # None: this program's grid (read here, as the kernel always has).
+            if head_blocks is None:
+                blocks = gl.num_programs(axis=2)
+            else:
+                blocks = head_blocks
             gl.store(
-                part_active + token_idx * gl.num_programs(axis=2) + head_block,
+                part_active + token_idx * blocks + head_block,
                 active_groups,
+                cache_modifier=PART_CACHE,
             )
+
+
+@gluon.jit(launch_metadata=_selected_attention_metadata)
+def gluon_dsv41_selected_attention_gfx950(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    attn_sink,
+    out,
+    part_stats,
+    part_acc,
+    part_row_sum,
+    part_count,
+    part_active,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    swa_page_stride: tl.int64,
+    swa_slot_stride: tl.int64,
+    swa_width,
+    global_page_stride: tl.int64,
+    global_slot_stride: tl.int64,
+    global_width,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    softmax_scale: tl.float32,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    HAS_GLOBAL: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    TILE_K: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    selected_split_program(
+        gl.program_id(axis=0),
+        gl.program_id(axis=1),
+        gl.num_programs(axis=1),
+        gl.program_id(axis=2),
+        None,
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        out,
+        part_stats,
+        part_acc,
+        part_row_sum,
+        part_count,
+        part_active,
+        stride_q_t,
+        stride_q_h,
+        swa_page_stride,
+        swa_slot_stride,
+        swa_width,
+        global_page_stride,
+        global_slot_stride,
+        global_width,
+        stride_o_t,
+        stride_o_h,
+        softmax_scale,
+        swa_capacity,
+        global_capacity,
+        num_heads,
+        rope_positions,
+        rope_cos_sin,
+        stride_rope,
+        HAS_GLOBAL,
+        HEAD_GROUPS,
+        BLOCK_H,
+        TILE_K,
+        HEAD_DIM,
+        ROPE_DIM,
+        "",
+    )
 
 
 @gluon.jit
-def _split_state(part_stats, part_count, rows, heads, num_heads, mask, active):
+def _split_state(
+    part_stats, part_count, rows, heads, num_heads, mask, active, PART_CACHE
+):
     """Per-split (max, sum) [splits, heads]; zero-query heads use frame 0, count."""
     if active:
         stats = (
             part_stats + (rows[:, None].to(tl.int64) * num_heads + heads[None, :]) * 2
         )
-        split_max = gl.load(stats, mask=mask, other=-float("inf"))
-        split_sum = gl.load(stats + 1, mask=mask, other=0.0)
+        split_max = gl.load(
+            stats, mask=mask, other=-float("inf"), cache_modifier=PART_CACHE
+        )
+        split_sum = gl.load(stats + 1, mask=mask, other=0.0, cache_modifier=PART_CACHE)
     else:
         count = gl.load(
-            part_count + rows[:, None] + heads[None, :] * 0, mask=mask, other=0
+            part_count + rows[:, None] + heads[None, :] * 0,
+            mask=mask,
+            other=0,
+            cache_modifier=PART_CACHE,
         )
         split_max = gl.where(count > 0, 0.0, -float("inf"))
         split_sum = count.to(gl.float32)
     return split_max, split_sum
+
+
+@gluon.jit
+def selected_reduce_program(
+    token_idx,
+    group_idx,
+    dim_block,
+    part_stats,
+    part_acc,
+    part_row_sum,
+    part_count,
+    part_active,
+    attn_sink,
+    out,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    num_heads,
+    num_splits,
+    head_blocks,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    BLOCK_H: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    MAX_SPLITS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    DIM_BLOCK: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    PART_CACHE: gl.constexpr,
+):
+    """Merge one token's split partials for 16 heads and ``DIM_BLOCK`` dims,
+    adding the sink once.
+
+    Zero-query heads use frame 0, weight ``count`` and value ``row_sum`` for
+    every split, which is exactly their all-zero-score softmax state. Splits
+    are merged four at a time so their loads are in flight together.
+
+    The body of ``gluon_dsv41_selected_attention_reduce_gfx950`` for its
+    program ``(token_idx, group_idx, dim_block)``; the decode monokernel's
+    ``attn_combine`` stage calls it with its task's ids and ``PART_CACHE``
+    ``".cv"`` (the partials come from other CTAs of the same launch).
+    """
+    CHUNK: gl.constexpr = 4
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 4], [1, 64 // (DIM_BLOCK // 4), DIM_BLOCK // 4], [1, 4, 1], [2, 1, 0]
+    )
+    stat_layout: gl.constexpr = gl.SliceLayout(2, layout)
+    out_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    dim_base = dim_block * DIM_BLOCK
+    heads = group_idx * BLOCK_H + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
+    )
+    valid_head = heads < num_heads
+    active_bits = gl.load(
+        part_active + token_idx * head_blocks + group_idx // HEAD_GROUPS,
+        cache_modifier=PART_CACHE,
+    )
+    active = ((active_bits >> (group_idx % HEAD_GROUPS)) & 1) != 0
+    sink = gl.load(attn_sink + heads, mask=valid_head, other=0.0).to(gl.float32)
+    splits = gl.arange(0, MAX_SPLITS, layout=gl.SliceLayout(1, stat_layout))
+    split_max, _ = _split_state(
+        part_stats,
+        part_count,
+        token_idx * num_splits + splits,
+        heads,
+        num_heads,
+        (splits < num_splits)[:, None] & valid_head[None, :],
+        active,
+        PART_CACHE,
+    )
+    frame = gl.maximum(gl.max(split_max, axis=0), sink)
+    frame = gl.where(frame > -float("inf"), frame, 0.0)
+    total = gl.exp(sink - frame)
+    merged = gl.zeros([BLOCK_H, DIM_BLOCK], dtype=gl.float32, layout=out_layout)
+    out_heads = group_idx * BLOCK_H + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
+    )
+    dims = dim_base + gl.arange(0, DIM_BLOCK, layout=gl.SliceLayout(0, out_layout))
+    chunk = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, stat_layout))
+    chunk_dims = dim_base + gl.arange(
+        0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
+    )
+    for start in gl.static_range(0, MAX_SPLITS, CHUNK):
+        if start < num_splits:
+            split = start + chunk
+            valid = (split < num_splits)[:, None] & valid_head[None, :]
+            rows = token_idx * num_splits + split
+            chunk_max, chunk_sum = _split_state(
+                part_stats,
+                part_count,
+                rows,
+                heads,
+                num_heads,
+                valid,
+                active,
+                PART_CACHE,
+            )
+            weight = gl.exp(chunk_max - frame[None, :])
+            total += gl.sum(chunk_sum * weight, axis=0)
+            if active:
+                values = gl.load(
+                    part_acc
+                    + (
+                        rows[:, None, None].to(tl.int64) * num_heads
+                        + heads[None, :, None]
+                    )
+                    * HEAD_DIM
+                    + chunk_dims[None, None, :],
+                    mask=valid[:, :, None],
+                    other=0.0,
+                    cache_modifier=PART_CACHE,
+                )
+            else:
+                values = gl.load(
+                    part_row_sum
+                    + rows[:, None, None].to(tl.int64) * HEAD_DIM
+                    + chunk_dims[None, None, :]
+                    + heads[None, :, None] * 0,
+                    mask=valid[:, :, None],
+                    other=0.0,
+                    cache_modifier=PART_CACHE,
+                )
+            merged += gl.sum(values * weight[:, :, None], axis=0)
+    scale = gl.convert_layout(
+        gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
+    )
+    result = (merged * scale[:, None]).to(gl.bfloat16)
+    if ROPE_DIM > 0:
+        if dim_base + DIM_BLOCK > HEAD_DIM - ROPE_DIM:
+            rope_row = (
+                rope_cos_sin
+                + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+                * stride_rope
+            )
+            result = _inverse_rope(
+                result, dims, out_heads, rope_row, dim_base, ROPE_DIM
+            )
+    gl.store(
+        out
+        + token_idx.to(tl.int64) * stride_o_t
+        + out_heads[:, None].to(tl.int64) * stride_o_h
+        + dims[None, :],
+        result,
+        mask=(out_heads < num_heads)[:, None],
+    )
 
 
 @gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
@@ -788,100 +1058,57 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     every split, which is exactly their all-zero-score softmax state. Splits
     are merged four at a time so their loads are in flight together.
     """
-    CHUNK: gl.constexpr = 4
-    layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 4], [1, 64 // (DIM_BLOCK // 4), DIM_BLOCK // 4], [1, 4, 1], [2, 1, 0]
-    )
-    stat_layout: gl.constexpr = gl.SliceLayout(2, layout)
-    out_layout: gl.constexpr = gl.SliceLayout(0, layout)
-    token_idx = gl.program_id(axis=0)
-    group_idx = gl.program_id(axis=1)
-    dim_base = gl.program_id(axis=2) * DIM_BLOCK
-    heads = group_idx * BLOCK_H + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
-    )
-    valid_head = heads < num_heads
-    active_bits = gl.load(
-        part_active + token_idx * head_blocks + group_idx // HEAD_GROUPS
-    )
-    active = ((active_bits >> (group_idx % HEAD_GROUPS)) & 1) != 0
-    sink = gl.load(attn_sink + heads, mask=valid_head, other=0.0).to(gl.float32)
-    splits = gl.arange(0, MAX_SPLITS, layout=gl.SliceLayout(1, stat_layout))
-    split_max, _ = _split_state(
+    selected_reduce_program(
+        gl.program_id(axis=0),
+        gl.program_id(axis=1),
+        gl.program_id(axis=2),
         part_stats,
+        part_acc,
+        part_row_sum,
         part_count,
-        token_idx * num_splits + splits,
-        heads,
+        part_active,
+        attn_sink,
+        out,
+        stride_o_t,
+        stride_o_h,
         num_heads,
-        (splits < num_splits)[:, None] & valid_head[None, :],
-        active,
+        num_splits,
+        head_blocks,
+        rope_positions,
+        rope_cos_sin,
+        stride_rope,
+        BLOCK_H,
+        HEAD_GROUPS,
+        MAX_SPLITS,
+        HEAD_DIM,
+        DIM_BLOCK,
+        ROPE_DIM,
+        "",
     )
-    frame = gl.maximum(gl.max(split_max, axis=0), sink)
-    frame = gl.where(frame > -float("inf"), frame, 0.0)
-    total = gl.exp(sink - frame)
-    merged = gl.zeros([BLOCK_H, DIM_BLOCK], dtype=gl.float32, layout=out_layout)
-    out_heads = group_idx * BLOCK_H + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
+
+
+def selected_attention_grid(
+    tokens: int, heads: int, swa_width: int, global_width: int
+) -> tuple[int, int, int]:
+    """``(head_groups, head_blocks, splits)`` of a decode launch: 16-head
+    groups a workgroup, head blocks, and the splits of each row's selected
+    tiles (the main kernel's grid is ``(tokens, splits, head_blocks)``). The
+    decode monokernel's ``attn_split`` takes the same values, so its split
+    boundaries and reduce order are these."""
+    head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(heads, _BLOCK_H))
+    head_blocks = triton.cdiv(heads, head_groups * _BLOCK_H)
+    # Split each row's selected tiles over workgroups so small batches still
+    # fill the GPU. The split count depends only on shapes, never on lengths.
+    max_tiles = triton.cdiv(swa_width, _TILE_K) + triton.cdiv(global_width, _TILE_K)
+    splits = max(
+        1,
+        min(
+            _MAX_SPLITS,
+            max_tiles,
+            _TARGET_CTAS // (tokens * head_blocks),
+        ),
     )
-    dims = dim_base + gl.arange(0, DIM_BLOCK, layout=gl.SliceLayout(0, out_layout))
-    chunk = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, stat_layout))
-    chunk_dims = dim_base + gl.arange(
-        0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
-    )
-    for start in gl.static_range(0, MAX_SPLITS, CHUNK):
-        if start < num_splits:
-            split = start + chunk
-            valid = (split < num_splits)[:, None] & valid_head[None, :]
-            rows = token_idx * num_splits + split
-            chunk_max, chunk_sum = _split_state(
-                part_stats, part_count, rows, heads, num_heads, valid, active
-            )
-            weight = gl.exp(chunk_max - frame[None, :])
-            total += gl.sum(chunk_sum * weight, axis=0)
-            if active:
-                values = gl.load(
-                    part_acc
-                    + (
-                        rows[:, None, None].to(tl.int64) * num_heads
-                        + heads[None, :, None]
-                    )
-                    * HEAD_DIM
-                    + chunk_dims[None, None, :],
-                    mask=valid[:, :, None],
-                    other=0.0,
-                )
-            else:
-                values = gl.load(
-                    part_row_sum
-                    + rows[:, None, None].to(tl.int64) * HEAD_DIM
-                    + chunk_dims[None, None, :]
-                    + heads[None, :, None] * 0,
-                    mask=valid[:, :, None],
-                    other=0.0,
-                )
-            merged += gl.sum(values * weight[:, :, None], axis=0)
-    scale = gl.convert_layout(
-        gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
-    )
-    result = (merged * scale[:, None]).to(gl.bfloat16)
-    if ROPE_DIM > 0:
-        if dim_base + DIM_BLOCK > HEAD_DIM - ROPE_DIM:
-            rope_row = (
-                rope_cos_sin
-                + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
-                * stride_rope
-            )
-            result = _inverse_rope(
-                result, dims, out_heads, rope_row, dim_base, ROPE_DIM
-            )
-    gl.store(
-        out
-        + token_idx.to(tl.int64) * stride_o_t
-        + out_heads[:, None].to(tl.int64) * stride_o_h
-        + dims[None, :],
-        result,
-        mask=(out_heads < num_heads)[:, None],
-    )
+    return head_groups, head_blocks, splits
 
 
 def _output(out, shape, dtype, device):
@@ -1053,21 +1280,9 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         global_page_stride = 0
         global_slot_stride = 0
 
-    head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
-    head_blocks = triton.cdiv(q.shape[1], head_groups * _BLOCK_H)
     tokens = q.shape[0]
-    # Split each row's selected tiles over workgroups so small batches still
-    # fill the GPU. The split count depends only on shapes, never on lengths.
-    max_tiles = triton.cdiv(swa_slots_i.shape[1], _TILE_K) + triton.cdiv(
-        global_width, _TILE_K
-    )
-    splits = max(
-        1,
-        min(
-            _MAX_SPLITS,
-            max_tiles,
-            _TARGET_CTAS // (tokens * head_blocks),
-        ),
+    head_groups, head_blocks, splits = selected_attention_grid(
+        tokens, q.shape[1], swa_slots_i.shape[1], global_width
     )
     if splits > 1:
         heads = q.shape[1]
