@@ -122,11 +122,11 @@ the tie rule is pinned first (ties are the medium accuracy risk in the plan).
 | 3c | `wo_a`, `wo_a_quant` | 2 groups x tiles x the regular split-K (128 at 6 and 48 rows, 256 at 32), then one a row | grouped BF16 GEMV (2 groups a rank at TP4, 1024 x 4096 each; the regular `BLOCK_K` chain of 16x16x32 MFMAs), split sum, BF16, wo_b's group-32 FP8 quantization | `gluon_mm_a16w16_medium_gfx950` (grouped, `QUANT_OUT`) | ATOM attn_post |
 | 3d | `wo_b` + push | 320 (16 rows) | FP8 GEMV of the rank's K share -> BF16 partial, put to every rank's peer region (system scope, tagged) | `wo_b` GEMM (26 with wo_a and the all-reduce) | framework peer puts (`mailbox.py`) |
 | 3e | `attn_reduce` | 160 | sum the ranks' partials in the regular all-reduce's order -> attention output | Iris one-shot all-reduce | rank-order exact sum: vLLM `stages/seam.py` reduce |
-| 3f | `ffn_slice`, `ffn_norm`, `ffn_gate` | 160, S, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` (19) | as 1a-1c |
+| 3f | `slice`, `norm`, `mix`, `gate` (FFN) | 160, S, 160, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c; `slice` t polls `attn_sum` t | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` (19) | as 1a-1c |
 | 3g | `router` | 24 (16 rows) | BF16 gate GEMV, FP32 logits | `router_gemv.py` (8 with route) | vLLM `stages/router.py` |
 | 3h | `route` | S | sqrt-softplus + bias, top-6, renormalize, x 1.5; the step's expert union | `sqrt_softplus_topk.py` | exact small-k selection: ATOM `mono/device/select.py`, `kernels/moe_shape.py` |
 | 3i | `act_quant` | S | MXFP4 (E2M1) quantization of the MoE input, as `fused/moe.py` does | the activation quantize node | `mx.py` quantizer |
-| 3j | `shared_ug`, `shared_down` | 72, 320 | FP8 gate/up GEMVs (576 cols a rank), clamped SwiGLU (limit 10), FP8 down partial | `_forward_shared_experts` on the aux stream (41) | vLLM `stages/moe.py` shared expert; ATOM `kernels/moe.py` |
+| 3j | `sh_gate_up`, `sh_act`, `sh_down` | 90 (16 rows; 180 above), S, 80 (160 above) | FP8 gate/up GEMV (1152 cols a rank at TP4, the regular 5-way K split), split sum + BF16 + clamped SwiGLU (limit 10) + group-32 FP8, FP8 down GEMV (K 576, the regular K tail) -> BF16 partial | `_forward_shared_experts` on the aux stream (41) | vLLM `stages/moe.py` shared expert; ATOM `kernels/moe.py` |
 | 3k | `expert_ug` | picks x 18 (<= 288 x 18 at 48 rows) | MXFP4 x MXFP4 gate/up of each picked expert for its rows, SwiGLU | `decode_stage1` (58 with stage 2 and the join) | `mx.py` GEMV; Muse Spark `moe_experts.py` |
 | 3l | `expert_down` + push | 320 | MXFP4 down of the picks, top-k weighted in the regular combine order, + shared, BF16 partial put to every rank | `decode_stage2`, the `torch.add` join | Muse Spark `moe_experts.py`; ATOM `kernels/moe.py` |
 | 3m | `moe_reduce` | 160 | rank-order sum -> the MoE output of the `V41HCPost` | post-MoE Iris all-reduce (14) | as 3e |
@@ -379,8 +379,48 @@ Each step lands with its tests passing, TP4 first:
    `gluon_sqrt_softplus_topk_gfx950` with byte-identical gfx950
    instructions) on the partials read past the caches; bias and hash
    routing. Its input is the host's until the FFN seam joins K2.
-   K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
-   the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
+   K2 FFN seam (r0003-d7, GPU test pending: 4 GPUs,
+   `test_attn_wo_ffn_seam_equals_regular`, 6 tests): `attn_wo_plan(world >
+   1, ffn_seam=True)` adds 1a-1c's stages after `attn_reduce` with
+   `hc_ffn_*` and `ffn_norm` (`FFN_SEAM`; `slice_stage(WAIT=True)`: task
+   `t` polls `attn_sum` flag `t`, on the CTA that summed those columns, and
+   reads `reduced` past the caches; `norm` publishes BF16 + codes + scales
+   under `seam_in`), compared with `mhc_post` / `mhc_apply_pre` /
+   `quantize_fp8` (the shared expert's `v41_quantize_fp8`) / `mhc_mixes`.
+   The seam's 19 operand addresses come from a device table
+   (`seam.operand_table`, loaded where the seam runs): as 19 more pointer
+   arguments they spilled scalar registers to 36 bytes of scratch at 8
+   rows. Offline at 4 ranks, 1-48 rows: 449-462 VGPRs, no VGPR spill, 0
+   scratch (215-303 SGPR spills to VGPR lanes, as before); the gfx950
+   instructions of `seam_kernel`, `k1_kernel` and `attn_wo_kernel` without
+   the seam are byte-identical to before. Not at world 1 (the seam polls
+   `attn_reduce`; a 1-rank K2 would flag `wo_b`'s output instead).
+   Shared expert built alone (r0003-d7, GPU test pending:
+   `test_deepseek_v41_shared_gfx950.py`, 13 tests; `shared.py`,
+   `k2.shared_kernel`): `sh_gate_up` (the regular gate/up decode GEMM's
+   K order and its 5-way split at TP4, `front._gemv_chain`), `sh_act` (one
+   task a row: split-order sum, BF16, then `_silu_and_mul_fp8_group32_ue8m0`'s
+   clamp, `1 / (1 + exp(-x))`, BF16 and group-32 quantization), `sh_down`
+   (`front._gemv_chain` with `TAIL`: K 576 is 2 x 256 + 64, the regular
+   kernel's K-tail tile adds `+0` past K as the zero-filled chunk does), BF16
+   partial written through under `sh_out`. TP4 only: TP8's gate/up split
+   (8 over 160 groups) and TP2's down K (36 groups, no regular tail) are not
+   whole GEMV chunks. Offline 225-343 VGPRs, no spill. Chaining it into
+   K2 is next: `sh_gate_up` then polls `seam_in` (`shared_stages(WAIT=True)`
+   is in place, not yet launched), and the weights of both GEMVs should be
+   issued on CTAs idle during the attention.
+   The join with the routed experts (3l, next): the regular decode adds the
+   shared partial to the finalized routed output with `torch.add(routed,
+   shared)` (`deepseek_v41_moe.py` `forward_normal`), i.e. `bf16(f32(bf16
+   routed) + f32(bf16 shared))`: `expert_down`'s row combine rounds the
+   routed sum to BF16 first, then adds `sh_out`'s tile (polled by flag) and
+   rounds again, before the push to the MoE all-reduce. (Petit's opt-in
+   fused post, `TOKENSPEED_PETIT_FUSE_POST`, instead rounds `((shared + r0)
+   + ...) + r5` once; a K2 for that mode would start the combine from the
+   shared partial.) The references fold the shared down projection into
+   their routed down stage the same way (ATOM / vLLM `moe.py`
+   `down_shared`, by feature).
+   Router, route, MXFP4 experts, MoE all-reduce: the rest of K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
    SWA and ratio-2 non-index layers, and the 5-layer test.
 6. Compressor (`compress`) and K2i on layers 2, 8, 14 (full scan), then 20
