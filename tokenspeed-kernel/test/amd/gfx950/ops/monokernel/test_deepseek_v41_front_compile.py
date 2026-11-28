@@ -18,11 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Compile the DeepSeek V4.1 K1 launches (``deepseek_v41/k1.py``: the front
-alone and the seam + front) for gfx950 without an AMD GPU, at the row counts
-and head counts the GPU tests run, and check their plans. Imports only
-``tokenspeed_kernel_amd`` (the kernels' own modules), so it also runs as a
-plain script on a host whose GPUs are busy (``python3 <this file>``)."""
+"""Compile the DeepSeek V4.1 K1 launches (``deepseek_v41/k1.py``: the seam
+alone, the front alone and the seam + front) for gfx950 without an AMD GPU,
+at the row counts and head counts the GPU tests run, and check their plans
+and that none spills. Imports only ``tokenspeed_kernel_amd`` (the kernels'
+own modules), so it also runs as a plain script on a host whose GPUs are
+busy (``python3 <this file>``)."""
 
 from __future__ import annotations
 
@@ -103,6 +104,20 @@ def compile_front(rows: int, heads: int) -> dict[str, int]:
     return _compile(k1.front_kernel, signature, constants)
 
 
+def compile_seam(rows: int) -> dict[str, int]:
+    plan = k1.seam_plan(rows)
+    signature = {"scratch": "*i64", "step": "*i32", "operands": SEAM_TYPES}
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        "EPS": 1e-20,
+        "QUANT": True,
+        "HC_EPS": 1e-6,
+        "SINKHORN_ITERS": 20,
+    }
+    return _compile(k1.seam_kernel, signature, constants)
+
+
 def compile_k1(rows: int) -> dict[str, int]:
     plan = k1.k1_plan(rows, 16)
     signature = {
@@ -131,6 +146,11 @@ def test_front_kernel_compiles(rows, heads):
 
 
 @pytest.mark.parametrize("rows", [1, 6, 8, 48])
+def test_seam_kernel_compiles(rows):
+    compile_seam(rows)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 48])
 def test_k1_kernel_compiles(rows):
     compile_k1(rows)
 
@@ -147,6 +167,7 @@ if __name__ == "__main__":
     test_qkv_splits_follow_the_regular_gemm()
     print("qkv_splits ok")
     for rows in (1, 6, 8, 48):
+        print(f"seam_kernel rows={rows} compiled {compile_seam(rows)}")
         for heads in (16, 32):
             counts = compile_front(rows, heads)
             print(f"front_kernel rows={rows} heads={heads} compiled {counts}")
