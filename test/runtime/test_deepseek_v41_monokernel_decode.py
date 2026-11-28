@@ -88,6 +88,10 @@ def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
         "4",
         "--max-model-len",
         "4096",
+        # The checkpoint's tokenizer runs its encoding/encoding.py.
+        "--trust-remote-code",
+        # Without it the engine refuses (aborts) a request for logprobs.
+        "--enable-output-logprobs",
         *MODES[mode],
         *shlex.split(os.environ.get("DSV41_MONOKERNEL_ARGS", "")),
     ]
@@ -102,6 +106,12 @@ def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
                 for p in prompts
             ]
         )
+    for c in completions:
+        # A refused or cut request has no tokens to compare: equal empty
+        # outputs would pass the comparison without a single decode step.
+        assert c.finish_reason == "length", (c.finish_reason, c.finish_details)
+        assert len(c.output_ids) == GREEDY["max_new_tokens"], c.output_ids
+        assert len(c.output_token_logprobs) == len(c.output_ids)
     return [(c.output_ids, c.output_token_logprobs) for c in completions]
 
 
