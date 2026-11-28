@@ -475,14 +475,70 @@ Each step lands with its tests passing, TP4 first:
    (the regular kernel's order; vLLM's `ug` groups the step's expert union,
    reading each expert once), and the push is its own row stage (vLLM's
    `down` pushes its tile itself).
-   Router and shared expert chained in, then the runtime seam (`models/deepseek_v41_monokernel.py`,
-   `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
-   SWA and ratio-2 non-index layers, and the 5-layer test.
+   Router and shared expert chained in next.
+   Runtime seam (r0003-d10, GPU test pending; see [Runtime](#runtime)):
+   `models/deepseek_v41_monokernel.py`, `DeepseekV41ForCausalLM` in
+   `DECODE_MONOKERNEL_ARCHITECTURES`, every layer as K1 -> the regular
+   indexer chain -> K2 (attention to the FFN seam) -> the regular MoE.
 6. Compressor (`compress`) and K2i on layers 2, 8, 14 (full scan), then 20
    (candidates) and 24-36 (reindex): all 40 layers.
 7. TP2, then attention DP2 over MoE TP2.
 8. The DSpark draft's three layers (`DRAFT_MONOKERNEL_TARGETS`), then the
    step glue.
+
+## Runtime
+
+`python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` (r0003-d10;
+GPU test pending) wires the launches into TokenSpeed behind
+`--decode-monokernel`, as the other ports are wired (`models/monokernel.py`,
+`docs/design/monokernel.md`):
+
+- **Admission.** `server_args.py` admits `DeepseekV41ForCausalLM` and
+  refuses, before startup, every layout but attention TP4 over MoE TP4 on
+  gfx950 (`decode_monokernel_layout_refusal`: no attention DP, EP, KV / query
+  context parallelism or PP). After loading, `enable_decode_monokernels`
+  checks the same layout and the checkpoint geometry (`dims.
+  config_mismatches`) and binds every layer; startup fails naming each
+  layer it cannot serve and why.
+- **Binding** (`bind_layer`): the kernels read TokenSpeed's loaded tensors
+  in place, no copies: `wq_a_wkv`, `wq_b`, `wo_b` E4M3 with their canonical
+  UE8M0 `weight_scale_inv`, the BF16 `wo_a` viewed `[2, 1024, 4096]`, the
+  norms, the `hc_attn_*` / `hc_ffn_*` mixing weights and the layer's RoPE
+  and inverse RoPE tables. A layer is refused when a projection holds
+  prepared (swizzled / packed) scales, `wo_a` is FP8, the fused-decode
+  weights are prepared, or the MoE owns EP communication (the regular path
+  then runs other GEMMs than the ones the stages reproduce).
+- **Steps** (`forward_chain`): decode steps (one token a request) and DSpark
+  verify steps (6 tokens a request, request-major) of 1-32 rows a rank
+  (graph padding included) without a query shard, CED narrowing or image
+  rows. Everything else (prefill, mixed batches, 33+ rows) runs the regular
+  layer's code, on the same caches.
+- **A layer's step**: K1 (`k1_kernel`; on a settled input, layer 0 and the
+  Engram layers 1 and 14, the regular seam kernels then `front_kernel`) ->
+  the regular compressor write on the KV owners, the regular indexer and
+  `backend.select_global` on compressed layers (K2i later) -> K2
+  (`attn_wo_kernel(world=4, ffn_seam=True)`) -> the regular MoE
+  (`_forward_ffn`, its own all-reduce) on K2's FFN input. Until the routed
+  experts pass on GPU, the regular MoE runs in place of K2's router,
+  shared-expert and expert stages. The layer returns the regular boundary
+  with the MoE output reduced.
+- **Metadata**: positions and requests from the backend's decode query
+  metadata; the step's SWA write slots, read slots and lengths from
+  `backend.monokernel_decode_window` (made once a step), the SWA and
+  compressed pages from `backend.monokernel_layer_caches`.
+- **Capture**: all launch buffers live in `DeepseekV41MonokernelState` at
+  32 rows (flat, so a launch of R rows has fixed addresses), each layer's
+  K2 seam operand table is built before capture, the launch tags are a
+  device table (`tags[2 layer + launch]`) that `finish_step` advances inside
+  the graph, and the mailbox scratch is on the Iris heap (reserved in
+  `post_quant_warmup`, allocated in `prepare_communication_runtime` after
+  the attention group's Iris all-reduce exists), with the peers' bases for
+  K2's puts.
+- **Tests (GPU test pending)**: `test/runtime/test_deepseek_v41_monokernel_seam.py`
+  (admission, refusals, steps, binding, fallback, tags; no GPU work) and
+  `test/runtime/test_deepseek_v41_monokernel_decode.py` (4 GPUs, the real
+  checkpoint: greedy ids and every token's logprob with and without the
+  switch, eager and graphs, `torch.equal`-strict).
 
 ## K2 costs the next GPU window must attack
 
