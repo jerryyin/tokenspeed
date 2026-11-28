@@ -2122,7 +2122,7 @@ def test_prefill_kv_workspace_rows_stay_within_the_attention_bound():
     # Owner 20 has ratio 1: a worst-case request needs its whole context, a
     # full SWA window and every step query row.
     request = 512 + 128 + 514
-    assert v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS) == 4 * request
+    assert v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, None) == 4 * request
     # A bound above four requests leaves the workspace unchanged.
     assert (
         v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, 4 * request)

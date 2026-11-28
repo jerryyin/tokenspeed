@@ -231,7 +231,7 @@ def v41_prefill_kv_workspace_rows(
     max_query_tokens: int,
     kv_owners: tuple[int, ...],
     compress_ratios: tuple[int, ...],
-    max_rows: int | None = None,
+    max_rows: int | None,
 ) -> int:
     """Return BF16 512-wide rows of the batched prefill attention workspace.
 
