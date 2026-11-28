@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4.1 decode monokernel layers (gfx950, TP4; GPU test pending).
+"""DeepSeek V4.1 decode monokernel layers (gfx950, TP4).
 
 With ``--decode-monokernel``, ``DeepseekV41Model`` builds its decoder layers
 from :class:`DeepseekV41MonokernelLayer`: the regular
@@ -51,9 +51,8 @@ A served step of one layer runs:
    seam (settled residual, ``mhc_apply_pre`` + ``ffn_norm``, the shared
    expert's E4M3 codes, the FFN seam's pre / post / comb).
 4. The MoE: the regular ``DeepseekV41DecoderLayer._forward_ffn`` (router,
-   shared expert, routed MXFP4 experts, the MoE all-reduce) on K2's FFN input.
-   K2's router / shared / routed-expert stages replace it once the routed
-   experts pass their GPU test (``test_deepseek_v41_experts_gfx950.py``).
+   shared expert, routed MXFP4 experts, the MoE all-reduce) on K2's FFN input;
+   K2's router / shared / routed-expert stages are not launched here.
 
 A layer step takes and returns the regular layer's boundary, ``(residual,
 pre_mix, V41HCPost, tap)``, with the MoE output already reduced

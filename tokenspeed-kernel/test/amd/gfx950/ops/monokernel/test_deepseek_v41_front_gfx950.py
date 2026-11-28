@@ -322,7 +322,7 @@ def test_k1_equals_regular_chain(rows):
 @pytest.mark.parametrize("rows", [1, 6, 8, 48])
 def test_mm_selects_the_decode_gemm(rows):
     """The reference above calls ``launch_gluon_mm_mxfp8_decode_gfx950``,
-    the kernel r0003-k1's trace shows for ``wq_a_wkv`` and ``wq_b``. This
+    the kernel a TP4 decode trace shows for ``wq_a_wkv`` and ``wq_b``. This
     checks that ``mm(quant="mxfp8")``, the entry the model's FP8 linear
     takes, gives the same bits at these row counts (so the reference is the
     regular path's), for both shapes of the front at TP4. A failure here

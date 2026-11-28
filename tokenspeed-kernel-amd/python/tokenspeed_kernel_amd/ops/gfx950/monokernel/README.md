@@ -33,7 +33,7 @@ Read these documents with this one:
 |---|---|
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
 | [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
-| [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: design and per-rank dimensions; the K1 / K2i / K2 stages are being built. |
+| [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: K1 / K2i / K2 design, per-rank dimensions, and the K1 and K2 stages built so far. |
 
 ## Adding a model's kernels
 

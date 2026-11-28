@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """DeepSeek V4.1 decode with ``--decode-monokernel`` equals the regular decode
-bit for bit (GPU test pending; 4 GPUs, the real checkpoint, TP4).
+bit for bit (4 GPUs, the real checkpoint, TP4).
 
 Two headless TokenSpeed engines serve the same checkpoint one after the
 other, the regular one and one with ``--decode-monokernel``, and each

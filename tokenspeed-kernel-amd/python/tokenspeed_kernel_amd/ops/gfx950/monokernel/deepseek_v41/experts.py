@@ -23,7 +23,7 @@ and their join with the shared expert, bit for bit the regular gfx950 decode.
 
 TokenSpeed's regular decode at MoE TP (every rank holds all 384 experts with
 ``moe_intermediate_size / tp`` columns, 576 at TP4) runs three kernels a
-layer (r0003-k1's TP4 trace): ``_mxfp4_quantize_cdna4_scale_kernel``
+layer (as a TP4 decode trace shows): ``_mxfp4_quantize_cdna4_scale_kernel``
 (``fused/quantize.py``, E2M1 activations, CDNA4-swizzled E8M0 scales),
 ``_stage1_mxfp4_direct_mfma_gluon`` (``decode_stage1.py``, one program a
 route and 64-column gate/up slice, SwiGLU and MXFP4 requantization fused)
