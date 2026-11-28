@@ -95,18 +95,36 @@ def seam_plan(rows: int) -> Plan:
 @gluon.jit
 def _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT):
     G: gl.constexpr = schedule.grid(PLAN)
+    # Every round's weights of both GEMV stages are issued first: they need
+    # nothing the launch computes, so their stream overlaps qkv_a's wait for
+    # the seam and wq_b's wait for q_norm. A CTA with fewer rounds loads its
+    # last task's weights again (clamped), which it never uses.
+    QKV_TASKS: gl.constexpr = schedule.stage_tasks(PLAN, "qkv_a")
+    QKV_ROUNDS: gl.constexpr = (QKV_TASKS + G - 1) // G
+    WQB_TASKS: gl.constexpr = schedule.stage_tasks(PLAN, "wq_b")
+    WQB_ROUNDS: gl.constexpr = (WQB_TASKS + G - 1) // G
     first, rounds = schedule.stage_rounds(PLAN, "qkv_a")
-    for i in range(rounds):
-        front.qkv_a_stage(mb, first + i * G, ops, SPLITS, WAIT, "qkv_a")
+    qkv_w = ()
+    for i in gl.static_range(QKV_ROUNDS):
+        t = gl.minimum(first + i * G, QKV_TASKS - 1)
+        qkv_w += (front.qkv_a_weights(t, ops, SPLITS),)
+    first_b, rounds_b = schedule.stage_rounds(PLAN, "wq_b")
+    wqb_w = ()
+    for i in gl.static_range(WQB_ROUNDS):
+        t = gl.minimum(first_b + i * G, WQB_TASKS - 1)
+        wqb_w += (front.wq_b_weights(t, ops),)
+    for i in gl.static_range(QKV_ROUNDS):
+        if i < rounds:
+            front.qkv_a_stage(mb, first + i * G, ops, qkv_w[i], SPLITS, WAIT, "qkv_a")
     task, active = schedule.stage_task(PLAN, "q_norm")
     if active:
         front.q_norm_stage(mb, task, ops, Q_EPS, SPLITS, "q_norm")
     task, active = schedule.stage_task(PLAN, "kv_insert")
     if active:
         front.kv_insert_stage(mb, task, ops, num_pages, KV_EPS, SPLITS, "kv_insert")
-    first, rounds = schedule.stage_rounds(PLAN, "wq_b")
-    for i in range(rounds):
-        front.wq_b_stage(mb, first + i * G, ops, HP, "wq_b")
+    for i in gl.static_range(WQB_ROUNDS):
+        if i < rounds_b:
+            front.wq_b_stage(mb, first_b + i * G, ops, wqb_w[i], HP, "wq_b")
 
 
 @gluon.jit(do_not_specialize=("num_pages",))
