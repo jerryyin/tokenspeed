@@ -19,9 +19,15 @@
 # SOFTWARE.
 
 
-"""DeepSeek V4.1 monokernel K2 ``wo_b`` stage (``deepseek_v41/wo.py``,
-launched alone by ``k2.wo_b_kernel``) against TokenSpeed's regular decode
-kernel, bit for bit: ``launch_gluon_mm_mxfp8_decode_gfx950`` of the rank's
+"""DeepSeek V4.1 monokernel K2 ``wo_a`` and ``wo_b`` stages
+(``deepseek_v41/wo.py``, launched alone by ``k2.wo_a_kernel`` and
+``k2.wo_b_kernel``) against TokenSpeed's regular decode kernels, bit for bit.
+
+``wo_a``: ``launch_gluon_grouped_mm_a16w16_decode_gfx950(quantize=True)`` (the
+kernel ``grouped_bf16_projection_quantize_fp8`` selects at TP4: 2 groups of
+1024 x 4096 BF16) on the first 16 heads of a padded ``[R, 64, 512]``
+attention output: the group-32 E4M3 codes and UE8M0 scales, at 1/6/8/16/32/48
+rows. ``wo_b``: ``launch_gluon_mm_mxfp8_decode_gfx950`` of the rank's
 5120 x K ``wo_b`` on wo_a's group-32 E4M3 codes and UE8M0 scales, at K 2048
 (TP4) and 4096 (TP2), at 1/6/8/32/48 rows (unsplit up to 32 rows, two K
 splits and the ``wo_b_sum`` stage at 48 rows and K 2048).
@@ -38,8 +44,15 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from test_deepseek_v41_front_gfx950 import _fp8, _gemm  # noqa: E402
-from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    grouped_bf16_projection_quantize_fp8,
+    mm,
+)
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+    gluon_grouped_mm_a16w16_decode_num_counters_gfx950,
+    launch_gluon_grouped_mm_a16w16_decode_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     k2,
     wo,
@@ -123,3 +136,87 @@ def test_mm_selects_the_decode_gemm_for_wo_b(rows):
             block_size=[1, 32],
         )
         assert torch.equal(got, _gemm(a, a_scales, w, w_scales))
+
+
+GROUPS = 2  # wo_a groups a rank at TP4 (the regular kernel's tuned shape)
+HEADS_PADDED = 64
+
+
+def _woa_inputs(rows: int, seed: int):
+    """The first 16 heads of a padded ``[rows, 64, 512]`` attention output as
+    ``[rows, 2, 4096]`` (row stride 64 x 512), and BF16 weights."""
+    g = torch.Generator().manual_seed(seed)
+    attn = torch.randn(rows, HEADS_PADDED, 512, generator=g).bfloat16().cuda()
+    x = attn.view(rows, HEADS_PADDED // 8, wo.WOA_K)[:, :GROUPS]
+    w = (torch.randn(GROUPS, wo.WOA_N, wo.WOA_K, generator=g) * 0.02).bfloat16()
+    return attn, x, w.cuda()
+
+
+def _woa_regular(x, w):
+    m, g, k = x.shape
+    counters = torch.zeros(
+        max(1, gluon_grouped_mm_a16w16_decode_num_counters_gfx950(m, g, wo.WOA_N, k)),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    codes, scales = launch_gluon_grouped_mm_a16w16_decode_gfx950(
+        x, w, counters=counters, quantize=True
+    )
+    return codes.reshape(m, -1), scales
+
+
+def _woa_launch(plan, scratch, rows, step, seed):
+    attn, x, w = _woa_inputs(rows, seed)
+    ref_codes, ref_scales = _woa_regular(x, w)
+    block_k, splits = wo.wo_a_config(rows, GROUPS)
+    cols = GROUPS * wo.WOA_N
+    partial = torch.empty(splits, rows, cols, device="cuda")
+    codes = torch.full((rows, cols), 0x7F, dtype=torch.uint8, device="cuda")
+    scales = torch.full((rows, cols // 32), 0xFF, dtype=torch.uint8, device="cuda")
+    k2.wo_a_kernel[(plan.grid,)](
+        scratch,
+        torch.full((1,), step, dtype=torch.int32, device="cuda"),
+        (attn, w, partial, codes.view(torch.float8_e4m3fn), scales),
+        None,
+        plan.key,
+        GROUPS,
+        HEADS_PADDED * 512,
+        block_k,
+        splits,
+        num_warps=wo.NUM_WARPS,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    ref = ref_codes.view(torch.uint8)
+    assert torch.equal(codes, ref), (step, (codes != ref).sum().item())
+    assert torch.equal(scales, ref_scales), (step, (scales != ref_scales).sum().item())
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
+def test_wo_a_equals_regular_grouped_gemm(rows):
+    plan = k2.wo_a_plan(rows, GROUPS)
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    for step in range(1, 4):  # the same scratch serves every launch (new tag)
+        _woa_launch(plan, scratch, rows, step, 300 * rows + step)
+
+
+def test_wo_a_alternating_rows():
+    plans = {r: k2.wo_a_plan(r, GROUPS) for r in (6, 48)}
+    pairs = max(p.scratch_pairs for p in plans.values())
+    scratch = torch.zeros(pairs, dtype=torch.int64, device="cuda")
+    for step in range(1, 7):
+        rows = 6 if step % 2 else 48
+        _woa_launch(plans[rows], scratch, rows, step, 9000 + step)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
+def test_projection_selects_the_grouped_gemm_for_wo_a(rows):
+    """The reference above calls ``launch_gluon_grouped_mm_a16w16_decode_gfx950``;
+    ``grouped_bf16_projection_quantize_fp8``, the model's entry, must give the
+    same codes and scales. A failure means the regular path runs another
+    kernel at that row count, not that the stage is wrong."""
+    _, x, w = _woa_inputs(rows, 77 + rows)
+    codes, scales = grouped_bf16_projection_quantize_fp8(x, w)
+    ref_codes, ref_scales = _woa_regular(x, w)
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(scales, ref_scales)

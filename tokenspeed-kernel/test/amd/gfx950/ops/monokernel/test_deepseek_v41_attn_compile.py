@@ -145,6 +145,31 @@ def compile_wo_b(rows: int, k: int) -> dict[str, int]:
     return counts
 
 
+# WoaOperands' field types, in order.
+WOA_TYPES = ("*bf16", "*bf16", "*fp32", "*fp8e4nv", "*u8")
+
+
+def compile_wo_a(rows: int) -> dict[str, int]:
+    """wo_a_kernel at ``rows`` (TP4: 2 groups, the padded attention output's
+    row stride): no spill of any kind, no scratch."""
+    plan = k2.wo_a_plan(rows, 2)
+    block_k, splits = wo.wo_a_config(rows, 2)
+    signature = {"scratch": "*i64", "step": "*i32", "operands": WOA_TYPES}
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        "GROUPS": 2,
+        "X_ROW": HEADS * 512,
+        "BLOCK_K": block_k,
+        "SPLITS": splits,
+    }
+    options = {"num_warps": wo.NUM_WARPS, **extern_compile_options()}
+    counts = _isa_counts(_build(k2.wo_a_kernel, signature, constants, options))
+    assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
 def regular_isa(module, rows: int, global_width: int) -> tuple[str, str]:
     """AMDGCN of ``module``'s regular main and reduce kernels at a decode
     shape with inverse RoPE (``selected_attention_rope``'s launch)."""
@@ -299,6 +324,11 @@ def test_wo_b_kernel_compiles(rows, k):
     compile_wo_b(rows, k)
 
 
+@pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
+def test_wo_a_kernel_compiles(rows):
+    compile_wo_a(rows)
+
+
 @pytest.mark.parametrize("global_width", [512, 0])
 def test_regular_kernels_compile(global_width):
     for asm in regular_isa(selected, 6, global_width):
@@ -332,3 +362,5 @@ if __name__ == "__main__":
     for rows in (1, 6, 8, 32, 48):
         for k in (2048, 4096):
             print(f"wo_b_kernel rows={rows} k={k} compiled {compile_wo_b(rows, k)}")
+    for rows in (1, 6, 8, 16, 32, 48):
+        print(f"wo_a_kernel rows={rows} compiled {compile_wo_a(rows)}")
