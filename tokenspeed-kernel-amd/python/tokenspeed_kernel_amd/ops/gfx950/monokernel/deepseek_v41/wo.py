@@ -328,6 +328,20 @@ def wo_a_stage(
     tile = task % TILES
     g = (task // TILES) % GROUPS
     split = task // (TILES * GROUPS)
+    # Up to 32 rows (every step the runtime serves) the task's weights are
+    # issued before it polls its activations; at 48 rows that was slower
+    # (k2_bench: 177.1 vs 171.7 us), so there each chunk loads with its
+    # activations.
+    EARLY: gl.constexpr = R <= 32
+    kb = gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
+    nb = tile * CT + gl.arange(0, CT, gl.SliceLayout(0, dot_b))
+    b_off = (g * WN + nb[None, :]) * WK + kb[:, None]
+    w = ()
+    if EARLY:
+        for c in gl.static_range(SPLIT_K // BLOCK_K):
+            w += (
+                gl.amd.cdna4.buffer_load(ops.w, b_off + split * SPLIT_K + c * BLOCK_K),
+            )
     if ATTN_PER_ROW > 0:
         gl.static_assert(R * attn.DIMB <= 512, "attn_out poll covers 512 flags")
         NW: gl.constexpr = gl.num_warps()
@@ -340,15 +354,15 @@ def wo_a_stage(
     ra = gl.arange(0, RT, gl.SliceLayout(1, dot_a))
     ka = gl.arange(0, BLOCK_K, gl.SliceLayout(0, dot_a))
     a_off = gl.minimum(ra, R - 1)[:, None] * X_ROW + g * WK + ka[None, :]
-    kb = gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
-    nb = tile * CT + gl.arange(0, CT, gl.SliceLayout(0, dot_b))
-    b_off = (g * WN + nb[None, :]) * WK + kb[:, None]
     acc = gl.zeros([RT, CT], gl.float32, mfma)
     for c in gl.static_range(SPLIT_K // BLOCK_K):
         k0 = split * SPLIT_K + c * BLOCK_K
         a = gl.amd.cdna4.buffer_load(ops.x, a_off + k0, cache=".cv")
-        b = gl.amd.cdna4.buffer_load(ops.w, b_off + k0)
-        acc = gl.amd.cdna4.mfma(a, b, acc)
+        if EARLY:
+            acc = gl.amd.cdna4.mfma(a, w[c], acc)
+        else:
+            b = gl.amd.cdna4.buffer_load(ops.w, b_off + k0)
+            acc = gl.amd.cdna4.mfma(a, b, acc)
     mb.stamp(STAGE, trace.COMPUTED)
     rows = gl.arange(0, RT, gl.SliceLayout(1, mfma))
     cols = g * WN + tile * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
