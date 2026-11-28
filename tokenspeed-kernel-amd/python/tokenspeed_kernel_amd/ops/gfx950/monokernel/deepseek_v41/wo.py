@@ -312,9 +312,9 @@ def wo_a_stage(
 ):
     """Split ``s`` of column tile ``tile`` of group ``g`` (``task = (s x
     GROUPS + g) x tiles + tile``) of ``wo_a`` for every row. With
-    ``ATTN_PER_ROW`` (``attn_combine``'s tasks a row) the task first polls
-    the ``attn_out`` flags of every row's dim blocks of 16-head group
-    ``g // 2`` (its 8 heads)."""
+    ``ATTN_PER_ROW`` > 0 (``attn_combine`` in the launch) the task first
+    polls the ``attn_out`` flags of every row's 64-dim blocks of 16-head
+    group ``g // 2`` (its 8 heads; ``attn.combine_tasks``' live tasks)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RT: gl.constexpr = front._rt(R)
@@ -343,13 +343,14 @@ def wo_a_stage(
                 gl.amd.cdna4.buffer_load(ops.w, b_off + split * SPLIT_K + c * BLOCK_K),
             )
     if ATTN_PER_ROW > 0:
-        gl.static_assert(R * attn.DIMB <= 512, "attn_out poll covers 512 flags")
+        # attn_combine's group-major live tasks: 16-head group g // 2, row r,
+        # 64-dim block b is flag (g // 2 R + r) 8 + b.
+        LANES: gl.constexpr = 512 if R * attn.LIVE_B <= 512 else 1024
+        gl.static_assert(R * attn.LIVE_B <= LANES, "attn_out poll covers 1024 flags")
         NW: gl.constexpr = gl.num_warps()
-        lanes = gl.arange(0, 512, gl.BlockedLayout([1], [64], [NW], [0]))
-        r = gl.minimum(lanes // attn.DIMB, R - 1)
-        mb.poll_flags(
-            "attn_out", r * ATTN_PER_ROW + (g // 2) * attn.DIMB + lanes % attn.DIMB
-        )
+        lanes = gl.arange(0, LANES, gl.BlockedLayout([1], [64], [NW], [0]))
+        idx = gl.minimum(lanes, R * attn.LIVE_B - 1)
+        mb.poll_flags("attn_out", (g // 2) * (R * attn.LIVE_B) + idx)
         gl.barrier()
     ra = gl.arange(0, RT, gl.SliceLayout(1, dot_a))
     ka = gl.arange(0, BLOCK_K, gl.SliceLayout(0, dot_a))

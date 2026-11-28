@@ -188,7 +188,10 @@ def compile_attn_wo(
     # The FFN seam's arguments only when asked for, so that --mono-isa also
     # builds revisions from before the seam.
     seam = {"ffn_seam": True} if ffn_seam else {}
-    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k, world=world, **seam)
+    # The served launch: attn_combine spreads the rank's 16 real heads.
+    plan = k2.attn_wo_plan(
+        rows, HEADS, 128, global_width, 2, k, world=world, live_heads=16, **seam
+    )
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -202,7 +205,7 @@ def compile_attn_wo(
         "trace_buf": None,
         "PLAN": plan.key,
         **k2.attn_wo_constants(
-            rows, HEADS, 128, global_width, 2, k, rank, world, **seam
+            rows, HEADS, 128, global_width, 2, k, rank, world, live_heads=16, **seam
         ),
     }
     if world > 1:
@@ -519,9 +522,17 @@ def test_attn_wo_plan_chains_the_stages():
     """Program order attention -> wo_a -> wo_a_quant -> wo_b (-> wo_b_sum),
     each polling only earlier stages (Plan checks reads)."""
     plan = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048)
-    assert [(s.name, s.tasks, s.reads) for s in plan.stages] == [
+    assert [(s.name, s.tasks, s.reads) for s in plan.stages][:2] == [
         ("attn_split", 60, ()),
         ("attn_combine", 6 * 4 * 8, ("attn_part",)),
+    ]
+    # 16 live heads: their group's 64-dim column tasks, then 128-dim tasks
+    # of the 3 padded groups, on the CTAs past the split's.
+    plan = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, live_heads=16)
+    assert plan.stages[1].base == 60
+    assert [(s.name, s.tasks, s.reads) for s in plan.stages] == [
+        ("attn_split", 60, ()),
+        ("attn_combine", 6 * (8 + 3 * 4), ("attn_part",)),
         ("wo_a", wo.wo_a_tasks(6, 2), ("attn_out",)),
         ("wo_a_quant", 6, ("wo_a_part",)),
         ("wo_b", wo.wo_b_tasks(6, 2048), ("wo_a_row",)),

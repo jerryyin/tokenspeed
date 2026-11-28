@@ -479,6 +479,7 @@ def _k2_plans(rows: int):
                     d.o_rows,
                     world=TP,
                     ffn_seam=True,
+                    live_heads=d.heads,
                 )
             )
         except ValueError:
@@ -794,6 +795,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             True,
             self.norm_eps,
             self.hc_eps,
+            live_heads=d.heads,
         )
         splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
         plan = k2.attn_wo_plan(
@@ -805,6 +807,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             d.o_rows,
             world=TP,
             ffn_seam=True,
+            live_heads=d.heads,
         )
         q = b.view("q", rows, HEADS_PADDED, HEAD_DIM)
         out = b.view("attn_out", rows, HEADS_PADDED, HEAD_DIM)

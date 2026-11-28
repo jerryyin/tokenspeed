@@ -126,6 +126,7 @@ def attn_kernel(
     HEAD_BLOCKS: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     GROUPS16: gl.constexpr,
+    LIVE16: gl.constexpr,
     HAS_GLOBAL: gl.constexpr,
 ):
     """The selected attention of one layer: the regular kernels' scalars
@@ -177,31 +178,49 @@ def attn_kernel(
                 HEAD_BLOCKS,
                 HEAD_GROUPS,
                 GROUPS16,
+                LIVE16,
                 "attn_combine",
             )
     trace.flush(table, trace_buf)
 
 
 def attn_constants(
-    rows: int, heads: int, swa_width: int, global_width: int
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    live_heads: int | None = None,
 ) -> dict[str, int]:
     """The launch's compile-time split and head grouping (the regular
-    launcher's, ``selected.py`` ``selected_attention_grid``)."""
+    launcher's, ``selected.py`` ``selected_attention_grid``) and
+    ``attn_combine``'s live 16-head groups (``attn.live_groups``)."""
     head_groups, head_blocks, splits = attn.grid(rows, heads, swa_width, global_width)
     return {
         "SPLITS": splits,
         "HEAD_BLOCKS": head_blocks,
         "HEAD_GROUPS": head_groups,
         "GROUPS16": -(-heads // 16),
+        "LIVE16": attn.live_groups(heads, live_heads),
         "HAS_GLOBAL": global_width > 0,
     }
 
 
-def attn_plan(rows: int, heads: int, swa_width: int, global_width: int) -> Plan:
+def attn_plan(
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    live_heads: int | None = None,
+) -> Plan:
     return Plan(
         grid=GRID,
         stages=attn.stages(
-            {"attn_split": 0, "attn_combine": 0}, rows, heads, swa_width, global_width
+            {"attn_split": 0, "attn_combine": 0},
+            rows,
+            heads,
+            swa_width,
+            global_width,
+            live_heads,
         ),
         regions=attn.REGIONS,
         rows=rows,
@@ -302,6 +321,7 @@ def attn_wo_kernel(
     HEAD_BLOCKS: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     GROUPS16: gl.constexpr,
+    LIVE16: gl.constexpr,
     HAS_GLOBAL: gl.constexpr,
     GROUPS: gl.constexpr,
     X_ROW: gl.constexpr,
@@ -383,6 +403,7 @@ def attn_wo_kernel(
             HEAD_BLOCKS,
             HEAD_GROUPS,
             GROUPS16,
+            LIVE16,
             "attn_combine",
         )
     wo.wo_a_stages(
@@ -440,6 +461,7 @@ def attn_wo_constants(
     ffn_seam: bool = False,
     eps: float = 1e-6,
     hc_eps: float = 1e-6,
+    live_heads: int | None = None,
 ) -> dict[str, int]:
     """``attn_wo_kernel``'s compile-time constants: the attention's
     (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
@@ -450,7 +472,7 @@ def attn_wo_constants(
     checkpoint's ``SINKHORN_ITERS``)."""
     block_k, woa_splits = wo.wo_a_config(rows, groups)
     return {
-        **attn_constants(rows, heads, swa_width, global_width),
+        **attn_constants(rows, heads, swa_width, global_width, live_heads),
         "GROUPS": groups,
         "X_ROW": heads * 512,
         "BLOCK_K": block_k,
@@ -476,6 +498,7 @@ def attn_wo_plan(
     k: int,
     world: int = 1,
     ffn_seam: bool = False,
+    live_heads: int | None = None,
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
@@ -500,8 +523,23 @@ def attn_wo_plan(
         if ffn_seam
         else ()
     )
+    # attn_combine on the CTAs past the split's when both fit in one round
+    # (its live tasks first, so they poll at launch start instead of
+    # behind a split task); else from CTA 0.
+    _, head_blocks, splits = attn.grid(rows, heads, swa_width, global_width)
+    split_tasks = rows * splits * head_blocks
+    combine_base = (
+        split_tasks
+        if split_tasks + attn.combine_tasks(rows, heads, live_heads) <= GRID
+        else 0
+    )
     att = attn.stages(
-        {"attn_split": 0, "attn_combine": 0}, rows, heads, swa_width, global_width
+        {"attn_split": 0, "attn_combine": combine_base},
+        rows,
+        heads,
+        swa_width,
+        global_width,
+        live_heads,
     )
     if len(att) != 2:
         raise ValueError(f"no attn_combine at {rows} rows: one attention split")

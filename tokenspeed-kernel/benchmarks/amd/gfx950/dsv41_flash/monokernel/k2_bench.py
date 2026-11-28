@@ -262,6 +262,7 @@ def _k2_launcher(plan, scratch, step, inputs, weights, rank, world, bases, seam_
         True,
         tk.EPS,
         tk.HC_EPS,
+        live_heads=tk.REAL_HEADS,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -382,6 +383,7 @@ def _attn_worker(rank, port, world, rows, context, layers, replays, trace, resul
             tk.K,
             world=world,
             ffn_seam=True,
+            live_heads=tk.REAL_HEADS,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         step = torch.full((1,), 1, dtype=torch.int32, device=dev)

@@ -155,6 +155,7 @@ def _launch(
         seam_inputs is not None,
         EPS,
         HC_EPS,
+        live_heads=REAL_HEADS,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -239,7 +240,9 @@ def _launch(
 def _check(rows, context, with_global, seed, plan=None, scratch=None):
     global_width = GLOBAL_WIDTH if with_global else 0
     if plan is None:
-        plan = k2.attn_wo_plan(rows, HEADS, SWA_WIDTH, global_width, GROUPS, K)
+        plan = k2.attn_wo_plan(
+            rows, HEADS, SWA_WIDTH, global_width, GROUPS, K, live_heads=REAL_HEADS
+        )
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     inputs = _inputs(rows, context, REAL_HEADS, with_global, seed)
     weights = _weights(seed + 1)
@@ -273,7 +276,9 @@ def test_attn_wo_alternating_rows_share_scratch():
     """6- and 48-row launches (10 / 5 attention splits, unsplit / split
     wo_b) alternate on one scratch."""
     plans = {
-        r: k2.attn_wo_plan(r, HEADS, SWA_WIDTH, GLOBAL_WIDTH, GROUPS, K)
+        r: k2.attn_wo_plan(
+            r, HEADS, SWA_WIDTH, GLOBAL_WIDTH, GROUPS, K, live_heads=REAL_HEADS
+        )
         for r in (6, 48)
     }
     pairs = max(p.scratch_pairs for p in plans.values())
@@ -361,6 +366,7 @@ def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> N
             K,
             world=WORLD,
             ffn_seam=ffn_seam,
+            live_heads=REAL_HEADS,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         torch.cuda.synchronize()

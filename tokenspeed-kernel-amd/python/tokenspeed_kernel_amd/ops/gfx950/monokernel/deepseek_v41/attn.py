@@ -86,7 +86,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     selected_reduce_program,
     selected_split_program,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     MAX_ROWS,
     ROPE_DIM,
@@ -96,6 +96,22 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 NUM_WARPS = 4  # the regular selected-attention kernels' waves
 MAX_HEAD_BLOCKS = 2  # 128 padded heads; 64 (every TP of this model) is 1
 DIM_BLOCKS = _HEAD_DIM // _REDUCE_DIM_BLOCK  # 8 reduce tasks a 16-head group
+# attn_combine merges a live 16-head group (one wo_a reads) in the regular
+# reduce's 8 column tasks of 64 dims and a padded group (zero-query heads
+# past the rank's real ones, which no wo_a task reads) in 4 of 128: the
+# merge of a column does not depend on the block width (each thread sums
+# its splits in registers in split order, and the inverse RoPE pairs dims
+# 2i, 2i + 1 inside every even block), so the bits are the regular reduce
+# program's. 32-dim live tasks (16 a group, ATOM's irq width) measured
+# slower at 6 rows (k2_bench: 90.41 vs 89.84 us a layer with the fold).
+LIVE_DIM_BLOCK = 64
+LIVE_BLOCKS = _HEAD_DIM // LIVE_DIM_BLOCK
+PAD_DIM_BLOCK = 128
+PAD_BLOCKS = _HEAD_DIM // PAD_DIM_BLOCK
+LIVE_DB = gl.constexpr(LIVE_DIM_BLOCK)
+LIVE_B = gl.constexpr(LIVE_BLOCKS)
+PAD_DB = gl.constexpr(PAD_DIM_BLOCK)
+PAD_B = gl.constexpr(PAD_BLOCKS)
 # The same and selected.py's constants, for the stages.
 DIMB = gl.constexpr(DIM_BLOCKS)
 BLOCK_H = gl.constexpr(_BLOCK_H)
@@ -109,7 +125,7 @@ ROPE = gl.constexpr(ROPE_DIM)
 MAX_GROUPS16 = MAX_HEAD_BLOCKS * 4
 REGIONS = (
     ("attn_part", MAX_ROWS * _MAX_SPLITS * MAX_HEAD_BLOCKS),
-    ("attn_out", MAX_ROWS * MAX_GROUPS16 * DIM_BLOCKS),
+    ("attn_out", MAX_ROWS * MAX_GROUPS16 * LIVE_BLOCKS),
 )
 
 
@@ -124,11 +140,36 @@ def grid(rows: int, heads: int, swa_width: int, global_width: int):
     return head_groups, head_blocks, splits
 
 
+def live_groups(heads: int, live_heads: int | None) -> int:
+    """16-head groups ``attn_combine`` merges in the regular 64-dim column
+    tasks: those holding the ``live_heads`` real heads (all ``heads`` when
+    None); the others take 128-dim tasks."""
+    groups = -(-heads // _BLOCK_H)
+    if live_heads is None:
+        return groups
+    if not 0 < live_heads <= heads:
+        raise ValueError(f"{live_heads} live heads of {heads}")
+    return -(-live_heads // _BLOCK_H)
+
+
+def combine_tasks(rows: int, heads: int, live_heads: int | None = None) -> int:
+    """``attn_combine``'s tasks: group-major, the live groups' ``rows x 8``
+    column tasks first, then the padded groups' ``rows x 4``."""
+    groups = -(-heads // _BLOCK_H)
+    live = live_groups(heads, live_heads)
+    return rows * (live * LIVE_BLOCKS + (groups - live) * PAD_BLOCKS)
+
+
 def stages(
-    bases: dict[str, int], rows: int, heads: int, swa_width: int, global_width: int
+    bases: dict[str, int],
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    live_heads: int | None = None,
 ) -> tuple[Stage, ...]:
     """``attn_split`` and, with more than one split, ``attn_combine`` at
-    ``bases``."""
+    ``bases`` (``live_heads``: ``combine_tasks``)."""
     _, head_blocks, splits = grid(rows, heads, swa_width, global_width)
     first_split, first_combine = placement(bases, ("attn_split", "attn_combine"))
     split = Stage(
@@ -136,12 +177,11 @@ def stages(
     )
     if splits == 1:
         return (split,)
-    combine_tasks = rows * (-(-heads // _BLOCK_H)) * DIM_BLOCKS
     return (
         split,
         Stage(
             "attn_combine",
-            combine_tasks,
+            combine_tasks(rows, heads, live_heads),
             first_combine,
             reads=("attn_part",),
             writes=("attn_out",),
@@ -260,35 +300,22 @@ def attn_split_stage(
 
 
 @gluon.jit
-def attn_combine_stage(
+def _combine_program(
     mb,
-    task,
+    token,
+    group,
+    block,
     ops,
     shp,
     SPLITS: gl.constexpr,
     HEAD_BLOCKS: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
-    GROUPS16: gl.constexpr,
-    STAGE: gl.constexpr,
+    DB: gl.constexpr,
 ):
-    """Program ``(task // (G 8), (task // 8) % G, task % 8)`` of
-    ``gluon_dsv41_selected_attention_reduce_gfx950`` (``G`` 16-head groups),
-    after the row's split flags."""
-    mb.stamp(STAGE, trace.START)
-    NW: gl.constexpr = gl.num_warps()
-    PER_ROW: gl.constexpr = GROUPS16 * DIMB
-    COUNT: gl.constexpr = SPLITS * HEAD_BLOCKS
-    token = task // PER_ROW
-    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    mb.poll_flags(
-        "attn_part", token * COUNT + gl.minimum(gl.arange(0, 64, flags), COUNT - 1)
-    )
-    gl.barrier()
-    mb.stamp(STAGE, trace.READY)
     selected_reduce_program(
         token,
-        (task // DIMB) % GROUPS16,
-        task % DIMB,
+        group,
+        block,
         ops.part_stats,
         ops.part_acc,
         ops.part_row_sum,
@@ -308,11 +335,61 @@ def attn_combine_stage(
         HEAD_GROUPS,
         SPLITS_CAP,
         D,
-        DIM_BLOCK,
+        DB,
         ROPE,
         ".cv",
         ".wt",
     )
+
+
+@gluon.jit
+def attn_combine_stage(
+    mb,
+    task,
+    ops,
+    shp,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    GROUPS16: gl.constexpr,
+    LIVE16: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Group-major task ``task`` (``combine_tasks``): live group ``g <
+    LIVE16`` is ``gluon_dsv41_selected_attention_reduce_gfx950``'s merge of
+    row ``r`` for 64-dim block ``b`` at task ``(g R + r) 8 + b``, a padded
+    group's 128-dim blocks follow, after the row's split flags. Flag
+    ``task`` of ``attn_out`` is raised (``wo_a`` polls the live ones)."""
+    mb.stamp(STAGE, trace.START)
+    NW: gl.constexpr = gl.num_warps()
+    R: gl.constexpr = schedule.rows(mb.plan)
+    LIVE_TASKS: gl.constexpr = R * LIVE16 * LIVE_B
+    COUNT: gl.constexpr = SPLITS * HEAD_BLOCKS
+    live = task < LIVE_TASKS
+    pad = gl.maximum(task - LIVE_TASKS, 0)
+    token = gl.where(live, (task // LIVE_B) % R, (pad // PAD_B) % R)
+    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags(
+        "attn_part", token * COUNT + gl.minimum(gl.arange(0, 64, flags), COUNT - 1)
+    )
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    if LIVE16 < GROUPS16:
+        if live:
+            _combine_program(
+                mb, token, task // (R * LIVE_B), task % LIVE_B, ops, shp,
+                SPLITS, HEAD_BLOCKS, HEAD_GROUPS, LIVE_DB,
+            )
+        else:
+            _combine_program(
+                mb, token, LIVE16 + pad // (R * PAD_B), pad % PAD_B, ops, shp,
+                SPLITS, HEAD_BLOCKS, HEAD_GROUPS, PAD_DB,
+            )
+    else:
+        _combine_program(
+            mb, token, task // (R * LIVE_B), task % LIVE_B, ops, shp,
+            SPLITS, HEAD_BLOCKS, HEAD_GROUPS, LIVE_DB,
+        )
     mb.stamp(STAGE, trace.COMPUTED)
     mb.raise_flag("attn_out", task)
     mb.stamp(STAGE, trace.END)
@@ -322,12 +399,16 @@ __all__ = [
     "AttnOperands",
     "AttnShape",
     "DIM_BLOCKS",
+    "LIVE_BLOCKS",
+    "PAD_BLOCKS",
     "MAX_GROUPS16",
     "MAX_HEAD_BLOCKS",
     "NUM_WARPS",
     "REGIONS",
     "attn_combine_stage",
     "attn_split_stage",
+    "combine_tasks",
     "grid",
+    "live_groups",
     "stages",
 ]
