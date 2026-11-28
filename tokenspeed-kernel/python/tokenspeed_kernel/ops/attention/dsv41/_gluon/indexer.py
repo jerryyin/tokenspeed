@@ -35,14 +35,31 @@ _PAGE_SIZE = 64
 # Match the native paged scorer's transient score budget. Heads are gathered
 # once per API chunk; only score/selection work is split at wider histories.
 _LOGITS_BUDGET_BYTES = 32 << 20
+# A captured step (a decode or verify graph) scores every row of its API chunk
+# (at most 256) in one tile: at a 1M-column page-table capacity the 32 MiB
+# budget leaves 8-query tiles that run one after another. The tile is a
+# graph-pool allocation, so the startup CUDA-graph probe (cudagraph_memory)
+# measures it and charges it against the KV pool: 4 B x rows x capacity, for
+# example 805 MB at 192 rows x 1,048,576 columns. Ids and lengths equal the
+# tiled path's: tiles only partition rows, and every row is scored and
+# selected by the same kernels.
+_GRAPH_LOGITS_BUDGET_BYTES = 1 << 30
 _FP32_BYTES = 4
 
 
-def _score_query_tile(queries: int, width: int) -> int:
+def _logits_budget_bytes() -> int:
+    """The FP32 logits budget of this launch: wider while a graph is captured."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return max(_LOGITS_BUDGET_BYTES, _GRAPH_LOGITS_BUDGET_BYTES)
+    return _LOGITS_BUDGET_BYTES
+
+
+def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
     """Fit as many queries as possible in one bounded FP32 logits tile."""
+    budget = _LOGITS_BUDGET_BYTES if budget is None else int(budget)
     return min(
         queries,
-        max(1, _LOGITS_BUDGET_BYTES // (width * _FP32_BYTES)),
+        max(1, budget // (width * _FP32_BYTES)),
     )
 
 
@@ -241,6 +258,7 @@ def run_dsv41_csa2_index_topk(
     # Pack every query once; the pack also zeroes unused block lengths.
     q, w, _shards = _index_gather_heads(index_q, weights, process_group)
     values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    budget = _logits_budget_bytes()
 
     for start in range(0, tokens, query_chunk_size):
         end = min(start + query_chunk_size, tokens)
@@ -257,7 +275,7 @@ def run_dsv41_csa2_index_topk(
         )
         queries = end - start
         width = need
-        score_query_tile = _score_query_tile(queries, width)
+        score_query_tile = _score_query_tile(queries, width, budget)
         for query_begin in range(0, queries, score_query_tile):
             query_end = min(query_begin + score_query_tile, queries)
             output_begin = start + query_begin
