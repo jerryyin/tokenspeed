@@ -86,6 +86,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     attn,
+    experts,
     route,
     seam,
     shared,
@@ -607,6 +608,120 @@ def shared_plan(rows: int, inter: int) -> Plan:
     )
 
 
+@gluon.jit
+def experts_kernel(
+    scratch,
+    step,
+    operands,
+    strides,
+    bases,
+    reduced,
+    trace_buf,
+    PLAN: gl.constexpr,
+    INTER: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    ALPHA: gl.constexpr,
+    LIMIT: gl.constexpr,
+    BETA: gl.constexpr,
+    S2_BLOCK_N: gl.constexpr,
+    S2_BLOCK_K: gl.constexpr,
+    SLOT_PARALLEL: gl.constexpr,
+    JOIN: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
+):
+    """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
+    ``strides`` the int32 ``experts.stride_table``) of a rank, joined with its shared partial
+    when ``JOIN`` (``experts_constants``); launch with
+    ``num_warps=experts.NUM_WARPS``. At ``WORLD`` > 1 the rank's MoE
+    partial is all-reduced in the launch into ``reduced`` (``bases``: the
+    peers' scratch bases, as ``attn_wo_kernel`` takes them)."""
+    table = trace.allocate(trace_buf)
+    if WORLD > 1:
+        peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table, peers)
+    else:
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = experts.ExpertOperands(*operands)
+    st = experts.load_strides(strides)
+    experts.expert_stages(
+        mb,
+        ops,
+        st,
+        PLAN,
+        INTER,
+        PREFETCH,
+        ALPHA,
+        LIMIT,
+        BETA,
+        S2_BLOCK_N,
+        S2_BLOCK_K,
+        SLOT_PARALLEL,
+        JOIN,
+        reduced,
+        RANK,
+        WORLD,
+        TWO_SHOT,
+    )
+    trace.flush(table, trace_buf)
+
+
+def experts_constants(
+    rows: int,
+    inter: int,
+    alpha: float = 1.0,
+    limit: float = experts.LIMIT,
+    beta: float = 0.0,
+    join: bool = True,
+    rank: int = 0,
+    world: int = 1,
+) -> dict[str, object]:
+    """``experts_kernel``'s constants: the regular dispatch's tiles at
+    ``rows`` (``experts.regular_config``), the SwiGLU of the checkpoint and
+    the MoE all-reduce's rank, world and order (``wo.attn_reduce_two_shot``:
+    the post-MoE producer all-reduce has the attention one's size)."""
+    return {
+        "RANK": rank,
+        "WORLD": world,
+        "TWO_SHOT": world > 1 and wo.attn_reduce_two_shot(rows, world),
+        "INTER": inter,
+        **experts.regular_config(rows, inter),
+        "ALPHA": float(alpha),
+        "LIMIT": float(limit),
+        "BETA": float(beta),
+        "JOIN": join,
+    }
+
+
+def experts_plan(rows: int, inter: int, world: int = 1) -> Plan:
+    # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
+    # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
+    block_n = experts.regular_config(rows, inter)["S2_BLOCK_N"]
+    return Plan(
+        grid=GRID,
+        stages=experts.stages(
+            {
+                "ex_quant": 160,
+                "expert_ug": 0,
+                "expert_down": 0,
+                "moe_push": 160,
+                "moe_reduce": 0,
+            },
+            rows,
+            inter,
+            block_n,
+            world,
+        ),
+        regions=experts.REGIONS + (experts.peer_regions(world) if world > 1 else ()),
+        rows=rows,
+        chain=1,
+        world=world,
+        peers=experts.PEERS if world > 1 else (),
+        flags=experts.FLAGS if world > 1 else (),
+    )
+
+
 __all__ = [
     "GRID",
     "attn_constants",
@@ -615,6 +730,9 @@ __all__ = [
     "attn_wo_constants",
     "attn_wo_kernel",
     "attn_wo_plan",
+    "experts_constants",
+    "experts_kernel",
+    "experts_plan",
     "router_kernel",
     "router_plan",
     "shared_constants",

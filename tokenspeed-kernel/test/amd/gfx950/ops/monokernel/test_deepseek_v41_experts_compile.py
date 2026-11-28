@@ -1,0 +1,208 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Compile K2's routed-expert launch (``deepseek_v41/k2.py``
+``experts_kernel``: ``experts.py``'s ``ex_quant``, ``expert_ug`` and
+``expert_down``) for gfx950 without an AMD GPU at the GPU test's row counts,
+check its plan against the regular dispatch and that it does not spill.
+``--isa DIR`` writes the regular stage-1 / stage-2 kernels' instructions as
+TokenSpeed's dispatch specializes them at TP4 (compare a base and a new
+revision with ``test_deepseek_v41_attn_compile.py --compare``). Imports only
+``tokenspeed_kernel_amd``, so it also runs as a plain script."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from test_deepseek_v41_attn_compile import _build, instructions
+from test_deepseek_v41_front_compile import _isa_counts
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import decode_stage1, decode_stage2
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--isa"]:
+    k2 = experts = None  # --isa builds only the regular kernels (any revision)
+else:
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        experts,
+        k2,
+    )
+
+# ExpertOperands' field types, in order (strides: an int32 table).
+EXPERT_TYPES = (
+    *("*bf16", "*u8", "*u8", "*u8", "*u8", "*i32", "*fp32"),
+    *("*u8", "*u8", "*u8", "*u8", "*bf16", "*bf16"),
+)
+ROWS = [1, 2, 6, 8, 16, 32]
+INTER = 576  # TP4: experts.inter(4)
+
+
+def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, int]:
+    """experts_kernel at ``rows`` (``world`` > 1: with the MoE all-reduce,
+    rank 1): no spill of any kind, no scratch."""
+    plan = k2.experts_plan(rows, INTER, world)
+    signature = {
+        "scratch": "*i64",
+        "step": "*i32",
+        "operands": EXPERT_TYPES,
+        "strides": "*i32",
+        "bases": "*i64",
+        "reduced": "*bf16",
+    }
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        **k2.experts_constants(
+            rows, INTER, join=join, rank=1 if world > 1 else 0, world=world
+        ),
+    }
+    if world == 1:
+        signature.pop("bases")
+        signature.pop("reduced")
+        constants.update(bases=None, reduced=None)
+    options = {"num_warps": experts.NUM_WARPS, **extern_compile_options()}
+    counts = _isa_counts(_build(k2.experts_kernel, signature, constants, options))
+    assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
+def regular_isa(rows: int) -> tuple[str, str]:
+    """The regular direct stage 1 (BLOCK_N 64, quantized output, 4 waves) and
+    finalized stage 2 (1 wave) as ``fused/moe.py`` launches them at TP4 for
+    ``rows`` (SwiGLU alpha 1, limit 10, beta 0; runtime strides i32)."""
+    s1 = decode_stage1._stage1_mxfp4_direct_mfma_gluon
+    names = s1.arg_names
+    pointers = ("*u8", "*u8", "*u8", "*u8", "*i32", "*u8", "*u8")
+    signature = dict(zip(names[:7], pointers))
+    signature.update({n: "i32" for n in names[7:27] if n != "N_PHYS"})
+    constants = {
+        "N_PHYS": 2 * INTER,
+        "K_PACKED": 2560,
+        "TOPK": 6,
+        "BLOCK_K": 128,
+        "BLOCK_N": 64,
+        "M_DUP": 4,
+        "QUANTIZE_OUTPUT": True,
+        "SWIGLU_ALPHA": 1.0,
+        "SWIGLU_LIMIT": 10.0,
+        "SWIGLU_BETA": 0.0,
+        "PREFETCH_TILES": 0,
+        "stride_xk": 1,
+        "stride_on": 1,
+        "stride_tis": 1,
+    }
+    for name in ("stride_xk", "stride_on", "stride_tis"):
+        signature.pop(name)
+    one = _build(s1, signature, constants, {"num_warps": 4})
+    s2 = decode_stage2._stage2_mxfp4_direct_mfma_gluon
+    names = s2.arg_names
+    pointers = ("*u8", "*u8", "*u8", "*u8", "*i32", "*fp32", "*bf16", "*i32")
+    signature = dict(zip(names[:8], pointers))
+    signature.update({n: "i32" for n in names[8:28] if n != "N_PHYS"})
+    slot_parallel = rows <= 32
+    constants = {
+        "N_PHYS": 5120,
+        "I_PACKED": INTER // 2,
+        "TOPK": 6,
+        "BLOCK_K": 128,
+        "BLOCK_N": (32 if rows >= 12 else 16) if slot_parallel else 16,
+        "M_DUP": 4,
+        "PIPELINE_K": True,
+        "DEFER_FINALIZE": False,
+        "SLOT_PARALLEL": slot_parallel,
+        "stride_ik": 1,
+        "stride_on": 1,
+        "stride_tis": 1,
+        "stride_tws": 1,
+    }
+    for name in ("stride_ik", "stride_on", "stride_tis", "stride_tws"):
+        signature.pop(name)
+    two = _build(s2, signature, constants, {"num_warps": 1})
+    return one, two
+
+
+@pytest.mark.parametrize("rows", ROWS)
+def test_experts_kernel_compiles(rows):
+    compile_experts(rows)
+
+
+@pytest.mark.parametrize("rows", ROWS)
+def test_experts_all_reduce_compiles(rows):
+    """4 ranks: one-shot order below 16 rows, two-shot from 16."""
+    compile_experts(rows, world=4)
+
+
+def test_experts_kernel_compiles_without_join():
+    compile_experts(6, join=False)
+
+
+@pytest.mark.parametrize("rows", [6, 16])
+def test_regular_stages_compile(rows):
+    for asm in regular_isa(rows):
+        counts = _isa_counts(asm)
+        assert counts["scratch_bytes"] == 0, counts
+
+
+def test_experts_plan_follows_the_regular_dispatch():
+    """Stage 1: a task a route and 64-column slice (18 at TP4); stage 2: the
+    slot-parallel tiles through 32 rows (16 columns below 12 rows, 32 from
+    12). At 48 rows the regular dispatch leaves the direct family: refused."""
+    expected = {1: 16, 2: 16, 6: 16, 8: 16, 16: 32, 32: 32}
+    for rows in ROWS:
+        config = experts.regular_config(rows, INTER)
+        assert config["SLOT_PARALLEL"]
+        assert config["S2_BLOCK_N"] == expected[rows]
+        assert config["S2_BLOCK_K"] == 128 and config["PREFETCH"] == 0
+        plan = k2.experts_plan(rows, INTER)
+        assert [(s.name, s.tasks, s.reads, s.writes) for s in plan.stages] == [
+            ("ex_quant", rows, (), ("ex_q",)),
+            ("expert_ug", rows * 6 * 18, ("ex_q",), ("ex_ug",)),
+            ("expert_down", rows * 5120 // expected[rows], ("ex_ug",), ("ex_out",)),
+        ]
+    for rows in (33, 48):
+        with pytest.raises(ValueError):
+            experts.regular_config(rows, INTER)
+    # The MoE all-reduce: a push task a row on 160.., 160 reduce tasks.
+    plan = k2.experts_plan(6, INTER, 4)
+    assert [(s.name, s.tasks, s.base) for s in plan.stages[3:]] == [
+        ("moe_push", 6, 160),
+        ("moe_reduce", 160, 0),
+    ]
+    assert plan.peers == ("moe_red", "moe_red_flag")
+    assert k2.experts_constants(16, INTER, world=4)["TWO_SHOT"]
+    assert not k2.experts_constants(8, INTER, world=4)["TWO_SHOT"]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--isa":
+        out = Path(sys.argv[2])
+        out.mkdir(parents=True, exist_ok=True)
+        for rows in (6, 16, 48):  # 48: the plain (not slot-parallel) tiles
+            for name, asm in zip(("stage1", "stage2"), regular_isa(rows)):
+                path = out / f"{name}-r{rows}.txt"
+                path.write_text("\n".join(instructions(asm)) + "\n")
+                print(f"{path} {len(instructions(asm))} instructions")
+        sys.exit(0)
+    test_experts_plan_follows_the_regular_dispatch()
+    print("experts plan ok")
+    for rows in ROWS:
+        print(f"experts_kernel rows={rows} compiled {compile_experts(rows)}")
+        print(f"  world 4: {compile_experts(rows, world=4)}")
