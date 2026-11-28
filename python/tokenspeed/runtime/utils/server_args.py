@@ -215,6 +215,7 @@ def _checkpoint_architectures(
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
+    "DeepseekV41ForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -260,6 +261,58 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
         f"--decode-monokernel: no decode monokernel for {architectures or 'this model'} "
         f"(models with one: {', '.join(DECODE_MONOKERNEL_ARCHITECTURES)})"
     )
+
+
+# Architectures whose monokernels serve only some parallel layouts, with the
+# check of a resolved Mapping (and whether the GPU is gfx950): the reasons
+# the layout cannot take --decode-monokernel, empty when it can.
+def _deepseek_v41_monokernel_layout(mapping: Mapping, is_gfx950: bool) -> list[str]:
+    # The DeepSeek V4.1 K1 / K2 launches are built for attention TP4 over
+    # MoE TP4 on gfx950 (tokenspeed_kernel_amd/ops/gfx950/monokernel/
+    # deepseek_v41/README.md); TP2, attention DP and the draft come later,
+    # and expert parallelism keeps the regular path.
+    out = []
+    if not is_gfx950:
+        out.append("needs gfx950")
+    attn, moe = mapping.attn, mapping.moe
+    if attn.tp_size != 4 or attn.head_tp_size != 4:
+        out.append(f"serves attention TP4, not TP{attn.tp_size}")
+    if attn.has_dp:
+        out.append("serves attention TP, not attention DP")
+    if attn.kvp_size != 1 or attn.qcp_size != 1:
+        out.append("serves no KV or query context parallelism")
+    if moe.ep_size != 1 or moe.tp_size != 4:
+        out.append(
+            f"serves MoE TP4, not MoE TP{moe.tp_size} x EP{moe.ep_size} "
+            "(expert parallelism keeps the regular path: serve without "
+            "--decode-monokernel)"
+        )
+    if mapping.pp_size != 1:
+        out.append("serves no pipeline parallelism")
+    return out
+
+
+DECODE_MONOKERNEL_LAYOUTS = {
+    "DeepseekV41ForCausalLM": _deepseek_v41_monokernel_layout,
+}
+
+
+def decode_monokernel_layout_refusal(
+    architectures: list[str], mapping: Mapping, is_gfx950: bool
+) -> str | None:
+    """Why ``--decode-monokernel`` cannot serve a checkpoint of
+    ``architectures`` in ``mapping``'s parallel layout, or None when it can
+    (or the architecture's monokernels serve every layout its model does)."""
+    for architecture in architectures:
+        check = DECODE_MONOKERNEL_LAYOUTS.get(architecture)
+        if check is None:
+            continue
+        reasons = check(mapping, is_gfx950)
+        if reasons:
+            return f"--decode-monokernel: the {architecture} monokernels " + "; ".join(
+                reasons
+            )
+    return None
 
 
 def dense_fp8_small_m_refusal(architectures: list[str]) -> str | None:
@@ -1014,6 +1067,7 @@ class ServerArgs:
         self.resolve_model_defaults()
         self.resolve_launcher_topology()
         self.resolve_parallelism()
+        self.validate_decode_monokernel_layout()
         self.resolve_memory_and_scheduling()
         self.resolve_kernel_backends()
         self.resolve_cache()
@@ -1188,6 +1242,21 @@ class ServerArgs:
         self._grammar_backend_unset = self.grammar_backend is None
         if self.grammar_backend is None:
             self.grammar_backend = "none"
+
+    def validate_decode_monokernel_layout(self) -> None:
+        """Refuse ``--decode-monokernel`` in a parallel layout the
+        checkpoint's monokernels do not serve (DECODE_MONOKERNEL_LAYOUTS).
+        A checkpoint not readable here is checked when its model packs."""
+        if not self.decode_monokernel or self.mapping is None:
+            return
+        architectures = _checkpoint_architectures(self.model, self.revision, False)
+        if not architectures:
+            return
+        refusal = decode_monokernel_layout_refusal(
+            architectures, self.mapping, current_platform().is_cdna4
+        )
+        if refusal is not None:
+            raise ValueError(refusal)
 
     def resolve_model_defaults(self, download: bool = False):
         """Model defaults that must be known before any process starts.

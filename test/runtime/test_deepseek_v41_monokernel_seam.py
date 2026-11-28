@@ -1,0 +1,334 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The DeepSeek V4.1 decode monokernel seam (``models/deepseek_v41_monokernel.py``):
+which forwards take the kernels, which layouts the switch admits, which
+layer tensors the kernels read, and the layer class the switch builds.
+CPU only (imports ``tokenspeed``, so it runs where the runtime imports)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+    dims,
+)
+
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.models import deepseek_v41 as v41  # noqa: E402
+from tokenspeed.runtime.models import deepseek_v41_monokernel as mk  # noqa: E402
+from tokenspeed.runtime.models.monokernel import (  # noqa: E402
+    NO_KERNEL,
+    MonokernelLayer,
+    NoMonokernel,
+)
+from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    DECODE_MONOKERNEL_ARCHITECTURES,
+    decode_monokernel_layout_refusal,
+    decode_monokernel_refusal,
+)
+
+V41 = "DeepseekV41ForCausalLM"
+
+
+def _mapping(tp=4, head_tp=4, attn_dp=False, kvp=1, qcp=1, moe_tp=4, ep=1, pp=1):
+    return SimpleNamespace(
+        attn=SimpleNamespace(
+            tp_size=tp,
+            head_tp_size=head_tp,
+            has_dp=attn_dp,
+            kvp_size=kvp,
+            qcp_size=qcp,
+        ),
+        moe=SimpleNamespace(tp_size=moe_tp, ep_size=ep),
+        pp_size=pp,
+    )
+
+
+def _ctx(mode, bs, query_shard=None):
+    return SimpleNamespace(forward_mode=mode, bs=bs, query_shard=query_shard)
+
+
+def test_the_switch_admits_deepseek_v41() -> None:
+    assert V41 in DECODE_MONOKERNEL_ARCHITECTURES
+    assert decode_monokernel_refusal([V41]) is None
+
+
+def test_tp4_on_gfx950_is_admitted() -> None:
+    assert decode_monokernel_layout_refusal([V41], _mapping(), True) is None
+    assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=True) == []
+
+
+@pytest.mark.parametrize(
+    "mapping, gfx950, words",
+    [
+        (_mapping(), False, "needs gfx950"),
+        (_mapping(tp=2, head_tp=2, moe_tp=2), True, "TP2"),
+        (_mapping(tp=8, head_tp=8, moe_tp=8), True, "TP8"),
+        (_mapping(tp=1, head_tp=1, attn_dp=True), True, "attention DP"),
+        (_mapping(moe_tp=1, ep=4), True, "EP4"),
+        (_mapping(kvp=2), True, "context parallelism"),
+        (_mapping(pp=2), True, "pipeline"),
+    ],
+)
+def test_other_layouts_are_refused_with_the_reason(mapping, gfx950, words) -> None:
+    refusal = decode_monokernel_layout_refusal([V41], mapping, gfx950)
+    assert refusal is not None and refusal.startswith("--decode-monokernel")
+    assert words in refusal, refusal
+    # The model's packing refuses the same layout (startup error per layer).
+    assert mk.model_reasons(_arch_config(), mapping, is_gfx950=gfx950)
+
+
+def test_layouts_of_other_architectures_are_not_judged_here() -> None:
+    for architecture in DECODE_MONOKERNEL_ARCHITECTURES:
+        if architecture != V41:
+            assert (
+                decode_monokernel_layout_refusal(
+                    [architecture], _mapping(tp=8, head_tp=8, moe_tp=8), False
+                )
+                is None
+            )
+
+
+def _arch_config(**changes):
+    config = dict(dims.ARCHITECTURE)
+    config.update(changes)
+    return SimpleNamespace(**config)
+
+
+def test_a_checkpoint_of_other_geometry_is_refused() -> None:
+    reasons = mk.model_reasons(
+        _arch_config(hidden_size=4096), _mapping(), is_gfx950=True
+    )
+    assert any("hidden_size" in r for r in reasons), reasons
+    assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=False) == [NO_KERNEL]
+
+
+@pytest.mark.parametrize("bs", [1, 2, 8, 32])
+def test_decode_steps_up_to_32_rows_take_the_kernels(bs) -> None:
+    assert mk.forward_chain(bs, _ctx(ForwardMode.DECODE, bs)) == 1
+
+
+@pytest.mark.parametrize("bs", [1, 2, 5])
+def test_dspark_verify_steps_take_the_kernels(bs) -> None:
+    rows = bs * mk.VERIFY_CHAIN
+    assert mk.forward_chain(rows, _ctx(ForwardMode.DECODE, bs)) == mk.VERIFY_CHAIN
+
+
+@pytest.mark.parametrize(
+    "rows, ctx",
+    [
+        (33, _ctx(ForwardMode.DECODE, 33)),  # above MAX_ROWS
+        (36, _ctx(ForwardMode.DECODE, 6)),  # a 6-request verify: 36 rows
+        (0, _ctx(ForwardMode.DECODE, 1)),
+        (8, _ctx(ForwardMode.EXTEND, 1)),  # prefill
+        (8, _ctx(ForwardMode.MIXED, 2)),
+        (4, _ctx(ForwardMode.IDLE, 4)),
+        (3, _ctx(ForwardMode.DECODE, 1)),  # a 3-token chain is no V4.1 step
+        (7, _ctx(ForwardMode.DECODE, 2)),  # rows not whole requests
+        (2, _ctx(ForwardMode.DECODE, 2, query_shard=object())),
+    ],
+)
+def test_other_forwards_keep_the_regular_path(rows, ctx) -> None:
+    assert mk.forward_chain(rows, ctx) is None
+
+
+def test_the_switch_builds_the_monokernel_layer_class(monkeypatch) -> None:
+    assert issubclass(v41.DeepseekV41MonokernelDecoderLayer, MonokernelLayer)
+    assert issubclass(
+        v41.DeepseekV41MonokernelDecoderLayer, v41.DeepseekV41DecoderLayer
+    )
+    assert v41._decode_monokernel(SimpleNamespace(decode_monokernel=True))
+    # A draft's config carries its own answer (rank setup sets it; the V4.1
+    # DSpark draft is not in DRAFT_MONOKERNEL_TARGETS yet, so False).
+    monkeypatch.setitem(v41.global_server_args_dict, "decode_monokernel", True)
+    assert not v41._decode_monokernel(SimpleNamespace(decode_monokernel=False))
+    assert v41._decode_monokernel(SimpleNamespace())
+    monkeypatch.setitem(v41.global_server_args_dict, "decode_monokernel", False)
+    assert not v41._decode_monokernel(SimpleNamespace())
+
+
+def _fp8(rows, cols, prepared=None):
+    return SimpleNamespace(
+        weight=torch.zeros(rows, cols, dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.zeros(rows, cols // 32, dtype=torch.uint8),
+        quant_method=SimpleNamespace(
+            prepared_weight_scales=prepared, projection_weight_scales=None
+        ),
+    )
+
+
+def _layer(**attn_changes):
+    """A TP4 layer's tensors at the checkpoint's shapes (meta-free CPU)."""
+    d = dims.tp(4)
+    norm = SimpleNamespace(weight=torch.zeros(dims.HIDDEN, dtype=torch.bfloat16))
+    rotary = SimpleNamespace(
+        cos_sin_cache=torch.zeros(8, 64),
+        inverse_cos_sin_cache=torch.zeros(8, 64),
+        _prepare_cache=lambda device: None,
+    )
+    attn = SimpleNamespace(
+        n_local_heads=d.heads,
+        n_kernel_heads=64,
+        fused_q_weight=None,
+        wo_a_fp8=False,
+        wq_a_wkv=_fp8(1792, dims.HIDDEN),
+        wq_b=_fp8(d.q_rows, 1280),
+        wo_b=_fp8(dims.HIDDEN, d.o_rows),
+        wo_a=SimpleNamespace(
+            weight=torch.zeros(d.o_rows, d.group_k, dtype=torch.bfloat16)
+        ),
+        indexer=None,
+        q_norm=SimpleNamespace(weight=torch.zeros(1280, dtype=torch.bfloat16)),
+        kv_norm=SimpleNamespace(weight=torch.zeros(512, dtype=torch.bfloat16)),
+        rotary_emb=rotary,
+    )
+    for key, value in attn_changes.items():
+        setattr(attn, key, value)
+    hc = [torch.zeros(24, 4 * dims.HIDDEN), torch.zeros(3), torch.zeros(24)]
+    return SimpleNamespace(
+        attn=attn,
+        ffn=SimpleNamespace(owns_ep_communication=False),
+        attn_norm=norm,
+        ffn_norm=norm,
+        hc_attn_fn=hc[0],
+        hc_attn_scale=hc[1],
+        hc_attn_base=hc[2],
+        hc_ffn_fn=hc[0],
+        hc_ffn_scale=hc[1],
+        hc_ffn_base=hc[2],
+    )
+
+
+def test_binding_reads_the_layer_tensors_in_place() -> None:
+    layer = _layer()
+    w = mk.bind_layer(layer)
+    assert w.wqkv is layer.attn.wq_a_wkv.weight
+    assert w.wq_b_scales is layer.attn.wq_b.weight_scale_inv
+    assert w.wo_b is layer.attn.wo_b.weight
+    assert w.wo_a.data_ptr() == layer.attn.wo_a.weight.data_ptr()
+    assert tuple(w.wo_a.shape) == (2, 1024, 4096)
+    assert w.hc_ffn[0] is layer.hc_ffn_fn
+    assert w.inverse_rope is layer.attn.rotary_emb.inverse_cos_sin_cache
+
+
+@pytest.mark.parametrize(
+    "changes, words",
+    [
+        ({"wo_a_fp8": True}, "wo_a is FP8"),
+        ({"n_local_heads": 32}, "32 heads"),
+        ({"fused_q_weight": torch.zeros(1)}, "fused-decode"),
+        ({"wq_b": _fp8(8192, 1280, prepared=torch.zeros(1))}, "prepared FP8"),
+        ({"wq_a_wkv": _fp8(1792, 4096)}, "wq_a_wkv is not E4M3"),
+    ],
+)
+def test_binding_refuses_layouts_the_kernels_do_not_read(changes, words) -> None:
+    with pytest.raises(NoMonokernel) as error:
+        mk.bind_layer(_layer(**changes))
+    assert any(words in r for r in error.value.reasons), error.value.reasons
+
+
+def test_binding_refuses_an_ep_owning_moe() -> None:
+    layer = _layer()
+    layer.ffn.owns_ep_communication = True
+    with pytest.raises(NoMonokernel, match="EP communication"):
+        mk.bind_layer(layer)
+
+
+def _bare_layer():
+    layer = v41.DeepseekV41MonokernelDecoderLayer.__new__(
+        v41.DeepseekV41MonokernelDecoderLayer
+    )
+    torch.nn.Module.__init__(layer)
+    layer.layer_id = 3
+    layer.ced_decoder_start = 40
+    layer.monokernel_state = None
+    layer.weights = None
+    return layer
+
+
+def test_unserved_forwards_run_the_regular_layer(monkeypatch) -> None:
+    calls = []
+
+    def regular(self, *args, **kwargs):
+        calls.append(args[4].forward_mode)
+        return "regular"
+
+    monkeypatch.setattr(v41.DeepseekV41DecoderLayer, "forward", regular)
+    layer = _bare_layer()
+    hidden = torch.zeros(4, 4, 8)
+    kwargs = dict(pending_post=None, allow_ffn_reduce_fusion=False, capture_input=False)
+    for ctx in (_ctx(ForwardMode.EXTEND, 1), _ctx(ForwardMode.DECODE, 1)):
+        rows = hidden if ctx.forward_mode.is_extend() else hidden[:3]  # 3: no chain
+        assert layer(rows, None, None, None, ctx, **kwargs) == "regular"
+    # A decode step with image rows keeps the regular path too.
+    assert (
+        layer(
+            hidden[:1], None, None, torch.ones(1), _ctx(ForwardMode.DECODE, 1), **kwargs
+        )
+        == "regular"
+    )
+    assert calls == [ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.DECODE]
+
+
+def test_a_served_step_before_the_state_exists_fails(monkeypatch) -> None:
+    layer = _bare_layer()
+    monkeypatch.setattr(
+        mk.DeepseekV41MonokernelLayer, "launch_chain", lambda self, rows, ctx: 1
+    )
+    with pytest.raises(RuntimeError, match="before prepare_communication_runtime"):
+        layer(
+            torch.zeros(1, 4, 8),
+            None,
+            None,
+            None,
+            _ctx(ForwardMode.DECODE, 1),
+            pending_post=None,
+            allow_ffn_reduce_fusion=False,
+            capture_input=False,
+        )
+
+
+def test_each_launch_has_its_own_tag_and_a_step_moves_all_of_them() -> None:
+    state = mk.DeepseekV41MonokernelState.__new__(mk.DeepseekV41MonokernelState)
+    mk.MonokernelState.__init__(state, torch.zeros(4, dtype=torch.int64))
+    state.tag_slots = 2 * 40
+    state.tags = torch.arange(state.tag_slots, dtype=torch.int32)
+    state.window = None
+    seen = {int(state.tag(layer, k)) for layer in range(40) for k in (0, 1)}
+    assert len(seen) == 80
+    state.start_step()
+    state.finish_step()  # no launch: nothing moves
+    assert int(state.tag(0, 0)) == 0
+    state.start_step()
+    state.launched = True
+    state.finish_step()
+    assert int(state.tag(0, 0)) == 80 and int(state.tag(39, 1)) == 159
+    assert int(state.step[0]) == 1
