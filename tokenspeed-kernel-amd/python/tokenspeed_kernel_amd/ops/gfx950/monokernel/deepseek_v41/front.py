@@ -228,49 +228,63 @@ def _gemv_layouts():
     return mfma
 
 
+@gluon.constexpr_function
+def _gemv_raw_layouts(num_warps):
+    """The load layouts of the GEMV chain: codes as 32-bit words (4 a lane;
+    the LDS copy is read back as E4M3), and scale codes one a lane."""
+    raw = gl.BlockedLayout([1, 4], [4, 16], [num_warps, 1], [1, 0])
+    raw_s = gl.BlockedLayout([1, 1], [1, 64], [num_warps, 1], [1, 0])
+    return raw, raw_s
+
+
 @gluon.jit
-def _gemv_chunk_load(
-    a_ptr,
-    a_scales,
-    w_ptr,
-    w_scales,
-    a_off,
-    a_msk,
-    b_off,
-    sa_off,
-    sb_off,
-    kg,
-    K: gl.constexpr,
+def gemv_weights(
+    w_ptr, w_scales, cols, k_group0, GROUPS: gl.constexpr, K: gl.constexpr
 ):
-    """Chunk operands from group ``kg``: activation codes ``[ROW_TILE, 256]``
-    and weight codes ``[16, 256]``, as 32-bit words (4 codes each), and the
-    ``[GEMV_CHUNK, rows]`` / ``[GEMV_CHUNK, 16]`` scale codes."""
-    w0 = kg * (GROUP // 4)
-    a_words = a_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+    """Issue the loads of the weight operands of ``_gemv_chain`` (codes as
+    32-bit words ``[16, 256]`` and scale codes ``[GEMV_CHUNK, 16]`` a chunk)
+    for output columns ``cols`` over ``GROUPS`` groups from ``k_group0``.
+
+    The weights do not depend on anything the launch computes, so a stage
+    issues them before it polls its inputs (or a round ahead), and the
+    weight stream overlaps the wait rather than following it."""
+    gl.static_assert(GROUPS % GEMV_CHUNK == 0)
+    NW: gl.constexpr = gl.num_warps()
+    raw: gl.constexpr = _gemv_raw_layouts(NW)[0]
+    raw_s: gl.constexpr = _gemv_raw_layouts(NW)[1]
+    CW: gl.constexpr = GEMV_CHUNK * GROUP // 4
+    KG: gl.constexpr = K // GROUP
+    ka = gl.arange(0, CW, gl.SliceLayout(0, raw))
+    b_cols = gl.convert_layout(cols, gl.SliceLayout(1, raw))
+    b_off = b_cols[:, None] * (K // 4) + ka[None, :]
+    sj = gl.arange(0, GEMV_CHUNK, gl.SliceLayout(1, raw_s))
+    s_c = gl.convert_layout(cols, gl.SliceLayout(0, raw_s))
+    sb_off = s_c[None, :] * KG + sj[:, None]
     w_words = w_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
-    a = cdna4.buffer_load(a_words, a_off + w0, mask=a_msk, other=0, cache=".cv")
-    b = cdna4.buffer_load(w_words, b_off + w0)
-    sa = cdna4.buffer_load(a_scales, sa_off + kg, cache=".cv")
-    sb = cdna4.buffer_load(w_scales, sb_off + kg)
-    return a, b, sa, sb
+    chunks = ()
+    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+        kg = k_group0 + c * GEMV_CHUNK
+        b = cdna4.buffer_load(w_words, b_off + kg * (GROUP // 4))
+        sb = cdna4.buffer_load(w_scales, sb_off + kg)
+        chunks += ((b, sb),)
+    return chunks
 
 
 @gluon.jit
 def _gemv_chain(
     a_ptr,
     a_scales,
-    w_ptr,
-    w_scales,
-    cols,
+    weights,
     k_group0,
     GROUPS: gl.constexpr,
     K: gl.constexpr,
     R: gl.constexpr,
 ):
     """``sum_g mfma(a_g, w_g) * (sa_g sb_g)`` from zero over ``GROUPS``
-    32-wide groups from ``k_group0``, for output columns ``cols`` (16, any
-    order) of rows ``0 .. ROW_TILE``: ``gluon_mm_mxfp8_decode_gfx950``'s
-    per-element arithmetic (``_mma_tile``, UE8M0 path) in its group order.
+    32-wide groups from ``k_group0``, for the 16 output columns whose
+    weights ``gemv_weights`` loaded (any order), of rows ``0 .. ROW_TILE``:
+    ``gluon_mm_mxfp8_decode_gfx950``'s per-element arithmetic
+    (``_mma_tile``, UE8M0 path) in its group order.
 
     The operands move in chunks of ``GEMV_CHUNK`` groups, every chunk's
     loads issued up front as 32-bit words, and each chunk is staged through
@@ -281,28 +295,22 @@ def _gemv_chain(
     reads conflict on one bank. The arithmetic and its order are
     unchanged."""
     gl.static_assert(GROUPS % GEMV_CHUNK == 0)
-    NW: gl.constexpr = gl.num_warps()
     CK: gl.constexpr = GEMV_CHUNK * GROUP
     KG: gl.constexpr = K // GROUP
     mfma: gl.constexpr = _gemv_layouts()
     dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 8)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    # Codes move as 32-bit words (4 a lane), then the LDS copy is read back
-    # as E4M3.
-    raw: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [NW, 1], [1, 0])
+    NW: gl.constexpr = gl.num_warps()
+    raw: gl.constexpr = _gemv_raw_layouts(NW)[0]
+    raw_s: gl.constexpr = _gemv_raw_layouts(NW)[1]
     CW: gl.constexpr = CK // 4
-    raw_s: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
     ra = gl.arange(0, ROW_TILE, gl.SliceLayout(1, raw))
     ka = gl.arange(0, CW, gl.SliceLayout(0, raw))
     a_off = ra[:, None] * (K // 4) + ka[None, :]
     a_msk = (ra < R)[:, None] & (ka < CW)[None, :]
-    b_cols = gl.convert_layout(cols, gl.SliceLayout(1, raw))
-    b_off = b_cols[:, None] * (K // 4) + ka[None, :]
     sj = gl.arange(0, GEMV_CHUNK, gl.SliceLayout(1, raw_s))
     s_r = gl.minimum(gl.arange(0, ROW_TILE, gl.SliceLayout(0, raw_s)), R - 1)
     sa_off = s_r[None, :] * KG + sj[:, None]
-    s_c = gl.convert_layout(cols, gl.SliceLayout(0, raw_s))
-    sb_off = s_c[None, :] * KG + sj[:, None]
     # Rows XOR-swizzled in 8-byte vectors (2 words = 8 codes: the same
     # bytes in both views), so the MFMA reads of 16 rows hit distinct banks.
     words: gl.constexpr = gl.SwizzledSharedLayout(2, 1, 16, [1, 0])
@@ -314,15 +322,21 @@ def _gemv_chain(
     flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     sa_smem = gl.allocate_shared_memory(gl.uint8, [GEMV_CHUNK * ROW_TILE], flat1)
     sb_smem = gl.allocate_shared_memory(gl.uint8, [GEMV_CHUNK * TILE_N], flat1)
-    ops = (a_ptr, a_scales, w_ptr, w_scales, a_off, a_msk, b_off, sa_off, sb_off)
-    # Every chunk's loads are issued up front, so the task waits about one
-    # memory latency rather than one a chunk (or a group).
-    chunks = ()
+    a_words = a_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+    # Every chunk's activation loads are issued up front, so the task waits
+    # about one memory latency rather than one a chunk (or a group).
+    acts = ()
     for c in gl.static_range(GROUPS // GEMV_CHUNK):
-        chunks += (_gemv_chunk_load(*ops, k_group0 + c * GEMV_CHUNK, K),)
+        kg = k_group0 + c * GEMV_CHUNK
+        a = cdna4.buffer_load(
+            a_words, a_off + kg * (GROUP // 4), mask=a_msk, other=0, cache=".cv"
+        )
+        sa = cdna4.buffer_load(a_scales, sa_off + kg, cache=".cv")
+        acts += ((a, sa),)
     acc = gl.zeros([ROW_TILE, TILE_N], gl.float32, mfma)
     for c in gl.static_range(GROUPS // GEMV_CHUNK):
-        a_c, b_c, sa_c, sb_c = chunks[c]
+        a_c, sa_c = acts[c]
+        b_c, sb_c = weights[c]
         gl.barrier()  # every wave read the previous chunk
         a_smem.store(a_c)
         b_smem.store(b_c)
@@ -346,12 +360,50 @@ def _gemv_chain(
 
 
 @gluon.jit
+def _qkv_cols(task):
+    mfma: gl.constexpr = _gemv_layouts()
+    TILES: gl.constexpr = QKVN // 16
+    return (task % TILES) * TILE_N + gl.arange(0, TILE_N, gl.SliceLayout(0, mfma))
+
+
+@gluon.jit
+def qkv_a_weights(task, ops, SPLITS: gl.constexpr):
+    """Issue the ``wq_a_wkv`` loads of ``qkv_a`` task ``task``."""
+    GROUPS: gl.constexpr = H // GROUP // SPLITS
+    TILES: gl.constexpr = QKVN // 16
+    split = task // TILES
+    return gemv_weights(
+        ops.wqkv, ops.wqkv_scales, _qkv_cols(task), split * GROUPS, GROUPS, H
+    )
+
+
+@gluon.jit
+def _wqb_cols(task):
+    mfma: gl.constexpr = _gemv_layouts()
+    return task * TILE_N + gl.arange(0, TILE_N, gl.SliceLayout(0, mfma))
+
+
+@gluon.jit
+def wq_b_weights(task, ops):
+    """Issue the ``wq_b`` loads of ``wq_b`` task ``task``."""
+    GROUPS: gl.constexpr = QR // GROUP
+    return gemv_weights(ops.wq_b, ops.wq_b_scales, _wqb_cols(task), 0, GROUPS, QR)
+
+
+@gluon.jit
 def qkv_a_stage(
-    mb, task, ops, SPLITS: gl.constexpr, WAIT: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    task,
+    ops,
+    weights,
+    SPLITS: gl.constexpr,
+    WAIT: gl.constexpr,
+    STAGE: gl.constexpr,
 ):
     """Split ``task // QKV_TILES`` of columns ``16 (task % QKV_TILES) ..`` of
-    ``wq_a_wkv`` for every row. With ``WAIT`` it first polls the seam's
-    ``seam_in`` flags (one a row) of the same launch."""
+    ``wq_a_wkv`` for every row, on the ``weights`` ``qkv_a_weights(task)``
+    issued. With ``WAIT`` it first polls the seam's ``seam_in`` flags (one
+    a row) of the same launch."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -366,17 +418,7 @@ def qkv_a_stage(
     tile = task % TILES
     mfma: gl.constexpr = _gemv_layouts()
     cols = tile * TILE_N + gl.arange(0, TILE_N, gl.SliceLayout(0, mfma))
-    acc = _gemv_chain(
-        ops.codes,
-        ops.scales,
-        ops.wqkv,
-        ops.wqkv_scales,
-        cols,
-        split * GROUPS,
-        GROUPS,
-        H,
-        R,
-    )
+    acc = _gemv_chain(ops.codes, ops.scales, weights, split * GROUPS, GROUPS, H, R)
     mb.stamp(STAGE, trace.COMPUTED)
     rows = gl.arange(0, ROW_TILE, gl.SliceLayout(1, mfma))
     cdna4.buffer_store(
@@ -534,9 +576,10 @@ def _pair_swap(acc):
 
 
 @gluon.jit
-def wq_b_stage(mb, task, ops, HEADS_PADDED: gl.constexpr, STAGE: gl.constexpr):
+def wq_b_stage(mb, task, ops, weights, HEADS_PADDED: gl.constexpr, STAGE: gl.constexpr):
     """Columns ``16 task ..`` of the rank's ``wq_b`` for every row, rounded
-    to BF16, with ``_rope_pad_query``'s RoPE on a head's last 64 dims."""
+    to BF16, with ``_rope_pad_query``'s RoPE on a head's last 64 dims, on
+    the ``weights`` ``wq_b_weights(task)`` issued."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -546,10 +589,8 @@ def wq_b_stage(mb, task, ops, HEADS_PADDED: gl.constexpr, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.READY)
     GROUPS: gl.constexpr = QR // GROUP
     mfma: gl.constexpr = _gemv_layouts()
-    n = task * TILE_N + gl.arange(0, TILE_N, gl.SliceLayout(0, mfma))
-    acc = _gemv_chain(
-        ops.q_codes, ops.q_scales, ops.wq_b, ops.wq_b_scales, n, 0, GROUPS, QR, R
-    )
+    n = _wqb_cols(task)
+    acc = _gemv_chain(ops.q_codes, ops.q_scales, weights, 0, GROUPS, QR, R)
     value = acc.to(gl.bfloat16)
     head = task // (D // TILE_N)
     d = n % D
@@ -582,11 +623,14 @@ __all__ = [
     "QKV_TILES",
     "REGIONS",
     "FrontOperands",
+    "gemv_weights",
     "kv_insert_stage",
     "q_norm_stage",
     "qkv_a_stage",
+    "qkv_a_weights",
     "qkv_splits",
     "stages",
     "wq_b_stage",
+    "wq_b_weights",
     "wqb_splits",
 ]
