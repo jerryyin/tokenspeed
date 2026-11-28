@@ -81,7 +81,11 @@ from tokenspeed_kernel_amd.ops.gfx950.mhc import (
     _reciprocal,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import HC, HIDDEN
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    HC,
+    HIDDEN,
+    MAX_ROWS,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -104,19 +108,31 @@ MIX_TILES = gl.constexpr(4 * HIDDEN // 64 // 160)
 
 # One flag a slice task and one a projection split, polled in row 0's copy.
 REGIONS = (("seam_lin", HIDDEN // 32), ("seam_mix", 160))
+# One flag a row of the normed input, raised by ``norm`` with ``PUBLISH`` in
+# a launch whose later stages (the front's ``qkv_a``) read it.
+PUBLISH_REGIONS = (("seam_in", MAX_ROWS),)
 
 assert HC == 4, "the seam stages are written for four streams"
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], rows: int, publish: bool = False
+) -> tuple[Stage, ...]:
     """The seam's stages at ``bases`` (``slice``, ``norm``, ``mix``,
-    ``gate``)."""
+    ``gate``); with ``publish``, ``norm`` raises ``seam_in``
+    (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``)."""
     first_slice, first_norm, first_mix, first_gate = placement(
         bases, ("slice", "norm", "mix", "gate")
     )
     return (
         Stage("slice", int(SLICES), first_slice, writes=("seam_lin",)),
-        Stage("norm", rows, first_norm, reads=("seam_lin",)),
+        Stage(
+            "norm",
+            rows,
+            first_norm,
+            reads=("seam_lin",),
+            writes=("seam_in",) if publish else (),
+        ),
         Stage(
             "mix", int(MIX_SPLITS), first_mix, reads=("seam_lin",), writes=("seam_mix",)
         ),
@@ -212,11 +228,19 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def norm_stage(
-    mb, row, ops, EPS: gl.constexpr, QUANT: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    row,
+    ops,
+    EPS: gl.constexpr,
+    QUANT: gl.constexpr,
+    STAGE: gl.constexpr,
+    PUBLISH: gl.constexpr = False,
 ):
     """Row ``row``'s RMSNorm (and group-32 FP8) of the collapsed input, as
     ``gluon_mhc_apply_pre_gfx950`` computes it. ``mb`` is the launch's
-    row-0 view (the flags live there)."""
+    row-0 view (the flags live there). With ``PUBLISH`` the outputs are
+    written through and flag ``row`` of ``seam_in`` (``PUBLISH_REGIONS``)
+    is raised, for the front's ``qkv_a`` of the same launch."""
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -233,7 +257,10 @@ def norm_stage(
     scale = gl.rsqrt(variance + EPS)
     weight = cdna4.buffer_load(ops.norm_weight, hidden, mask=mask).to(gl.float32)
     values = (normed * scale * weight).to(gl.bfloat16)
-    cdna4.buffer_store(values, ops.out, row * H + hidden, mask=mask)
+    if PUBLISH:
+        cdna4.buffer_store(values, ops.out, row * H + hidden, mask=mask, cache=".wt")
+    else:
+        cdna4.buffer_store(values, ops.out, row * H + hidden, mask=mask)
     if QUANT:
         groups = gl.reshape(values.to(gl.float32), [NORM_BLOCK // 32, 32])
         amax = gl.maximum(gl.max(gl.abs(groups), 1), 1.0e-4)
@@ -242,16 +269,30 @@ def norm_stage(
         inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
         quantized = (groups * inverse[:, None]).to(gl.float8e4nv)
         quantized = gl.convert_layout(gl.reshape(quantized, [NORM_BLOCK]), layout)
-        cdna4.buffer_store(quantized, ops.codes, row * H + hidden, mask=mask)
         group = gl.arange(
             0, NORM_BLOCK // 32, layout=gl.SliceLayout(1, groups.type.layout)
         )
-        cdna4.buffer_store(
-            exponent.to(gl.uint8),
-            ops.scales,
-            row * (H // 32) + group,
-            mask=group < H // 32,
-        )
+        if PUBLISH:
+            cdna4.buffer_store(
+                quantized, ops.codes, row * H + hidden, mask=mask, cache=".wt"
+            )
+            cdna4.buffer_store(
+                exponent.to(gl.uint8),
+                ops.scales,
+                row * (H // 32) + group,
+                mask=group < H // 32,
+                cache=".wt",
+            )
+        else:
+            cdna4.buffer_store(quantized, ops.codes, row * H + hidden, mask=mask)
+            cdna4.buffer_store(
+                exponent.to(gl.uint8),
+                ops.scales,
+                row * (H // 32) + group,
+                mask=group < H // 32,
+            )
+    if PUBLISH:
+        mb.raise_flag("seam_in", row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -446,6 +487,7 @@ def gate_stage(
 __all__ = [
     "MIX_SPLITS",
     "NUM_WARPS",
+    "PUBLISH_REGIONS",
     "REGIONS",
     "SLICES",
     "SeamOperands",
