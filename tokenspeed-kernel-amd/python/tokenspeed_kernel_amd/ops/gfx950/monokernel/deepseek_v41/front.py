@@ -289,16 +289,19 @@ def gemv_weights(
     GROUPS: gl.constexpr,
     K: gl.constexpr,
     R: gl.constexpr,
+    TAIL: gl.constexpr = False,
 ):
     """Issue the loads of the weight operands of ``_gemv_chain`` (codes as
     32-bit words ``[columns, 256]`` and scale codes ``[GEMV_CHUNK, columns]``
     a chunk) for the tile's output columns ``cols`` (``gemv_tile`` at ``R``
-    rows) over ``GROUPS`` groups from ``k_group0``.
+    rows) over ``GROUPS`` groups from ``k_group0``. With ``TAIL`` the last
+    chunk runs past ``K`` (``GROUPS`` need not fill whole chunks) and the
+    groups past ``K`` load zero codes and zero scales (``_gemv_chain``).
 
     The weights do not depend on anything the launch computes, so a stage
     issues them before it polls its inputs (or a round ahead), and the
     weight stream overlaps the wait rather than following it."""
-    gl.static_assert(GROUPS % GEMV_CHUNK == 0)
+    gl.static_assert(TAIL or GROUPS % GEMV_CHUNK == 0)
     NW: gl.constexpr = gl.num_warps()
     raw: gl.constexpr = _gemv_raw_layouts(NW)[0]
     raw_s: gl.constexpr = _gemv_raw_layouts(NW)[1]
@@ -312,10 +315,18 @@ def gemv_weights(
     sb_off = s_c[None, :] * KG + sj[:, None]
     w_words = w_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
     chunks = ()
-    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+    for c in gl.static_range((GROUPS + GEMV_CHUNK - 1) // GEMV_CHUNK):
         kg = k_group0 + c * GEMV_CHUNK
-        b = cdna4.buffer_load(w_words, b_off + kg * (GROUP // 4))
-        sb = cdna4.buffer_load(w_scales, sb_off + kg)
+        if TAIL:
+            b_live = (b_cols >= 0)[:, None] & (kg * (GROUP // 4) + ka < K // 4)[None, :]
+            s_live = (s_c >= 0)[None, :] & (kg + sj < KG)[:, None]
+            b = cdna4.buffer_load(
+                w_words, b_off + kg * (GROUP // 4), mask=b_live, other=0
+            )
+            sb = cdna4.buffer_load(w_scales, sb_off + kg, mask=s_live, other=0)
+        else:
+            b = cdna4.buffer_load(w_words, b_off + kg * (GROUP // 4))
+            sb = cdna4.buffer_load(w_scales, sb_off + kg)
         chunks += ((b, sb),)
     return chunks
 
@@ -329,6 +340,7 @@ def _gemv_chain(
     GROUPS: gl.constexpr,
     K: gl.constexpr,
     R: gl.constexpr,
+    TAIL: gl.constexpr = False,
 ):
     """``sum_g mfma(a_g, w_g) * (sa_g sb_g)`` from zero over ``GROUPS``
     32-wide groups from ``k_group0``, for the tile's output columns whose
@@ -343,8 +355,17 @@ def _gemv_chain(
     straight in the MFMA layouts compiled to 16 byte loads a lane and one
     memory round trip a group; an unswizzled LDS copy made the 16-row MFMA
     reads conflict on one bank. The arithmetic and its order are
-    unchanged."""
-    gl.static_assert(GROUPS % GEMV_CHUNK == 0)
+    unchanged.
+
+    ``TAIL`` (the weights loaded with ``TAIL`` too): ``GROUPS`` runs to
+    ``K``, the last chunk past it, as the regular kernel's K-tail tile does
+    (``_issue_stage`` ``K_TAIL``: zero-filled values past ``K``). Here the
+    codes and the scales past ``K`` load as zero, so each such group adds
+    ``+0 * 0``, as the regular tail group adds ``+0 * (finite scale)``: the
+    same bits (both turn an exact ``-0`` sum into ``+0``). Use it only where
+    the regular GEMM has a K tail (``K % BLOCK_K != 0``)."""
+    gl.static_assert(TAIL or GROUPS % GEMV_CHUNK == 0)
+    CHUNKS: gl.constexpr = (GROUPS + GEMV_CHUNK - 1) // GEMV_CHUNK
     CK: gl.constexpr = GEMV_CHUNK * GROUP
     KG: gl.constexpr = K // GROUP
     RT: gl.constexpr = _rt(R)
@@ -378,15 +399,25 @@ def _gemv_chain(
     # Every chunk's activation loads are issued up front, so the task waits
     # about one memory latency rather than one a chunk (or a group).
     acts = ()
-    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+    for c in gl.static_range(CHUNKS):
         kg = k_group0 + c * GEMV_CHUNK
-        a = cdna4.buffer_load(
-            a_words, a_off + kg * (GROUP // 4), mask=a_msk, other=0, cache=".cv"
-        )
-        sa = cdna4.buffer_load(a_scales, sa_off + kg, cache=".cv")
+        if TAIL:
+            a_live = a_msk & (kg * (GROUP // 4) + ka < K // 4)[None, :]
+            s_live = (s_r >= 0)[None, :] & (kg + sj < KG)[:, None]
+            a = cdna4.buffer_load(
+                a_words, a_off + kg * (GROUP // 4), mask=a_live, other=0, cache=".cv"
+            )
+            sa = cdna4.buffer_load(
+                a_scales, sa_off + kg, mask=s_live, other=0, cache=".cv"
+            )
+        else:
+            a = cdna4.buffer_load(
+                a_words, a_off + kg * (GROUP // 4), mask=a_msk, other=0, cache=".cv"
+            )
+            sa = cdna4.buffer_load(a_scales, sa_off + kg, cache=".cv")
         acts += ((a, sa),)
     acc = gl.zeros([RT, CT], gl.float32, mfma)
-    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+    for c in gl.static_range(CHUNKS):
         a_c, sa_c = acts[c]
         b_c, sb_c = weights[c]
         gl.barrier()  # every wave read the previous chunk
