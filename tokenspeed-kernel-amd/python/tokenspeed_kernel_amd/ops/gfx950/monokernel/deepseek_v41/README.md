@@ -342,8 +342,23 @@ Each step lands with its tests passing, TP4 first:
    quantization; codes and scales `torch.equal` at 1 / 6 / 8 / 16 / 32 / 48
    rows on the first 16 heads of a padded attention output. TP4 only (the
    regular kernel has tuned configurations for 2 groups only).
-   Next: `wo_a` polling `attn_combine` and `wo_b` polling `wo_a_quant` in
-   one K2 launch, the peer push and `attn_reduce` in the Iris order above.
+   Chained (r0003-d6, GPU test pending: `test_deepseek_v41_k2_gfx950.py`,
+   15 tests; offline builds in `test_deepseek_v41_attn_compile.py`):
+   `k2.attn_wo_kernel` runs `attn_split` -> `attn_combine` -> `wo_a` ->
+   `wo_a_quant` -> `wo_b` (-> `wo_b_sum`) in one launch. `attn_combine`
+   writes the attention output through (`selected_reduce_program`'s
+   `OUT_CACHE` `".wt"`; the regular kernels pass `""` and their gfx950
+   instructions are byte-identical) and raises one `attn_out` flag a task;
+   a `wo_a` task polls the `attn_out` flags of every row's 8 dim blocks of
+   its 16-head group before its chain; `wo_a_quant` writes codes and scales
+   through and raises one `wo_a_row` flag a row; a `wo_b` task issues its
+   weights, then polls every row's flag. Offline at TP4, 1-48 rows: 441-447
+   VGPRs (353-355 on an SWA-only layer), no VGPR spill, no scratch (SGPR
+   spills to VGPR lanes, as the attention alone). The stages run in that
+   order on every CTA (`wo_a` from CTA 0, `wo_a_quant` and `wo_b_sum` on
+   160..), each polling only earlier ones. Not yet placed for overlap
+   (`wo_a` / `wo_b` weights are issued only after the attention) and not
+   timed. Next: the peer push and `attn_reduce` in the Iris order above.
 5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
    the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
