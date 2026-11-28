@@ -26,6 +26,8 @@ plain script on a host whose GPUs are busy (``python3 <this file>``)."""
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gluon, triton
@@ -61,17 +63,28 @@ SEAM_TYPES = (
 )
 
 
+def _isa_counts(asm: str) -> dict[str, int]:
+    """The kernel's register, spill and scratch counts from its AMDGCN."""
+    keys = ("vgpr_count", "sgpr_count", "vgpr_spill_count", "sgpr_spill_count")
+    counts = {k: int(re.search(rf"\.{k}:\s+(\d+)", asm).group(1)) for k in keys}
+    scratch = re.search(r"\.private_segment_fixed_size:\s+(\d+)", asm)
+    counts["scratch_bytes"] = int(scratch.group(1))
+    return counts
+
+
 def _compile(fn, signature, constants):
+    """Compile for gfx950; a persistent launch must not spill to scratch."""
     source = gluon._runtime.GluonASTSource(fn, signature, constexprs=constants)
     options = {"num_warps": front.NUM_WARPS, **extern_compile_options()}
     compiled = triton.compile(source, target=TARGET, options=options)
     assert compiled.asm["hsaco"]
-    return compiled
+    counts = _isa_counts(compiled.asm["amdgcn"])
+    assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
 
 
-@pytest.mark.parametrize("heads", [16, 32])
-@pytest.mark.parametrize("rows", [1, 6, 8, 48])
-def test_front_kernel_compiles(rows, heads):
+def compile_front(rows: int, heads: int) -> dict[str, int]:
     plan = k1.front_plan(rows, heads)
     signature = {
         "scratch": "*i64",
@@ -87,11 +100,10 @@ def test_front_kernel_compiles(rows, heads):
         "SPLITS": front.qkv_splits(rows),
         "HP": k1.HEADS_PADDED,
     }
-    _compile(k1.front_kernel, signature, constants)
+    return _compile(k1.front_kernel, signature, constants)
 
 
-@pytest.mark.parametrize("rows", [1, 6, 8, 48])
-def test_k1_kernel_compiles(rows):
+def compile_k1(rows: int) -> dict[str, int]:
     plan = k1.k1_plan(rows, 16)
     signature = {
         "scratch": "*i64",
@@ -109,7 +121,18 @@ def test_k1_kernel_compiles(rows):
         "SPLITS": front.qkv_splits(rows),
         "HP": k1.HEADS_PADDED,
     }
-    _compile(k1.k1_kernel, signature, constants)
+    return _compile(k1.k1_kernel, signature, constants)
+
+
+@pytest.mark.parametrize("heads", [16, 32])
+@pytest.mark.parametrize("rows", [1, 6, 8, 48])
+def test_front_kernel_compiles(rows, heads):
+    compile_front(rows, heads)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 48])
+def test_k1_kernel_compiles(rows):
+    compile_k1(rows)
 
 
 def test_qkv_splits_follow_the_regular_gemm():
@@ -125,7 +148,7 @@ if __name__ == "__main__":
     print("qkv_splits ok")
     for rows in (1, 6, 8, 48):
         for heads in (16, 32):
-            test_front_kernel_compiles(rows, heads)
-            print(f"front_kernel rows={rows} heads={heads} compiled")
-        test_k1_kernel_compiles(rows)
-        print(f"k1_kernel rows={rows} compiled")
+            counts = compile_front(rows, heads)
+            print(f"front_kernel rows={rows} heads={heads} compiled {counts}")
+        counts = compile_k1(rows)
+        print(f"k1_kernel rows={rows} compiled {counts}")
