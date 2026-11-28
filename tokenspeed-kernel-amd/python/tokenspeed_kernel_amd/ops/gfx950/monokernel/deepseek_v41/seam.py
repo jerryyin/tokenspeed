@@ -18,9 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The mHC seam in front of a sublayer: ``slice`` and ``norm`` stages.
+"""The mHC seam in front of a sublayer: ``slice``, ``norm``, ``mix`` and
+``gate`` stages.
 
-TokenSpeed's regular decode runs the attention seam as three kernels
+TokenSpeed's regular decode runs the attention seam as these kernels
 (``models/deepseek_v41.py`` ``_v41_hc_post_pre`` without a fused join):
 
 * ``mhc_post``: the pending post folded into the residual streams,
@@ -31,9 +32,12 @@ TokenSpeed's regular decode runs the attention seam as three kernels
   rounded), then
   ``bf16(s * rsqrt(mean(s^2) + eps) * w)``;
 * with the FP8 projection, the group-32 E4M3 codes and UE8M0 scales of that
-  output (``mhc_apply_pre_quantize_fp8``).
+  output (``mhc_apply_pre_quantize_fp8``);
+* ``mhc_mixes``: the seam's own pre / post / comb from the settled streams
+  (the 24-column projection, the RMS of the streams, sigmoids and 20
+  Sinkhorn iterations), consumed by the next seam.
 
-Two stages run it, equal to those kernels bit for bit
+Four stages run it, equal to those kernels bit for bit
 (``gfx950/mhc.py``: the same FP32 operation order, the same rounding points
 and, for the norm, the same reduction layout):
 
@@ -41,18 +45,29 @@ and, for the norm, the same reduction layout):
   ``32 t .. 32 t + 31`` of every row and all four streams, stores the
   settled streams (``res_out``) and the collapsed input (``lin``, plain
   words written through to memory), then raises flag ``t`` of
-  ``seam_lin``. The settled streams also feed the seam's mixes (stage
-  ``gate``, next).
+  ``seam_lin``.
 * ``norm``, one task per row: polls the 160 flags, loads its row of ``lin``
   past the caches and runs the RMSNorm and the quantization exactly as
   ``gluon_mhc_apply_pre_gfx950`` does (one CTA a row, 4 waves, an
   8192-wide block), so the sum of squares reduces in the same tree.
+* ``mix``, ``MIX_SPLITS`` (160) tasks after ``slice`` on the same CTAs: task
+  ``s`` is split ``s`` of ``gluon_mhc_mixes_project_gfx950`` at its decode
+  configuration (one 64-row block, 4 waves, two 64-wide K tiles of the
+  flattened streams, the weight split into three BF16 terms), reading the
+  settled streams past the caches once every slice has flagged; it stores
+  the partial projection and sum of squares and raises flag ``s`` of
+  ``seam_mix``. That configuration serves every step of up to 64 rows, so
+  the regular mixes are the same for a row at any row count here.
+* ``gate``, one task per row: polls the 160 flags and reduces the partials
+  as ``gluon_mhc_mixes_reduce_gfx950`` does at decode (splits over 8
+  registers x 4 lanes x 4 waves, one token a CTA), then the sigmoids and the
+  Sinkhorn chain with the same hardware reciprocal.
 
-A launch that runs these stages is compiled without FP contraction
-(``enable_fp_fusion=False``; the FMAs ``mhc_post`` takes are explicit): the
-regular gfx950 collapse rounds each product before adding it, measured
-against ``launch_gluon_mhc_apply_pre_gfx950`` (an FMA collapse differs in
-about one element of 30,000), and with
+The regular gfx950 collapse rounds each product before adding it (measured
+against ``launch_gluon_mhc_apply_pre_gfx950``: an FMA collapse differs in
+about one element of 30,000), so ``slice`` multiplies with an explicit
+``v_mul_f32`` and the launch keeps the default FP contraction, as the regular
+mixes kernels do. A launch that runs these stages is compiled with
 ``_extern.extern_compile_options()`` (``raise_flag`` waits for its stores
 with an extern intrinsic).
 """
@@ -60,6 +75,11 @@ with an extern intrinsic).
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.mhc import (
+    _mhc_mixes_k_permutation,
+    _mhc_mixes_split_weight,
+    _reciprocal,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import HC, HIDDEN
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
@@ -74,18 +94,33 @@ NORM_BLOCK = gl.constexpr(triton.next_power_of_2(HIDDEN))
 # The waves of a launch with these stages: the regular norm's reduction tree.
 NUM_WARPS = 4
 
-# One flag a slice task, polled by every row's norm task in row 0's copy.
-REGIONS = (("seam_lin", HIDDEN // 32),)
+# The mixes' projection: ``gluon_mhc_mixes_project_gfx950``'s decode split
+# (up to 64 rows: one 64-row block, 160 splits of two 64-wide K tiles of the
+# flattened 4 x HIDDEN streams), one task a split.
+MIX_K = gl.constexpr(4 * HIDDEN)
+MIX_BLOCK_K = gl.constexpr(64)
+MIX_SPLITS = gl.constexpr(160)
+MIX_TILES = gl.constexpr(4 * HIDDEN // 64 // 160)
+
+# One flag a slice task and one a projection split, polled in row 0's copy.
+REGIONS = (("seam_lin", HIDDEN // 32), ("seam_mix", 160))
 
 assert HC == 4, "the seam stages are written for four streams"
 
 
 def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
-    """The seam's two stages at ``bases`` (``slice``, ``norm``)."""
-    first_slice, first_norm = placement(bases, ("slice", "norm"))
+    """The seam's stages at ``bases`` (``slice``, ``norm``, ``mix``,
+    ``gate``)."""
+    first_slice, first_norm, first_mix, first_gate = placement(
+        bases, ("slice", "norm", "mix", "gate")
+    )
     return (
         Stage("slice", int(SLICES), first_slice, writes=("seam_lin",)),
         Stage("norm", rows, first_norm, reads=("seam_lin",)),
+        Stage(
+            "mix", int(MIX_SPLITS), first_mix, reads=("seam_lin",), writes=("seam_mix",)
+        ),
+        Stage("gate", rows, first_gate, reads=("seam_mix",)),
     )
 
 
@@ -104,6 +139,22 @@ class SeamOperands:
     out: gl.tensor  # BF16 [R, H]: the normed input
     codes: gl.tensor  # E4M3 [R, H]
     scales: gl.tensor  # UE8M0 [R, H / 32]
+    hc_fn: gl.tensor  # FP32 [24, 4 H]: the seam's mixing projection
+    hc_scale: gl.tensor  # FP32 [3]
+    hc_base: gl.tensor  # FP32 [24]
+    projection: gl.tensor  # FP32 [MIX_SPLITS, R, 24] (launch scratch)
+    square_sum: gl.tensor  # FP32 [MIX_SPLITS, R] (launch scratch)
+    pre_out: gl.tensor  # FP32 [R, 4]
+    post_out: gl.tensor  # FP32 [R, 4]
+    comb_out: gl.tensor  # FP32 [R, 4, 4]
+
+
+@gluon.jit
+def _mul_rn(a, b):
+    """``a * b`` rounded once, never contracted into a later add."""
+    return gl.inline_asm_elementwise(
+        "v_mul_f32 $0, $1, $2", "=v,v,v", [a, b], dtype=gl.float32, is_pure=True, pack=1
+    )
 
 
 @gluon.jit
@@ -140,12 +191,13 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr):
         settled = gl.fma(c2[:, None], r2, settled)
         settled = gl.fma(c3[:, None], r3, settled)
         settled = settled.to(gl.bfloat16)
-        gl.store(ops.res_out + base + h * H, settled, mask=mask)
+        # Written through: the mix projection of other CTAs reads it.
+        cdna4.buffer_store(settled, ops.res_out, base + h * H, mask=mask, cache=".wt")
         # mhc_apply_pre's collapse of the BF16 streams from 0: each product
-        # rounded, then added (its gfx950 kernel does not contract them; the
-        # launch compiles without FP contraction so this one does not either).
+        # rounded, then added (its gfx950 kernel does not contract them), so
+        # the product is one explicit multiply the compiler cannot contract.
         coefficient = gl.load(ops.pre + r * 4 + h, mask=live, other=0.0)
-        acc = acc + coefficient[:, None] * settled.to(gl.float32)
+        acc = acc + _mul_rn(coefficient[:, None] + acc * 0.0, settled.to(gl.float32))
     mb.stamp(STAGE, trace.COMPUTED)
     cdna4.buffer_store(
         acc.to(gl.bfloat16),
@@ -203,11 +255,202 @@ def norm_stage(
     mb.stamp(STAGE, trace.END)
 
 
+@gluon.jit
+def mix_stage(mb, task, ops, STAGE: gl.constexpr):
+    """Split ``task`` of the mixes' projection of the settled streams,
+    ``gluon_mhc_mixes_project_gfx950``'s split of the same index at its
+    decode configuration (64-row block, 4 waves, two K tiles), so each
+    partial is the regular one's bits. Waits for every slice (the settled
+    streams), then reads them past the caches."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags("seam_lin", gl.minimum(gl.arange(0, 256, flags), SLICES - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[NW, 1]
+    )
+    a_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_layout, k_width=8
+    )
+    b_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_layout, k_width=8
+    )
+    W_PER_LANE: gl.constexpr = MIX_BLOCK_K * 32 // (64 * NW)
+    w_layout: gl.constexpr = gl.BlockedLayout(
+        [W_PER_LANE, 1],
+        [MIX_BLOCK_K // W_PER_LANE, 64 * W_PER_LANE // MIX_BLOCK_K],
+        [1, NW],
+        [0, 1],
+    )
+    w_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(8, 1, 8, order=[0, 1])
+    w_shared = gl.allocate_shared_memory(
+        gl.bfloat16, [3, MIX_BLOCK_K, 32], w_shared_layout
+    )
+    rows = gl.arange(0, ROW_TILE, layout=gl.SliceLayout(1, a_layout))
+    a_k = _mhc_mixes_k_permutation(
+        gl.arange(0, MIX_BLOCK_K, layout=gl.SliceLayout(0, a_layout)), MIX_BLOCK_K
+    )
+    w_k = _mhc_mixes_k_permutation(
+        gl.arange(0, MIX_BLOCK_K, layout=gl.SliceLayout(1, w_layout)), MIX_BLOCK_K
+    )
+    w_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, w_layout))
+    a_mask = rows[:, None] < R
+    w_mask = w_cols[None, :] < 24
+    k_start = task * MIX_TILES * MIX_BLOCK_K
+    a_offsets = rows[:, None] * MIX_K + k_start + a_k[None, :]
+    w_offsets = w_cols[None, :] * MIX_K + k_start + w_k[:, None]
+    acc = gl.zeros([ROW_TILE, 32], gl.float32, mfma_layout)
+    square_sum = gl.zeros([ROW_TILE], gl.float32, gl.SliceLayout(1, a_layout))
+    for tile in gl.static_range(MIX_TILES):
+        x = cdna4.buffer_load(
+            ops.res_out, a_offsets + tile * MIX_BLOCK_K, mask=a_mask, cache=".cv"
+        )
+        w = cdna4.buffer_load(ops.hc_fn, w_offsets + tile * MIX_BLOCK_K, mask=w_mask)
+        hi, mid, lo = _mhc_mixes_split_weight(w)
+        if tile > 0:
+            gl.barrier()  # every wave has read the previous tile's terms
+        w_shared.index(0).store(lo)
+        w_shared.index(1).store(mid)
+        w_shared.index(2).store(hi)
+        x_fp32 = x.to(gl.float32)
+        square_sum += gl.sum(x_fp32 * x_fp32, axis=1)
+        for term in gl.static_range(3):
+            acc = cdna4.mfma(x, w_shared.index(term).load(b_layout), acc)
+    mb.stamp(STAGE, trace.COMPUTED)
+    out_rows = gl.arange(0, ROW_TILE, layout=gl.SliceLayout(1, mfma_layout))
+    out_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, mfma_layout))
+    cdna4.buffer_store(
+        acc,
+        ops.projection,
+        (task * R + out_rows[:, None]) * 24 + out_cols[None, :],
+        mask=(out_rows[:, None] < R) & (out_cols[None, :] < 24),
+        cache=".wt",
+    )
+    cdna4.buffer_store(
+        square_sum, ops.square_sum, task * R + rows, mask=rows < R, cache=".wt"
+    )
+    mb.raise_flag("seam_mix", task)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def gate_stage(
+    mb,
+    row,
+    ops,
+    RMS_EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Row ``row``'s pre / post / comb from the 160 partials, as
+    ``gluon_mhc_mixes_reduce_gfx950`` computes a token at decode (splits over
+    8 registers x 4 lanes x 4 waves, one token a CTA)."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    gl.static_assert(NW == 4)
+    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags("seam_mix", gl.minimum(gl.arange(0, 256, flags), MIX_SPLITS - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    SPLIT_BLOCK: gl.constexpr = 128
+    layout: gl.constexpr = gl.BlockedLayout(
+        [8, 1, 1, 1], [4, 1, 4, 4], [4, 1, 1, 1], [3, 2, 1, 0]
+    )
+    matrix_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    splits = gl.arange(
+        0,
+        SPLIT_BLOCK,
+        layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, layout))),
+    )
+    tokens = row + gl.arange(
+        0, 1, layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, layout)))
+    )
+    rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, layout)))
+    )
+    cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    )
+    matrix = rows[None, None, :, None] * 4 + cols[None, None, None, :]
+    head = gl.zeros([SPLIT_BLOCK, 1, 4, 4], gl.float32, layout)
+    comb = gl.zeros([SPLIT_BLOCK, 1, 4, 4], gl.float32, layout)
+    squares = gl.zeros([SPLIT_BLOCK, 1, 4, 4], gl.float32, layout)
+    for split_start in gl.static_range(0, MIX_SPLITS, SPLIT_BLOCK):
+        split = (split_start + splits)[:, None, None, None]
+        live = (split < MIX_SPLITS) & (tokens < R)[None, :, None, None]
+        at = split * R + tokens[None, :, None, None]
+        head += cdna4.buffer_load(
+            ops.projection, at * 24 + matrix, mask=live, cache=".cv"
+        )
+        comb += cdna4.buffer_load(
+            ops.projection, at * 24 + 8 + matrix, mask=live, cache=".cv"
+        )
+        squares += cdna4.buffer_load(
+            ops.square_sum, at + matrix * 0, mask=live, cache=".cv"
+        )
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * H) + RMS_EPS)
+    out_rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, matrix_layout))
+    )[None, :, None]
+    out_cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, matrix_layout))
+    )[None, None, :]
+    out_tokens = (
+        row
+        + gl.arange(0, 1, layout=gl.SliceLayout(1, gl.SliceLayout(2, matrix_layout)))[
+            :, None, None
+        ]
+    )
+    out_matrix = out_rows * 4 + out_cols
+    out_live = out_tokens < R
+    head_scale = gl.where(
+        out_rows == 0, gl.load(ops.hc_scale), gl.load(ops.hc_scale + 1)
+    )
+    head_base = gl.load(ops.hc_base + out_matrix, mask=out_rows < 2, other=0.0)
+    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
+    gl.store(
+        ops.pre_out + out_tokens * 4 + out_matrix,
+        head + HC_EPS,
+        mask=out_live & (out_rows == 0),
+    )
+    gl.store(
+        ops.post_out + out_tokens * 4 + out_matrix - 4,
+        head * 2.0,
+        mask=out_live & (out_rows == 1),
+    )
+    comb = comb * inverse_rms * gl.load(ops.hc_scale + 2) + gl.load(
+        ops.hc_base + 8 + out_matrix
+    )
+    row_max = gl.max(comb, axis=2)
+    comb = gl.exp(comb - row_max[:, :, None])
+    row_sum = gl.sum(comb, axis=2)
+    comb = comb * _reciprocal(row_sum)[:, :, None] + HC_EPS
+    col_sum = gl.sum(comb, axis=1)
+    comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    for _ in gl.static_range(1, SINKHORN_ITERS):
+        row_sum = gl.sum(comb, axis=2)
+        comb = comb * _reciprocal(row_sum + HC_EPS)[:, :, None]
+        col_sum = gl.sum(comb, axis=1)
+        comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    gl.store(ops.comb_out + out_tokens * 16 + out_matrix, comb, mask=out_live)
+    mb.stamp(STAGE, trace.END)
+
+
 __all__ = [
+    "MIX_SPLITS",
     "NUM_WARPS",
     "REGIONS",
     "SLICES",
     "SeamOperands",
+    "gate_stage",
+    "mix_stage",
     "norm_stage",
     "slice_stage",
     "stages",

@@ -12,9 +12,9 @@ Status: the CPU-side pieces, `dims.py` (per-rank dimensions, architecture
 check, row bound) and `layers.py` (each layer's launches, tag slots,
 scratch areas), tested by
 `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_deepseek_v41_dims.py`,
-and the first stages, the seam's `slice` and `norm` (`seam.py`, 1a-1b
-below), equal to the regular `mhc_post` / `mhc_apply_pre` /
-`mhc_apply_pre_quantize_fp8` bit for bit
+and the first stages, the whole mHC seam (`seam.py`: `slice`, `norm`,
+and 1c as `mix` + `gate`), equal to the regular `mhc_post` /
+`mhc_apply_pre` / `mhc_apply_pre_quantize_fp8` / `mhc_mixes` bit for bit
 (`test_deepseek_v41_seam_gfx950.py`). The other stages are the plan, in the
 order of [Build order](#build-order).
 
@@ -85,7 +85,7 @@ TokenSpeed's Gluon framework (`mailbox.py`, `mx.py`, `bf16.py`, `plan.py`,
 |---|---|---|---|---|---|
 | 1a | `slice` | 160 (32 cols x 4 streams) | fold the pending post into the residual (`mhc_post` order), collapse with the incoming `pre_mix`, partial `hc_attn_fn` projection and sum of squares of the settled residual | `mhc_post`, `mhc_apply_pre` of the attention seam (15) | column-sliced seam: ATOM `kernels/attn_pre.py`, `kernels/mhc_cols.py` (MIT); vLLM `stages/seam.py` (Apache-2.0, from ATOM) |
 | 1b | `norm` | S | sum the slices' squares, `attn_norm` RMSNorm, group-32 E4M3 quantization of the input (the `wq_a_wkv` activation quant) | RMSNorm + FP8 quant nodes | same |
-| 1c | `gate` | S | the 24 mixes of the settled residual -> pre / post / comb (sigmoid, softmax, 20 Sinkhorn iterations) for this seam; off the critical path (only K2's FFN seam needs them) | `mhc_mixes` on the hc aux stream | vLLM `stages/seam.py` gate; ATOM attn_pre |
+| 1c | `mix`, `gate` | 160, S | the 24 mixes of the settled residual (the regular kernel's 160 decode K splits, then its split reduction) -> pre / post / comb (sigmoid, softmax, 20 Sinkhorn iterations) for this seam; off the critical path (only K2's FFN seam needs them) | `mhc_mixes` on the hc aux stream | vLLM `stages/seam.py` gate; ATOM attn_pre; the split itself is TokenSpeed's `gluon_mhc_mixes_*_gfx950` |
 | 1d | `qkv_a` | 112 (16 rows) | FP8 GEMV of the replicated `wq_a_wkv` (1792 rows) | `wq_a_wkv` FP8 GEMM (10) | FP8 GEMV with 32x32 UE8M0 blocks, rows packed into MFMA columns: ATOM `kernels/attn_pre.py` `gemv_fp8_mfmas`, `kernels/red.py` (MIT) |
 | 1e | `qkv_norm` | S | `q_norm` of the q latent (1280), `kv_norm` + RoPE of the latent KV row (512) | q/kv norm nodes | - |
 | 1f | `kv_insert` | S | SWA record of the row (E4M3 + E8M0 per 32, 528 B), into the cache and the mailbox | `write_decode_swa` | TokenSpeed's own record (`selected.py`) |
@@ -212,8 +212,9 @@ Each step lands with its tests passing, TP4 first:
 1. `dims.py`, `layers.py` (done).
 2. K1 seam (`slice`, `norm`, `gate`) as a stand-alone launch, against
    `mhc_post` / `mhc_apply_pre` / `mhc_mixes` (bits). `slice` and `norm`
-   are done; `gate` (the 24-mix projection from the slices' partials, then
-   Sinkhorn, against `mhc_mixes`) is next.
+   are done, and `gate` as two stages: `mix` (160 tasks, the regular
+   mixes kernel's decode K splits) and `gate` (one task a row, its split
+   reduction and Sinkhorn).
 3. K1 front: `qkv_a`, `qkv_norm`, `kv_insert`, `wq_b`; the whole K1 of an SWA
    layer (0, 1, 3) against the regular attention front.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
