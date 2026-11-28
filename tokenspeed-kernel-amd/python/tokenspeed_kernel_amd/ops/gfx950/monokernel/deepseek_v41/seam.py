@@ -262,6 +262,26 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
     c = task * COLS + gl.arange(0, COLS, gl.SliceLayout(0, layout))
     live = r < R
     mask = live[:, None] & (c < H)[None, :]
+    # The operands that do not depend on x load first: with WAIT their
+    # latency then overlaps the poll instead of following it.
+    base = r[:, None] * (4 * H) + c[None, :]
+    r0 = gl.load(ops.residual + base, mask=mask, other=0.0).to(gl.float32)
+    r1 = gl.load(ops.residual + base + H, mask=mask, other=0.0).to(gl.float32)
+    r2 = gl.load(ops.residual + base + 2 * H, mask=mask, other=0.0).to(gl.float32)
+    r3 = gl.load(ops.residual + base + 3 * H, mask=mask, other=0.0).to(gl.float32)
+    p0 = gl.load(ops.post + r * 4, mask=live, other=0.0)
+    p1 = gl.load(ops.post + r * 4 + 1, mask=live, other=0.0)
+    p2 = gl.load(ops.post + r * 4 + 2, mask=live, other=0.0)
+    p3 = gl.load(ops.post + r * 4 + 3, mask=live, other=0.0)
+    posts = (p0, p1, p2, p3)
+    combs = ()
+    for k in gl.static_range(16):
+        combs += (gl.load(ops.comb + r * 16 + k, mask=live, other=0.0),)
+    e0 = gl.load(ops.pre + r * 4, mask=live, other=0.0)
+    e1 = gl.load(ops.pre + r * 4 + 1, mask=live, other=0.0)
+    e2 = gl.load(ops.pre + r * 4 + 2, mask=live, other=0.0)
+    e3 = gl.load(ops.pre + r * 4 + 3, mask=live, other=0.0)
+    pres = (e0, e1, e2, e3)
     if WAIT:
         lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
         mb.poll_flags("attn_sum", lanes * 0 + task)
@@ -273,18 +293,13 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
     else:
         x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
     x = x.to(gl.float32)
-    base = r[:, None] * (4 * H) + c[None, :]
-    r0 = gl.load(ops.residual + base, mask=mask, other=0.0).to(gl.float32)
-    r1 = gl.load(ops.residual + base + H, mask=mask, other=0.0).to(gl.float32)
-    r2 = gl.load(ops.residual + base + 2 * H, mask=mask, other=0.0).to(gl.float32)
-    r3 = gl.load(ops.residual + base + 3 * H, mask=mask, other=0.0).to(gl.float32)
     acc = gl.zeros([ROW_TILE, COLS], gl.float32, layout)
     for h in gl.static_range(4):
-        p = gl.load(ops.post + r * 4 + h, mask=live, other=0.0)
-        c0 = gl.load(ops.comb + r * 16 + h, mask=live, other=0.0)
-        c1 = gl.load(ops.comb + r * 16 + 4 + h, mask=live, other=0.0)
-        c2 = gl.load(ops.comb + r * 16 + 8 + h, mask=live, other=0.0)
-        c3 = gl.load(ops.comb + r * 16 + 12 + h, mask=live, other=0.0)
+        p = posts[h]
+        c0 = combs[h]
+        c1 = combs[4 + h]
+        c2 = combs[8 + h]
+        c3 = combs[12 + h]
         # mhc_post's order: post * x, then FMA over input streams 0..3.
         settled = p[:, None] * x
         settled = gl.fma(c0[:, None], r0, settled)
@@ -297,7 +312,7 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
         # mhc_apply_pre's collapse of the BF16 streams from 0: each product
         # rounded, then added (its gfx950 kernel does not contract them), so
         # the product is one explicit multiply the compiler cannot contract.
-        coefficient = gl.load(ops.pre + r * 4 + h, mask=live, other=0.0)
+        coefficient = pres[h]
         acc = acc + _mul_rn(coefficient[:, None] + acc * 0.0, settled.to(gl.float32))
     mb.stamp(STAGE, trace.COMPUTED)
     cdna4.buffer_store(
