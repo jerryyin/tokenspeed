@@ -909,6 +909,7 @@ def selected_reduce_program(
     DIM_BLOCK: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     PART_CACHE: gl.constexpr,
+    OUT_CACHE: gl.constexpr,
 ):
     """Merge one token's split partials for 16 heads and ``DIM_BLOCK`` dims,
     adding the sink once.
@@ -921,6 +922,9 @@ def selected_reduce_program(
     program ``(token_idx, group_idx, dim_block)``; the decode monokernel's
     ``attn_combine`` stage calls it with its task's ids and ``PART_CACHE``
     ``".cv"`` (the partials come from other CTAs of the same launch).
+    ``OUT_CACHE`` is the output's store cache modifier: ``""`` in the
+    regular kernel, ``".wt"`` where a later stage of the same launch on
+    another CTA (possibly another XCD) reads the output.
     """
     CHUNK: gl.constexpr = 4
     layout: gl.constexpr = gl.BlockedLayout(
@@ -1024,6 +1028,7 @@ def selected_reduce_program(
         + dims[None, :],
         result,
         mask=(out_heads < num_heads)[:, None],
+        cache_modifier=OUT_CACHE,
     )
 
 
@@ -1083,6 +1088,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
         HEAD_DIM,
         DIM_BLOCK,
         ROPE_DIM,
+        "",
         "",
     )
 
