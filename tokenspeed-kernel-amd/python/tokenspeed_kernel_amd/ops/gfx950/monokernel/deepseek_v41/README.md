@@ -125,11 +125,11 @@ the tie rule is pinned first (ties are the medium accuracy risk in the plan).
 | 3f | `slice`, `norm`, `mix`, `gate` (FFN) | 160, S, 160, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c; `slice` t polls `attn_sum` t | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` (19) | as 1a-1c |
 | 3g | `router` | 24 (16 rows) | BF16 gate GEMV, FP32 logits | `router_gemv.py` (8 with route) | vLLM `stages/router.py` |
 | 3h | `route` | S | sqrt-softplus + bias, top-6, renormalize, x 1.5; the step's expert union | `sqrt_softplus_topk.py` | exact small-k selection: ATOM `mono/device/select.py`, `kernels/moe_shape.py` |
-| 3i | `act_quant` | S | MXFP4 (E2M1) quantization of the MoE input, as `fused/moe.py` does | the activation quantize node | `mx.py` quantizer |
+| 3i | `ex_quant` | S | MXFP4 (E2M1) quantization of the MoE input, as `fused/moe.py` does (`_mxfp4_quantize_block`'s arithmetic) | `_mxfp4_quantize_cdna4_scale_kernel` | `mx.py` quantizer |
 | 3j | `sh_gate_up`, `sh_act`, `sh_down` | 90 (16 rows; 180 above), S, 80 (160 above) | FP8 gate/up GEMV (1152 cols a rank at TP4, the regular 5-way K split), split sum + BF16 + clamped SwiGLU (limit 10) + group-32 FP8, FP8 down GEMV (K 576, the regular K tail) -> BF16 partial | `_forward_shared_experts` on the aux stream (41) | vLLM `stages/moe.py` shared expert; ATOM `kernels/moe.py` |
-| 3k | `expert_ug` | picks x 18 (<= 288 x 18 at 48 rows) | MXFP4 x MXFP4 gate/up of each picked expert for its rows, SwiGLU | `decode_stage1` (58 with stage 2 and the join) | `mx.py` GEMV; Muse Spark `moe_experts.py` |
-| 3l | `expert_down` + push | 320 | MXFP4 down of the picks, top-k weighted in the regular combine order, + shared, BF16 partial put to every rank | `decode_stage2`, the `torch.add` join | Muse Spark `moe_experts.py`; ATOM `kernels/moe.py` |
-| 3m | `moe_reduce` | 160 | rank-order sum -> the MoE output of the `V41HCPost` | post-MoE Iris all-reduce (14) | as 3e |
+| 3k | `expert_ug` | S x 6 x 18 (a route and 64 gate/up columns) | the regular direct stage 1's program a task: MXFP4 x MXFP4 gate/up of the route's expert, SwiGLU (limit 10), MXFP4 requantization | `decode_stage1` (58 with stage 2 and the join) | `mx.py` GEMV; Muse Spark `moe_experts.py` |
+| 3l | `expert_down`, `moe_push` | S x 320 (16 columns; 160 of 32 from 12 rows), S | the regular finalized stage 2's program a task (six routes in slot order, weighted, BF16), + shared as `torch.add`; the row put to every rank | `decode_stage2`, the `torch.add` join | Muse Spark `moe_experts.py`; ATOM / vLLM `moe.py` `down` |
+| 3m | `moe_reduce` | 160 | rank-order sum -> the MoE output of the `V41HCPost` (`wo.attn_reduce_stage` on the MoE regions) | post-MoE Iris all-reduce (14) | as 3e |
 
 A layer replaced this way removes the two graph all-reduces, the hc and
 shared-expert aux streams and their joins, and about 40 launches.
@@ -438,7 +438,44 @@ Each step lands with its tests passing, TP4 first:
    shared partial.) The references fold the shared down projection into
    their routed down stage the same way (ATOM / vLLM `moe.py`
    `down_shared`, by feature).
-   Router, route, MXFP4 experts, MoE all-reduce: the rest of K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
+   Routed MXFP4 experts and the MoE all-reduce built alone (r0003-d9, GPU
+   test pending: `test_deepseek_v41_experts_gfx950.py`, 26 tests, 6 of
+   them on 4 GPUs; offline builds in `test_deepseek_v41_experts_compile.py`,
+   16 passed; `experts.py`, `k2.experts_kernel`): the regular decode at MoE
+   TP runs `_mxfp4_quantize_cdna4_scale_kernel` -> `_stage1_mxfp4_direct_
+   mfma_gluon` -> `_stage2_mxfp4_direct_mfma_gluon` (finalized) ->
+   `torch.add(routed, shared)` -> the producer all-reduce (r0003-k1's
+   trace). The stages run those kernels' own bodies: `decode_stage1.
+   stage1_direct_program` and `decode_stage2.stage2_direct_program` (the
+   regular kernels now call them with their program id; their gfx950
+   instructions are byte-identical, `test_deepseek_v41_experts_compile.py
+   --isa` at 6 / 16 / 48 rows compared with `test_deepseek_v41_attn_compile.py
+   --compare`: 6 of 6 identical), as tasks after a flag poll, with `".cv"`
+   loads of rows other CTAs wrote and `".wt"` stores. `ex_quant` (a task a
+   row) is `_mxfp4_quantize_block`'s arithmetic in Gluon (software RNE to
+   E2M1, the power-of-two amax exponent - 2), scales stored in the CDNA4
+   swizzle; `expert_ug` (rows x 6 x 18 tasks at TP4, a route and 64-column
+   gate/up slice, SwiGLU limit 10 and the MXFP4 requantization fused) polls
+   its row's `ex_q`; `expert_down` (a row and down column tile; the
+   regular slot-parallel schedule: 16 columns below 12 rows, 32 from 12)
+   polls its row's 108 `ex_ug` flags, sums the six routes in slot order and
+   with `JOIN` adds the shared partial as `torch.add` does; `moe_push` (a
+   row, CTAs 160..) puts the joined row as BF16 pairs to every rank's
+   `moe_red`, and `moe_reduce` is `wo.attn_reduce_stage` on the MoE regions
+   with one producer a row (one-shot order below 16 rows, two-shot from 16,
+   as the attention all-reduce; `--mono-isa` shows `seam_kernel`,
+   `k1_kernel` and `attn_wo_kernel` unchanged by the stage's region
+   parameters, 9 of 9 identical). Rows: the regular dispatch runs this
+   family through 32 rows at TP4 (`_SLOT_PARALLEL_DIRECT_DECODE_MAX_M`); at
+   48 rows it falls through to another kernel (`_DIRECT_DECODE_MAX_M` is 2
+   and the route-tiled path refuses SwiGLU limits), so `regular_config`
+   refuses 33+ rows until that kernel's semantics are matched. Offline
+   198-236 VGPRs at 1 rank, 200 at 4 ranks (6 rows), no spill. Not placed
+   for overlap yet: `expert_ug` reads an expert's weights once a route
+   (the regular kernel's order; vLLM's `ug` groups the step's expert union,
+   reading each expert once), and the push is its own row stage (vLLM's
+   `down` pushes its tile itself).
+   Router and shared expert chained in, then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
    SWA and ratio-2 non-index layers, and the 5-layer test.
 6. Compressor (`compress`) and K2i on layers 2, 8, 14 (full scan), then 20
@@ -446,6 +483,66 @@ Each step lands with its tests passing, TP4 first:
 7. TP2, then attention DP2 over MoE TP2.
 8. The DSpark draft's three layers (`DRAFT_MONOKERNEL_TARGETS`), then the
    step glue.
+
+## K2 costs the next GPU window must attack
+
+From r0003-d8's timing and trace of the chained launch at TP4 (93.0 vs
+63.2 us a layer at 6 rows, 173.3 vs 79.1 at 48), in priority order (the
+microseconds each can return at 6 rows, the C=1..C=2 verify regime), with
+the reference engines' answer to each (read by feature at the commits of the
+reference table below; no code is taken):
+
+1. **Peer puts and the reduce + seam tail (about 13-20 us + 28 us).**
+   `wo_b`'s producer stores plain words, waits for every remote store to be
+   acknowledged (`vmcnt`), meets at a barrier and only then raises the flag;
+   `attn_reduce` then sums, raises `attn_sum`, and `slice` polls that again
+   before the seam. ATOM and vLLM push **tagged pairs**: every 32-bit value
+   stored next to the launch's tag, the consumer polling the payload until
+   all tags match, "so a hand-off costs one round trip (no store drain, no
+   separate flag)" (ATOM `mono/device/sync.py` `Mailbox.put_bf`, used by
+   `kernels/attn_post.py` `wob_push`; vLLM `README.md`: "pushes are
+   system-scope stores of (value, tag) pairs" on an uncached IPC heap).
+   Their reduce is not a stage of its own: ATOM's `slice` (160 tasks) sums
+   the TP partials of its 32 columns in rank order and folds the result into
+   the residual before the FFN seam (vLLM `README.md`: "FFN seam: reduce
+   (the ranks' partials summed in rank order, fp32 -> bf16 ...), slice,
+   gate, norm"), removing the
+   `attn_reduce` -> `attn_sum` -> `slice` hop. At larger S ATOM also
+   shortens the tail by a reduce-scatter: `wob_push` sends a column (sharded
+   seam, `shard_f`) or a token (`tok_par`) to its owner rank only, the seam
+   runs on the owner's share, and the normed rows are gathered once. For
+   TokenSpeed: tagged-pair puts in `mailbox.py` (the bits are the same;
+   only the hand-off changes), then `attn_reduce` folded into `slice`.
+2. **The attention (32 us against the regular kernel's 21.8 us).** ATOM
+   splits it as `score` (S x 8 tasks a head tile, 8 key splits a task) and
+   `irq` (S x 16 tasks a head tile, 32 output columns a task: PV, split
+   combine, inverse RoPE and the FP8 quantization), so the PV and combine
+   are spread over 16 tasks a head tile instead of one combine; a merge task
+   takes 4 heads up to 6 rows and 8 up to 12 "so a step's merge spreads over
+   more CTAs" (`attention_plan.py` `merge_heads`), and a task's table loads
+   are issued before it waits on the merge (`attn_post.py`). For TokenSpeed:
+   spread `attn_combine` over column tasks of the head tile and issue its
+   loads before the poll; keep `selected.py`'s two-record dequantization.
+3. **`wo_a` serialized behind the attention (about 8 us at 6 rows, 23 at
+   48).** ATOM places `wo_a` at `woa0`, the CTAs "past the merge tasks, so
+   no wo_a task waits behind a merge task to start its weights' loads",
+   each with its weights in flight before the wait, and `wo_b` "off
+   the wo_a CTAs, two adjacent 16-row tasks a CTA", every CTA's `wo_b`
+   weights in flight before the activation wait (`attn_post.py`); vLLM's
+   rule is the same ("a GEMV task issues its weight loads before it polls
+   its activations"). For TokenSpeed: put `wo_a` / `wo_b` on CTAs the
+   attention leaves idle (`warm.py`), weights issued at launch start.
+4. **48 rows: `attn_combine` starts at 43-93 us.** The split and combine
+   rounds serialize on the same CTAs at 48 rows; ATOM starts the merge at
+   its own CTA offset past the score tasks (`attn_post.py` `merge0`) and
+   runs a CTA's single merge task behind one test, not a task loop, from 4
+   to 6 rows (`attention_plan.py` `merge_one_test`). For
+   TokenSpeed: place `attn_combine` on CTAs that run no `attn_split` round.
+
+The shared expert is about even (15.2 vs 16.1 us at 6 rows) and K1 already
+saves (29.5 vs 35.7 us), so these four come first; the routed experts
+(above) are to be timed against their 3 regular kernels (about 42 us with
+the join at 6 rows, r0003-k1) once GPU-tested.
 
 ## Reference sources
 
