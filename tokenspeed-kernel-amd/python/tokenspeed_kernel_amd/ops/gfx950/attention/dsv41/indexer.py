@@ -1191,7 +1191,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     val_out,  # SPLIT: [Q, slices * topk] fp32 picked logits, or logits
     col_map,  # COL_MAP: [Q, width] int32 logits column of each entry
     map_stride,
-    slice_cols,  # SPLIT: columns per slice, a multiple of 256
+    slice_cols,  # SPLIT without limits: columns per slice, a multiple of 256
     TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
     HAS_CANDIDATES: gl.constexpr,
     HAS_LIMITS: gl.constexpr,
@@ -1245,6 +1245,14 @@ def gluon_dsv41_index_topk_select_gfx950(
         # Slice s holds columns [s * slice_cols, (s + 1) * slice_cols); its
         # columns are numbered from 0 below and offset by col0 when stored.
         s = gl.program_id(1)
+        if HAS_LIMITS:
+            # Decode rows are page-table-capacity wide and live for a prefix
+            # only: cut the row's live width, not the capacity, into the
+            # launch's slices (a multiple of 256 columns each, which keeps
+            # the four-column vector loads aligned). They still partition
+            # the live columns in column order.
+            slices = gl.num_programs(1)
+            slice_cols = (((width + slices - 1) // slices) + 255) // 256 * 256
         col0 = s * slice_cols
         row = row + col0
         width = gl.minimum(gl.maximum(width - col0, 0), slice_cols)
