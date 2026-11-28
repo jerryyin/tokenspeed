@@ -39,6 +39,23 @@ garbage that must not be read) with ``--widths`` as int32 live widths.
 ``--shift``/``--scale`` set the scores to ``shift + scale * randn``; a
 narrow range puts most keys in a few top-digit bins.
 
+``--indexer`` times the whole ``dsv41_index_topk`` operation of one
+full-scan layer instead (pack, score and select, the indexer time a layer):
+``--rows`` verify rows (6 a request) over ``--capacity``-column page-table
+rows with ``--widths`` live rows, each request through its own page
+permutation, ``--candidate-topk`` source blocks (0: rows only). Variant
+``tiled`` is a captured step under the eager 32 MiB logits budget (the path
+before decode graphs scored in one tile), ``one-tile`` the captured default;
+each case checks both give equal ids and lengths, and prints the logits
+scratch of each.
+
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/index_select_bench.py \\
+        --indexer --rows 6 24 48 96 192 --widths 60000 120000 --capacity 1048576
+
+``--shared-table`` gives every row one stride-0 page-table row, which the
+adapter scores with the query-tile kernel: the cost of scoring rows that
+share their keys together rather than one query a CTA.
+
 ``--compile-only`` compiles every selector variant for gfx950 without a GPU
 (no device is touched) and prints each variant's LDS and register use.
 """
@@ -249,6 +266,104 @@ def bench(args) -> None:
             )
 
 
+def _indexer_inputs(rows, width, capacity, generator, shared_table=False):
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    live_pages = (width + 63) // 64
+    keys = torch.randn((live_pages * 64, 128), device="cuda", generator=generator)
+    cache = torch.zeros((live_pages, 64, 68), dtype=torch.uint8, device="cuda")
+    dsv41.cache_scatter(
+        keys.to(torch.bfloat16),
+        cache,
+        torch.arange(live_pages * 64, device="cuda"),
+        "index",
+    )
+    requests = max(1, rows // 6)
+    table = torch.zeros((requests, capacity // 64), dtype=torch.int32, device="cuda")
+    for request in range(requests):
+        table[request, :live_pages] = torch.randperm(
+            live_pages, device="cuda", generator=generator
+        ).to(torch.int32)
+    if shared_table:
+        # Every row reads request 0's page-table row through a stride-0 view,
+        # which the adapter scores with the query-tile kernel (four queries a
+        # CTA share each loaded key tile).
+        table = table[:1].expand(rows, -1)
+    else:
+        table = table.repeat_interleave(6, dim=0)[:rows].contiguous()
+    visible = (width - 5 + torch.arange(rows, device="cuda") % 6).to(torch.int32)
+    q = torch.randn((rows, 32, 128), device="cuda", generator=generator)
+    weights = torch.randn((rows, 32), device="cuda", generator=generator)
+    return q.to(torch.bfloat16), weights.to(torch.bfloat16), cache, table, visible
+
+
+def bench_indexer(args) -> None:
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer
+
+    capacity = args.capacity or (1 << 20)
+    generator = torch.Generator(device="cuda").manual_seed(args.seed)
+    default_budget = indexer._GRAPH_LOGITS_BUDGET_BYTES
+    print(
+        "rows width capacity candidate_topk variant query_tile "
+        "logits_scratch_bytes median_us min_us max_us"
+    )
+    for rows in args.rows:
+        for width in args.widths:
+            if capacity < width:
+                raise SystemExit(f"--capacity {capacity} < width {width}")
+            q, weights, cache, table, visible = _indexer_inputs(
+                rows, width, capacity, generator, args.shared_table
+            )
+
+            def run(out):
+                return dsv41.index_topk(
+                    q,
+                    weights,
+                    cache,
+                    table,
+                    visible,
+                    None,
+                    TOPK,
+                    args.candidate_topk,
+                    8,
+                    rows,
+                    256,
+                    None,
+                    out,
+                    solution="gluon",
+                )
+
+            expected = run(None)
+            results = {}
+            for name, budget in (
+                ("tiled", indexer._LOGITS_BUDGET_BYTES),
+                ("one-tile", default_budget),
+            ):
+                indexer._GRAPH_LOGITS_BUDGET_BYTES = budget
+                try:
+                    out = tuple(torch.full_like(x, -7) for x in expected)
+                    median, low, high = _time(
+                        lambda out=out: run(out), args.launches, args.reps
+                    )
+                finally:
+                    indexer._GRAPH_LOGITS_BUDGET_BYTES = default_budget
+                results[name] = out
+                tile = indexer._score_query_tile(
+                    rows, capacity, max(budget, indexer._LOGITS_BUDGET_BYTES)
+                )
+                print(
+                    f"{rows} {width} {capacity} {args.candidate_topk} {name} "
+                    f"{tile} {tile * capacity * 4} {median:.2f} {low:.2f} {high:.2f}",
+                    flush=True,
+                )
+            for name, out in results.items():
+                if not all(torch.equal(a, b) for a, b in zip(expected, out)):
+                    raise SystemExit(f"MISMATCH rows={rows} width={width} {name}")
+            del q, weights, cache, table, visible, expected, results
+            torch.cuda.empty_cache()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--compile-only", action="store_true")
@@ -272,6 +387,23 @@ def main() -> None:
         default=0,
         help="row capacity (columns); --widths become int32 live widths",
     )
+    parser.add_argument(
+        "--indexer",
+        action="store_true",
+        help="time the whole dsv41_index_topk layer, tiled vs one tile",
+    )
+    parser.add_argument(
+        "--candidate-topk",
+        type=int,
+        default=0,
+        help="--indexer: source candidate blocks to select (0: rows only)",
+    )
+    parser.add_argument(
+        "--shared-table",
+        action="store_true",
+        help="--indexer: every row reads one stride-0 page-table row "
+        "(the query-tile scorer): what scoring a request's rows together costs",
+    )
     parser.add_argument("--shift", type=float, default=0.0)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--launches", type=int, default=20)
@@ -280,6 +412,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.compile_only:
         compile_only()
+    elif args.indexer:
+        bench_indexer(args)
     else:
         bench(args)
 
