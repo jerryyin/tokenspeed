@@ -8,11 +8,15 @@ over MoE TP2); the DSpark draft's three layers run the same K1 / K2 later.
 They use the building blocks in [`../README.md`](../README.md) and follow the
 invariants of [`docs/design/monokernel.md`](../../../../../../docs/design/monokernel.md).
 
-Status: only the CPU-side pieces exist, `dims.py` (per-rank dimensions,
-architecture check, row bound) and `layers.py` (each layer's launches, tag
-slots, scratch areas), tested by
-`tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_deepseek_v41_dims.py`.
-The stages below are the plan, in the order of [Build order](#build-order).
+Status: the CPU-side pieces, `dims.py` (per-rank dimensions, architecture
+check, row bound) and `layers.py` (each layer's launches, tag slots,
+scratch areas), tested by
+`tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_deepseek_v41_dims.py`,
+and the first stages, the seam's `slice` and `norm` (`seam.py`, 1a-1b
+below), equal to the regular `mhc_post` / `mhc_apply_pre` /
+`mhc_apply_pre_quantize_fp8` bit for bit
+(`test_deepseek_v41_seam_gfx950.py`). The other stages are the plan, in the
+order of [Build order](#build-order).
 
 ## Why two launches, not one
 
@@ -207,7 +211,9 @@ Each step lands with its tests passing, TP4 first:
 
 1. `dims.py`, `layers.py` (done).
 2. K1 seam (`slice`, `norm`, `gate`) as a stand-alone launch, against
-   `mhc_post` / `mhc_apply_pre` / `mhc_mixes` (bits).
+   `mhc_post` / `mhc_apply_pre` / `mhc_mixes` (bits). `slice` and `norm`
+   are done; `gate` (the 24-mix projection from the slices' partials, then
+   Sinkhorn, against `mhc_mixes`) is next.
 3. K1 front: `qkv_a`, `qkv_norm`, `kv_insert`, `wq_b`; the whole K1 of an SWA
    layer (0, 1, 3) against the regular attention front.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
