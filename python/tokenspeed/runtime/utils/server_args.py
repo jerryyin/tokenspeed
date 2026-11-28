@@ -309,7 +309,7 @@ def decode_monokernel_layout_refusal(
             continue
         reasons = check(mapping, is_gfx950)
         if reasons:
-            return f"--decode-monokernel: the {architecture} monokernels " + "; ".join(
+            return f"--decode-monokernel: the {architecture} monokernel " + "; ".join(
                 reasons
             )
     return None
