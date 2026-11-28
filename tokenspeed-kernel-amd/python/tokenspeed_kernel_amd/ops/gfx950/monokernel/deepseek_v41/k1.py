@@ -78,14 +78,17 @@ def seam_kernel(
     trace.flush(table, trace_buf)
 
 
-def seam_plan(rows: int) -> Plan:
+def _seam_bases(rows: int) -> dict[str, int]:
     # norm's and gate's tasks sit on CTAs that slice and mix do not use, so
     # they poll while those compute; mix follows slice on CTAs 0-159.
     slices = int(seam.SLICES)
-    bases = {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows}
+    return {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows}
+
+
+def seam_plan(rows: int) -> Plan:
     return Plan(
         grid=GRID,
-        stages=seam.stages(bases, rows),
+        stages=seam.stages(_seam_bases(rows), rows),
         regions=seam.REGIONS,
         rows=rows,
         chain=1,
@@ -202,7 +205,6 @@ def front_plan(rows: int, heads: int) -> Plan:
 
 def k1_plan(rows: int, heads: int) -> Plan:
     slices = int(seam.SLICES)
-    seam_bases = {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows}
     # The front's row tasks after the seam's (norm, gate) on CTAs 160..;
     # past CTA 255 they wrap to CTAs 0.., which ran slice / mix / qkv_a.
     bases = {
@@ -213,7 +215,7 @@ def k1_plan(rows: int, heads: int) -> Plan:
     }
     return Plan(
         grid=GRID,
-        stages=seam.stages(seam_bases, rows, publish=True)
+        stages=seam.stages(_seam_bases(rows), rows, publish=True)
         + front.stages(bases, rows, heads, wait=True),
         regions=seam.REGIONS + seam.PUBLISH_REGIONS + front.REGIONS,
         rows=rows,
