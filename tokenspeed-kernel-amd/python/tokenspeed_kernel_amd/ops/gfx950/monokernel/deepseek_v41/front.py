@@ -46,8 +46,9 @@ Four stages run it, equal to those kernels bit for bit:
 * ``qkv_a``, ``tiles x splits`` tasks: task ``t`` is split ``t // tiles``
   of output column tile ``t % tiles`` of every row, where a tile is
   ``gemv_tile(rows)``: 16 rows x 64 columns up to 16 rows (28 tiles, so
-  140 tasks at 5 splits: one round), 64 x 16 above (112 tiles). Each wave
-  computes 16 x 16 of the tile. It follows the regular kernel's K order
+  140 tasks at 5 splits: one round), 64 x 32 above (56 tiles, so 224
+  tasks at 4 splits: one round). Each wave computes 16 rows x 16 columns
+  of the tile per MFMA. It follows the regular kernel's K order
   exactly: per 32-wide scale group one BF16 MFMA (16x16x32) on the exactly
   upcast E4M3 values, then
   ``acc += partial * (row scale * column scale)`` in group order from zero
@@ -72,7 +73,7 @@ Four stages run it, equal to those kernels bit for bit:
   partials with the row's same ``rstd`` rather than exchanged between
   lanes: the same operations on the same values, so the same bits.
 * ``wq_b``, ``heads x 512 / columns`` tasks of a ``gemv_tile`` (at TP4
-  128 tasks, one round, up to 16 rows; 512, two rounds, above): polls
+  128 tasks up to 16 rows and 256 above: one round either way): polls
   the rows' ``front_q`` flags, the same per-group MFMA chain over all of K
   (the regular decode configurations of ``wq_b`` never split K), BF16; the
   tiles of a head's RoPE tail take the partner columns (``n ^ 1``, in the
@@ -122,7 +123,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 cdna4 = gl.amd.cdna4
 
 QKV_N = Q_RANK + HEAD_DIM  # 1792: wq_a (1280) | wkv (512)
-QKV_TILES = QKV_N // 16  # the most column tiles (64 x 16 tiles)
+QKV_TILES = QKV_N // 16  # an upper bound on the column tiles
 MAX_SPLITS = 5
 QKVN = gl.constexpr(QKV_N)  # the same, for the stages
 GROUP = gl.constexpr(32)  # one UE8M0 scale group = one 16x16x32 BF16 MFMA
@@ -162,13 +163,15 @@ def qkv_splits(rows: int) -> int:
 def gemv_tile(rows: int) -> tuple[int, int]:
     """``(rows, columns)`` of a GEMV task's tile at ``rows`` launch rows.
 
-    Each of the 4 waves computes 16 rows x 16 columns with the same 16x16x32
-    MFMA chain. Up to 16 rows the waves take 4 column blocks (16 x 64), so
-    a stage has a quarter of the tasks (``qkv_a`` 140 rather than 560 at 5
-    splits, one round instead of three); above 16 rows they take 4 row
-    blocks (64 x 16). An output element sees the same MFMA on the same
-    operands and the same group order either way, so the same bits."""
-    return (16, 64) if rows <= 16 else (64, 16)
+    Each of the 4 waves computes 16-row x 16-column blocks with the same
+    16x16x32 MFMA chain. Up to 16 rows the waves take 4 column blocks
+    (16 x 64), so a stage has a quarter of the 64 x 16 tasks (``qkv_a`` 140
+    rather than 560 at 5 splits, one round instead of three); above 16 rows
+    each wave takes a 16-row block of two column blocks (64 x 32: ``qkv_a``
+    224 rather than 448 at 4 splits, ``wq_b`` 256 rather than 512 at TP4,
+    one round instead of two). An output element sees the same MFMA on the
+    same operands and the same group order either way, so the same bits."""
+    return (16, 64) if rows <= 16 else (64, 32)
 
 
 # gemv_tile in the kernels.
@@ -179,7 +182,7 @@ def _rt(R):
 
 @gluon.constexpr_function
 def _ct(R):
-    return 64 if R <= 16 else 16
+    return 64 if R <= 16 else 32
 
 
 def qkv_tasks(rows: int) -> int:
@@ -258,7 +261,7 @@ def _scale(code):
 def _gemv_layouts(R: gl.constexpr):
     NW: gl.constexpr = gl.num_warps()
     WR: gl.constexpr = _rt(R) // 16
-    gl.static_assert(WR * (_ct(R) // 16) == NW)
+    gl.static_assert(WR * (_ct(R) // 16) % NW == 0)
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
