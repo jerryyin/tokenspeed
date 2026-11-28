@@ -2976,12 +2976,12 @@ or with an MoE TPxEP group that spans every rank, such as DP2 attention with
 MoE TP2: each MoE gathers every DP rank's rows over that group and
 reduce-scatters the partial sums back, which is the same exchange whether the
 group splits the experts or their intermediate dimension. Other ordinary
-attention-DP layouts (attention or dense TP > 1) are rejected during model
-construction. Its
-prefills require `--disable-prefill-graph`: CED narrowing changes each rank's
-decoder row count, which eager execution exchanges on a dedicated host
-process group before the CED source layer and again before the remaining
-decoder layers. Idle ranks enter the same exchanges and expert collectives
+attention-DP layouts (attention or dense TP > 1, or an MoE group narrower
+than the world) are rejected during model construction. Its prefills require
+`--disable-prefill-graph`: CED narrowing changes each rank's decoder row
+count, which eager execution exchanges on a dedicated host process group
+before the CED source layer and again before the remaining decoder layers.
+Idle ranks enter the same exchanges and expert collectives
 with zero rows. The stage-local counts are restored after each stage; decode
 keeps the scheduler's graph-compatible counts. Fused EP retains its own
 dispatch and row-count exchange.

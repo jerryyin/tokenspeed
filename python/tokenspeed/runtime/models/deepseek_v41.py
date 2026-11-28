@@ -47,9 +47,11 @@ keeps -- each prompt's last window (one row for a chunk that leaves its prompt
 open) plus every decode row -- after the candidate source has written the
 decoder's global KV for all rows. DSpark captures the kept rows and the model
 reports them as ``ctx.captured_rows``. PP and CP are not implemented.
-Attention and MoE TPxEP widths match, or attention/dense/MoE use TP1.
+Attention and MoE TPxEP widths match, or attention/dense use TP1 with MoE EP
+(MoE TP1) or, under attention DP, with an MoE TPxEP group of every rank.
 Fused EP keeps rows local and exchanges actual counts after CED narrowing.
-Ordinary attention DP/EP requires attention/dense/MoE TP1 and eager prefill.
+Ordinary attention DP requires attention/dense TP1, MoE TP1 or an MoE TPxEP
+group of every rank, and eager prefill.
 
 The forward is four stages on one path -- ``encoder_forward`` (embedding and
 the layers below the candidate source, one row per token), ``narrowing_forward``
