@@ -409,6 +409,80 @@ def test_index_topk_latest_block_outside_table(
     assert visible.item() == length
 
 
+@pytest.mark.parametrize("keys_kind", ["randn", "equal"])
+@pytest.mark.parametrize("queries", [6, 24])
+def test_index_topk_split_row_select_matches_one_launch_gfx950(
+    device, require, monkeypatch, queries, keys_kind
+):
+    """Decode-shaped index_topk selects the same rows with the split select.
+
+    A decode page table is capacity wide and its rows are live for a prefix
+    only. gfx950 splits those rows over column slices; forcing one launch
+    must give the same rows, lengths, blocks and block lengths.
+    """
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 split row selector")
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer as amd
+
+    pages = 2048  # 131072-row capacity
+    live = 70000
+    generator = torch.Generator(device=device).manual_seed(20261128)
+    if keys_kind == "randn":
+        keys = torch.randn((live, 128), generator=generator, device=device)
+    else:
+        # Every score equal: both launches of the split take the fallback.
+        keys = torch.ones((live, 128), device=device)
+    cache = torch.zeros((pages, 64, 68), dtype=torch.uint8, device=device)
+    dsv41.cache_scatter(
+        keys.to(torch.bfloat16), cache, torch.arange(live, device=device), "index"
+    )
+    q = torch.randn((queries, 32, 128), generator=generator, device=device)
+    weights = torch.randn((queries, 32), generator=generator, device=device)
+    table = torch.arange(pages, dtype=torch.int32, device=device)
+    table = table.expand(queries, -1).contiguous()
+    # Verify rows of one request, plus one short row.
+    visible = (live - queries + 1 + torch.arange(queries, device=device)).int()
+    visible[0] = 9000
+
+    def run():
+        out = dsv41.index_topk(
+            q.to(torch.bfloat16),
+            weights.to(torch.bfloat16),
+            cache,
+            table,
+            visible,
+            None,
+            512,
+            512,
+            8,
+            queries,
+            256,
+            None,
+            None,
+            solution="gluon",
+        )
+        return [t.clone() for t in out]
+
+    choose = amd.split_select_slices_gfx950
+    chosen = []
+
+    def spy(rows, width):
+        chosen.append(choose(rows, width))
+        return chosen[-1]
+
+    monkeypatch.setattr(amd, "split_select_slices_gfx950", spy)
+    split = run()
+    assert chosen and max(chosen) > 1, chosen
+    monkeypatch.setattr(amd, "split_select_slices_gfx950", lambda rows, width: 1)
+    one = run()
+    assert int(one[1].min()) > 0
+    for name, got, want in zip(
+        ("rows", "row_lens", "blocks", "block_lens"), split, one
+    ):
+        assert torch.equal(got, want), name
+
+
 # A gap between arena pages leaves a page stride that is not a 16-byte multiple.
 # Every page layout under reindexing, and the Full scan over the arena view.
 @pytest.mark.parametrize(
