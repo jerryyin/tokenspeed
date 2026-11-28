@@ -80,8 +80,10 @@ FLASH_TEXT_CONFIG = {
 
 
 def _mapping(cfg):
-    """v41_layer_mapping's rule (``deepseek_v41_geometry.py``): the latest
-    owner / source at or before each compressed layer, -1 on SWA layers."""
+    """v41_layer_mapping's rule (tokenspeed/runtime/layers/attention/
+    deepseek_v41_geometry.py; kernel tests do not import the runtime): the
+    latest owner / source at or before each compressed layer, -1 on SWA
+    layers."""
     owners, sources = cfg["kv_source_layer_ids"], cfg["index_source_layer_ids"]
     ratios = cfg["compress_ratios"][: cfg["num_hidden_layers"]]
     kv = [
@@ -192,21 +194,6 @@ def test_layer_specs_flash():
     assert specs[2].launches == (layers.K1, layers.K2I, layers.K2)
     assert specs[3].launches == (layers.K1, layers.K2)
     assert sum(len(s.launches) for s in specs) == 40 * 2 + 8
-
-
-def test_layer_specs_match_tokenspeed_mapping():
-    geometry = pytest.importorskip(
-        "tokenspeed.runtime.layers.attention.deepseek_v41_geometry"
-    )
-    cfg = FLASH_TEXT_CONFIG
-    kv, ix = geometry.v41_layer_mapping(
-        tuple(cfg["compress_ratios"][: cfg["num_hidden_layers"]]),
-        tuple(cfg["kv_source_layer_ids"]),
-        tuple(cfg["index_source_layer_ids"]),
-        cfg["candidate_source_layer_id"],
-    )
-    assert [list(kv), list(ix)] == list(map(list, _mapping(cfg)))
-    assert layers.layer_specs(cfg, kv, ix) == layers.layer_specs(cfg, *_mapping(cfg))
 
 
 def test_layer_specs_refuse_inconsistent_mapping():
