@@ -170,11 +170,14 @@ def compile_wo_a(rows: int) -> dict[str, int]:
     return counts
 
 
-def compile_attn_wo(rows: int, global_width: int, k: int = 2048) -> dict[str, int]:
-    """attn_wo_kernel (attention -> wo_a -> wo_b in one launch) at ``rows``,
-    TP4 (2 wo_a groups, wo_b K ``k``): no VGPR spill, no scratch (SGPR
-    spills to VGPR lanes are allowed, as for attn_kernel)."""
-    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k)
+def compile_attn_wo(
+    rows: int, global_width: int, k: int = 2048, world: int = 1, rank: int = 0
+) -> dict[str, int]:
+    """attn_wo_kernel (attention -> wo_a -> wo_b in one launch, and with
+    ``world`` > 1 the attention all-reduce) at ``rows``, TP4 (2 wo_a groups,
+    wo_b K ``k``): no VGPR spill, no scratch (SGPR spills to VGPR lanes are
+    allowed, as for attn_kernel)."""
+    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k, world=world)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -187,8 +190,12 @@ def compile_attn_wo(rows: int, global_width: int, k: int = 2048) -> dict[str, in
     constants = {
         "trace_buf": None,
         "PLAN": plan.key,
-        **k2.attn_wo_constants(rows, HEADS, 128, global_width, 2, k),
+        **k2.attn_wo_constants(rows, HEADS, 128, global_width, 2, k, rank, world),
     }
+    if world > 1:
+        signature.update({"bases": "*i64", "reduced": "*bf16"})
+    else:
+        constants.update({"bases": None, "reduced": None})
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
     counts = _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
     assert counts["vgpr_spill_count"] == 0, counts
@@ -356,11 +363,46 @@ def test_wo_a_kernel_compiles(rows):
 
 
 ATTN_WO_SHAPES = [(r, 512) for r in (1, 6, 8, 16, 32, 48)] + [(6, 0), (48, 0)]
+# The all-reduce at TP4: one-shot below 16 rows, two-shot from 16; rank 1
+# (one-shot sums its own partial first).
+ATTN_WO_TP4_ROWS = [1, 6, 8, 16, 32, 48]
 
 
 @pytest.mark.parametrize(("rows", "global_width"), ATTN_WO_SHAPES)
 def test_attn_wo_kernel_compiles(rows, global_width):
     compile_attn_wo(rows, global_width)
+
+
+@pytest.mark.parametrize("rows", ATTN_WO_TP4_ROWS)
+def test_attn_wo_reduce_kernel_compiles(rows):
+    compile_attn_wo(rows, 512, world=4, rank=1)
+
+
+def test_attn_wo_reduce_plan():
+    """At 4 ranks attn_reduce follows the partial's producer (wo_b
+    unsplit, wo_b_sum split) and the two-shot starts at 16 rows (160 KiB
+    of BF16 at 4 ranks); 2 ranks are always one-shot."""
+    plan = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=4)
+    names = [(s.name, s.reads, s.writes) for s in plan.stages][-2:]
+    assert names == [
+        ("wo_b", ("wo_a_row",), ("attn_red", "attn_red_flag")),
+        ("attn_reduce", ("attn_red", "attn_red_flag"), ("attn_sum",)),
+    ]
+    assert plan.world == 4 and plan.flags == ("attn_red_flag",)
+    plan = k2.attn_wo_plan(48, HEADS, 128, 512, 2, 2048, world=4)
+    assert [s.name for s in plan.stages][-2:] == ["wo_b_sum", "attn_reduce"]
+    assert plan.stages[-2].writes == ("attn_red", "attn_red_flag")
+    assert [wo.attn_reduce_two_shot(r, 4) for r in (1, 6, 8, 15, 16, 32, 48)] == [
+        False,
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+    ]
+    assert not any(wo.attn_reduce_two_shot(r, 2) for r in (1, 16, 48))
+    assert [wo.attn_reduce_two_shot(r, 8) for r in (9, 10)] == [False, True]
 
 
 def test_attn_wo_plan_chains_the_stages():
@@ -421,3 +463,8 @@ if __name__ == "__main__":
     for rows, global_width in ATTN_WO_SHAPES:
         counts = compile_attn_wo(rows, global_width)
         print(f"attn_wo_kernel rows={rows} global={global_width} compiled {counts}")
+    test_attn_wo_reduce_plan()
+    print("attn_wo reduce plan ok")
+    for rows in ATTN_WO_TP4_ROWS:
+        counts = compile_attn_wo(rows, 512, world=4, rank=1)
+        print(f"attn_wo_kernel world=4 rank=1 rows={rows} compiled {counts}")

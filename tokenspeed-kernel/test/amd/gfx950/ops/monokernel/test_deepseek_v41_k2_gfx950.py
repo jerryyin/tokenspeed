@@ -28,12 +28,24 @@ bit for bit: ``selected_attention_rope`` (the attention output), the grouped
 through the mailbox is compared too, so a missing flag or a stale cache
 line shows as a wrong attention output, wrong codes or wrong ``wo_b``
 bits. Every output starts as NaN / 0x7F / 0xFF, and one scratch serves
-three launches (a new tag each)."""
+three launches (a new tag each).
+
+``test_attn_wo_all_reduce_equals_iris`` runs the launch on 4 ranks (one
+process a GPU, 4 GPUs) with the attention all-reduce in the kernel: each
+rank's ``reduced`` must equal the model's producer all-reduce of the
+regular chain's partials (``create_iris_state``, ``iris_acquire_outputs``,
+``iris_all_reduce_symmetric``: one-shot below 16 rows, two-shot from 16)
+bit for bit."""
 
 from __future__ import annotations
 
+import socket
+from datetime import timedelta
+
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -71,14 +83,16 @@ def _weights(seed: int):
     return w_a.cuda(), w_b.cuda(), w_b_scales.to(torch.uint8).cuda()
 
 
-def _launch(plan, scratch, step, inputs, weights):
+def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
     rows = q.shape[0]
     swa, swa_slots, swa_lens, glob, global_slots, global_lens = segments
     with_global = glob is not None
     global_width = GLOBAL_WIDTH if with_global else 0
-    constants = k2.attn_wo_constants(rows, HEADS, SWA_WIDTH, global_width, GROUPS, K)
+    constants = k2.attn_wo_constants(
+        rows, HEADS, SWA_WIDTH, global_width, GROUPS, K, rank, world
+    )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
     out = torch.full_like(q, float("nan"))
@@ -116,12 +130,17 @@ def _launch(plan, scratch, step, inputs, weights):
         torch.empty(constants["WO_SPLITS"], rows, HIDDEN, **dev),
         out_b,
     )
+    reduced = None
+    if world > 1:
+        reduced = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
     k2.attn_wo_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, **dev),
         operands,
         woa_operands,
         wo_operands,
+        bases,
+        reduced,
         None,
         q.stride(0),
         q.stride(1),
@@ -144,6 +163,8 @@ def _launch(plan, scratch, step, inputs, weights):
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
+    if world > 1:
+        return out, codes, scales, out_b, reduced
     return out, codes, scales, out_b
 
 
@@ -192,3 +213,87 @@ def test_attn_wo_alternating_rows_share_scratch():
     for i in range(4):
         rows = 6 if i % 2 == 0 else 48
         _check(rows, 70000, True, 9100 + i, plans[rows], scratch)
+
+
+WORLD = 4
+
+
+def _reduce_worker(rank: int, port: int, rows: int) -> None:
+    from tokenspeed_kernel.ops.communication._iris import get_or_create_context
+    from tokenspeed_kernel.ops.communication.iris import (
+        _use_two_stage_producer_direct,
+        create_iris_state,
+        iris_acquire_outputs,
+        iris_all_reduce_symmetric,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{rank}")
+        assert wo.attn_reduce_two_shot(rows, WORLD) == _use_two_stage_producer_direct(
+            WORLD, rows * HIDDEN, torch.bfloat16
+        )
+        heap = 256 << 20
+        state = create_iris_state(
+            dist.group.WORLD, rank, 0, rows * HIDDEN, torch.bfloat16, heap, dev
+        )
+        ctx = get_or_create_context(heap_size=heap)
+        plan = k2.attn_wo_plan(
+            rows, HEADS, SWA_WIDTH, GLOBAL_WIDTH, GROUPS, K, world=WORLD
+        )
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Each rank its own heads' query, caches and weights (a TP4 rank).
+        seed = 31 * rows + 1000 * rank
+        inputs = _inputs(rows, 70000, REAL_HEADS, True, seed)
+        weights = _weights(seed + 1)
+        ref = _reference(*inputs)
+        x = ref.view(rows, HEADS // 8, wo.WOA_K)[:, :GROUPS]
+        ref_codes, ref_scales = _woa_regular(x, weights[0])
+        ref_b = _gemm(ref_codes, ref_scales, weights[1], weights[2])
+        (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
+        target.copy_(ref_b)
+        (expected,) = iris_all_reduce_symmetric(state, (target,))
+        expected = expected.clone()
+        torch.cuda.synchronize()
+        for step in range(1, 4):  # the same scratch serves every launch
+            dist.barrier()
+            out, codes, scales, out_b, reduced = _launch(
+                plan,
+                scratch,
+                64 * rows + step,
+                inputs,
+                weights,
+                rank,
+                WORLD,
+                state.peers.bases,
+            )
+            assert torch.equal(out_b, ref_b), (rank, step, "wo_b partial")
+            assert torch.equal(reduced, expected), (
+                rank,
+                step,
+                (reduced != expected).sum().item(),
+            )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
+def test_attn_wo_all_reduce_equals_iris(rows):
+    """One-shot order (rank's own partial first) below 16 rows, two-shot
+    (rank order, gl.sum) from 16 rows; 48 rows push from wo_b_sum."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"{WORLD} GPUs are required")
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_reduce_worker, args=(port, rows), nprocs=WORLD, join=True)

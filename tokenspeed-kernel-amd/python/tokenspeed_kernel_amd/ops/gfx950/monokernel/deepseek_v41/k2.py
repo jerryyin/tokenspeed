@@ -42,7 +42,10 @@
   grouped ``wo_a`` (``quantize=True``) -> ``gluon_mm_mxfp8_decode_gfx950``
   chain bit for bit. TP4 (2 ``wo_a`` groups a rank) and launches with an
   ``attn_combine`` (more than one attention split: every row count up to
-  ``MAX_ROWS``).
+  ``MAX_ROWS``). With ``WORLD`` > 1 (``attn_wo_plan(world=)``) the launch
+  also all-reduces the partials over the tensor-parallel group in the
+  regular Iris order (``wo.py``: the producers' peer puts, then
+  ``attn_reduce``) into ``reduced``.
 
 * ``router_kernel`` / ``router_plan``: the MoE gate alone (``route.py``:
   ``router`` then ``route``) on an ``x`` the host supplies, equal to the
@@ -245,6 +248,8 @@ def attn_wo_kernel(
     operands,
     woa_operands,
     wo_operands,
+    bases,
+    reduced,
     trace_buf,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
@@ -273,16 +278,27 @@ def attn_wo_kernel(
     WOA_SPLITS: gl.constexpr,
     K: gl.constexpr,
     WO_SPLITS: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
 ):
     """Attention, ``wo_a`` and ``wo_b`` of one layer in one launch:
     ``attn_kernel``'s scalars, ``wo_a_kernel``'s and ``wo_b_kernel``'s
     constants (``attn_wo_constants``). ``woa_operands.x`` is the attention
     output ``operands.out`` (row stride ``X_ROW`` = ``stride_o_t``) and
     ``wo_operands.codes`` / ``scales`` are ``woa_operands.codes`` /
-    ``scales``. Launch with ``num_warps=attn.NUM_WARPS`` (= ``wo``'s)."""
+    ``scales``. ``WORLD`` > 1: ``bases`` are the group's ``int64 [WORLD]``
+    symmetric heap bases (``scratch`` on that heap) and ``reduced`` the BF16
+    ``[R, 5120]`` all-reduced output; ``TWO_SHOT`` is
+    ``wo.attn_reduce_two_shot(R, WORLD)``. Launch with
+    ``num_warps=attn.NUM_WARPS`` (= ``wo``'s)."""
     gl.static_assert(SPLITS > 1, "the chained K2 needs attn_combine")
     table = trace.allocate(trace_buf)
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    if WORLD > 1:
+        peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table, peers)
+    else:
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = attn.AttnOperands(*operands)
     shp = attn.AttnShape(
         stride_q_t,
@@ -338,16 +354,39 @@ def attn_wo_kernel(
         WOA_SPLITS,
         GROUPS16 * attn.DIMB,
     )
-    wo.wo_b_stages(mb, wo.WoOperands(*wo_operands), PLAN, K, WO_SPLITS, True)
+    wo.wo_b_stages(
+        mb, wo.WoOperands(*wo_operands), PLAN, K, WO_SPLITS, True, RANK, WORLD
+    )
+    if WORLD > 1:
+        first, rounds = schedule.stage_rounds(PLAN, "attn_reduce")
+        for i in range(rounds):
+            wo.attn_reduce_stage(
+                mb,
+                first + i * G,
+                reduced,
+                WO_SPLITS,
+                RANK,
+                WORLD,
+                TWO_SHOT,
+                "attn_reduce",
+            )
     trace.flush(table, trace_buf)
 
 
 def attn_wo_constants(
-    rows: int, heads: int, swa_width: int, global_width: int, groups: int, k: int
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    groups: int,
+    k: int,
+    rank: int = 0,
+    world: int = 1,
 ) -> dict[str, int]:
     """``attn_wo_kernel``'s compile-time constants: the attention's
     (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
-    (``wo.wo_a_config``) and wo_b's split count (``wo.wo_b_splits``)."""
+    (``wo.wo_a_config``), wo_b's split count (``wo.wo_b_splits``) and the
+    all-reduce's rank, world and order (``wo.attn_reduce_two_shot``)."""
     block_k, woa_splits = wo.wo_a_config(rows, groups)
     return {
         **attn_constants(rows, heads, swa_width, global_width),
@@ -357,17 +396,27 @@ def attn_wo_constants(
         "WOA_SPLITS": woa_splits,
         "K": k,
         "WO_SPLITS": wo.wo_b_splits(rows, k),
+        "RANK": rank,
+        "WORLD": world,
+        "TWO_SHOT": world > 1 and wo.attn_reduce_two_shot(rows, world),
     }
 
 
 def attn_wo_plan(
-    rows: int, heads: int, swa_width: int, global_width: int, groups: int, k: int
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    groups: int,
+    k: int,
+    world: int = 1,
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
     its split sum on 160..). Every CTA runs the stages in this order and
     each polls only earlier stages, so all 256 resident CTAs cannot
-    deadlock."""
+    deadlock. ``world`` > 1 adds ``attn_reduce`` on CTAs 0-159 after
+    ``wo_b`` (every rank runs the same plan)."""
     att = attn.stages(
         {"attn_split": 0, "attn_combine": 0}, rows, heads, swa_width, global_width
     )
@@ -379,10 +428,16 @@ def attn_wo_plan(
         + wo.wo_a_plan_stages(
             {"wo_a": 0, "wo_a_quant": 160}, rows, groups, chained=True
         )
-        + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True),
-        regions=attn.REGIONS + wo.REGIONS,
+        + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world)
+        + ((wo.reduce_stage_def(0, rows, k),) if world > 1 else ()),
+        regions=attn.REGIONS
+        + wo.REGIONS
+        + (wo.peer_regions(world) if world > 1 else ()),
         rows=rows,
         chain=1,
+        world=world,
+        peers=wo.PEERS if world > 1 else (),
+        flags=wo.FLAGS if world > 1 else (),
     )
 
 

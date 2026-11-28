@@ -71,7 +71,28 @@ Two stages run it, equal to that kernel bit for bit:
   the regular kernel's last split does) and rounds to BF16.
 
 The weights are issued before anything is polled (``front.gemv_weights``),
-as K1's front does. Launch with ``num_warps=NUM_WARPS`` and
+as K1's front does.
+
+The attention all-reduce (``WORLD`` > 1, chained K2 only): the producer of
+a BF16 partial (a ``wo_b`` task unsplit, a ``wo_b_sum`` row task split)
+also puts it, as BF16 pairs in 32-bit words, to the same offset of every
+rank's copy of the peer region ``attn_red`` (``[source rank][5120 / 2]``
+words a row, write-through over the links) and raises flag ``RANK x 512 +
+producer`` of every rank's ``attn_red_flag``. ``attn_reduce``, 160 tasks of
+32 columns, polls the flags of its columns' producers on every rank, then
+sums the ranks' partials in FP32 in the regular Iris all-reduce's order
+(``README.md``, In-kernel all-reduce) and rounds once to BF16:
+
+* one-shot (``iris_pull_oneshot``, below the producer two-shot size):
+  ``acc = x_RANK``, then ``acc += x_p`` for ``p = 0 .. W-1`` skipping
+  ``RANK``;
+* two-shot (``iris_pull_twoshot``, ``attn_reduce_two_shot``): ``gl.sum``
+  over the ranks of a ``[W, words]`` tile in the two-shot's own reduce
+  layout (``BlockedLayout([W, 1], [1, 64], [1, NW], [0, 1])``), the same
+  in-thread reduction.
+
+The sum is written through to ``reduced`` (BF16 ``[R, 5120]``) and flag
+``task`` of ``attn_sum`` raised, for the FFN seam. Launch with ``num_warps=NUM_WARPS`` and
 ``_extern.extern_compile_options()``.
 
 Technique (FP8 GEMV with the rows in the MFMA tile, split partials reduced
@@ -105,11 +126,64 @@ WN = gl.constexpr(WOA_N)  # the same, for the stages
 WK = gl.constexpr(WOA_K)
 WOA_MAX_GROUPS = 4  # TP2
 WOA_MAX_SPLITS = 4
+RED_TASKS = 160  # attn_reduce tasks: 32 columns each
+RED_COLS = gl.constexpr(HIDDEN // RED_TASKS)
+RED_WORDS = HIDDEN // 2  # BF16 pairs of a rank's row
+RW = gl.constexpr(RED_WORDS)
+PRODUCERS = 512  # flag slots a source rank (wo_b tasks or rows)
+PROD = gl.constexpr(PRODUCERS)
+MAX_WORLD = 8
+# The producer path's two-shot thresholds (ops/communication/iris.py
+# _PRODUCER_TWO_SHOT_MIN_BYTES); test_deepseek_v41_k2_gfx950.py checks
+# attn_reduce_two_shot against _use_two_stage_producer_direct.
+_TWO_SHOT_MIN_BYTES = {4: 160 << 10, 8: 96 << 10}
+_PACKED_WORD_BYTES = 8
 REGIONS = (
     ("wo_b_part", HIDDEN // 16 * MAX_SPLITS),
     ("wo_a_part", WOA_MAX_GROUPS * WOA_N // 16 * WOA_MAX_SPLITS),
     ("wo_a_row", MAX_ROWS),  # one flag a row: wo_a_quant -> wo_b
+    ("attn_sum", RED_TASKS),  # one flag an attn_reduce task
 )
+
+
+def peer_regions(world: int) -> tuple[tuple[str, int], ...]:
+    """The all-reduce's peer regions at ``world`` ranks (per row; the plan
+    keeps two copies)."""
+    return (
+        ("attn_red", world * RED_WORDS // 2),
+        ("attn_red_flag", world * PRODUCERS),
+    )
+
+
+PEERS = ("attn_red", "attn_red_flag")
+FLAGS = ("attn_red_flag",)
+
+
+def attn_reduce_two_shot(rows: int, world: int) -> bool:
+    """Whether the model's producer all-reduce of ``rows`` x 5120 BF16 takes
+    Iris's two-shot at ``world`` ranks (``_use_two_stage_producer_direct``):
+    at least the threshold bytes, in whole 8-byte words a rank."""
+    numel = rows * HIDDEN
+    min_bytes = _TWO_SHOT_MIN_BYTES.get(world)
+    return (
+        min_bytes is not None
+        and numel * 2 >= min_bytes
+        and numel % (world * (_PACKED_WORD_BYTES // 2)) == 0
+    )
+
+
+def reduce_stage_def(base: int, rows: int, k: int) -> Stage:
+    """``attn_reduce`` from CTA ``base``, after the producers of
+    ``stages(chained=True, world > 1)``."""
+    (first,) = placement({"attn_reduce": base}, ("attn_reduce",))
+    return Stage(
+        "attn_reduce",
+        RED_TASKS,
+        first,
+        reads=("attn_red", "attn_red_flag"),
+        writes=("attn_sum",),
+    )
+
 
 assert HIDDEN % 1024 == 0
 
@@ -179,19 +253,21 @@ def wo_b_tasks(rows: int, k: int) -> int:
 
 
 def stages(
-    bases: dict[str, int], rows: int, k: int, chained: bool = False
+    bases: dict[str, int], rows: int, k: int, chained: bool = False, world: int = 1
 ) -> tuple[Stage, ...]:
     """``wo_b`` (and ``wo_b_sum`` when the regular GEMM splits K) at
-    ``bases``; ``chained``: ``wo_b`` polls ``wo_a_quant``'s row flags."""
+    ``bases``; ``chained``: ``wo_b`` polls ``wo_a_quant``'s row flags;
+    ``world`` > 1: the partial's producer puts it to every rank."""
     splits = wo_b_splits(rows, k)
     reads = ("wo_a_row",) if chained else ()
+    push = PEERS if world > 1 else ()
     if splits == 1:
         (first,) = placement({"wo_b": bases["wo_b"]}, ("wo_b",))
-        return (Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads),)
+        return (Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads, writes=push),)
     first, first_sum = placement(bases, ("wo_b", "wo_b_sum"))
     return (
         Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads, writes=("wo_b_part",)),
-        Stage("wo_b_sum", rows, first_sum, reads=("wo_b_part",)),
+        Stage("wo_b_sum", rows, first_sum, reads=("wo_b_part",), writes=push),
     )
 
 
@@ -378,6 +454,49 @@ def wo_b_weights(task, ops, K: gl.constexpr, SPLITS: gl.constexpr, R: gl.constex
 
 
 @gluon.jit
+def _pair_words(lo, hi):
+    """32-bit words of BF16 pairs: ``lo`` the low half, ``hi`` the high."""
+    lo = lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF
+    hi = hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
+    return lo | hi
+
+
+@gluon.jit
+def _pack_pairs_2d(values, ROWS: gl.constexpr, COLS: gl.constexpr):
+    """Words of the BF16-rounded column pairs ``(2 i, 2 i + 1)`` of FP32
+    ``[ROWS, COLS]`` ``values`` (a blocked layout of whole pairs)."""
+    lo, hi = gl.split(gl.reshape(values, [ROWS, COLS // 2, 2]))
+    return _pair_words(lo, hi)
+
+
+@gluon.jit
+def _pack_pairs_1d(values, COLS: gl.constexpr):
+    """``_pack_pairs_2d`` of one row."""
+    lo, hi = gl.split(gl.reshape(values, [COLS // 2, 2]))
+    return _pair_words(lo, hi)
+
+
+@gluon.jit
+def _push_tile(mb, acc, task, RANK: gl.constexpr, WORLD: gl.constexpr, R: gl.constexpr):
+    """Put ``wo_b`` task ``task``'s BF16 tile (unsplit: the final partial)
+    to every rank's ``attn_red`` and raise its flag there."""
+    NW: gl.constexpr = gl.num_warps()
+    RT: gl.constexpr = front._rt(R)
+    CT: gl.constexpr = front._ct(R)
+    TILES: gl.constexpr = N // CT
+    whole: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, NW], [1, 0])
+    words = _pack_pairs_2d(gl.convert_layout(acc, whole), RT, CT)
+    wl: gl.constexpr = words.type.layout
+    r = gl.arange(0, RT, gl.SliceLayout(1, wl))
+    w = (task % TILES) * (CT // 2) + gl.arange(0, CT // 2, gl.SliceLayout(0, wl))
+    index = 2 * mb.row_offset(r)[:, None] + RANK * RW + w[None, :]
+    mask = (r < R)[:, None] & (w >= 0)[None, :]
+    for p in gl.static_range(WORLD):
+        mb.store_words_peer("attn_red", p, index, words, mask=mask)
+    mb.raise_flag_peers("attn_red_flag", RANK * PROD + task)
+
+
+@gluon.jit
 def wo_b_stage(
     mb,
     task,
@@ -386,6 +505,8 @@ def wo_b_stage(
     K: gl.constexpr,
     SPLITS: gl.constexpr,
     POLL_ROWS: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Split ``task // tiles`` of column tile ``task % tiles`` of ``wo_b``
@@ -414,6 +535,8 @@ def wo_b_stage(
         gl.amd.cdna4.buffer_store(
             acc.to(gl.bfloat16), ops.out, rows[:, None] * N + cols[None, :], mask=mask
         )
+        if WORLD > 1:
+            _push_tile(mb, acc, task, RANK, WORLD, R)
     else:
         gl.amd.cdna4.buffer_store(
             acc,
@@ -427,7 +550,15 @@ def wo_b_stage(
 
 
 @gluon.jit
-def wo_b_sum_stage(mb, row, ops, SPLITS: gl.constexpr, STAGE: gl.constexpr):
+def wo_b_sum_stage(
+    mb,
+    row,
+    ops,
+    SPLITS: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    STAGE: gl.constexpr,
+):
     """Row ``row``'s BF16 output: the split partials summed in split order
     from split 0 (``acc = p_0; acc += p_s``), then rounded."""
     mb.stamp(STAGE, trace.START)
@@ -447,6 +578,15 @@ def wo_b_sum_stage(mb, row, ops, SPLITS: gl.constexpr, STAGE: gl.constexpr):
                 ops.partial, (s * R + row) * N + col, cache=".cv"
             )
         gl.amd.cdna4.buffer_store(acc.to(gl.bfloat16), ops.out, row * N + col)
+        if WORLD > 1:
+            words = _pack_pairs_1d(acc, SUM_BLOCK)
+            w = b * (SUM_BLOCK // 2) + gl.arange(0, SUM_BLOCK // 2, words.type.layout)
+            for p in gl.static_range(WORLD):
+                mb.store_words_peer(
+                    "attn_red", p, 2 * mb.row_offset(row) + RANK * RW + w, words
+                )
+    if WORLD > 1:
+        mb.raise_flag_peers("attn_red_flag", RANK * PROD + row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -458,9 +598,11 @@ def wo_b_stages(
     K: gl.constexpr,
     SPLITS: gl.constexpr,
     POLL_ROWS: gl.constexpr,
+    RANK: gl.constexpr = 0,
+    WORLD: gl.constexpr = 1,
 ):
     """Every round's weights first, then the rounds, then the split sum
-    (``POLL_ROWS``: ``wo_b_stage``)."""
+    (``POLL_ROWS``: ``wo_b_stage``; ``WORLD`` > 1: the producers push)."""
     G: gl.constexpr = schedule.grid(PLAN)
     R: gl.constexpr = schedule.rows(PLAN)
     TASKS: gl.constexpr = schedule.stage_tasks(PLAN, "wo_b")
@@ -472,17 +614,97 @@ def wo_b_stages(
         w += (wo_b_weights(t, ops, K, SPLITS, R),)
     for i in gl.static_range(ROUNDS):
         if i < rounds:
-            wo_b_stage(mb, first + i * G, ops, w[i], K, SPLITS, POLL_ROWS, "wo_b")
+            wo_b_stage(
+                mb, first + i * G, ops, w[i], K, SPLITS, POLL_ROWS, RANK, WORLD, "wo_b"
+            )
     if SPLITS > 1:
         task, active = schedule.stage_task(PLAN, "wo_b_sum")
         if active:
-            wo_b_sum_stage(mb, task, ops, SPLITS, "wo_b_sum")
+            wo_b_sum_stage(mb, task, ops, SPLITS, RANK, WORLD, "wo_b_sum")
+
+
+@gluon.jit
+def attn_reduce_stage(
+    mb,
+    task,
+    reduced,
+    SPLITS: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Columns ``32 task ..`` of every row: the ranks' ``wo_b`` partials
+    summed in the regular Iris all-reduce's order, rounded to BF16 once."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    CT: gl.constexpr = front._ct(R)
+    fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    i = gl.arange(0, WORLD * 64, fl)
+    if SPLITS == 1:
+        producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
+    else:
+        producer = gl.minimum(i % 64, R - 1)
+    mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    WT: gl.constexpr = RED_COLS // 2  # words a row
+    RP: gl.constexpr = 64  # rows, padded (MAX_ROWS <= 64)
+    NWORDS: gl.constexpr = RP * WT
+    words_ptr = mb._words("attn_red")
+    if TWO_SHOT:
+        lay: gl.constexpr = gl.BlockedLayout([WORLD, 1], [1, 64], [1, NW], [0, 1])
+        n = gl.arange(0, NWORDS, gl.SliceLayout(0, lay))
+        src = gl.arange(0, WORLD, gl.SliceLayout(1, lay))
+        r = n // WT
+        base = 2 * mb.row_offset(r) + task * WT + n % WT
+        got = gl.amd.cdna4.buffer_load(
+            words_ptr,
+            src[:, None] * RW + base[None, :],
+            mask=(r < R)[None, :] & (src >= 0)[:, None],
+            other=0,
+            cache=".cv",
+        )
+        lo = gl.sum((got << 16).to(gl.float32, bitcast=True), axis=0)
+        hi = gl.sum((got & -65536).to(gl.float32, bitcast=True), axis=0)
+    else:
+        lay1: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+        n = gl.arange(0, NWORDS, lay1)
+        r = n // WT
+        base = 2 * mb.row_offset(r) + task * WT + n % WT
+        own = gl.amd.cdna4.buffer_load(
+            words_ptr, RANK * RW + base, mask=r < R, other=0, cache=".cv"
+        )
+        lo = (own << 16).to(gl.float32, bitcast=True)
+        hi = (own & -65536).to(gl.float32, bitcast=True)
+        for p in gl.static_range(WORLD):
+            if p != RANK:
+                got = gl.amd.cdna4.buffer_load(
+                    words_ptr, p * RW + base, mask=r < R, other=0, cache=".cv"
+                )
+                lo += (got << 16).to(gl.float32, bitcast=True)
+                hi += (got & -65536).to(gl.float32, bitcast=True)
+    mb.stamp(STAGE, trace.COMPUTED)
+    col = r * N + task * RED_COLS + 2 * (n % WT)
+    gl.amd.cdna4.buffer_store(lo.to(gl.bfloat16), reduced, col, mask=r < R, cache=".wt")
+    gl.amd.cdna4.buffer_store(
+        hi.to(gl.bfloat16), reduced, col + 1, mask=r < R, cache=".wt"
+    )
+    mb.raise_flag("attn_sum", task)
+    mb.stamp(STAGE, trace.END)
 
 
 assert MAX_ROWS <= 64
 
 __all__ = [
+    "FLAGS",
     "MAX_SPLITS",
+    "PEERS",
+    "attn_reduce_stage",
+    "attn_reduce_two_shot",
+    "peer_regions",
+    "reduce_stage_def",
     "NUM_WARPS",
     "REGIONS",
     "WOA_K",
