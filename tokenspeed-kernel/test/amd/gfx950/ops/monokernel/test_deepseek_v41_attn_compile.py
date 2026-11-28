@@ -1,0 +1,307 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Compile K2's selected attention launch (``deepseek_v41/k2.py``
+``attn_kernel``) for gfx950 without an AMD GPU, at the row counts and
+selection widths the GPU tests run, and check its plan, that it does not
+spill, and that ``selected.py``'s regular kernels still compile. Imports only
+``tokenspeed_kernel_amd``, so it also runs as a plain script on a host whose
+GPUs are busy (``python3 <this file>``); ``--isa DIR`` also writes the
+regular kernels' AMDGCN (used to show that moving their bodies into
+``selected_split_program`` / ``selected_reduce_program`` left the
+instructions unchanged)."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+if __name__ == "__main__" and sys.argv[1:2] in (["--isa"], ["--compare"]):
+    attn = k2 = None  # --isa builds only selected.py's kernels (any revision)
+else:
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, k2
+
+TARGET = triton.backends.compiler.GPUTarget("hip", "gfx950", 64)
+HEADS = 64  # rope_pad_query's padded heads at every TP of this model
+
+# AttnOperands' field types, in order.
+ATTN_TYPES = (
+    *("*bf16", "*u8", "*i32", "*i32", "*u8", "*i32", "*i32", "*fp32", "*bf16"),
+    *("*fp32", "*fp32", "*fp32", "*i32", "*i32", "*i64", "*fp32"),
+)
+# The regular kernel's (and attn_kernel's) runtime scalars, in order.
+SCALARS = {
+    "stride_q_t": "i64",
+    "stride_q_h": "i64",
+    "swa_page_stride": "i64",
+    "swa_slot_stride": "i64",
+    "swa_width": "i32",
+    "global_page_stride": "i64",
+    "global_slot_stride": "i64",
+    "global_width": "i32",
+    "stride_o_t": "i64",
+    "stride_o_h": "i64",
+    "softmax_scale": "fp32",
+    "swa_capacity": "i32",
+    "global_capacity": "i32",
+    "num_heads": "i32",
+}
+
+
+def _isa_counts(asm: str) -> dict[str, int]:
+    keys = ("vgpr_count", "sgpr_count", "vgpr_spill_count", "sgpr_spill_count")
+    counts = {k: int(re.search(rf"\.{k}:\s+(\d+)", asm).group(1)) for k in keys}
+    scratch = re.search(r"\.private_segment_fixed_size:\s+(\d+)", asm)
+    counts["scratch_bytes"] = int(scratch.group(1))
+    return counts
+
+
+def _attrs(fn, signature):
+    """The specialization a GPU launch gives these arguments: every pointer
+    (torch allocations) and every integer (all strides, widths, capacities
+    and head counts here are multiples of 16) is divisible by 16."""
+    attrs = {}
+    for name, ty in signature.items():
+        index = fn.arg_names.index(name)
+        types = ty if isinstance(ty, tuple) else (ty,)
+        for j, t in enumerate(types):
+            path = (index, j) if isinstance(ty, tuple) else (index,)
+            if t.startswith("*") or t in ("i32", "i64"):
+                attrs[path] = [["tt.divisibility", 16]]
+    return attrs
+
+
+def _build(fn, signature, constants, options):
+    source = gluon._runtime.GluonASTSource(
+        fn, signature, constexprs=constants, attrs=_attrs(fn, signature)
+    )
+    compiled = triton.compile(source, target=TARGET, options=options)
+    assert compiled.asm["hsaco"]
+    return compiled.asm["amdgcn"]
+
+
+def compile_attn(rows: int, swa_width: int, global_width: int) -> dict[str, int]:
+    """attn_kernel at ``rows``; a persistent launch must not spill."""
+    plan = k2.attn_plan(rows, HEADS, swa_width, global_width)
+    signature = {
+        "scratch": "*i64",
+        "step": "*i32",
+        "operands": ATTN_TYPES,
+        **SCALARS,
+        "stride_rope": "i64",
+    }
+    constants = {
+        "trace_buf": None,
+        "PLAN": plan.key,
+        **k2.attn_constants(rows, HEADS, swa_width, global_width),
+    }
+    options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
+    counts = _isa_counts(_build(k2.attn_kernel, signature, constants, options))
+    # No VGPR spill and no scratch. SGPR spills go to VGPR lanes, not
+    # memory; the regular main kernel spills about as many (150 at 6 rows).
+    assert counts["vgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
+def regular_isa(module, rows: int, global_width: int) -> tuple[str, str]:
+    """AMDGCN of ``module``'s regular main and reduce kernels at a decode
+    shape with inverse RoPE (``selected_attention_rope``'s launch)."""
+    # The launcher's head grouping (the split count is a runtime value of
+    # these kernels; written out so that --isa also builds older revisions).
+    head_groups = min(4, -(-HEADS // 16))
+    signature = {
+        "q": "*bf16",
+        "swa_cache": "*u8",
+        "swa_slots": "*i32",
+        "swa_lens": "*i32",
+        "global_cache": "*u8",
+        "global_slots": "*i32",
+        "global_lens": "*i32",
+        "attn_sink": "*fp32",
+        "out": "*bf16",
+        "part_stats": "*fp32",
+        "part_acc": "*fp32",
+        "part_row_sum": "*fp32",
+        "part_count": "*i32",
+        "part_active": "*i32",
+        **SCALARS,
+        "rope_positions": "*i64",
+        "rope_cos_sin": "*fp32",
+        "stride_rope": "i64",
+    }
+    constants = {
+        "HAS_GLOBAL": global_width > 0,
+        "HEAD_GROUPS": head_groups,
+        "BLOCK_H": 16,
+        "TILE_K": 64,
+        "HEAD_DIM": 512,
+        "ROPE_DIM": 64,
+    }
+    main = _build(
+        module.gluon_dsv41_selected_attention_gfx950,
+        signature,
+        constants,
+        {"num_warps": 4, "num_stages": 1},
+    )
+    reduce_signature = {
+        "part_stats": "*fp32",
+        "part_acc": "*fp32",
+        "part_row_sum": "*fp32",
+        "part_count": "*i32",
+        "part_active": "*i32",
+        "attn_sink": "*fp32",
+        "out": "*bf16",
+        "stride_o_t": "i64",
+        "stride_o_h": "i64",
+        "num_heads": "i32",
+        "num_splits": "i32",
+        "head_blocks": "i32",
+        "rope_positions": "*i64",
+        "rope_cos_sin": "*fp32",
+        "stride_rope": "i64",
+    }
+    reduce_constants = {
+        "BLOCK_H": 16,
+        "HEAD_GROUPS": head_groups,
+        "MAX_SPLITS": 16,
+        "HEAD_DIM": 512,
+        "DIM_BLOCK": 64,
+        "ROPE_DIM": 64,
+    }
+    reduce = _build(
+        module.gluon_dsv41_selected_attention_reduce_gfx950,
+        reduce_signature,
+        reduce_constants,
+        {"num_warps": 4},
+    )
+    return main, reduce
+
+
+def instructions(asm: str) -> list[str]:
+    """The instruction lines of an AMDGCN listing (no comments, labels or
+    directives), for comparing two builds of one kernel."""
+    out = []
+    for line in asm.splitlines():
+        line = line.split(";")[0].strip()
+        if line and not line.startswith(".") and not line.endswith(":"):
+            out.append(line)
+    return out
+
+
+def compare(base: Path, new: Path) -> bool:
+    """Compare two ``--isa`` directories file by file: identical listings,
+    or the vector / memory opcodes whose counts differ (register moves and
+    compare encodings follow register allocation; a change of arithmetic
+    shows up as an FP opcode). Returns whether every FP / MFMA / memory
+    opcode count matches."""
+    moves = ("v_mov_", "v_accvgpr_", "v_writelane", "v_readlane", "v_cmp_", "v_cndmask")
+    ok = True
+    for path in sorted(new.iterdir()):
+        a = (base / path.name).read_text().splitlines()
+        b = path.read_text().splitlines()
+        if a == b:
+            print(f"{path.name}: identical ({len(b)} instructions)")
+            continue
+        counts = []
+        for listing in (a, b):
+            c = {}
+            for line in listing:
+                op = line.split()[0]
+                if op.startswith(("v_", "buffer_", "global_", "ds_")):
+                    c[op] = c.get(op, 0) + 1
+            counts.append(c)
+        diff = {
+            op: (counts[0].get(op, 0), counts[1].get(op, 0))
+            for op in sorted(set(counts[0]) | set(counts[1]))
+            if counts[0].get(op, 0) != counts[1].get(op, 0)
+        }
+        arithmetic = {op: v for op, v in diff.items() if not op.startswith(moves)}
+        ok = ok and not arithmetic
+        print(f"{path.name}: differs ({len(a)} -> {len(b)} instructions); ", end="")
+        print(f"opcode count changes {diff}; non-move changes {arithmetic}")
+    return ok
+
+
+# (rows, swa_width, global_width): decode with a 128 window and 512 selected
+# rows (10 splits up to 25 rows, 5 at 48), and an SWA-only layer (2 splits).
+SHAPES = [(r, 128, g) for r in (1, 6, 8, 48) for g in (512, 0)]
+
+
+@pytest.mark.parametrize(("rows", "swa_width", "global_width"), SHAPES)
+def test_attn_kernel_compiles(rows, swa_width, global_width):
+    compile_attn(rows, swa_width, global_width)
+
+
+def test_attn_grid_follows_the_regular_launcher():
+    # selected.py's launcher: min(16, max tiles, 256 // (rows * head blocks)).
+    assert [attn.grid(r, HEADS, 128, 512)[2] for r in (1, 6, 8, 25, 26, 48)] == [
+        10,
+        10,
+        10,
+        10,
+        9,
+        5,
+    ]
+    assert [attn.grid(r, HEADS, 128, 0)[2] for r in (1, 48)] == [2, 2]
+    assert attn.grid(6, HEADS, 128, 512)[:2] == (4, 1)
+    plan = k2.attn_plan(48, HEADS, 128, 512)
+    assert [(s.name, s.tasks) for s in plan.stages] == [
+        ("attn_split", 240),
+        ("attn_combine", 48 * 4 * 8),
+    ]
+
+
+@pytest.mark.parametrize("global_width", [512, 0])
+def test_regular_kernels_compile(global_width):
+    for asm in regular_isa(selected, 6, global_width):
+        counts = _isa_counts(asm)
+        assert counts["vgpr_spill_count"] == counts["scratch_bytes"] == 0, counts
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--isa":
+        out = Path(sys.argv[2])
+        out.mkdir(parents=True, exist_ok=True)
+        for rows, _, global_width in SHAPES:
+            main, reduce = regular_isa(selected, rows, global_width)
+            for name, asm in (("main", main), ("reduce", reduce)):
+                path = out / f"{name}-r{rows}-g{global_width}.txt"
+                path.write_text("\n".join(instructions(asm)) + "\n")
+                print(f"{path} {len(instructions(asm))} instructions")
+        sys.exit(0)
+    if len(sys.argv) == 4 and sys.argv[1] == "--compare":
+        sys.exit(0 if compare(Path(sys.argv[2]), Path(sys.argv[3])) else 1)
+    test_attn_grid_follows_the_regular_launcher()
+    print("attn grid ok")
+    for global_width in (512, 0):
+        for name, asm in zip(
+            ("main", "reduce"), regular_isa(selected, 6, global_width)
+        ):
+            print(f"regular {name} rows=6 global={global_width} {_isa_counts(asm)}")
+    for rows, swa_width, global_width in SHAPES:
+        counts = compile_attn(rows, swa_width, global_width)
+        print(f"attn_kernel rows={rows} global={global_width} compiled {counts}")
