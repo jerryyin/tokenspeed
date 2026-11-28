@@ -26,7 +26,9 @@ spill, and that ``selected.py``'s regular kernels still compile. Imports only
 GPUs are busy (``python3 <this file>``); ``--isa DIR`` also writes the
 regular kernels' AMDGCN (used to show that moving their bodies into
 ``selected_split_program`` / ``selected_reduce_program`` left the
-instructions unchanged)."""
+instructions unchanged); ``--mono-isa DIR`` writes those of the monokernel
+launches a change to shared stages may reach (``mono_isa``); ``--compare
+BASE NEW`` compares two such directories."""
 
 from __future__ import annotations
 
@@ -183,9 +185,10 @@ def compile_attn_wo(
     seam after it) at ``rows``, TP4 (2 wo_a groups, wo_b K ``k``): no VGPR
     spill, no scratch (SGPR spills to VGPR lanes are allowed, as for
     attn_kernel)."""
-    plan = k2.attn_wo_plan(
-        rows, HEADS, 128, global_width, 2, k, world=world, ffn_seam=ffn_seam
-    )
+    # The FFN seam's arguments only when asked for, so that --mono-isa also
+    # builds revisions from before the seam.
+    seam = {"ffn_seam": True} if ffn_seam else {}
+    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k, world=world, **seam)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -199,7 +202,7 @@ def compile_attn_wo(
         "trace_buf": None,
         "PLAN": plan.key,
         **k2.attn_wo_constants(
-            rows, HEADS, 128, global_width, 2, k, rank, world, ffn_seam
+            rows, HEADS, 128, global_width, 2, k, rank, world, **seam
         ),
     }
     if world > 1:
@@ -208,7 +211,7 @@ def compile_attn_wo(
         constants.update({"bases": None, "reduced": None})
     if ffn_seam:
         signature["seam_table"] = "*i64"
-    else:
+    elif "seam_table" in k2.attn_wo_kernel.arg_names:
         constants["seam_table"] = None
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
     counts = _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
@@ -300,6 +303,51 @@ def instructions(asm: str) -> list[str]:
         if line and not line.startswith(".") and not line.endswith(":"):
             out.append(line)
     return out
+
+
+def mono_isa(out: Path) -> None:
+    """``--mono-isa DIR``: write the instructions of the monokernel launches
+    a change to shared stages (``seam.py``, ``front.py``'s GEMV, ``wo.py``)
+    may reach without meaning to: ``seam_kernel`` and ``k1_kernel``
+    (``test_deepseek_v41_front_compile.py``'s builds) and ``attn_wo_kernel``
+    at 4 ranks without the FFN seam, at 1 / 6 / 48 rows. Run this file of the
+    newer revision against both trees (it builds older revisions too), then
+    ``--compare`` the two directories."""
+    import test_deepseek_v41_front_compile as front_compile
+
+    out.mkdir(parents=True, exist_ok=True)
+    module = sys.modules[__name__]
+    captured = []
+
+    def capture(asm: str) -> dict[str, int]:
+        captured.append(asm)
+        return original(asm)
+
+    original = front_compile._isa_counts
+    builds = []
+    for rows in (1, 6, 48):
+        builds += [
+            (
+                f"seam-r{rows}",
+                front_compile,
+                lambda r=rows: front_compile.compile_seam(r),
+            ),
+            (f"k1-r{rows}", front_compile, lambda r=rows: front_compile.compile_k1(r)),
+            (
+                f"attn_wo4-r{rows}",
+                module,
+                lambda r=rows: compile_attn_wo(r, 512, world=4, rank=1),
+            ),
+        ]
+    for name, owner, build in builds:
+        owner._isa_counts = capture
+        try:
+            build()
+        finally:
+            owner._isa_counts = original
+        listing = instructions(captured.pop())
+        (out / f"{name}.txt").write_text("\n".join(listing) + "\n")
+        print(f"{out / name}.txt {len(listing)} instructions")
 
 
 def compare(base: Path, new: Path) -> bool:
@@ -486,6 +534,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--compare":
         sys.exit(0 if compare(Path(sys.argv[2]), Path(sys.argv[3])) else 1)
+    if len(sys.argv) == 3 and sys.argv[1] == "--mono-isa":
+        mono_isa(Path(sys.argv[2]))
+        sys.exit(0)
     test_attn_grid_follows_the_regular_launcher()
     print("attn grid ok")
     for global_width in (512, 0):
