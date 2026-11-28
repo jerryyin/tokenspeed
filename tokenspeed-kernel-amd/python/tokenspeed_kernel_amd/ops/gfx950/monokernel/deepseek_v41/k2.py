@@ -24,7 +24,11 @@
   (``attn.py``: ``attn_split`` then ``attn_combine``) on K1's padded query
   and the layer's caches, equal to ``selected.py``'s two kernels bit for bit.
 
-``wo_a`` / ``wo_b``, the attention all-reduce, the FFN seam and the MoE join
+* ``wo_b_kernel`` / ``wo_b_plan``: the attention output projection
+  ``wo_b`` alone (``wo.py``) on wo_a's FP8 codes the host supplies, equal
+  to the regular ``gluon_mm_mxfp8_decode_gfx950`` bit for bit.
+
+``wo_a``, the attention all-reduce, the FFN seam and the MoE join
 this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
 order and polls nothing, so the launch is deadlock-free with all 256 CTAs
@@ -36,7 +40,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, wo
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 
 GRID = 256
@@ -151,4 +155,41 @@ def attn_plan(rows: int, heads: int, swa_width: int, global_width: int) -> Plan:
     )
 
 
-__all__ = ["GRID", "attn_constants", "attn_kernel", "attn_plan"]
+@gluon.jit
+def wo_b_kernel(
+    scratch,
+    step,
+    operands,
+    trace_buf,
+    PLAN: gl.constexpr,
+    K: gl.constexpr,
+    SPLITS: gl.constexpr,
+):
+    """``wo_b`` of ``R`` rows (``K`` the rank's share); launch with
+    ``num_warps=wo.NUM_WARPS``."""
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = wo.WoOperands(*operands)
+    wo.wo_b_stages(mb, ops, PLAN, K, SPLITS)
+    trace.flush(table, trace_buf)
+
+
+def wo_b_plan(rows: int, k: int) -> Plan:
+    # wo_b in rounds from CTA 0; the split sum's row tasks on CTAs 160..
+    return Plan(
+        grid=GRID,
+        stages=wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k),
+        regions=wo.REGIONS,
+        rows=rows,
+        chain=1,
+    )
+
+
+__all__ = [
+    "GRID",
+    "attn_constants",
+    "attn_kernel",
+    "attn_plan",
+    "wo_b_kernel",
+    "wo_b_plan",
+]
