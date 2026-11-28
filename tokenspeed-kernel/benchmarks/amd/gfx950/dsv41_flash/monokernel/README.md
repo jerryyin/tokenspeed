@@ -11,3 +11,10 @@ a step tag per launch.
   replays with layer weights rotating, after a bit-for-bit check of one layer;
   `--trace` adds each stage's span from one traced launch. Enablement numbers
   for iteration, not claims. Its docstring shows how to run it.
+- `k2_bench.py`: the K2 launches at TP4 against the regular kernels they
+  replace, as CUDA graph replays with layer inputs rotating, after a
+  bit-for-bit check of one layer: `--part attn` runs the chained
+  attention -> `wo_a` -> `wo_b` -> in-kernel all-reduce -> FFN mHC seam launch
+  on `--world` GPUs (one process a rank, Iris all-reduce on the regular side),
+  `--part shared` the shared-expert launch on one GPU. Inputs and references
+  are the GPU tests' own. Enablement numbers, not claims.
