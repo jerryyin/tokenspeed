@@ -44,6 +44,11 @@
   ``attn_combine`` (more than one attention split: every row count up to
   ``MAX_ROWS``).
 
+* ``router_kernel`` / ``router_plan``: the MoE gate alone (``route.py``:
+  ``router`` then ``route``) on an ``x`` the host supplies, equal to the
+  regular ``gluon_router_sqrt_softplus_topk_gfx950`` (split-K router GEMV,
+  then the sqrt-softplus top-6) bit for bit.
+
 The attention all-reduce, the FFN seam and the MoE join
 this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
@@ -56,7 +61,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, wo
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, route, wo
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 
 GRID = 256
@@ -381,6 +386,40 @@ def attn_wo_plan(
     )
 
 
+@gluon.jit
+def router_kernel(
+    scratch,
+    step,
+    operands,
+    trace_buf,
+    PLAN: gl.constexpr,
+    HAS_BIAS: gl.constexpr,
+    HASH_ROUTING: gl.constexpr,
+    RENORMALIZE: gl.constexpr,
+    SCALE: gl.constexpr,
+):
+    """The MoE gate of ``R`` rows (``route.RouterOperands``); launch with
+    ``num_warps=route.NUM_WARPS``. The routing constants are the regular
+    top-k launcher's (bias routing without a hash table, hash routing with
+    one, ``RENORMALIZE`` and ``SCALE`` the model's)."""
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = route.RouterOperands(*operands)
+    route.router_stages(mb, ops, PLAN, HAS_BIAS, HASH_ROUTING, RENORMALIZE, SCALE)
+    trace.flush(table, trace_buf)
+
+
+def router_plan(rows: int) -> Plan:
+    # router in rounds from CTA 0 (60 tasks); one route task a row on 160..
+    return Plan(
+        grid=GRID,
+        stages=route.stages({"router": 0, "route": 160}, rows),
+        regions=route.REGIONS,
+        rows=rows,
+        chain=1,
+    )
+
+
 __all__ = [
     "GRID",
     "attn_constants",
@@ -389,6 +428,8 @@ __all__ = [
     "attn_wo_constants",
     "attn_wo_kernel",
     "attn_wo_plan",
+    "router_kernel",
+    "router_plan",
     "wo_a_kernel",
     "wo_a_plan",
     "wo_b_kernel",
