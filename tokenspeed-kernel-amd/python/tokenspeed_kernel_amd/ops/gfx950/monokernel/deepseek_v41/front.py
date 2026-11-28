@@ -123,6 +123,7 @@ QKVN = gl.constexpr(QKV_N)  # the same, for the stages
 TILE_N = gl.constexpr(16)  # output columns a GEMV task
 ROW_TILE = gl.constexpr(64)  # rows a GEMV task holds (MAX_ROWS padded)
 GROUP = gl.constexpr(32)  # one UE8M0 scale group = one 16x16x32 BF16 MFMA
+GEMV_CHUNK = gl.constexpr(8)  # groups a GEMV loads and stages at once
 H = gl.constexpr(HIDDEN)
 QR = gl.constexpr(Q_RANK)
 D = gl.constexpr(HEAD_DIM)
@@ -227,6 +228,33 @@ def _gemv_layouts():
 
 
 @gluon.jit
+def _gemv_chunk_load(
+    a_ptr,
+    a_scales,
+    w_ptr,
+    w_scales,
+    a_off,
+    a_msk,
+    b_off,
+    sa_off,
+    sb_off,
+    kg,
+    K: gl.constexpr,
+):
+    """Chunk operands from group ``kg``: activation codes ``[ROW_TILE, 256]``
+    and weight codes ``[16, 256]``, as 32-bit words (4 codes each), and the
+    ``[GEMV_CHUNK, rows]`` / ``[GEMV_CHUNK, 16]`` scale codes."""
+    w0 = kg * (GROUP // 4)
+    a_words = a_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+    w_words = w_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
+    a = cdna4.buffer_load(a_words, a_off + w0, mask=a_msk, other=0, cache=".cv")
+    b = cdna4.buffer_load(w_words, b_off + w0)
+    sa = cdna4.buffer_load(a_scales, sa_off + kg, cache=".cv")
+    sb = cdna4.buffer_load(w_scales, sb_off + kg)
+    return a, b, sa, sb
+
+
+@gluon.jit
 def _gemv_chain(
     a_ptr,
     a_scales,
@@ -241,38 +269,78 @@ def _gemv_chain(
     """``sum_g mfma(a_g, w_g) * (sa_g sb_g)`` from zero over ``GROUPS``
     32-wide groups from ``k_group0``, for output columns ``cols`` (16, any
     order) of rows ``0 .. ROW_TILE``: ``gluon_mm_mxfp8_decode_gfx950``'s
-    per-element arithmetic (``_mma_tile``, UE8M0 path) in its group order."""
+    per-element arithmetic (``_mma_tile``, UE8M0 path) in its group order.
+
+    The operands move in chunks of ``GEMV_CHUNK`` groups, every chunk's
+    loads issued up front as 32-bit words, and each chunk is staged through
+    LDS (rows XOR-swizzled), from which each group's MFMA operands and
+    scales are read in the MFMA layouts. Loading each group's operands
+    straight in the MFMA layouts compiled to 16 byte loads a lane and one
+    memory round trip a group; an unswizzled LDS copy made the 16-row MFMA
+    reads conflict on one bank. The arithmetic and its order are
+    unchanged."""
+    gl.static_assert(GROUPS % GEMV_CHUNK == 0)
+    NW: gl.constexpr = gl.num_warps()
+    CK: gl.constexpr = GEMV_CHUNK * GROUP
+    KG: gl.constexpr = K // GROUP
     mfma: gl.constexpr = _gemv_layouts()
     dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 8)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    a_rows = gl.arange(0, ROW_TILE, gl.SliceLayout(1, dot_a))
-    a_k = gl.arange(0, GROUP, gl.SliceLayout(0, dot_a))
-    b_k = gl.arange(0, GROUP, gl.SliceLayout(1, dot_b))
-    b_cols = gl.convert_layout(cols, gl.SliceLayout(0, dot_b))
-    s_rows = gl.minimum(gl.arange(0, ROW_TILE, gl.SliceLayout(1, mfma)), R - 1)
-    s_cols = gl.convert_layout(cols, gl.SliceLayout(0, mfma))
-    a_mask = (a_rows < R)[:, None] & (a_k < GROUP)[None, :]
-    a_offsets = a_rows[:, None] * K + a_k[None, :]
-    b_offsets = b_cols[None, :] * K + b_k[:, None]
+    # Codes move as 32-bit words (4 a lane), then the LDS copy is read back
+    # as E4M3.
+    raw: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [NW, 1], [1, 0])
+    CW: gl.constexpr = CK // 4
+    raw_s: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
+    ra = gl.arange(0, ROW_TILE, gl.SliceLayout(1, raw))
+    ka = gl.arange(0, CW, gl.SliceLayout(0, raw))
+    a_off = ra[:, None] * (K // 4) + ka[None, :]
+    a_msk = (ra < R)[:, None] & (ka < CW)[None, :]
+    b_cols = gl.convert_layout(cols, gl.SliceLayout(1, raw))
+    b_off = b_cols[:, None] * (K // 4) + ka[None, :]
+    sj = gl.arange(0, GEMV_CHUNK, gl.SliceLayout(1, raw_s))
+    s_r = gl.minimum(gl.arange(0, ROW_TILE, gl.SliceLayout(0, raw_s)), R - 1)
+    sa_off = s_r[None, :] * KG + sj[:, None]
+    s_c = gl.convert_layout(cols, gl.SliceLayout(0, raw_s))
+    sb_off = s_c[None, :] * KG + sj[:, None]
+    # Rows XOR-swizzled in 8-byte vectors (2 words = 8 codes: the same
+    # bytes in both views), so the MFMA reads of 16 rows hit distinct banks.
+    words: gl.constexpr = gl.SwizzledSharedLayout(2, 1, 16, [1, 0])
+    codes: gl.constexpr = gl.SwizzledSharedLayout(8, 1, 16, [1, 0])
+    a_smem = gl.allocate_shared_memory(gl.int32, [ROW_TILE, CW], words)
+    b_smem = gl.allocate_shared_memory(gl.int32, [TILE_N, CW], words)
+    a_codes = a_smem.reinterpret(gl.float8e4nv, [ROW_TILE, CK], codes)
+    b_codes = b_smem.reinterpret(gl.float8e4nv, [TILE_N, CK], codes)
+    flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    sa_smem = gl.allocate_shared_memory(gl.uint8, [GEMV_CHUNK * ROW_TILE], flat1)
+    sb_smem = gl.allocate_shared_memory(gl.uint8, [GEMV_CHUNK * TILE_N], flat1)
+    ops = (a_ptr, a_scales, w_ptr, w_scales, a_off, a_msk, b_off, sa_off, sb_off)
+    # Every chunk's loads are issued up front, so the task waits about one
+    # memory latency rather than one a chunk (or a group).
+    chunks = ()
+    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+        chunks += (_gemv_chunk_load(*ops, k_group0 + c * GEMV_CHUNK, K),)
     acc = gl.zeros([ROW_TILE, TILE_N], gl.float32, mfma)
-    for g in range(GROUPS):
-        k0 = (k_group0 + g) * GROUP
-        a = cdna4.buffer_load(
-            a_ptr, a_offsets + k0, mask=a_mask, other=0.0, cache=".cv"
-        )
-        b = cdna4.buffer_load(w_ptr, b_offsets + k0)
-        sa = cdna4.buffer_load(
-            a_scales, s_rows * (K // GROUP) + k_group0 + g, cache=".cv"
-        )
-        sb = cdna4.buffer_load(w_scales, s_cols * (K // GROUP) + k_group0 + g)
-        # E4M3 values are exact in BF16: the MFMA's products are exact and
-        # only its FP32 sum rounds, as in the regular kernel.
-        part = cdna4.mfma(
-            a.to(gl.bfloat16),
-            b.to(gl.bfloat16),
-            gl.zeros([ROW_TILE, TILE_N], gl.float32, mfma),
-        )
-        acc += part * (_scale(sa)[:, None] * _scale(sb)[None, :])
+    for c in gl.static_range(GROUPS // GEMV_CHUNK):
+        a_c, b_c, sa_c, sb_c = chunks[c]
+        gl.barrier()  # every wave read the previous chunk
+        a_smem.store(a_c)
+        b_smem.store(b_c)
+        sa_smem.store(gl.reshape(sa_c, [GEMV_CHUNK * ROW_TILE]))
+        sb_smem.store(gl.reshape(sb_c, [GEMV_CHUNK * TILE_N]))
+        gl.barrier()
+        for j in gl.static_range(GEMV_CHUNK):
+            a = a_codes.slice(j * GROUP, GROUP, dim=1).load(dot_a)
+            b = b_codes.slice(j * GROUP, GROUP, dim=1).permute((1, 0)).load(dot_b)
+            sa = sa_smem.slice(j * ROW_TILE, ROW_TILE).load(gl.SliceLayout(1, mfma))
+            sb = sb_smem.slice(j * TILE_N, TILE_N).load(gl.SliceLayout(0, mfma))
+            # E4M3 values are exact in BF16: the MFMA's products are exact
+            # and only its FP32 sum rounds, as in the regular kernel.
+            part = cdna4.mfma(
+                a.to(gl.bfloat16),
+                b.to(gl.bfloat16),
+                gl.zeros([ROW_TILE, TILE_N], gl.float32, mfma),
+            )
+            acc += part * (_scale(sa)[:, None] * _scale(sb)[None, :])
     return acc
 
 
