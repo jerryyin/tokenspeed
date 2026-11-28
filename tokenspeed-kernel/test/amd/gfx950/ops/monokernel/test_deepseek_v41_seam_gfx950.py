@@ -39,67 +39,17 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
     mhc_post,
 )
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
-    mailbox,
-    schedule,
-    trace,
-)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+    k1,
     seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     HIDDEN,
     MAX_ROWS,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan  # noqa: E402
 
 HC_EPS = 1e-6  # the checkpoint's hc_eps
 SINKHORN_ITERS = 20  # the checkpoint's hc_sinkhorn_iters
-
-
-@gluon.jit
-def seam_kernel(
-    scratch,
-    step,
-    operands,
-    trace_buf,
-    PLAN: gl.constexpr,
-    EPS: gl.constexpr,
-    QUANT: gl.constexpr,
-    HC_EPS: gl.constexpr,
-    SINKHORN_ITERS: gl.constexpr,
-):
-    table = trace.allocate(trace_buf)
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
-    ops = seam.SeamOperands(*operands)
-    task, active = schedule.stage_task(PLAN, "slice")
-    if active:
-        seam.slice_stage(mb, task, ops, "slice")
-    task, active = schedule.stage_task(PLAN, "norm")
-    if active:
-        seam.norm_stage(mb, task, ops, EPS, QUANT, "norm")
-    task, active = schedule.stage_task(PLAN, "mix")
-    if active:
-        seam.mix_stage(mb, task, ops, "mix")
-    task, active = schedule.stage_task(PLAN, "gate")
-    if active:
-        seam.gate_stage(mb, task, ops, EPS, HC_EPS, SINKHORN_ITERS, "gate")
-    trace.flush(table, trace_buf)
-
-
-def seam_plan(rows: int) -> Plan:
-    # norm's and gate's tasks sit on CTAs that slice and mix do not use, so
-    # they poll while those compute; mix follows slice on CTAs 0-159.
-    slices = int(seam.SLICES)
-    bases = {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows}
-    return Plan(
-        grid=256,
-        stages=seam.stages(bases, rows),
-        regions=seam.REGIONS,
-        rows=rows,
-        chain=1,
-    )
 
 
 def _inputs(rows: int, seed: int):
@@ -136,7 +86,7 @@ def _launch_and_check(plan, scratch, rows, step, eps, seed):
     projection = torch.empty(splits, rows, 24, device="cuda")
     square_sum = torch.empty(splits, rows, device="cuda")
     mixes = [torch.empty(rows, n, device="cuda") for n in (4, 4, 16)]
-    seam_kernel[(plan.grid,)](
+    k1.seam_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, device="cuda"),
         (
@@ -176,7 +126,7 @@ def _launch_and_check(plan, scratch, rows, step, eps, seed):
 @pytest.mark.parametrize("rows", [1, 6, 8, 48])
 def test_seam_equals_regular_kernels(rows, eps):
     assert rows <= MAX_ROWS
-    plan = seam_plan(rows)
+    plan = k1.seam_plan(rows)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     for step in range(1, 9):  # the same scratch serves every launch (new tag)
         _launch_and_check(plan, scratch, rows, step, eps, 100 * rows + step)
@@ -186,7 +136,7 @@ def test_seam_alternating_rows_share_scratch():
     """6- and 48-row launches alternate on one scratch buffer, as decode
     and verify steps do, each step a new tag: a stale flag of another row
     count never satisfies a poll."""
-    plans = {rows: seam_plan(rows) for rows in (6, 48)}
+    plans = {rows: k1.seam_plan(rows) for rows in (6, 48)}
     pairs = max(plan.scratch_pairs for plan in plans.values())
     scratch = torch.zeros(pairs, dtype=torch.int64, device="cuda")
     for step in range(1, 65):

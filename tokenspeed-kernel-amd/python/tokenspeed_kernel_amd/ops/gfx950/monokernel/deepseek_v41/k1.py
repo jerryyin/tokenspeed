@@ -20,6 +20,7 @@
 
 """K1 launches of the DeepSeek V4.1 decode monokernel as built so far.
 
+* ``seam_kernel`` / ``seam_plan``: the mHC seam alone (``seam.py``);
 * ``front_kernel`` / ``front_plan``: the attention front alone
   (``front.py``: ``qkv_a``, ``q_norm``, ``kv_insert``, ``wq_b``) on codes
   and scales the host supplies;
@@ -45,6 +46,50 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 
 GRID = 256
 HEADS_PADDED = 64  # rope_pad_query's query heads for <= 64 real heads
+
+
+@gluon.jit
+def seam_kernel(
+    scratch,
+    step,
+    operands,
+    trace_buf,
+    PLAN: gl.constexpr,
+    EPS: gl.constexpr,
+    QUANT: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+):
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = seam.SeamOperands(*operands)
+    task, active = schedule.stage_task(PLAN, "slice")
+    if active:
+        seam.slice_stage(mb, task, ops, "slice")
+    task, active = schedule.stage_task(PLAN, "norm")
+    if active:
+        seam.norm_stage(mb, task, ops, EPS, QUANT, "norm")
+    task, active = schedule.stage_task(PLAN, "mix")
+    if active:
+        seam.mix_stage(mb, task, ops, "mix")
+    task, active = schedule.stage_task(PLAN, "gate")
+    if active:
+        seam.gate_stage(mb, task, ops, EPS, HC_EPS, SINKHORN_ITERS, "gate")
+    trace.flush(table, trace_buf)
+
+
+def seam_plan(rows: int) -> Plan:
+    # norm's and gate's tasks sit on CTAs that slice and mix do not use, so
+    # they poll while those compute; mix follows slice on CTAs 0-159.
+    slices = int(seam.SLICES)
+    bases = {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows}
+    return Plan(
+        grid=GRID,
+        stages=seam.stages(bases, rows),
+        regions=seam.REGIONS,
+        rows=rows,
+        chain=1,
+    )
 
 
 @gluon.jit
@@ -160,6 +205,8 @@ def k1_plan(rows: int, heads: int) -> Plan:
 __all__ = [
     "GRID",
     "HEADS_PADDED",
+    "seam_kernel",
+    "seam_plan",
     "front_kernel",
     "front_plan",
     "k1_kernel",
