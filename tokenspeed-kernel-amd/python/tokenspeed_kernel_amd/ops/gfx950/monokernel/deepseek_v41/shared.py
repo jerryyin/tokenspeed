@@ -90,7 +90,7 @@ cdna4 = gl.amd.cdna4
 
 NUM_WARPS = front.NUM_WARPS
 H = gl.constexpr(HIDDEN)
-GROUP = gl.constexpr(32)
+GROUP = front.GROUP
 MAX_GU_TASKS = 256  # flags of sh_gu_part (a row task polls them in one pass)
 GU_FLAGS = gl.constexpr(MAX_GU_TASKS)
 LIMIT = SWIGLU_LIMIT

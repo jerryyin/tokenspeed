@@ -109,19 +109,22 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _choose_config
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, front
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    HEAD_DIM,
     HIDDEN,
     MAX_ROWS,
+    O_GROUPS,
+    O_RANK,
+    Q_HEADS,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 NUM_WARPS = front.NUM_WARPS
 MAX_SPLITS = 2
 N = gl.constexpr(HIDDEN)
-GROUP = gl.constexpr(32)
+GROUP = front.GROUP
 SUM_BLOCK = gl.constexpr(1024)  # columns a wo_b_sum step covers
-# One flag a split task (the most tasks: 16-column tiles).
-WOA_N = 1024  # wo_a's output columns a group (o_lora_rank)
-WOA_K = 4096  # wo_a's K a group (8 heads x 512)
+WOA_N = O_RANK  # wo_a's output columns a group (o_lora_rank, 1024)
+WOA_K = Q_HEADS // O_GROUPS * HEAD_DIM  # wo_a's K a group (8 heads x 512)
 WN = gl.constexpr(WOA_N)  # the same, for the stages
 WK = gl.constexpr(WOA_K)
 WOA_MAX_GROUPS = 4  # TP2
@@ -138,6 +141,7 @@ MAX_WORLD = 8
 # attn_reduce_two_shot against _use_two_stage_producer_direct.
 _TWO_SHOT_MIN_BYTES = {4: 160 << 10, 8: 96 << 10}
 _PACKED_WORD_BYTES = 8
+# One flag a split task (the most tasks: 16-column tiles).
 REGIONS = (
     ("wo_b_part", HIDDEN // 16 * MAX_SPLITS),
     ("wo_a_part", WOA_MAX_GROUPS * WOA_N // 16 * WOA_MAX_SPLITS),
