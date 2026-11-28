@@ -63,6 +63,18 @@ and, for the norm, the same reduction layout):
   registers x 4 lanes x 4 waves, one token a CTA), then the sigmoids and the
   Sinkhorn chain with the same hardware reciprocal.
 
+The FFN seam (K2, ``k2.attn_wo_kernel`` with ``FFN_SEAM``) runs the same
+four stages with the layer's ``hc_ffn_*`` weights and ``ffn_norm``: the
+regular decode FFN seam is the same kernels (``DeepseekV41DecoderLayer.
+forward``: ``V41HCPost.finish`` -> ``mhc_post`` of the all-reduced attention
+output with the attention seam's post / comb, ``_v41_hc_input`` ->
+``mhc_apply_pre`` with the attention seam's pre, ``v41_hc_mixes`` ->
+``mhc_mixes``). There ``slice`` polls the attention all-reduce
+(``WAIT``: ``attn_reduce`` task ``t`` sums exactly slice ``t``'s columns)
+and ``norm`` publishes the BF16 input with its group-32 codes and scales
+(the shared expert's ``v41_quantize_fp8`` of that input, the same
+quantization).
+
 The regular gfx950 collapse rounds each product before adding it (measured
 against ``launch_gluon_mhc_apply_pre_gfx950``: an FMA collapse differs in
 about one element of 30,000), so ``slice`` multiplies with an explicit
@@ -116,16 +128,24 @@ assert HC == 4, "the seam stages are written for four streams"
 
 
 def stages(
-    bases: dict[str, int], rows: int, publish: bool = False
+    bases: dict[str, int], rows: int, publish: bool = False, wait: bool = False
 ) -> tuple[Stage, ...]:
     """The seam's stages at ``bases`` (``slice``, ``norm``, ``mix``,
     ``gate``); with ``publish``, ``norm`` raises ``seam_in``
-    (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``)."""
+    (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``); with ``wait``
+    (K2's FFN seam), ``slice`` task ``t`` polls flag ``t`` of the attention
+    all-reduce's ``attn_sum`` (``slice_stage(..., WAIT=True)``)."""
     first_slice, first_norm, first_mix, first_gate = placement(
         bases, ("slice", "norm", "mix", "gate")
     )
     return (
-        Stage("slice", int(SLICES), first_slice, writes=("seam_lin",)),
+        Stage(
+            "slice",
+            int(SLICES),
+            first_slice,
+            reads=("attn_sum",) if wait else (),
+            writes=("seam_lin",),
+        ),
         Stage(
             "norm",
             rows,
@@ -165,6 +185,58 @@ class SeamOperands:
     comb_out: gl.tensor  # FP32 [R, 4, 4]
 
 
+OPERANDS = 19  # SeamOperands' fields (``operand_table``)
+
+
+def operand_table(tensors) -> "torch.Tensor":  # noqa: F821
+    """The ``int64 [OPERANDS]`` device table of ``SeamOperands``' base
+    addresses (``load_operands``), for a launch that cannot hold 19 more
+    pointers in scalar registers (K2's FFN seam). Under graph capture the
+    tensors, hence the table, stay fixed."""
+    import torch
+
+    if len(tensors) != OPERANDS:
+        raise ValueError(f"expected {OPERANDS} seam operands, got {len(tensors)}")
+    return torch.tensor(
+        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
+    )
+
+
+@gluon.jit
+def _pointer(table, i: gl.constexpr, dtype: gl.constexpr):
+    return gl.load(table + i).to(gl.pointer_type(dtype))
+
+
+@gluon.jit
+def load_operands(table):
+    """``SeamOperands`` from ``operand_table``'s addresses, loaded where the
+    seam runs (scalar loads, so the 19 pointers are not live in scalar
+    registers through the stages before it)."""
+    bf16: gl.constexpr = gl.bfloat16
+    f32: gl.constexpr = gl.float32
+    return SeamOperands(
+        _pointer(table, 0, bf16),  # x
+        _pointer(table, 1, bf16),  # residual
+        _pointer(table, 2, f32),  # post
+        _pointer(table, 3, f32),  # comb
+        _pointer(table, 4, f32),  # pre
+        _pointer(table, 5, bf16),  # norm_weight
+        _pointer(table, 6, bf16),  # res_out
+        _pointer(table, 7, bf16),  # lin
+        _pointer(table, 8, bf16),  # out
+        _pointer(table, 9, gl.float8e4nv),  # codes
+        _pointer(table, 10, gl.uint8),  # scales
+        _pointer(table, 11, f32),  # hc_fn
+        _pointer(table, 12, f32),  # hc_scale
+        _pointer(table, 13, f32),  # hc_base
+        _pointer(table, 14, f32),  # projection
+        _pointer(table, 15, f32),  # square_sum
+        _pointer(table, 16, f32),  # pre_out
+        _pointer(table, 17, f32),  # post_out
+        _pointer(table, 18, f32),  # comb_out
+    )
+
+
 @gluon.jit
 def _mul_rn(a, b):
     """``a * b`` rounded once, never contracted into a later add."""
@@ -174,8 +246,12 @@ def _mul_rn(a, b):
 
 
 @gluon.jit
-def slice_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Columns ``32 task ..`` of every row: settle the streams, collapse."""
+def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
+    """Columns ``32 task ..`` of every row: settle the streams, collapse.
+    With ``WAIT`` (K2's FFN seam) ``x`` is the same launch's attention
+    all-reduce output: the task polls flag ``task`` of ``attn_sum``
+    (``wo.attn_reduce_stage`` task ``task`` sums exactly these 32 columns of
+    every row) and loads ``x`` past the caches."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     gl.static_assert(R <= ROW_TILE)
@@ -186,7 +262,16 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr):
     c = task * COLS + gl.arange(0, COLS, gl.SliceLayout(0, layout))
     live = r < R
     mask = live[:, None] & (c < H)[None, :]
-    x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
+    if WAIT:
+        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
+        mb.poll_flags("attn_sum", lanes * 0 + task)
+        gl.barrier()
+        mb.stamp(STAGE, trace.READY)
+        x = cdna4.buffer_load(
+            ops.x, r[:, None] * H + c[None, :], mask=mask, other=0.0, cache=".cv"
+        )
+    else:
+        x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
     x = x.to(gl.float32)
     base = r[:, None] * (4 * H) + c[None, :]
     r0 = gl.load(ops.residual + base, mask=mask, other=0.0).to(gl.float32)
@@ -487,13 +572,16 @@ def gate_stage(
 __all__ = [
     "MIX_SPLITS",
     "NUM_WARPS",
+    "OPERANDS",
     "PUBLISH_REGIONS",
     "REGIONS",
     "SLICES",
     "SeamOperands",
     "gate_stage",
+    "load_operands",
     "mix_stage",
     "norm_stage",
+    "operand_table",
     "slice_stage",
     "stages",
 ]

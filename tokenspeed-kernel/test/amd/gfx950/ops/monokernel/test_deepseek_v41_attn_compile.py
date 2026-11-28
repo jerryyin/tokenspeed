@@ -171,13 +171,21 @@ def compile_wo_a(rows: int) -> dict[str, int]:
 
 
 def compile_attn_wo(
-    rows: int, global_width: int, k: int = 2048, world: int = 1, rank: int = 0
+    rows: int,
+    global_width: int,
+    k: int = 2048,
+    world: int = 1,
+    rank: int = 0,
+    ffn_seam: bool = False,
 ) -> dict[str, int]:
     """attn_wo_kernel (attention -> wo_a -> wo_b in one launch, and with
-    ``world`` > 1 the attention all-reduce) at ``rows``, TP4 (2 wo_a groups,
-    wo_b K ``k``): no VGPR spill, no scratch (SGPR spills to VGPR lanes are
-    allowed, as for attn_kernel)."""
-    plan = k2.attn_wo_plan(rows, HEADS, 128, global_width, 2, k, world=world)
+    ``world`` > 1 the attention all-reduce, with ``ffn_seam`` the FFN's mHC
+    seam after it) at ``rows``, TP4 (2 wo_a groups, wo_b K ``k``): no VGPR
+    spill, no scratch (SGPR spills to VGPR lanes are allowed, as for
+    attn_kernel)."""
+    plan = k2.attn_wo_plan(
+        rows, HEADS, 128, global_width, 2, k, world=world, ffn_seam=ffn_seam
+    )
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -190,12 +198,18 @@ def compile_attn_wo(
     constants = {
         "trace_buf": None,
         "PLAN": plan.key,
-        **k2.attn_wo_constants(rows, HEADS, 128, global_width, 2, k, rank, world),
+        **k2.attn_wo_constants(
+            rows, HEADS, 128, global_width, 2, k, rank, world, ffn_seam
+        ),
     }
     if world > 1:
         signature.update({"bases": "*i64", "reduced": "*bf16"})
     else:
         constants.update({"bases": None, "reduced": None})
+    if ffn_seam:
+        signature["seam_table"] = "*i64"
+    else:
+        constants["seam_table"] = None
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
     counts = _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
     assert counts["vgpr_spill_count"] == 0, counts
@@ -405,6 +419,35 @@ def test_attn_wo_reduce_plan():
     assert [wo.attn_reduce_two_shot(r, 8) for r in (9, 10)] == [False, True]
 
 
+# The FFN seam after the all-reduce: one-shot and two-shot reduce, unsplit
+# and split wo_b (48 rows: norm / gate row tasks fill CTAs 160-255).
+ATTN_WO_SEAM_ROWS = [1, 6, 8, 16, 32, 48]
+
+
+@pytest.mark.parametrize("rows", ATTN_WO_SEAM_ROWS)
+def test_attn_wo_ffn_seam_kernel_compiles(rows):
+    compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True)
+
+
+def test_attn_wo_ffn_seam_plan():
+    """The FFN seam's slice task t polls attn_reduce's attn_sum flag t and
+    runs on the CTA that summed those columns; norm publishes seam_in; the
+    seam needs the in-kernel all-reduce."""
+    for rows in (6, 48):
+        plan = k2.attn_wo_plan(rows, HEADS, 128, 512, 2, 2048, world=4, ffn_seam=True)
+        tail = [(s.name, s.tasks, s.base, s.reads, s.writes) for s in plan.stages][-5:]
+        assert tail == [
+            ("attn_reduce", 160, 0, ("attn_red", "attn_red_flag"), ("attn_sum",)),
+            ("slice", 160, 0, ("attn_sum",), ("seam_lin",)),
+            ("norm", rows, 160, ("seam_lin",), ("seam_in",)),
+            ("mix", 160, 0, ("seam_lin",), ("seam_mix",)),
+            ("gate", rows, 160 + rows, ("seam_mix",), ()),
+        ], tail
+        assert plan.flags == ("attn_red_flag",)
+    with pytest.raises(ValueError):
+        k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=1, ffn_seam=True)
+
+
 def test_attn_wo_plan_chains_the_stages():
     """Program order attention -> wo_a -> wo_a_quant -> wo_b (-> wo_b_sum),
     each polling only earlier stages (Plan checks reads)."""
@@ -468,3 +511,8 @@ if __name__ == "__main__":
     for rows in ATTN_WO_TP4_ROWS:
         counts = compile_attn_wo(rows, 512, world=4, rank=1)
         print(f"attn_wo_kernel world=4 rank=1 rows={rows} compiled {counts}")
+    test_attn_wo_ffn_seam_plan()
+    print("attn_wo ffn seam plan ok")
+    for rows in ATTN_WO_SEAM_ROWS:
+        counts = compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True)
+        print(f"attn_wo_kernel world=4 rank=1 ffn_seam rows={rows} compiled {counts}")

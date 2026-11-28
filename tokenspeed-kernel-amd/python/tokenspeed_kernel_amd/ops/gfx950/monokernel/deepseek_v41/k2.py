@@ -45,14 +45,27 @@
   ``MAX_ROWS``). With ``WORLD`` > 1 (``attn_wo_plan(world=)``) the launch
   also all-reduces the partials over the tensor-parallel group in the
   regular Iris order (``wo.py``: the producers' peer puts, then
-  ``attn_reduce``) into ``reduced``.
+  ``attn_reduce``) into ``reduced``. With ``FFN_SEAM``
+  (``attn_wo_plan(world=, ffn_seam=True)``, ``WORLD`` > 1) the FFN's mHC
+  seam follows in the same launch: K1's seam stages (``seam.py``:
+  ``slice``, ``norm``, ``mix``, ``gate``) on ``seam_table``'s operands with the
+  layer's ``hc_ffn_*`` weights and ``ffn_norm``, ``slice`` task ``t``
+  polling ``attn_reduce``'s ``attn_sum`` flag ``t`` (the same 32 columns of
+  every row) and reading ``reduced`` past the caches; ``norm`` publishes the
+  FFN input (BF16, and its group-32 E4M3 codes / UE8M0 scales) under
+  ``seam_in`` flags for the MoE stages that follow. Equal to TokenSpeed's
+  decode FFN seam (``models/deepseek_v41.py`` ``DeepseekV41DecoderLayer.
+  forward``: ``mhc_post`` of the reduced attention output with the
+  attention seam's post / comb, ``mhc_apply_pre`` with its pre and
+  ``ffn_norm``, ``mhc_mixes`` with ``hc_ffn_*``; the shared expert's
+  ``v41_quantize_fp8`` of that input) bit for bit.
 
 * ``router_kernel`` / ``router_plan``: the MoE gate alone (``route.py``:
   ``router`` then ``route``) on an ``x`` the host supplies, equal to the
   regular ``gluon_router_sqrt_softplus_topk_gfx950`` (split-K router GEMV,
   then the sqrt-softplus top-6) bit for bit.
 
-The attention all-reduce, the FFN seam and the MoE join
+The MoE (router into this launch, shared and routed experts) joins
 this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
 order and polls nothing, so the launch is deadlock-free with all 256 CTAs
@@ -64,7 +77,15 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, route, wo
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    attn,
+    route,
+    seam,
+    wo,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    SINKHORN_ITERS,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 
 GRID = 256
@@ -250,6 +271,7 @@ def attn_wo_kernel(
     wo_operands,
     bases,
     reduced,
+    seam_table,
     trace_buf,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
@@ -281,6 +303,10 @@ def attn_wo_kernel(
     RANK: gl.constexpr,
     WORLD: gl.constexpr,
     TWO_SHOT: gl.constexpr,
+    FFN_SEAM: gl.constexpr,
+    EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
 ):
     """Attention, ``wo_a`` and ``wo_b`` of one layer in one launch:
     ``attn_kernel``'s scalars, ``wo_a_kernel``'s and ``wo_b_kernel``'s
@@ -290,9 +316,15 @@ def attn_wo_kernel(
     ``scales``. ``WORLD`` > 1: ``bases`` are the group's ``int64 [WORLD]``
     symmetric heap bases (``scratch`` on that heap) and ``reduced`` the BF16
     ``[R, 5120]`` all-reduced output; ``TWO_SHOT`` is
-    ``wo.attn_reduce_two_shot(R, WORLD)``. Launch with
-    ``num_warps=attn.NUM_WARPS`` (= ``wo``'s)."""
+    ``wo.attn_reduce_two_shot(R, WORLD)``. ``FFN_SEAM``: the FFN seam on
+    the ``seam.SeamOperands`` whose addresses ``seam_table`` holds
+    (``seam.operand_table``, ``x`` = ``reduced``; a table rather than 19
+    more pointer arguments, which spilled scalar registers to scratch at 8
+    rows; ``EPS`` the ``ffn_norm`` / mixes RMS epsilon, ``HC_EPS`` and
+    ``SINKHORN_ITERS`` the checkpoint's), else ``seam_table`` is None. Launch with
+    ``num_warps=attn.NUM_WARPS`` (= ``wo``'s = ``seam.NUM_WARPS``)."""
     gl.static_assert(SPLITS > 1, "the chained K2 needs attn_combine")
+    gl.static_assert(not FFN_SEAM or WORLD > 1, "the FFN seam polls attn_reduce")
     table = trace.allocate(trace_buf)
     if WORLD > 1:
         peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
@@ -370,6 +402,20 @@ def attn_wo_kernel(
                 TWO_SHOT,
                 "attn_reduce",
             )
+    if FFN_SEAM:
+        s_ops = seam.load_operands(seam_table)
+        task, active = schedule.stage_task(PLAN, "slice")
+        if active:
+            seam.slice_stage(mb, task, s_ops, "slice", True)
+        task, active = schedule.stage_task(PLAN, "norm")
+        if active:
+            seam.norm_stage(mb, task, s_ops, EPS, True, "norm", True)
+        task, active = schedule.stage_task(PLAN, "mix")
+        if active:
+            seam.mix_stage(mb, task, s_ops, "mix")
+        task, active = schedule.stage_task(PLAN, "gate")
+        if active:
+            seam.gate_stage(mb, task, s_ops, EPS, HC_EPS, SINKHORN_ITERS, "gate")
     trace.flush(table, trace_buf)
 
 
@@ -382,11 +428,17 @@ def attn_wo_constants(
     k: int,
     rank: int = 0,
     world: int = 1,
+    ffn_seam: bool = False,
+    eps: float = 1e-6,
+    hc_eps: float = 1e-6,
 ) -> dict[str, int]:
     """``attn_wo_kernel``'s compile-time constants: the attention's
     (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
-    (``wo.wo_a_config``), wo_b's split count (``wo.wo_b_splits``) and the
-    all-reduce's rank, world and order (``wo.attn_reduce_two_shot``)."""
+    (``wo.wo_a_config``), wo_b's split count (``wo.wo_b_splits``), the
+    all-reduce's rank, world and order (``wo.attn_reduce_two_shot``) and
+    whether the FFN seam follows (``FFN_SEAM``, with the ``ffn_norm`` /
+    mixes RMS ``eps`` and ``hc_eps``, both 1e-6 in the checkpoint, and the
+    checkpoint's ``SINKHORN_ITERS``)."""
     block_k, woa_splits = wo.wo_a_config(rows, groups)
     return {
         **attn_constants(rows, heads, swa_width, global_width),
@@ -399,6 +451,10 @@ def attn_wo_constants(
         "RANK": rank,
         "WORLD": world,
         "TWO_SHOT": world > 1 and wo.attn_reduce_two_shot(rows, world),
+        "FFN_SEAM": ffn_seam,
+        "EPS": eps,
+        "HC_EPS": hc_eps,
+        "SINKHORN_ITERS": SINKHORN_ITERS,
     }
 
 
@@ -410,13 +466,31 @@ def attn_wo_plan(
     groups: int,
     k: int,
     world: int = 1,
+    ffn_seam: bool = False,
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
     its split sum on 160..). Every CTA runs the stages in this order and
     each polls only earlier stages, so all 256 resident CTAs cannot
     deadlock. ``world`` > 1 adds ``attn_reduce`` on CTAs 0-159 after
-    ``wo_b`` (every rank runs the same plan)."""
+    ``wo_b`` (every rank runs the same plan). ``ffn_seam`` (``world`` > 1)
+    adds the FFN seam as K1 places it: ``slice`` on CTAs 0-159 after
+    ``attn_reduce`` (task ``t`` on the CTA that summed its columns), then
+    ``mix`` there; ``norm`` and ``gate`` row tasks on CTAs 160.., after
+    ``wo_a_quant`` / ``wo_b_sum``."""
+    if ffn_seam and world < 2:
+        raise ValueError("the FFN seam follows the attention all-reduce")
+    slices = int(seam.SLICES)
+    seam_stages = (
+        seam.stages(
+            {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows},
+            rows,
+            publish=True,
+            wait=True,
+        )
+        if ffn_seam
+        else ()
+    )
     att = attn.stages(
         {"attn_split": 0, "attn_combine": 0}, rows, heads, swa_width, global_width
     )
@@ -429,10 +503,12 @@ def attn_wo_plan(
             {"wo_a": 0, "wo_a_quant": 160}, rows, groups, chained=True
         )
         + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world)
-        + ((wo.reduce_stage_def(0, rows, k),) if world > 1 else ()),
+        + ((wo.reduce_stage_def(0, rows, k),) if world > 1 else ())
+        + seam_stages,
         regions=attn.REGIONS
         + wo.REGIONS
-        + (wo.peer_regions(world) if world > 1 else ()),
+        + (wo.peer_regions(world) if world > 1 else ())
+        + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
         rows=rows,
         chain=1,
         world=world,

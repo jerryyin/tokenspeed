@@ -35,7 +35,19 @@ process a GPU, 4 GPUs) with the attention all-reduce in the kernel: each
 rank's ``reduced`` must equal the model's producer all-reduce of the
 regular chain's partials (``create_iris_state``, ``iris_acquire_outputs``,
 ``iris_all_reduce_symmetric``: one-shot below 16 rows, two-shot from 16)
-bit for bit."""
+bit for bit.
+
+``test_attn_wo_ffn_seam_equals_regular`` adds the FFN's mHC seam to that
+4-rank launch (``attn_wo_plan(world=4, ffn_seam=True)``): from each rank's
+``reduced`` the launch's ``slice`` / ``norm`` / ``mix`` / ``gate`` must give
+TokenSpeed's decode FFN seam (``models/deepseek_v41.py``
+``DeepseekV41DecoderLayer.forward``) bit for bit: the settled streams
+(``mhc_post`` of the reduced attention output with the attention seam's
+post / comb), the FFN input (``mhc_apply_pre`` with its pre and
+``ffn_norm``), that input's group-32 E4M3 codes and UE8M0 scales as the
+shared expert's ``v41_quantize_fp8`` makes them (``quantize_fp8``,
+token_group 32, ue8m0), and the FFN mixes (``mhc_mixes`` with
+``hc_ffn_*``)."""
 
 from __future__ import annotations
 
@@ -60,11 +72,17 @@ from test_deepseek_v41_attn_gfx950 import (  # noqa: E402
     _reference,
 )
 from test_deepseek_v41_front_gfx950 import _fp8, _gemm  # noqa: E402
+from test_deepseek_v41_seam_gfx950 import (  # noqa: E402
+    HC_EPS,
+    SINKHORN_ITERS,
+)
+from test_deepseek_v41_seam_gfx950 import _inputs as _seam_inputs  # noqa: E402
 from test_deepseek_v41_wo_gfx950 import GROUPS, _woa_regular  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     attn,
     k2,
+    seam,
     wo,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
@@ -83,7 +101,42 @@ def _weights(seed: int):
     return w_a.cuda(), w_b.cuda(), w_b_scales.to(torch.uint8).cuda()
 
 
-def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
+EPS = 1e-6  # the checkpoint's rms_norm_eps (ffn_norm and the mixes' RMS)
+
+
+def _seam_buffers(rows, seam_inputs, reduced):
+    """``seam.SeamOperands`` for the FFN seam on ``reduced``; every output
+    starts as NaN / 0x7F / 0xFF."""
+    _, residual, post, comb, pre, weight, hc_fn, hc_scale, hc_base = seam_inputs
+    dev = dict(device="cuda")
+    nan = float("nan")
+    res_out = torch.full_like(residual, nan)
+    lin = torch.full_like(reduced, nan)
+    out = torch.full_like(reduced, nan)
+    codes = torch.full((rows, HIDDEN), 0x7F, dtype=torch.uint8, **dev)
+    scales = torch.full((rows, HIDDEN // 32), 0xFF, dtype=torch.uint8, **dev)
+    splits = int(seam.MIX_SPLITS)
+    projection = torch.empty(splits, rows, 24, **dev)
+    square_sum = torch.empty(splits, rows, **dev)
+    mixes = [torch.full((rows, n), nan, **dev) for n in (4, 4, 16)]
+    return (
+        *(reduced, residual, post, comb, pre, weight, res_out, lin, out),
+        *(codes.view(torch.float8_e4m3fn), scales, hc_fn, hc_scale, hc_base),
+        *(projection, square_sum, *mixes),
+    )
+
+
+def _launch(
+    plan,
+    scratch,
+    step,
+    inputs,
+    weights,
+    rank=0,
+    world=1,
+    bases=None,
+    seam_inputs=None,
+):
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
     rows = q.shape[0]
@@ -91,7 +144,17 @@ def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
     with_global = glob is not None
     global_width = GLOBAL_WIDTH if with_global else 0
     constants = k2.attn_wo_constants(
-        rows, HEADS, SWA_WIDTH, global_width, GROUPS, K, rank, world
+        rows,
+        HEADS,
+        SWA_WIDTH,
+        global_width,
+        GROUPS,
+        K,
+        rank,
+        world,
+        seam_inputs is not None,
+        EPS,
+        HC_EPS,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -130,9 +193,11 @@ def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
         torch.empty(constants["WO_SPLITS"], rows, HIDDEN, **dev),
         out_b,
     )
-    reduced = None
+    reduced = seam_operands = None
     if world > 1:
         reduced = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
+    if seam_inputs is not None:
+        seam_operands = _seam_buffers(rows, seam_inputs, reduced)
     k2.attn_wo_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, **dev),
@@ -141,6 +206,7 @@ def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
         wo_operands,
         bases,
         reduced,
+        None if seam_operands is None else seam.operand_table(seam_operands),
         None,
         q.stride(0),
         q.stride(1),
@@ -163,6 +229,8 @@ def _launch(plan, scratch, step, inputs, weights, rank=0, world=1, bases=None):
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
+    if seam_inputs is not None:
+        return out, codes, scales, out_b, reduced, seam_operands
     if world > 1:
         return out, codes, scales, out_b, reduced
     return out, codes, scales, out_b
@@ -218,7 +286,46 @@ def test_attn_wo_alternating_rows_share_scratch():
 WORLD = 4
 
 
-def _reduce_worker(rank: int, port: int, rows: int) -> None:
+def _check_ffn_seam(rows, reduced, seam_inputs, seam_operands, where):
+    """The launch's FFN seam outputs against TokenSpeed's regular decode
+    FFN seam kernels on the same reduced attention output."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+    from tokenspeed_kernel.ops.residual import mhc_apply_pre, mhc_mixes, mhc_post
+
+    _, residual, post, comb, pre, weight, hc_fn, hc_scale, hc_base = seam_inputs
+    res_out, _, out, codes, scales = seam_operands[6:11]
+    pre_out, post_out, comb_out = seam_operands[16:19]
+    # DeepseekV41DecoderLayer.forward's FFN seam at decode (prefer_overlap):
+    # V41HCPost.finish -> v41_hc_post -> mhc_post; _v41_hc_input ->
+    # mhc_apply_pre with ffn_norm; v41_hc_mixes -> mhc_mixes (hc_ffn_*).
+    settled = mhc_post(reduced, residual, post.unsqueeze(-1), comb)
+    normed = mhc_apply_pre(settled, pre, norm_weight=weight, norm_eps=EPS)
+    # The shared expert's gate_up input: v41_quantize_fp8 of the FFN input.
+    ref_codes, ref_scales = quantize_fp8(
+        normed,
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    ref_pre, ref_post, ref_comb = mhc_mixes(
+        settled, hc_fn, hc_scale, hc_base, EPS, HC_EPS, SINKHORN_ITERS
+    )
+    assert torch.equal(res_out, settled), (where, "settled streams")
+    assert torch.equal(out, normed), (where, (out != normed).sum().item())
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8)), (
+        where,
+        "codes",
+    )
+    assert torch.equal(scales, ref_scales.view(torch.uint8)), (where, "scales")
+    assert torch.equal(pre_out, ref_pre), (where, "pre")
+    assert torch.equal(post_out, ref_post), (where, "post")
+    assert torch.equal(comb_out.view(rows, 4, 4), ref_comb), (where, "comb")
+
+
+def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> None:
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
     from tokenspeed_kernel.ops.communication.iris import (
         _use_two_stage_producer_direct,
@@ -246,7 +353,14 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
         )
         ctx = get_or_create_context(heap_size=heap)
         plan = k2.attn_wo_plan(
-            rows, HEADS, SWA_WIDTH, GLOBAL_WIDTH, GROUPS, K, world=WORLD
+            rows,
+            HEADS,
+            SWA_WIDTH,
+            GLOBAL_WIDTH,
+            GROUPS,
+            K,
+            world=WORLD,
+            ffn_seam=ffn_seam,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         torch.cuda.synchronize()
@@ -266,7 +380,10 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
         torch.cuda.synchronize()
         for step in range(1, 4):  # the same scratch serves every launch
             dist.barrier()
-            out, codes, scales, out_b, reduced = _launch(
+            # The residual streams and the attention seam's mixes are
+            # replicated over the TP group: one seed on every rank.
+            seam_inputs = _seam_inputs(rows, 77 * rows + step) if ffn_seam else None
+            got = _launch(
                 plan,
                 scratch,
                 64 * rows + step,
@@ -275,13 +392,17 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
                 rank,
                 WORLD,
                 state.peers.bases,
+                seam_inputs,
             )
+            out, codes, scales, out_b, reduced = got[:5]
             assert torch.equal(out_b, ref_b), (rank, step, "wo_b partial")
             assert torch.equal(reduced, expected), (
                 rank,
                 step,
                 (reduced != expected).sum().item(),
             )
+            if ffn_seam:
+                _check_ffn_seam(rows, expected, seam_inputs, got[5], (rank, step))
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -297,3 +418,16 @@ def test_attn_wo_all_reduce_equals_iris(rows):
         sock.bind(("localhost", 0))
         port = sock.getsockname()[1]
     mp.spawn(_reduce_worker, args=(port, rows), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
+def test_attn_wo_ffn_seam_equals_regular(rows):
+    """The FFN seam after the in-kernel all-reduce: slice task t polls
+    attn_reduce task t's flag (one-shot below 16 rows, two-shot from 16;
+    48 rows: split wo_b, norm / gate row tasks on CTAs 160-255)."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"{WORLD} GPUs are required")
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_reduce_worker, args=(port, rows, True), nprocs=WORLD, join=True)
