@@ -33,8 +33,10 @@ import logging
 import multiprocessing as mp
 import os
 import signal
+import subprocess
 import sys
 import threading
+import time
 
 import psutil
 import pytest
@@ -330,6 +332,111 @@ def test_the_launcher_lets_the_metrics_relay_flush(tmp_path):
     )
     assert result["status"] == 0
     assert marker.read_text() == "closed"
+
+
+# A child that arms the parent-death signal the way the headless launcher
+# does when a WireDriver starts it, and records the SIGTERM it gets.
+_STOP_WITH_PARENT_CHILD = """
+import os, pathlib, signal, sys, time
+
+from tokenspeed.runtime.utils.process import (
+    STOP_WITH_PARENT_ENV,
+    stop_with_parent_from_env,
+)
+
+out = pathlib.Path(sys.argv[1])
+
+
+def stopped(signum, frame):
+    (out / "stopped").write_text(str(os.getpid()))
+    os._exit(0)
+
+
+signal.signal(signal.SIGTERM, stopped)
+stop_with_parent_from_env(signal.SIGTERM)
+(out / "armed").write_text(f"{os.getpid()} {STOP_WITH_PARENT_ENV in os.environ}")
+time.sleep(_TIMEOUT_S)
+""".replace("_TIMEOUT_S", str(_TIMEOUT_S))
+
+# The parent: starts the child as WireDriver starts the launcher (its own
+# session, its PID in the environment), then waits to be killed.
+_STOP_WITH_PARENT_PARENT = """
+import os, subprocess, sys, time
+
+from tokenspeed.runtime.utils.process import STOP_WITH_PARENT_ENV
+
+subprocess.Popen(
+    [sys.executable, "-c", sys.argv[1], sys.argv[2]],
+    env={**os.environ, STOP_WITH_PARENT_ENV: str(os.getpid())},
+    start_new_session=True,
+)
+time.sleep(float(sys.argv[3]))
+"""
+
+
+def _wait_for_file(path, timeout_s):
+    deadline = time.monotonic() + timeout_s
+    while not path.exists():
+        assert time.monotonic() < deadline, f"no {path.name} in {timeout_s}s"
+        time.sleep(0.05)
+    return path.read_text()
+
+
+def _kill_if_alive(pid):
+    with contextlib.suppress(psutil.NoSuchProcess):
+        psutil.Process(pid).kill()
+
+
+def test_a_child_stops_when_its_parent_is_sigkilled(tmp_path):
+    # A SIGKILLed parent (a killed pytest) runs no cleanup; the child set up
+    # with stop_with_parent_from_env still gets SIGTERM, in its own session.
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _STOP_WITH_PARENT_PARENT,
+            _STOP_WITH_PARENT_CHILD,
+            str(tmp_path),
+            str(_TIMEOUT_S),
+        ]
+    )
+    child_pid = None
+    try:
+        child_pid, inherited = _wait_for_file(tmp_path / "armed", _TIMEOUT_S).split()
+        child_pid = int(child_pid)
+        # Removed once armed, so the child's own children do not inherit it.
+        assert inherited == "False"
+        assert psutil.Process(child_pid).ppid() == parent.pid
+        assert os.getsid(child_pid) == child_pid
+        parent.kill()
+        parent.wait(timeout=_TIMEOUT_S)
+        assert _wait_for_file(tmp_path / "stopped", 10) == str(child_pid)
+        with contextlib.suppress(psutil.NoSuchProcess):
+            psutil.Process(child_pid).wait(timeout=10)
+        assert not psutil.pid_exists(child_pid) or (
+            psutil.Process(child_pid).status() == psutil.STATUS_ZOMBIE
+        )
+    finally:
+        parent.kill()
+        parent.wait()
+        if child_pid is not None:
+            _kill_if_alive(child_pid)
+
+
+def test_a_child_whose_parent_is_already_gone_stops_itself(tmp_path):
+    # The parent can die before the child arms the signal; the child then
+    # is no longer the named parent's and signals itself.
+    child = subprocess.Popen(
+        [sys.executable, "-c", _STOP_WITH_PARENT_CHILD, str(tmp_path)],
+        env={**os.environ, "TOKENSPEED_STOP_WITH_PARENT": str(2**22 + 1)},
+    )
+    try:
+        assert child.wait(timeout=_TIMEOUT_S) == 0
+        assert (tmp_path / "stopped").read_text() == str(child.pid)
+        assert not (tmp_path / "armed").exists()
+    finally:
+        child.kill()
+        child.wait()
 
 
 if __name__ == "__main__":

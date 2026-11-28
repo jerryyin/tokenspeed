@@ -71,6 +71,7 @@ from tokenspeed.runtime.utils.process import (
     kill_process_tree,
     receive_ready_messages,
     register_child_failure_signals,
+    stop_with_parent_from_env,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -392,6 +393,9 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         signal.signal(signal.SIGTERM, _terminate_schedulers)
         signal.signal(signal.SIGINT, _terminate_schedulers)
         signal.signal(signal.SIGUSR1, _terminate_schedulers)
+        # Started by a WireDriver: stop through the handler above when the
+        # process holding it dies, even by a signal that skips its shutdown.
+        stop_with_parent_from_env(signal.SIGTERM)
 
         metrics_service.start(server_args, port_args)
         kv_bootstrap_server = _start_kv_bootstrap_server(server_args)
@@ -419,6 +423,10 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             )
         scheduler_procs.extend(procs)
         scheduler_pipe_readers.extend(readers)
+        if terminate_requested_at:
+            # Stopped while the ranks were starting, before the handler could
+            # reach them (e.g. the WireDriver died during the launch).
+            return
         for data in receive_ready_messages(scheduler_pipe_readers, scheduler_procs):
             if data.get("status") != "ready":
                 raise RuntimeError(

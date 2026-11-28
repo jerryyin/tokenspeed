@@ -48,6 +48,7 @@ from tokenspeed.runtime.engine.io_struct import (
     TokenizedGenerateReqInput,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.process import STOP_WITH_PARENT_ENV
 
 # How long one message may wait for an engine's socket.
 _SEND_TIMEOUT_S = 60.0
@@ -141,6 +142,10 @@ class WireDriver:
     ):
         """Start the engine and wait until every engine registered.
 
+        The engine stops when the thread that constructs the driver exits
+        (``PR_SET_PDEATHSIG``), so construct it on a thread that outlives the
+        driver: the main thread, or a pool kept open until ``shutdown()``.
+
         Args:
             server_args: The engine's command line (``ServerArgs``), without
                 the frontend address, which the driver adds.
@@ -186,7 +191,10 @@ class WireDriver:
                 "--zmq-engine-index",
                 "0",
             ],
-            env={**os.environ, **(env or {})},
+            # The launcher gets SIGTERM when this process dies, even by a
+            # signal that skips shutdown() (a killed pytest), so its ranks
+            # do not outlive the caller on the GPUs.
+            env={**os.environ, **(env or {}), STOP_WITH_PARENT_ENV: str(os.getpid())},
             # Its own process group, so a shutdown reaches every rank.
             start_new_session=True,
         )

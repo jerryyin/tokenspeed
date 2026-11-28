@@ -106,22 +106,45 @@ def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = N
             pass
 
 
-def set_parent_death_signal(parent_pid: int) -> None:
-    """Ask the kernel to SIGKILL this process when ``parent_pid`` dies.
+def set_parent_death_signal(
+    parent_pid: int, sig: signal.Signals = signal.SIGKILL
+) -> None:
+    """Ask the kernel to send ``sig`` (SIGKILL by default) to this process
+    when ``parent_pid`` dies.
 
-    The kernel sends SIGKILL even when the parent itself was SIGKILLed.
+    The kernel sends it even when the parent itself was SIGKILLed. If the
+    parent is already gone, this process sends ``sig`` to itself instead.
     Linux only; elsewhere this does nothing. The signal follows the parent
     *thread* this process was started from, so start the process from a
     thread that lives as long as the parent needs it.
     """
     if not sys.platform.startswith("linux"):
         return
-    if _libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
+    if _libc.prctl(_PR_SET_PDEATHSIG, int(sig), 0, 0, 0) != 0:
         errno = ctypes.get_errno()
         raise OSError(errno, os.strerror(errno))
     # The parent may have died before the signal was set up.
     if os.getppid() != parent_pid:
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), sig)
+
+
+# Set by a parent to its PID to have the process it starts (and only that
+# one: ``stop_with_parent_from_env`` removes it) stop when the parent dies.
+STOP_WITH_PARENT_ENV = "TOKENSPEED_STOP_WITH_PARENT"
+
+
+def stop_with_parent_from_env(sig: signal.Signals = signal.SIGTERM) -> None:
+    """Arm ``set_parent_death_signal(sig)`` when ``STOP_WITH_PARENT_ENV``
+    names the parent's PID, and remove it so this process's own children do
+    not inherit it. Does nothing when it is unset.
+
+    A parent cannot arm the signal from a ``preexec_fn`` once it runs
+    threads, so it asks through the environment; the child arms it after
+    installing its ``sig`` handler.
+    """
+    parent = os.environ.pop(STOP_WITH_PARENT_ENV, None)
+    if parent:
+        set_parent_death_signal(int(parent), sig)
 
 
 def run_with_parent_death_signal(parent_pid: int, target: Callable, *args):
