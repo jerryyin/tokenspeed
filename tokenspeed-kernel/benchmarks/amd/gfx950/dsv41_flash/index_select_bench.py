@@ -33,6 +33,12 @@ median over ``--reps`` replays of the time a launch.
     python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/index_select_bench.py \\
         --rows 6 24 --widths 60000 120000 --slices 0 4 8 15 16
 
+``--capacity C`` runs the full-scan cases as decode does: each row is a
+``C``-column page-table-capacity row (columns past the live width hold
+garbage that must not be read) with ``--widths`` as int32 live widths.
+``--shift``/``--scale`` set the scores to ``shift + scale * randn``; a
+narrow range puts most keys in a few top-digit bins.
+
 ``--compile-only`` compiles every selector variant for gfx950 without a GPU
 (no device is touched) and prints each variant's LDS and register use.
 """
@@ -141,8 +147,10 @@ def compile_only() -> None:
         )
 
 
-def _inputs(rows, width, candidates, levels, generator):
+def _inputs(rows, width, candidates, levels, generator, shift=0.0, scale=1.0):
     logits = torch.randn(rows, width, device="cuda", generator=generator)
+    if shift or scale != 1.0:
+        logits = shift + scale * logits
     if levels:
         logits = (logits * levels).round()
     cand = None
@@ -194,12 +202,27 @@ def bench(args) -> None:
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
     cases = [(r, w, False) for r in args.rows for w in args.widths]
     cases += [(r, CANDIDATE_BLOCKS * 8, True) for r in args.rows]
-    print("rows width candidates levels variant slices median_us min_us max_us")
+    print(
+        "rows width capacity candidates levels variant slices median_us min_us max_us"
+    )
     for rows, width, candidates in cases:
-        logits, cand = _inputs(rows, width, candidates, args.levels, generator)
+        live = None
+        if args.capacity and not candidates:
+            if args.capacity < width:
+                raise SystemExit(f"--capacity {args.capacity} < width {width}")
+            live = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+            width = args.capacity
+        logits, cand = _inputs(
+            rows, width, candidates, args.levels, generator, args.shift, args.scale
+        )
+        if live is not None:
+            # Past the live width a decode row holds stale data; NaN would be
+            # skipped anyway, so use finite values that would win if read.
+            cols = torch.arange(width, device="cuda")
+            logits.masked_fill_(cols[None, :] >= live[:, None].long(), 1.0e30)
         expected = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
         expected_lens = torch.empty(rows, dtype=torch.int32, device="cuda")
-        launch_one(logits, cand, None, TOPK, expected, expected_lens)
+        launch_one(logits, cand, live, TOPK, expected, expected_lens)
         variants = [("one", 1, launch_one, {})]
         for slices in args.slices:
             chosen = split_select_slices_gfx950(rows, width) if slices == 0 else slices
@@ -209,7 +232,7 @@ def bench(args) -> None:
             lens = torch.empty_like(expected_lens)
 
             def fn(launch=launch, out=out, lens=lens, kwargs=kwargs):
-                launch(logits, cand, None, TOPK, out, lens, **kwargs)
+                launch(logits, cand, live, TOPK, out, lens, **kwargs)
 
             fn()
             torch.cuda.synchronize()
@@ -219,7 +242,8 @@ def bench(args) -> None:
                 )
             median, low, high = _time(fn, args.launches, args.reps)
             print(
-                f"{rows} {width} {int(candidates)} {args.levels} {name} {slices} "
+                f"{rows} {width if live is None else int(live[0])} {width} "
+                f"{int(candidates)} {args.levels} {name} {slices} "
                 f"{median:.2f} {low:.2f} {high:.2f}",
                 flush=True,
             )
@@ -242,6 +266,14 @@ def main() -> None:
     parser.add_argument(
         "--levels", type=int, default=0, help="round logits*levels: many ties"
     )
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        default=0,
+        help="row capacity (columns); --widths become int32 live widths",
+    )
+    parser.add_argument("--shift", type=float, default=0.0)
+    parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--launches", type=int, default=20)
     parser.add_argument("--reps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=20261128)
