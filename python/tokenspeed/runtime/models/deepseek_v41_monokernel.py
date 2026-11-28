@@ -533,10 +533,13 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
         from tokenspeed.runtime.models.deepseek_v41 import _row_plan
 
         plan = _row_plan(self.layer_id, self.ced_decoder_start, ctx)
+        # The launches read a position and an SWA slot for every row, so the
+        # backend's rows must be the forward's (graph padding included).
         if (
             plan.keep_rows is not None
             or plan.source_shard is not None
             or plan.source is not plan.query
+            or plan.source.positions.numel() != rows
         ):
             return None
         return chain
