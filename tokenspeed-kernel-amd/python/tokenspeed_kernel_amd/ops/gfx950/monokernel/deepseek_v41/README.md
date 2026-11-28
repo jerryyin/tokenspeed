@@ -294,6 +294,28 @@ Each step lands with its tests passing, TP4 first:
    a mailbox copy; a verify's own rows reach K2 through the cache.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
    at TP4 on 4 GPUs.
+   Built so far (GPU test pending): `attn_split` and `attn_combine`
+   (`attn.py`, launched alone by `k2.attn_kernel`). `selected.py` keeps the
+   bodies of its main kernel and split reduce as `@gluon.jit` programs
+   (`selected_split_program`, `selected_reduce_program`; the regular
+   kernels' offline gfx950 instructions are byte-identical after the move),
+   and the stages call them with their task ids: task `t` of `attn_split` is
+   program `(t // (S HB), (t // HB) % S, t % HB)`, task `t` of
+   `attn_combine` is reduce program `(t // (G 8), (t // 8) % G, t % 8)`
+   after its row's `S x HB` `attn_part` flags. The split count and head
+   grouping are `selected_attention_grid`'s at the launch's row count
+   (`min(16, tiles, 256 // (rows x head blocks))`: 10 up to 25 rows and 5
+   at 43-48 with a 128 + 512 selection, 2 on an SWA-only layer), so the
+   split boundaries, the zero-query row-sum shortcut, the four-at-a-time
+   merge and the inverse RoPE are the regular ones and the output is
+   compared with `torch.equal`. The output is the BF16 `[R, 64, 512]` that
+   `selected_attention_rope` returns, which the traced TP4 decode feeds to
+   the BF16 `wo_a` GEMM (`gluon_mm_a16w16_medium_gfx950`), so the stage
+   table's "group-32 FP8 quantization" in 3b belongs to the fused-decode
+   path only and is not built. Offline: 440 VGPRs, 0 VGPR spills, 0 scratch
+   (the regular main kernel: 444 VGPRs; both spill SGPRs to VGPR lanes).
+   Next: `wo_a` on the BF16 GEMM's K order, `wo_b` on `_gemv_chain`, the
+   peer push and `attn_reduce` in the Iris order above.
 5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
    the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
