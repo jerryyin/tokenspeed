@@ -61,13 +61,14 @@ from K1, the previous launch, so they are read as the regular kernel reads
 them. Launch with ``num_warps=NUM_WARPS`` (the regular kernels' 4 waves,
 whose layouts the programs assume).
 
-Technique (flash-decoding over an engine's own KV records inside a
-persistent launch, split partials merged by a consumer stage after a flag):
-vLLM ``vllm/models/deepseek_v41/amd/mono/`` attention back at
+Technique (flash-decoding on an engine's own KV records inside a
+persistent launch, split partials merged by a consumer stage after a flag),
+as the design table (``README.md``, stages 3a / 3b) attributes it: vLLM
+``vllm/models/deepseek_v41/amd/mono/`` at
 e719b41e2233db39041ba78a70ac8f425a7f03e1 (Apache-2.0) and ATOM
 ``atom/models/deepseek_v41/mono/kernels/attn_post.py`` at
-380aeb8a094e6506ae08d31f6e0189af302420c5 (MIT), read for the technique
-only; no code is taken from either, the arithmetic is ``selected.py``'s.
+380aeb8a094e6506ae08d31f6e0189af302420c5 (MIT). No code of either is used:
+the stages call ``selected.py``'s programs.
 """
 
 from __future__ import annotations
