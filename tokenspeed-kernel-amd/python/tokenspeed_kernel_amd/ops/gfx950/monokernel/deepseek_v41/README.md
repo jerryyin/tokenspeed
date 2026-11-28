@@ -95,10 +95,10 @@ TokenSpeed's Gluon framework (`mailbox.py`, `mx.py`, `bf16.py`, `plan.py`,
 | 1a | `slice` | 160 (32 cols x 4 streams) | fold the pending post into the residual (`mhc_post` order), collapse with the incoming `pre_mix`, partial `hc_attn_fn` projection and sum of squares of the settled residual | `mhc_post`, `mhc_apply_pre` of the attention seam (15) | column-sliced seam: ATOM `kernels/attn_pre.py`, `kernels/mhc_cols.py` (MIT); vLLM `stages/seam.py` (Apache-2.0, from ATOM) |
 | 1b | `norm` | S | sum the slices' squares, `attn_norm` RMSNorm, group-32 E4M3 quantization of the input (the `wq_a_wkv` activation quant) | RMSNorm + FP8 quant nodes | same |
 | 1c | `mix`, `gate` | 160, S | the 24 mixes of the settled residual (the regular kernel's 160 decode K splits, then its split reduction) -> pre / post / comb (sigmoid, softmax, 20 Sinkhorn iterations) for this seam; off the critical path (only K2's FFN seam needs them) | `mhc_mixes` on the hc aux stream | vLLM `stages/seam.py` gate; ATOM attn_pre; the split itself is TokenSpeed's `gluon_mhc_mixes_*_gfx950` |
-| 1d | `qkv_a` | 112 x the regular GEMM's K splits (5 up to 32 rows: 560; 4 at 33-48: 448), in rounds | FP8 GEMV of the replicated `wq_a_wkv` (1792 rows, K 5120) -> FP32 split partials | `gluon_mm_mxfp8_decode_gfx950` of `wq_a_wkv` (9.4 traced, layer 5 of r0003-k1) | FP8 GEMV with the rows in the MFMA tile, split partials reduced by their consumer: ATOM `kernels/attn_pre.py`, `kernels/red.py` (MIT) |
+| 1d | `qkv_a` | column tiles (`front.gemv_tile`: 16 x 64 up to 16 rows, 28 tiles; 64 x 32 above, 56) x the regular GEMM's K splits (5 up to 32 rows, 4 at 33-48): 140 at 6 rows, 224 at 48, one round | FP8 GEMV of the replicated `wq_a_wkv` (1792 rows, K 5120) -> FP32 split partials | `gluon_mm_mxfp8_decode_gfx950` of `wq_a_wkv` (9.4 traced, layer 5 of r0003-k1) | FP8 GEMV with the rows in the MFMA tile, split partials reduced by their consumer: ATOM `kernels/attn_pre.py`, `kernels/red.py` (MIT) |
 | 1e | `q_norm` | S | split sum (split order) -> BF16 `qkv`; `q_norm` of the q latent (1280) to BF16 (the indexer's input), group-32 E4M3 + UE8M0 | `_rmsnorm_fp8_group32_ue8m0` (6.2) | - |
 | 1f | `kv_insert` | S | split sum -> BF16 KV row; `kv_norm` to BF16, RoPE of dims 448-511, the 528 B record (512 E4M3, an UE8M0 per 32) into its page in place | `_swa_rope_insert` (`write_decode_swa`, 6.2) | TokenSpeed's own record and kernel |
-| 1g | `wq_b` | heads x 32 (512 at TP4, 2 rounds) | FP8 GEMV of the rank's heads x 512 (K 1280, unsplit) -> BF16, RoPE of each head's last 64 dims (the 4 tail tiles also compute their partner columns) -> the padded query buffer `[R, 64, 512]` | `gluon_mm_mxfp8_decode_gfx950` of `wq_b` + `_rope_pad_query` (8.1 + 7.4) | ATOM attn_pre `wqb` |
+| 1g | `wq_b` | heads x 512 / tile columns (128 at TP4 up to 16 rows, 256 above; one round) | FP8 GEMV of the rank's heads x 512 (K 1280, unsplit) -> BF16, RoPE of each head's last 64 dims (the tail tile takes its partner columns from its own accumulator) -> the padded query buffer `[R, 64, 512]` | `gluon_mm_mxfp8_decode_gfx950` of `wq_b` + `_rope_pad_query` (8.1 + 7.4) | ATOM attn_pre `wqb` |
 | 1h | `compress` (owners 2, 8, 14, 20) | 64 (16 of 1024 or 512 cols) | compressor projection (`wkv` / `wgate`, BF16), the ratio-2 gate or ratio-1 pass, the ring update, `wk` + `k_norm` of the completed entry, the 288 B global record and the FP4 index key | `_write_global_kv`, `write_compressor_tail` (part of the 125-170 µs aux branch) | ATOM `kernels/compress.py` (MIT) |
 | 1i | `index_q` (index sources) | 256 + 2 | indexer `wq_b` (4096 rows, FP8) of the q latent, RoPE, FP4 quantization; `weights_proj` (32 rows, BF16) of the normed input | index query nodes of `_prepare_decode_index` | ATOM `kernels/index_query.py`; sgl-amd-mono `gfx950/attention/index_query.py` (Apache-2.0) |
 | 1j | `tap` (37, 38, 39) | S | `residual.mean(dim=1)` for the DSpark draft | the tap node | - |
@@ -287,14 +287,27 @@ Each step lands with its tests passing, TP4 first:
    unchanged); a `qkv_a` task still takes about 4.5 us and a `wq_b` task
    about 5 (its RoPE-tail tasks, which run the chain twice, about 10), while
    the seam ends by about 14 us and `q_norm` / `kv_insert` take about
-   2 us. The GEMV task (one wave a SIMD) is the next thing to profile and
-   tune; K1 is not yet a saving.
+   2 us. Then (r0003-d5, same bench, bits unchanged; K1 / regular in us a
+   layer at 6 and 48 rows): the RoPE-tail tasks exchange their partner
+   columns within the tile instead of a second chain (50.5 -> 42.4,
+   60.9 -> 51.7); every round's weights are issued before the stages' waits
+   (43.3, 49.3); a probe without the activation loads still spent about
+   4.3 us a `wq_b` task, so the task's in-CTA chain, not memory, is its
+   cost, and the rounds were the launch's: 16 x 64 tiles up to 16 rows
+   (one round each, 29.3) and 64 x 32 above (45.2). K1 is now a saving:
+   27.4 / 29.5 / 31.0 / 45.1 us against 34.6 / 35.7 / 35.8 / 48.3 for the
+   regular kernels at 1 / 6 / 8 / 48 rows. A GEMV task's chain (about
+   4 us: LDS staging, a dependent MFMA + scale step a group) is the next
+   thing to profile.
    The K1 launch writes the SWA record to the cache only:
    K2 is the next launch, so the record is visible to its attention without
    a mailbox copy; a verify's own rows reach K2 through the cache.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
    at TP4 on 4 GPUs.
-   Built so far (GPU test pending): `attn_split` and `attn_combine`
+   Built so far (GPU-tested, r0003-d5: `test_deepseek_v41_attn_gfx950.py`
+   29 passed, `test_deepseek_v41_attn_compile.py` 11, and the regular
+   `test_gluon_dsv41_selected.py` 24 after the `selected.py` refactor):
+   `attn_split` and `attn_combine`
    (`attn.py`, launched alone by `k2.attn_kernel`). `selected.py` keeps the
    bodies of its main kernel and split reduce as `@gluon.jit` programs
    (`selected_split_program`, `selected_reduce_program`; the regular
@@ -314,8 +327,16 @@ Each step lands with its tests passing, TP4 first:
    table's "group-32 FP8 quantization" in 3b belongs to the fused-decode
    path only and is not built. Offline: 440 VGPRs, 0 VGPR spills, 0 scratch
    (the regular main kernel: 444 VGPRs; both spill SGPRs to VGPR lanes).
-   Next: `wo_a` on the BF16 GEMM's K order, `wo_b` on `_gemv_chain`, the
-   peer push and `attn_reduce` in the Iris order above.
+   `wo_b` (`wo.py`, launched alone by `k2.wo_b_kernel`; GPU-tested,
+   `test_deepseek_v41_wo_gfx950.py`): the rank's 5120 x K FP8 GEMV on
+   `front._gemv_chain` with the regular `gluon_mm_mxfp8_decode_gfx950`
+   split count (1 up to 32 rows, 2 at 48 rows and K 2048, then a
+   `wo_b_sum` row stage summing the partials in split order), BF16 out,
+   `torch.equal` at K 2048 / 4096 and 1 / 6 / 8 / 32 / 48 rows. It does not
+   yet poll `wo_a` or push to the peers.
+   Next: `wo_a` on the BF16 GEMM's K order (`gluon_mm_a16w16_medium_gfx950`
+   with its FP8 quantizing epilogue), the peer push and `attn_reduce` in
+   the Iris order above.
 5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
    the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
