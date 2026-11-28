@@ -500,15 +500,17 @@ def test_attn_wo_ffn_seam_kernel_compiles(rows):
 
 
 def test_attn_wo_ffn_seam_plan():
-    """The FFN seam's slice task t polls attn_reduce's attn_sum flag t and
-    runs on the CTA that summed those columns; norm publishes seam_in; the
-    seam needs the in-kernel all-reduce."""
+    """The FFN seam's slice task t is attn_reduce task t folded in: it polls
+    the ranks' attn_red flags of its 32 columns itself (no attn_reduce
+    stage, no attn_sum hop); norm publishes seam_in; the seam needs the
+    in-kernel all-reduce."""
     for rows in (6, 48):
         plan = k2.attn_wo_plan(rows, HEADS, 128, 512, 2, 2048, world=4, ffn_seam=True)
+        assert "attn_reduce" not in [s.name for s in plan.stages]
         tail = [(s.name, s.tasks, s.base, s.reads, s.writes) for s in plan.stages][-5:]
-        assert tail == [
-            ("attn_reduce", 160, 0, ("attn_red", "attn_red_flag"), ("attn_sum",)),
-            ("slice", 160, 0, ("attn_sum",), ("seam_lin",)),
+        assert tail[0][0] in ("wo_b", "wo_b_sum")
+        assert tail[1:] == [
+            ("slice", 160, 0, ("attn_red", "attn_red_flag"), ("seam_lin",)),
             ("norm", rows, 160, ("seam_lin",), ("seam_in",)),
             ("mix", 160, 0, ("seam_lin",), ("seam_mix",)),
             ("gate", rows, 160 + rows, ("seam_mix",), ()),

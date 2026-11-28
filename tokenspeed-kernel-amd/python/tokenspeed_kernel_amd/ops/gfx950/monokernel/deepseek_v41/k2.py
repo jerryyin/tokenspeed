@@ -49,9 +49,10 @@
   (``attn_wo_plan(world=, ffn_seam=True)``, ``WORLD`` > 1) the FFN's mHC
   seam follows in the same launch: K1's seam stages (``seam.py``:
   ``slice``, ``norm``, ``mix``, ``gate``) on ``seam_table``'s operands with the
-  layer's ``hc_ffn_*`` weights and ``ffn_norm``, ``slice`` task ``t``
-  polling ``attn_reduce``'s ``attn_sum`` flag ``t`` (the same 32 columns of
-  every row) and reading ``reduced`` past the caches; ``norm`` publishes the
+  layer's ``hc_ffn_*`` weights and ``ffn_norm``, with ``attn_reduce``
+  folded into ``slice``: task ``t`` sums the ranks' partials of its 32
+  columns of every row itself (``wo.attn_reduce_tile``, the same order),
+  writes ``reduced`` and settles the streams on it; ``norm`` publishes the
   FFN input (BF16, and its group-32 E4M3 codes / UE8M0 scales) under
   ``seam_in`` flags for the MoE stages that follow. Equal to TokenSpeed's
   decode FFN seam (``models/deepseek_v41.py`` ``DeepseekV41DecoderLayer.
@@ -353,7 +354,7 @@ def attn_wo_kernel(
     ``SINKHORN_ITERS`` the checkpoint's), else ``seam_table`` is None. Launch with
     ``num_warps=attn.NUM_WARPS`` (= ``wo``'s = ``seam.NUM_WARPS``)."""
     gl.static_assert(SPLITS > 1, "the chained K2 needs attn_combine")
-    gl.static_assert(not FFN_SEAM or WORLD > 1, "the FFN seam polls attn_reduce")
+    gl.static_assert(not FFN_SEAM or WORLD > 1, "the FFN seam sums the ranks' partials")
     table = trace.allocate(trace_buf)
     if WORLD > 1:
         peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
@@ -419,7 +420,7 @@ def attn_wo_kernel(
     wo.wo_b_stages(
         mb, wo.WoOperands(*wo_operands), PLAN, K, WO_SPLITS, True, RANK, WORLD
     )
-    if WORLD > 1:
+    if WORLD > 1 and not FFN_SEAM:
         first, rounds = schedule.stage_rounds(PLAN, "attn_reduce")
         for i in range(rounds):
             wo.attn_reduce_stage(
@@ -436,7 +437,26 @@ def attn_wo_kernel(
         s_ops = seam.load_operands(seam_table)
         task, active = schedule.stage_task(PLAN, "slice")
         if active:
-            seam.slice_stage(mb, task, s_ops, "slice", True)
+            # The attention all-reduce folded into slice: task t sums the
+            # ranks' partials of its own 32 columns (attn_reduce task t's
+            # order) in registers, after loading the operands that do not
+            # depend on them.
+            mb.stamp("slice", trace.START)
+            s_in = seam.slice_operands(mb, task, s_ops)
+            x = wo.attn_reduce_tile(
+                mb,
+                task,
+                reduced,
+                s_in[0],
+                s_in[1],
+                WO_SPLITS,
+                RANK,
+                WORLD,
+                TWO_SHOT,
+                seam.slice_layout(gl.num_warps()),
+            )
+            mb.stamp("slice", trace.READY)
+            seam.slice_finish(mb, task, s_ops, s_in, x, "slice")
         task, active = schedule.stage_task(PLAN, "norm")
         if active:
             seam.norm_stage(mb, task, s_ops, EPS, True, "norm", True)
@@ -506,10 +526,11 @@ def attn_wo_plan(
     each polls only earlier stages, so all 256 resident CTAs cannot
     deadlock. ``world`` > 1 adds ``attn_reduce`` on CTAs 0-159 after
     ``wo_b`` (every rank runs the same plan). ``ffn_seam`` (``world`` > 1)
-    adds the FFN seam as K1 places it: ``slice`` on CTAs 0-159 after
-    ``attn_reduce`` (task ``t`` on the CTA that summed its columns), then
-    ``mix`` there; ``norm`` and ``gate`` row tasks on CTAs 160.., after
-    ``wo_a_quant`` / ``wo_b_sum``."""
+    adds the FFN seam as K1 places it, with ``attn_reduce`` folded into
+    ``slice`` (CTAs 0-159 after ``wo_b``: task ``t`` polls the ranks'
+    ``attn_red_flag`` of its columns itself), then ``mix`` there; ``norm``
+    and ``gate`` row tasks on CTAs 160.., after ``wo_a_quant`` /
+    ``wo_b_sum``. ``live_heads``: ``attn.combine_tasks``."""
     if ffn_seam and world < 2:
         raise ValueError("the FFN seam follows the attention all-reduce")
     slices = int(seam.SLICES)
@@ -519,6 +540,7 @@ def attn_wo_plan(
             rows,
             publish=True,
             wait=True,
+            reduce_reads=("attn_red", "attn_red_flag"),
         )
         if ffn_seam
         else ()
@@ -550,7 +572,7 @@ def attn_wo_plan(
             {"wo_a": 0, "wo_a_quant": 160}, rows, groups, chained=True
         )
         + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world)
-        + ((wo.reduce_stage_def(0, rows, k),) if world > 1 else ())
+        + ((wo.reduce_stage_def(0, rows, k),) if world > 1 and not ffn_seam else ())
         + seam_stages,
         regions=attn.REGIONS
         + wo.REGIONS

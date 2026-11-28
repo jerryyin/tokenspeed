@@ -117,11 +117,11 @@ the tie rule is pinned first (ties are the medium accuracy risk in the plan).
 | # | stage | tasks | computes | replaces | technique from |
 |---|---|---|---|---|---|
 | 3a | `attn_split` | S x splits of <= 640 keys | flash-decoding over the window (128) and the selection (512) in TokenSpeed's two records, one online softmax with the sink; 16 heads = one MFMA tile | `selected.py` attention + its reduce | split attention over the key table: vLLM `attention/back.py` (Apache-2.0); two-reader dequantization from TokenSpeed's own `selected.py` |
-| 3b | `attn_combine` | S x 16 | merge the splits, inverse RoPE, the regular path's group-32 FP8 quantization of the output | split reduce, inverse RoPE | ATOM `kernels/attn_post.py` `irq` |
+| 3b | `attn_combine` | S x 8 a live 16-head group (64 dims a task), S x 4 a padded one (128) | merge the splits, inverse RoPE, the regular path's group-32 FP8 quantization of the output | split reduce, inverse RoPE | ATOM `kernels/attn_post.py` `irq` |
 | 3c | `wo_a`, `wo_a_quant` | 2 groups x tiles x the regular split-K (128 at 6 and 48 rows, 256 at 32), then one a row | grouped BF16 GEMV (2 groups a rank at TP4, 1024 x 4096 each; the regular `BLOCK_K` chain of 16x16x32 MFMAs), split sum, BF16, wo_b's group-32 FP8 quantization | `gluon_mm_a16w16_medium_gfx950` (grouped, `QUANT_OUT`) | ATOM attn_post |
 | 3d | `wo_b` + push | 320 (16 rows) | FP8 GEMV of the rank's K share -> BF16 partial, put to every rank's peer region (system scope, tagged) | `wo_b` GEMM | framework peer puts (`mailbox.py`) |
-| 3e | `attn_reduce` | 160 | sum the ranks' partials in the regular all-reduce's order -> attention output | Iris one-shot all-reduce | rank-order exact sum: vLLM `stages/seam.py` reduce |
-| 3f | `slice`, `norm`, `mix`, `gate` (FFN) | 160, S, 160, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c; `slice` t polls `attn_sum` t | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` | as 1a-1c |
+| 3e | `attn_reduce` (folded into 3f's `slice` when the FFN seam is in the launch) | 160 | sum the ranks' partials in the regular all-reduce's order -> attention output | Iris one-shot all-reduce | rank-order exact sum: vLLM `stages/seam.py` reduce |
+| 3f | `slice`, `norm`, `mix`, `gate` (FFN) | 160, S, 160, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c; `slice` t sums the ranks' partials of its 32 columns itself (3e folded in) | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` | as 1a-1c |
 | 3g | `router` | 24 (16 rows) | BF16 gate GEMV, FP32 logits | `router_gemv.py` | vLLM `stages/router.py` |
 | 3h | `route` | S | sqrt-softplus + bias, top-6, renormalize, x 1.5; the step's expert union | `sqrt_softplus_topk.py` | exact small-k selection: ATOM `mono/device/select.py`, `kernels/moe_shape.py` |
 | 3i | `ex_quant` | S | MXFP4 (E2M1) quantization of the MoE input, as `fused/moe.py` does (`_mxfp4_quantize_block`'s arithmetic) | `_mxfp4_quantize_cdna4_scale_kernel` | `mx.py` quantizer |
@@ -279,8 +279,13 @@ every placement change.
   (`selected_split_program`, `selected_reduce_program`) that the regular
   kernels call with their program ids and the stages call with their task
   ids: task `t` of `attn_split` is program `(t // (S HB), (t // HB) % S,
-  t % HB)`, task `t` of `attn_combine` is reduce program `(t // (G 8),
-  (t // 8) % G, t % 8)` after its row's `S x HB` `attn_part` flags. The
+  t % HB)`, and `attn_combine`'s tasks are group-major after their row's
+  `S x HB` `attn_part` flags: a live 16-head group `g` (holding the
+  rank's real heads, `live_heads`) is reduce program `(r, g, b)` at task
+  `(g R + r) 8 + b`, the padded groups (zero-query heads no `wo_a` task
+  reads) follow in 128-dim blocks, 4 a row (the merge of a column does not
+  depend on the block width). With one round for both stages (up to 7 rows
+  at TP4) the combine starts on the CTA past the split's. The
   split count and head grouping are `selected_attention_grid`'s at the
   launch's row count, so the split boundaries, the zero-query row-sum
   shortcut, the four-at-a-time merge and the inverse RoPE are the regular
@@ -304,7 +309,7 @@ every placement change.
   `attn_combine` writes the attention output through
   (`selected_reduce_program`'s `OUT_CACHE` `".wt"`; the regular kernels pass
   `""`) and raises one `attn_out` flag a task; a `wo_a` task polls the
-  `attn_out` flags of every row's 8 dim blocks of its 16-head group before
+  `attn_out` flags of every row's 8 dim blocks of its live 16-head group before
   its chain; `wo_a_quant` writes codes and scales through and raises one
   `wo_a_row` flag a row; a `wo_b` task issues its weights, then polls every
   row's flag. The stages run in that order on every CTA (`wo_a` from CTA 0,
@@ -312,16 +317,17 @@ every placement change.
   At `world` > 1 (`attn_wo_plan(world=)`) the attention all-reduce joins
   the launch: the partial's producer (`wo_b` unsplit, `wo_b_sum` split)
   puts BF16 pairs to every rank's `attn_red` copy and raises
-  `attn_red_flag` there; `attn_reduce` (160 tasks of 32 columns, CTAs
-  0-159) sums in the one-shot order below 16 rows at 4 ranks and the
-  two-shot `gl.sum` from 16 (`wo.attn_reduce_two_shot`), writes `reduced`
-  through and raises `attn_sum` per task, so FFN `slice` task `t` (columns
-  32 t ..) can poll exactly `attn_sum` flag `t`. With `ffn_seam=True`
-  (`world` > 1 only: the seam polls `attn_reduce`) 1a-1c's stages follow
-  with `hc_ffn_*` and `ffn_norm` (`FFN_SEAM`; `slice_stage(WAIT=True)`:
-  task `t` polls `attn_sum` flag `t`, on the CTA that summed those columns,
-  and reads `reduced` past the caches; `norm` publishes BF16 + codes +
-  scales under `seam_in`). The seam's 19 operand addresses come from a
+  `attn_red_flag` there; without the seam `attn_reduce` (160 tasks of 32
+  columns, CTAs 0-159) sums in the one-shot order below 16 rows at 4 ranks
+  and the two-shot `gl.sum` from 16 (`wo.attn_reduce_two_shot`), writes
+  `reduced` through and raises `attn_sum` per task. With `ffn_seam=True`
+  (`world` > 1 only) 1a-1c's stages follow with `hc_ffn_*` and `ffn_norm`
+  (`FFN_SEAM`) and the reduce is folded into `slice`: task `t` loads its
+  operands (`seam.slice_operands`), polls the ranks' `attn_red_flag`s of
+  its 32 columns and sums them in registers in the same order
+  (`wo.attn_reduce_tile`), writes `reduced` through and settles the
+  streams on that value (`seam.slice_finish`); no `attn_sum` hop, no
+  reload; `norm` publishes BF16 + codes + scales under `seam_in`. The seam's 19 operand addresses come from a
   device table (`seam.operand_table`, loaded where the seam runs) rather
   than 19 more pointer arguments, which would spill scalar registers to
   scratch.
@@ -465,9 +471,15 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
 
 ## Placement techniques from the references
 
-The chained K2 is not yet placed for overlap: `wo_a` / `wo_b` weights are
-issued only after the attention, the peer puts and the reduce are separate
-hand-offs, and at large S the split and combine rounds serialize on the
+Status: item 1b (the reduce folded into `slice`) is built; item 2's
+32-dim combine tasks were measured slower at 6 rows than the regular
+64-dim ones and are not used (the padded head groups take 128-dim tasks
+instead); item 3's placement of `wo_a` past the combine's live tasks was
+within the replay spread and is not used; tagged pairs (item 1) were
+slower as one 64-bit atomic a word. The chained K2 is otherwise not yet
+placed for overlap: `wo_a` / `wo_b` weights are
+issued only after the attention, the peer puts are a separate
+hand-off, and at large S the split and combine rounds serialize on the
 same CTAs. The reference engines' answers, read by feature at the commits
 of the table below (no code is taken):
 

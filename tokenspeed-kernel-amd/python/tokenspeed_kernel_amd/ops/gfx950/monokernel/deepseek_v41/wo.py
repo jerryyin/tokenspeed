@@ -715,6 +715,91 @@ def attn_reduce_stage(
     mb.stamp(STAGE, trace.END)
 
 
+@gluon.jit
+def attn_reduce_tile(
+    mb,
+    task,
+    reduced,
+    r,
+    c,
+    SPLITS: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """``attn_reduce_stage`` task ``task`` folded into its consumer: the
+    same polls and the same rank-order sums (one-shot from this rank's
+    partial, two-shot ``gl.sum`` over the ranks in registers), but for the
+    rows ``r`` (``SliceLayout(1, LAYOUT)``) and columns ``c``
+    (``SliceLayout(0, LAYOUT)``, inside ``32 task ..``) in the consumer's
+    ``LAYOUT``. Writes ``reduced`` through (BF16) and returns the BF16 sum
+    as FP32, the value ``slice`` loads from ``reduced`` otherwise, with no
+    ``attn_sum`` flag and no reload."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    CT: gl.constexpr = front._ct(R)
+    fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    i = gl.arange(0, WORLD * 64, fl)
+    if SPLITS == 1:
+        producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
+    else:
+        producer = gl.minimum(i % 64, R - 1)
+    mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
+    gl.barrier()
+    words_ptr = mb._words("attn_red")
+    live = (r < R)[:, None] & (c >= 0)[None, :]
+    if TWO_SHOT:
+        L3: gl.constexpr = gl.BlockedLayout(
+            [WORLD, 1, 8], [1, 16, 4], [1, NW, 1], [2, 1, 0]
+        )
+        r3 = gl.convert_layout(r, gl.SliceLayout(0, gl.SliceLayout(2, L3)))
+        c3 = gl.convert_layout(c, gl.SliceLayout(0, gl.SliceLayout(1, L3)))
+        src = gl.arange(0, WORLD, gl.SliceLayout(1, gl.SliceLayout(2, L3)))
+        off = (
+            src[:, None, None] * RW
+            + (2 * mb.row_offset(r3))[None, :, None]
+            + (c3 // 2)[None, None, :]
+        )
+        live3 = (r3 < R)[None, :, None] & (c3 >= 0)[None, None, :] & (src >= 0)[
+            :, None, None
+        ]
+        got = gl.amd.cdna4.buffer_load(words_ptr, off, mask=live3, other=0, cache=".cv")
+        odd3 = (c3 % 2 == 1)[None, None, :]
+        vals = gl.where(
+            odd3,
+            (got & -65536).to(gl.float32, bitcast=True),
+            (got << 16).to(gl.float32, bitcast=True),
+        )
+        acc = gl.convert_layout(gl.sum(vals, axis=0), LAYOUT)
+    else:
+        base = (2 * mb.row_offset(r))[:, None] + (c // 2)[None, :]
+        odd = (c % 2 == 1)[None, :]
+        own = gl.amd.cdna4.buffer_load(
+            words_ptr, RANK * RW + base, mask=live, other=0, cache=".cv"
+        )
+        acc = gl.where(
+            odd,
+            (own & -65536).to(gl.float32, bitcast=True),
+            (own << 16).to(gl.float32, bitcast=True),
+        )
+        for p in gl.static_range(WORLD):
+            if p != RANK:
+                got = gl.amd.cdna4.buffer_load(
+                    words_ptr, p * RW + base, mask=live, other=0, cache=".cv"
+                )
+                acc += gl.where(
+                    odd,
+                    (got & -65536).to(gl.float32, bitcast=True),
+                    (got << 16).to(gl.float32, bitcast=True),
+                )
+    x = acc.to(gl.bfloat16)
+    gl.amd.cdna4.buffer_store(
+        x, reduced, r[:, None] * N + c[None, :], mask=live, cache=".wt"
+    )
+    return x.to(gl.float32)
+
+
 assert MAX_ROWS <= 64
 
 __all__ = [
@@ -722,6 +807,7 @@ __all__ = [
     "MAX_SPLITS",
     "PEERS",
     "attn_reduce_stage",
+    "attn_reduce_tile",
     "attn_reduce_two_shot",
     "peer_regions",
     "reduce_stage_def",

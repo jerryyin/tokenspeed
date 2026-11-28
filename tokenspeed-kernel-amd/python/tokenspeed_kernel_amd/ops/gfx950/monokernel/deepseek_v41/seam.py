@@ -128,13 +128,19 @@ assert HC == 4, "the seam stages are written for four streams"
 
 
 def stages(
-    bases: dict[str, int], rows: int, publish: bool = False, wait: bool = False
+    bases: dict[str, int],
+    rows: int,
+    publish: bool = False,
+    wait: bool = False,
+    reduce_reads: tuple[str, ...] = (),
 ) -> tuple[Stage, ...]:
     """The seam's stages at ``bases`` (``slice``, ``norm``, ``mix``,
     ``gate``); with ``publish``, ``norm`` raises ``seam_in``
     (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``); with ``wait``
     (K2's FFN seam), ``slice`` task ``t`` polls flag ``t`` of the attention
-    all-reduce's ``attn_sum`` (``slice_stage(..., WAIT=True)``)."""
+    all-reduce's ``attn_sum`` (``slice_stage(..., WAIT=True)``); with
+    ``reduce_reads`` (K2 with the all-reduce folded into ``slice``) it
+    polls those regions instead (``slice_operands`` + ``slice_finish``)."""
     first_slice, first_norm, first_mix, first_gate = placement(
         bases, ("slice", "norm", "mix", "gate")
     )
@@ -143,7 +149,7 @@ def stages(
             "slice",
             int(SLICES),
             first_slice,
-            reads=("attn_sum",) if wait else (),
+            reads=reduce_reads or (("attn_sum",) if wait else ()),
             writes=("seam_lin",),
         ),
         Stage(
@@ -245,25 +251,24 @@ def _mul_rn(a, b):
     )
 
 
+@gluon.constexpr_function
+def slice_layout(num_warps):
+    """``slice``'s ``[ROW_TILE, COLS]`` register layout."""
+    return gl.BlockedLayout([1, 8], [16, 4], [num_warps, 1], [1, 0])
+
+
 @gluon.jit
-def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
-    """Columns ``32 task ..`` of every row: settle the streams, collapse.
-    With ``WAIT`` (K2's FFN seam) ``x`` is the same launch's attention
-    all-reduce output: the task polls flag ``task`` of ``attn_sum``
-    (``wo.attn_reduce_stage`` task ``task`` sums exactly these 32 columns of
-    every row) and loads ``x`` past the caches."""
-    mb.stamp(STAGE, trace.START)
+def slice_operands(mb, task, ops):
+    """``slice`` task ``task``'s operands that do not depend on ``x``, in
+    ``slice_layout``: ``(r, c, mask, base, streams, posts, combs, pres)``.
+    Loaded first, so their latency overlaps the wait for ``x``."""
     R: gl.constexpr = schedule.rows(mb.plan)
     gl.static_assert(R <= ROW_TILE)
-    layout: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [16, 4], [gl.num_warps(), 1], [1, 0]
-    )
+    layout: gl.constexpr = slice_layout(gl.num_warps())
     r = gl.arange(0, ROW_TILE, gl.SliceLayout(1, layout))
     c = task * COLS + gl.arange(0, COLS, gl.SliceLayout(0, layout))
     live = r < R
     mask = live[:, None] & (c < H)[None, :]
-    # The operands that do not depend on x load first: with WAIT their
-    # latency then overlaps the poll instead of following it.
     base = r[:, None] * (4 * H) + c[None, :]
     r0 = gl.load(ops.residual + base, mask=mask, other=0.0).to(gl.float32)
     r1 = gl.load(ops.residual + base + H, mask=mask, other=0.0).to(gl.float32)
@@ -282,17 +287,16 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
     e2 = gl.load(ops.pre + r * 4 + 2, mask=live, other=0.0)
     e3 = gl.load(ops.pre + r * 4 + 3, mask=live, other=0.0)
     pres = (e0, e1, e2, e3)
-    if WAIT:
-        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
-        mb.poll_flags("attn_sum", lanes * 0 + task)
-        gl.barrier()
-        mb.stamp(STAGE, trace.READY)
-        x = cdna4.buffer_load(
-            ops.x, r[:, None] * H + c[None, :], mask=mask, other=0.0, cache=".cv"
-        )
-    else:
-        x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
-    x = x.to(gl.float32)
+    return r, c, mask, base, (r0, r1, r2, r3), posts, combs, pres
+
+
+@gluon.jit
+def slice_finish(mb, task, ops, operands, x, STAGE: gl.constexpr):
+    """``slice``'s arithmetic on ``slice_operands``' ``operands`` and the
+    FP32 ``x`` tile (``slice_layout``); writes and raises ``seam_lin``."""
+    r, c, mask, base, streams, posts, combs, pres = operands
+    r0, r1, r2, r3 = streams
+    layout: gl.constexpr = slice_layout(gl.num_warps())
     acc = gl.zeros([ROW_TILE, COLS], gl.float32, layout)
     for h in gl.static_range(4):
         p = posts[h]
@@ -324,6 +328,31 @@ def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
     )
     mb.raise_flag("seam_lin", task)
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
+    """Columns ``32 task ..`` of every row: settle the streams, collapse.
+    With ``WAIT`` (K2's FFN seam) ``x`` is the same launch's attention
+    all-reduce output: the task polls flag ``task`` of ``attn_sum``
+    (``wo.attn_reduce_stage`` task ``task`` sums exactly these 32 columns of
+    every row) and loads ``x`` past the caches."""
+    mb.stamp(STAGE, trace.START)
+    # The operands that do not depend on x load first: with WAIT their
+    # latency then overlaps the poll instead of following it.
+    operands = slice_operands(mb, task, ops)
+    r, c, mask = operands[0], operands[1], operands[2]
+    if WAIT:
+        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
+        mb.poll_flags("attn_sum", lanes * 0 + task)
+        gl.barrier()
+        mb.stamp(STAGE, trace.READY)
+        x = cdna4.buffer_load(
+            ops.x, r[:, None] * H + c[None, :], mask=mask, other=0.0, cache=".cv"
+        )
+    else:
+        x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
+    slice_finish(mb, task, ops, operands, x.to(gl.float32), STAGE)
 
 
 @gluon.jit
@@ -597,6 +626,9 @@ __all__ = [
     "mix_stage",
     "norm_stage",
     "operand_table",
+    "slice_finish",
+    "slice_layout",
+    "slice_operands",
     "slice_stage",
     "stages",
 ]
