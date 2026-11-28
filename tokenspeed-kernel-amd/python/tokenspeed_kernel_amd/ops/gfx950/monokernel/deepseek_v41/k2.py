@@ -28,7 +28,11 @@
   ``wo_b`` alone (``wo.py``) on wo_a's FP8 codes the host supplies, equal
   to the regular ``gluon_mm_mxfp8_decode_gfx950`` bit for bit.
 
-``wo_a``, the attention all-reduce, the FFN seam and the MoE join
+* ``wo_a_kernel`` / ``wo_a_plan``: ``wo_a`` alone (``wo.py``) with wo_b's
+  FP8 input quantization, equal to the regular grouped decode GEMM with its
+  quantizing epilogue bit for bit.
+
+The attention all-reduce, the FFN seam and the MoE join
 this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
 order and polls nothing, so the launch is deadlock-free with all 256 CTAs
@@ -185,11 +189,45 @@ def wo_b_plan(rows: int, k: int) -> Plan:
     )
 
 
+@gluon.jit
+def wo_a_kernel(
+    scratch,
+    step,
+    operands,
+    trace_buf,
+    PLAN: gl.constexpr,
+    GROUPS: gl.constexpr,
+    X_ROW: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    SPLITS: gl.constexpr,
+):
+    """``wo_a`` of ``R`` rows of ``GROUPS`` groups with its FP8 output
+    quantization; launch with ``num_warps=wo.NUM_WARPS``."""
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = wo.WoaOperands(*operands)
+    wo.wo_a_stages(mb, ops, PLAN, GROUPS, X_ROW, BLOCK_K, SPLITS)
+    trace.flush(table, trace_buf)
+
+
+def wo_a_plan(rows: int, groups: int) -> Plan:
+    # wo_a in rounds from CTA 0; the row quantization on CTAs 160..
+    return Plan(
+        grid=GRID,
+        stages=wo.wo_a_plan_stages({"wo_a": 0, "wo_a_quant": 160}, rows, groups),
+        regions=wo.REGIONS,
+        rows=rows,
+        chain=1,
+    )
+
+
 __all__ = [
     "GRID",
     "attn_constants",
     "attn_kernel",
     "attn_plan",
+    "wo_a_kernel",
+    "wo_a_plan",
     "wo_b_kernel",
     "wo_b_plan",
 ]

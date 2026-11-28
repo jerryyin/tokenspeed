@@ -19,7 +19,28 @@
 # SOFTWARE.
 
 
-"""K2's ``wo_b`` stage: the attention output projection of a rank.
+"""K2's ``wo_a`` and ``wo_b`` stages: the attention output projection of a
+rank.
+
+``wo_a`` (``grouped_bf16_projection_quantize_fp8`` on the gfx950 decode path:
+``gluon_mm_a16w16_medium_gfx950`` with ``GROUPS`` and ``QUANT_OUT``, launched
+by ``launch_gluon_grouped_mm_a16w16_decode_gfx950``) projects each of the
+rank's ``o_groups / tp`` groups of 8 heads (K 4096 BF16) to 1024 BF16
+columns and stores the group-32 E4M3 codes and UE8M0 scales of the BF16
+result, wo_b's input. Two stages run it, equal bit for bit:
+
+* ``wo_a``, ``groups x tiles x splits`` tasks of a ``front.gemv_tile``
+  tile: the regular kernel's chain, ``acc = mfma(a, b, acc)`` from zero over
+  the split's K range one ``BLOCK_K`` tile at a time (the same
+  ``cdna4.mfma`` call on the same tile depth, BF16 16x16x32 instructions),
+  with the regular configuration's ``BLOCK_K`` and split count at the
+  launch's row count (``wo_a_config``: 256 / 4 splits up to 16 rows, 512 / 4
+  at 32, 512 / 2 at 48); the FP32 partial is written through and flag ``t``
+  of ``wo_a_part`` raised.
+* ``wo_a_quant``, one task a row: polls every ``wo_a`` flag, sums the row's
+  partials in split order from split 0 (as the regular kernel's last split
+  does), rounds to BF16 and quantizes each 32 columns as its ``QUANT_OUT``
+  epilogue does.
 
 TokenSpeed's regular gfx950 decode runs ``wo_b`` (``DeepseekV41Attention``,
 ``models/deepseek_v41.py``) as ``gluon_mm_mxfp8_decode_gfx950``
@@ -71,7 +92,16 @@ N = gl.constexpr(HIDDEN)
 GROUP = gl.constexpr(32)
 SUM_BLOCK = gl.constexpr(1024)  # columns a wo_b_sum step covers
 # One flag a split task (the most tasks: 16-column tiles).
-REGIONS = (("wo_b_part", HIDDEN // 16 * MAX_SPLITS),)
+WOA_N = 1024  # wo_a's output columns a group (o_lora_rank)
+WOA_K = 4096  # wo_a's K a group (8 heads x 512)
+WN = gl.constexpr(WOA_N)  # the same, for the stages
+WK = gl.constexpr(WOA_K)
+WOA_MAX_GROUPS = 4  # TP2
+WOA_MAX_SPLITS = 4
+REGIONS = (
+    ("wo_b_part", HIDDEN // 16 * MAX_SPLITS),
+    ("wo_a_part", WOA_MAX_GROUPS * WOA_N // 16 * WOA_MAX_SPLITS),
+)
 
 assert HIDDEN % 1024 == 0
 
@@ -90,6 +120,37 @@ def wo_b_splits(rows: int, k: int) -> int:
     ):
         raise ValueError(f"unsupported wo_b split {splits} at {rows} rows, K {k}")
     return splits
+
+
+def wo_a_config(rows: int, groups: int) -> tuple[int, int]:
+    """``(BLOCK_K, splits)`` of the regular grouped decode GEMM of ``wo_a``
+    at ``rows`` rows (``_choose_grouped_decode_config``)."""
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        _choose_grouped_decode_config,
+    )
+
+    config = _choose_grouped_decode_config(rows, groups, WOA_N, WOA_K)
+    if config is None:
+        raise ValueError(f"no regular wo_a config at {rows} rows")
+    block_k, splits = config[2], config[6]
+    if WOA_K % (splits * block_k) or splits < 2 or splits > WOA_MAX_SPLITS:
+        raise ValueError(f"unsupported wo_a split {splits} x {block_k} at {rows}")
+    return block_k, splits
+
+
+def wo_a_tasks(rows: int, groups: int) -> int:
+    return groups * WOA_N // front.gemv_tile(rows)[1] * wo_a_config(rows, groups)[1]
+
+
+def wo_a_plan_stages(
+    bases: dict[str, int], rows: int, groups: int
+) -> tuple[Stage, ...]:
+    """``wo_a`` and ``wo_a_quant`` at ``bases``."""
+    first, first_q = placement(bases, ("wo_a", "wo_a_quant"))
+    return (
+        Stage("wo_a", wo_a_tasks(rows, groups), first, writes=("wo_a_part",)),
+        Stage("wo_a_quant", rows, first_q, reads=("wo_a_part",)),
+    )
 
 
 def wo_b_tasks(rows: int, k: int) -> int:
@@ -120,6 +181,128 @@ class WoOperands:
     w_scales: gl.tensor  # UE8M0 [5120, K / 32]
     partial: gl.tensor  # FP32 [splits, R, 5120] (launch scratch)
     out: gl.tensor  # BF16 [R, 5120]
+
+
+@aggregate
+class WoaOperands:
+    """``wo_a``'s tensors (``R`` rows)."""
+
+    x: gl.tensor  # BF16 [R, groups, 4096], row stride X_ROW, unit inner
+    w: gl.tensor  # BF16 [groups, 1024, 4096] contiguous
+    partial: gl.tensor  # FP32 [splits, R, groups x 1024] (launch scratch)
+    codes: gl.tensor  # E4M3 [R, groups x 1024]: wo_b's input
+    scales: gl.tensor  # UE8M0 [R, groups x 1024 / 32]
+
+
+@gluon.jit
+def wo_a_stage(
+    mb,
+    task,
+    ops,
+    GROUPS: gl.constexpr,
+    X_ROW: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    SPLITS: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Split ``s`` of column tile ``tile`` of group ``g`` (``task = (s x
+    GROUPS + g) x tiles + tile``) of ``wo_a`` for every row."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RT: gl.constexpr = front._rt(R)
+    CT: gl.constexpr = front._ct(R)
+    TILES: gl.constexpr = WN // CT
+    SPLIT_K: gl.constexpr = WK // SPLITS
+    mfma: gl.constexpr = front._gemv_layouts(R)
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 8)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
+    mb.stamp(STAGE, trace.READY)
+    tile = task % TILES
+    g = (task // TILES) % GROUPS
+    split = task // (TILES * GROUPS)
+    ra = gl.arange(0, RT, gl.SliceLayout(1, dot_a))
+    ka = gl.arange(0, BLOCK_K, gl.SliceLayout(0, dot_a))
+    a_off = gl.minimum(ra, R - 1)[:, None] * X_ROW + g * WK + ka[None, :]
+    kb = gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
+    nb = tile * CT + gl.arange(0, CT, gl.SliceLayout(0, dot_b))
+    b_off = (g * WN + nb[None, :]) * WK + kb[:, None]
+    acc = gl.zeros([RT, CT], gl.float32, mfma)
+    for c in gl.static_range(SPLIT_K // BLOCK_K):
+        k0 = split * SPLIT_K + c * BLOCK_K
+        a = gl.amd.cdna4.buffer_load(ops.x, a_off + k0, cache=".cv")
+        b = gl.amd.cdna4.buffer_load(ops.w, b_off + k0)
+        acc = gl.amd.cdna4.mfma(a, b, acc)
+    mb.stamp(STAGE, trace.COMPUTED)
+    rows = gl.arange(0, RT, gl.SliceLayout(1, mfma))
+    cols = g * WN + tile * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
+    gl.amd.cdna4.buffer_store(
+        acc,
+        ops.partial,
+        (split * R + rows[:, None]) * (GROUPS * WN) + cols[None, :],
+        mask=(rows < R)[:, None] & (cols >= 0)[None, :],
+        cache=".wt",
+    )
+    mb.raise_flag("wo_a_part", task)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def wo_a_quant_stage(
+    mb, row, ops, GROUPS: gl.constexpr, SPLITS: gl.constexpr, STAGE: gl.constexpr
+):
+    """Row ``row``'s codes and scales: the split partials summed in split
+    order from split 0, rounded to BF16, then each 32 columns quantized as
+    the regular ``QUANT_OUT`` epilogue does."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    COLS: gl.constexpr = GROUPS * WN
+    TASKS: gl.constexpr = COLS // front._ct(R) * SPLITS
+    flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_flags("wo_a_part", gl.minimum(gl.arange(0, 1024, flags), TASKS - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NW], [0])
+    for b in gl.static_range(COLS // 2048):
+        col = b * 2048 + gl.arange(0, 2048, layout)
+        acc = gl.amd.cdna4.buffer_load(ops.partial, row * COLS + col, cache=".cv")
+        for s in gl.static_range(1, SPLITS):
+            acc += gl.amd.cdna4.buffer_load(
+                ops.partial, (s * R + row) * COLS + col, cache=".cv"
+            )
+        values = gl.reshape(acc.to(gl.bfloat16).to(gl.float32), [64, 32])
+        amax = gl.maximum(gl.max(gl.abs(values), 1), 1.0e-4)
+        bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+        codes = gl.reshape((values * inverse[:, None]).to(gl.float8e4nv), [2048])
+        codes = gl.convert_layout(codes, layout)
+        gl.amd.cdna4.buffer_store(codes, ops.codes, row * COLS + col)
+        grp = gl.arange(0, 64, gl.SliceLayout(1, values.type.layout))
+        gl.amd.cdna4.buffer_store(
+            exponent.to(gl.uint8), ops.scales, row * (COLS // 32) + b * 64 + grp
+        )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def wo_a_stages(
+    mb,
+    ops,
+    PLAN: gl.constexpr,
+    GROUPS: gl.constexpr,
+    X_ROW: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    SPLITS: gl.constexpr,
+):
+    """The ``wo_a`` rounds, then the row quantization."""
+    G: gl.constexpr = schedule.grid(PLAN)
+    first, rounds = schedule.stage_rounds(PLAN, "wo_a")
+    for i in range(rounds):
+        wo_a_stage(mb, first + i * G, ops, GROUPS, X_ROW, BLOCK_K, SPLITS, "wo_a")
+    task, active = schedule.stage_task(PLAN, "wo_a_quant")
+    if active:
+        wo_a_quant_stage(mb, task, ops, GROUPS, SPLITS, "wo_a_quant")
 
 
 @gluon.jit
@@ -227,7 +410,16 @@ __all__ = [
     "MAX_SPLITS",
     "NUM_WARPS",
     "REGIONS",
+    "WOA_K",
+    "WOA_N",
     "WoOperands",
+    "WoaOperands",
+    "wo_a_config",
+    "wo_a_plan_stages",
+    "wo_a_quant_stage",
+    "wo_a_stage",
+    "wo_a_stages",
+    "wo_a_tasks",
     "stages",
     "wo_b_splits",
     "wo_b_stage",
