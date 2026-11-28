@@ -342,8 +342,9 @@ Each step lands with its tests passing, TP4 first:
    quantization; codes and scales `torch.equal` at 1 / 6 / 8 / 16 / 32 / 48
    rows on the first 16 heads of a padded attention output. TP4 only (the
    regular kernel has tuned configurations for 2 groups only).
-   Chained (r0003-d6, GPU test pending: `test_deepseek_v41_k2_gfx950.py`,
-   15 tests; offline builds in `test_deepseek_v41_attn_compile.py`):
+   Chained (r0003-d6; GPU-tested, r0003-d8: `test_deepseek_v41_k2_gfx950.py`
+   15 single-GPU tests passed; offline builds in
+   `test_deepseek_v41_attn_compile.py`, 50 passed):
    `k2.attn_wo_kernel` runs `attn_split` -> `attn_combine` -> `wo_a` ->
    `wo_a_quant` -> `wo_b` (-> `wo_b_sum`) in one launch. `attn_combine`
    writes the attention output through (`selected_reduce_program`'s
@@ -357,10 +358,10 @@ Each step lands with its tests passing, TP4 first:
    spills to VGPR lanes, as the attention alone). The stages run in that
    order on every CTA (`wo_a` from CTA 0, `wo_a_quant` and `wo_b_sum` on
    160..), each polling only earlier ones. Not yet placed for overlap
-   (`wo_a` / `wo_b` weights are issued only after the attention) and not
-   timed. The attention all-reduce joins the same launch at `world` > 1
-   (`attn_wo_plan(world=)`, r0003-d6, GPU test pending: 4 GPUs,
-   `test_attn_wo_all_reduce_equals_iris`, against the model's producer
+   (`wo_a` / `wo_b` weights are issued only after the attention). The
+   attention all-reduce joins the same launch at `world` > 1
+   (`attn_wo_plan(world=)`, r0003-d6; GPU-tested, r0003-d8: 4 GPUs,
+   `test_attn_wo_all_reduce_equals_iris` 6 passed, against the model's producer
    all-reduce `iris_all_reduce_symmetric`): the partial's producer (`wo_b`
    unsplit, `wo_b_sum` split) puts BF16 pairs to every rank's `attn_red`
    copy and raises `attn_red_flag` there; `attn_reduce` (160 tasks of 32
@@ -369,8 +370,22 @@ Each step lands with its tests passing, TP4 first:
    `reduced` through and raises `attn_sum` per task, so FFN `slice` task
    `t` (columns 32 t ..) can poll exactly `attn_sum` flag `t`. 449-457
    VGPRs at 4 ranks offline, no VGPR spill.
-5. Router and route built alone (r0003-d6, GPU test pending:
-   `test_deepseek_v41_route_gfx950.py`, 14 tests; `route.py`,
+   Timed (r0003-d8,
+   `tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/k2_bench.py
+   --part attn`, TP4 on 4 GPUs, CUDA graphs, 4 layers rotating, context
+   70000, with the FFN seam below): the launch is slower than the regular
+   chain it replaces (`selected_attention_rope`, `wo_a`, `wo_b`,
+   `iris_all_reduce_symmetric`, `mhc_post`, `mhc_apply_pre`,
+   `quantize_fp8`, `mhc_mixes`): 93.0 vs 63.2 us a layer at 6 rows, 173.3
+   vs 79.1 us at 48 rows. One traced launch at 6 rows: the attention stages
+   end at about 32 us (the regular attention kernel alone: 21.8 us),
+   `wo_a` at 40, `wo_a_quant` at 43, `wo_b` computes by 51 but its peer
+   puts end at 64-71, and the reduce and seam take about 28 us after the
+   last peer's flag. At 48 rows `attn_combine` starts at 43-93 us and
+   `wo_a` ends at 122. Placement for overlap (weights issued during the
+   attention, the puts and the reduce) is the next step.
+5. Router and route built alone (r0003-d6; GPU-tested, r0003-d8:
+   `test_deepseek_v41_route_gfx950.py` 14 passed, `_route_compile.py` 15; `route.py`,
    `k2.router_kernel`): `router`, 60 tasks of 64 experts x one 512-wide K
    split (each wave the regular router GEMV program's `mfma` of a
    `[16, 512] x [512, 16]` tile from zero), partials written through, then
@@ -379,8 +394,8 @@ Each step lands with its tests passing, TP4 first:
    `gluon_sqrt_softplus_topk_gfx950` with byte-identical gfx950
    instructions) on the partials read past the caches; bias and hash
    routing. Its input is the host's until the FFN seam joins K2.
-   K2 FFN seam (r0003-d7, GPU test pending: 4 GPUs,
-   `test_attn_wo_ffn_seam_equals_regular`, 6 tests): `attn_wo_plan(world >
+   K2 FFN seam (r0003-d7; GPU-tested, r0003-d8: 4 GPUs,
+   `test_attn_wo_ffn_seam_equals_regular` 6 passed): `attn_wo_plan(world >
    1, ffn_seam=True)` adds 1a-1c's stages after `attn_reduce` with
    `hc_ffn_*` and `ffn_norm` (`FFN_SEAM`; `slice_stage(WAIT=True)`: task
    `t` polls `attn_sum` flag `t`, on the CTA that summed those columns, and
@@ -395,8 +410,8 @@ Each step lands with its tests passing, TP4 first:
    instructions of `seam_kernel`, `k1_kernel` and `attn_wo_kernel` without
    the seam are byte-identical to before. Not at world 1 (the seam polls
    `attn_reduce`; a 1-rank K2 would flag `wo_b`'s output instead).
-   Shared expert built alone (r0003-d7, GPU test pending:
-   `test_deepseek_v41_shared_gfx950.py`, 13 tests; `shared.py`,
+   Shared expert built alone (r0003-d7; GPU-tested, r0003-d8:
+   `test_deepseek_v41_shared_gfx950.py` 13 passed, `_shared_compile.py` 7; `shared.py`,
    `k2.shared_kernel`): `sh_gate_up` (the regular gate/up decode GEMM's
    K order and its 5-way split at TP4, `front._gemv_chain`), `sh_act` (one
    task a row: split-order sum, BF16, then `_silu_and_mul_fp8_group32_ue8m0`'s
@@ -405,7 +420,10 @@ Each step lands with its tests passing, TP4 first:
    kernel's K-tail tile adds `+0` past K as the zero-filled chunk does), BF16
    partial written through under `sh_out`. TP4 only: TP8's gate/up split
    (8 over 160 groups) and TP2's down K (36 groups, no regular tail) are not
-   whole GEMV chunks. Offline 225-343 VGPRs, no spill. Chaining it into
+   whole GEMV chunks. Offline 225-343 VGPRs, no spill. Timed alone
+   (r0003-d8, `k2_bench.py --part shared`, one GPU, 16 layers rotating):
+   15.2 vs 16.1 us for the regular `mm` -> `silu_and_mul_quantize_fp8_group32`
+   -> `mm` at 6 rows, 21.7 vs 19.4 us at 48 rows. Chaining it into
    K2 is next: `sh_gate_up` then polls `seam_in` (`shared_stages(WAIT=True)`
    is in place, not yet launched), and the weights of both GEMVs should be
    issued on CTAs idle during the attention.
