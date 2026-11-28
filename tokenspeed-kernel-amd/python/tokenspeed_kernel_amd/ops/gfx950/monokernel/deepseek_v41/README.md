@@ -277,15 +277,19 @@ Each step lands with its tests passing, TP4 first:
    launches, and the seam + front K1, all `torch.equal`). First timing
    (`tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/
    k1_bench.py`, one GPU, CUDA graphs, 16 layers' weights rotating): the K1
-   launch takes about 84 us at 6 rows and 98 us at 48, against about 36 and
-   48 us for the regular kernels it replaces run in series. Its trace puts
-   the time in the two GEMV stages: about 10 us a `qkv_a` task (560 tasks,
-   3 rounds at 6 rows) and 11 us a `wq_b` task (2 rounds; the RoPE-tail
-   tasks, which run the chain twice, about 20 us), while the seam ends by
-   about 14 us and `q_norm` / `kv_insert` take about 2 us. Wide loads
-   staged through LDS one chunk ahead did not shorten a task (bits
-   unchanged), so the next step profiles the GEMV task (one wave a SIMD)
-   before tuning it. The K1 launch writes the SWA record to the cache only:
+   launch took about 84 us at 6 rows and 97 us at 48, against about 36 and
+   47 us for the regular kernels it replaces run in series, nearly all of it
+   in the two GEMV stages (about 10 us a `qkv_a` task, 3 rounds at 6 rows,
+   and 11 us a `wq_b` task, 2 rounds), which loaded each group's operands
+   byte by byte in the MFMA layouts, one memory round trip a group. Staging
+   chunks of 8 groups through swizzled LDS, all loads issued up front,
+   brought the launch to about 50 us at 6 rows and 61 us at 48 (bits
+   unchanged); a `qkv_a` task still takes about 4.5 us and a `wq_b` task
+   about 5 (its RoPE-tail tasks, which run the chain twice, about 10), while
+   the seam ends by about 14 us and `q_norm` / `kv_insert` take about
+   2 us. The GEMV task (one wave a SIMD) is the next thing to profile and
+   tune; K1 is not yet a saving.
+   The K1 launch writes the SWA record to the cache only:
    K2 is the next launch, so the record is visible to its attention without
    a mailbox copy; a verify's own rows reach K2 through the cache.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
