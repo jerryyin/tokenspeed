@@ -307,13 +307,19 @@ def instructions(asm: str) -> list[str]:
 
 def mono_isa(out: Path) -> None:
     """``--mono-isa DIR``: write the instructions of the monokernel launches
-    a change to shared stages (``seam.py``, ``front.py``'s GEMV, ``wo.py``)
-    may reach without meaning to: ``seam_kernel`` and ``k1_kernel``
-    (``test_deepseek_v41_front_compile.py``'s builds) and ``attn_wo_kernel``
-    at 4 ranks without the FFN seam, at 1 / 6 / 48 rows. Run this file of the
-    newer revision against both trees (it builds older revisions too), then
-    ``--compare`` the two directories."""
+    a change to shared stages (``seam.py``, ``front.py``'s GEMV, ``wo.py``,
+    ``shared.py``, ``experts.py``) may reach without meaning to:
+    ``seam_kernel`` and ``k1_kernel`` (``test_deepseek_v41_front_compile.py``'s
+    builds), ``attn_wo_kernel`` at 4 ranks without the FFN seam and
+    ``shared_kernel`` at TP4 (``test_deepseek_v41_shared_compile.py``'s build)
+    at 1 / 6 / 48 rows, and ``experts_kernel`` at 4 ranks
+    (``test_deepseek_v41_experts_compile.py``'s build) at 1 / 6 rows (the
+    regular dispatch refuses 48). Run this file of the newer revision against
+    both trees (it builds older revisions too), then ``--compare`` the two
+    directories."""
+    import test_deepseek_v41_experts_compile as experts_compile
     import test_deepseek_v41_front_compile as front_compile
+    import test_deepseek_v41_shared_compile as shared_compile
 
     out.mkdir(parents=True, exist_ok=True)
     module = sys.modules[__name__]
@@ -338,7 +344,20 @@ def mono_isa(out: Path) -> None:
                 module,
                 lambda r=rows: compile_attn_wo(r, 512, world=4, rank=1),
             ),
+            (
+                f"shared-r{rows}",
+                shared_compile,
+                lambda r=rows: shared_compile.compile_shared(r),
+            ),
         ]
+        if rows in experts_compile.ROWS:
+            builds.append(
+                (
+                    f"experts4-r{rows}",
+                    experts_compile,
+                    lambda r=rows: experts_compile.compile_experts(r, world=4),
+                )
+            )
     for name, owner, build in builds:
         owner._isa_counts = capture
         try:
