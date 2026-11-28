@@ -284,6 +284,7 @@ def bench(
             seam_ops,
             ops,
             PAGES,
+            ts[i]["cache"].stride(0),
             trace_buf,
             plan.key,
             EPS,

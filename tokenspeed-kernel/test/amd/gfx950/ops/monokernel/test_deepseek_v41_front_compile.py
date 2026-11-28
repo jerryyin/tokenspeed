@@ -92,6 +92,7 @@ def compile_front(rows: int, heads: int) -> dict[str, int]:
         "step": "*i32",
         "operands": FRONT_TYPES,
         "num_pages": "i32",
+        "swa_page_stride": "i64",
     }
     constants = {
         "trace_buf": None,
@@ -126,6 +127,7 @@ def compile_k1(rows: int) -> dict[str, int]:
         "seam_operands": SEAM_TYPES,
         "operands": FRONT_TYPES,
         "num_pages": "i32",
+        "swa_page_stride": "i64",
     }
     constants = {
         "trace_buf": None,

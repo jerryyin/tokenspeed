@@ -197,7 +197,19 @@ def _check_front(out, cache, ref, ref_cache, heads):
     assert torch.equal(cache, ref_cache)
 
 
-def _front_launch(plan, scratch, rows, heads, step, eps, seed):
+def _padded(cache, page_pad: int):
+    """``cache`` copied into pages ``page_pad`` bytes apart (a pool that pads
+    its SWA pages, as the V4.1 cache pool does), and the backing buffer."""
+    pages = cache.shape[0]
+    backing = torch.randint(
+        0, 256, (pages, cache[0].numel() + page_pad), dtype=torch.uint8
+    ).cuda()
+    view = backing[:, : cache[0].numel()].view(pages, *cache.shape[1:])
+    view.copy_(cache)
+    return view
+
+
+def _front_launch(plan, scratch, rows, heads, step, eps, seed, page_pad=0):
     g = torch.Generator().manual_seed(seed)
     codes = _fp8((rows, HIDDEN), 64.0, g).cuda()
     scales = torch.randint(118, 126, (rows, HIDDEN // 32), generator=g)
@@ -205,6 +217,9 @@ def _front_launch(plan, scratch, rows, heads, step, eps, seed):
     weights = _weights(heads, seed + 1)
     positions, slots, cache = _rows(rows, seed + 2)
     ref_cache = cache.clone()
+    if page_pad:
+        cache = _padded(cache, page_pad)
+        assert cache.stride(0) == KV_PAGE_ROWS * SWA_RECORD_BYTES + page_pad
     ref = _regular_front(
         codes, scales, weights, positions, slots, ref_cache, heads, eps
     )
@@ -216,6 +231,7 @@ def _front_launch(plan, scratch, rows, heads, step, eps, seed):
         torch.full((1,), step, dtype=torch.int32, device="cuda"),
         operands,
         PAGES,
+        cache.stride(0),
         None,
         plan.key,
         eps,
@@ -238,6 +254,19 @@ def test_front_equals_regular_kernels(rows, heads, eps):
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     for step in range(1, 5):  # the same scratch serves every launch (new tag)
         _front_launch(plan, scratch, rows, heads, step, eps, 1000 * rows + step)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 48])
+def test_front_writes_padded_swa_pages(rows):
+    """The SWA record lands at the pool's page stride: pages padded as the
+    V4.1 cache pool pads them (its page stride is not 64 x 528 B) hold the
+    regular kernel's bytes."""
+    plan = k1.front_plan(rows, 16)
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    for step in range(1, 3):
+        _front_launch(
+            plan, scratch, rows, 16, step, 1e-20, 5000 + 10 * rows + step, 4096
+        )
 
 
 def test_front_alternating_rows_share_scratch():
@@ -298,6 +327,7 @@ def test_k1_equals_regular_chain(rows):
             seam_operands,
             operands,
             PAGES,
+            cache.stride(0),
             None,
             plan.key,
             eps,

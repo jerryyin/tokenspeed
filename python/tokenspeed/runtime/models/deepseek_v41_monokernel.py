@@ -672,6 +672,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
                 step,
                 operands,
                 num_pages,
+                cache.stride(0),
                 None,
                 plan.key,
                 self.attn.q_norm.variance_epsilon,
@@ -709,6 +710,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             seam_operands,
             operands,
             num_pages,
+            cache.stride(0),
             None,
             plan.key,
             eps,
@@ -892,11 +894,6 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
         )
         swa_cache, global_cache = backend.monokernel_layer_caches(self.layer_id)
         swa_cache = paged(swa_cache, SWA_RECORD)
-        if swa_cache.stride(0) != PAGE_ROWS * SWA_RECORD:
-            raise RuntimeError(
-                "the K1 front writes dense SWA pages; this pool pads them "
-                f"(page stride {swa_cache.stride(0)} B)"
-            )
         if global_cache is not None:
             global_cache = paged(global_cache, GLOBAL_RECORD)
         self._k1(

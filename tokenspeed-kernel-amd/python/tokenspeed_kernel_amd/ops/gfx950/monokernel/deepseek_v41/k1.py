@@ -39,7 +39,7 @@ front.NUM_WARPS`` and ``_extern.extern_compile_options()``.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front, seam
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
@@ -96,7 +96,9 @@ def seam_plan(rows: int) -> Plan:
 
 
 @gluon.jit
-def _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT):
+def _front_stages(
+    mb, ops, num_pages, page_stride, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT
+):
     G: gl.constexpr = schedule.grid(PLAN)
     R: gl.constexpr = schedule.rows(PLAN)
     # Every round's weights of both GEMV stages are issued first: they need
@@ -125,18 +127,21 @@ def _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT):
         front.q_norm_stage(mb, task, ops, Q_EPS, SPLITS, "q_norm")
     task, active = schedule.stage_task(PLAN, "kv_insert")
     if active:
-        front.kv_insert_stage(mb, task, ops, num_pages, KV_EPS, SPLITS, "kv_insert")
+        front.kv_insert_stage(
+            mb, task, ops, num_pages, page_stride, KV_EPS, SPLITS, "kv_insert"
+        )
     for i in gl.static_range(WQB_ROUNDS):
         if i < rounds_b:
             front.wq_b_stage(mb, first_b + i * G, ops, wqb_w[i], HP, "wq_b")
 
 
-@gluon.jit(do_not_specialize=("num_pages",))
+@gluon.jit(do_not_specialize=("num_pages", "swa_page_stride"))
 def front_kernel(
     scratch,
     step,
     operands,
     num_pages,
+    swa_page_stride: tl.int64,
     trace_buf,
     PLAN: gl.constexpr,
     Q_EPS: gl.constexpr,
@@ -147,17 +152,20 @@ def front_kernel(
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = front.FrontOperands(*operands)
-    _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, False)
+    _front_stages(
+        mb, ops, num_pages, swa_page_stride, PLAN, Q_EPS, KV_EPS, SPLITS, HP, False
+    )
     trace.flush(table, trace_buf)
 
 
-@gluon.jit(do_not_specialize=("num_pages",))
+@gluon.jit(do_not_specialize=("num_pages", "swa_page_stride"))
 def k1_kernel(
     scratch,
     step,
     seam_operands,
     operands,
     num_pages,
+    swa_page_stride: tl.int64,
     trace_buf,
     PLAN: gl.constexpr,
     EPS: gl.constexpr,
@@ -183,7 +191,7 @@ def k1_kernel(
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         seam.gate_stage(mb, task, s_ops, EPS, HC_EPS, SINKHORN_ITERS, "gate")
-    _front_stages(mb, ops, num_pages, PLAN, EPS, EPS, SPLITS, HP, True)
+    _front_stages(mb, ops, num_pages, swa_page_stride, PLAN, EPS, EPS, SPLITS, HP, True)
     trace.flush(table, trace_buf)
 
 

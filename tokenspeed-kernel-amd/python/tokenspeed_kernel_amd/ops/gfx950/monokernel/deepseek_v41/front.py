@@ -243,7 +243,7 @@ class FrontOperands:
     kv_norm_weight: gl.tensor  # BF16 [512]
     positions: gl.tensor  # int [R] (negative: padding, rotated as 0)
     cos_sin: gl.tensor  # FP32 [positions, 64]: cos (32) | sin (32)
-    cache: gl.tensor  # uint8 [pages, 64 x 528]: the layer's SWA pages
+    cache: gl.tensor  # uint8 [pages, 64 x 528] at the launch's page stride
     slots: gl.tensor  # int64 [R]: physical SWA slot of the row
     wq_b: gl.tensor  # E4M3 [heads x 512, 1280]: the rank's wq_b rows
     wq_b_scales: gl.tensor  # UE8M0 [heads x 512, 40]
@@ -590,12 +590,15 @@ def kv_insert_stage(
     row,
     ops,
     num_pages,
+    page_stride,
     EPS: gl.constexpr,
     SPLITS: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """Row ``row``'s SWA record, as ``_swa_rope_insert`` (``"swa"`` format,
-    deferred ``kv_norm``) computes and writes it."""
+    deferred ``kv_norm``) computes and writes it, into page ``slot // 64``
+    at ``page_stride`` bytes a page (the pool's page stride: dense pages
+    are 64 x 528 B, a pool may pad them)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -636,13 +639,13 @@ def kv_insert_stage(
     page = gl.maximum(slot, 0) // PAGE_ROWS
     at = gl.maximum(slot, 0) % PAGE_ROWS
     gl.store(
-        ops.cache + page * PAGE_BYTES + at * D + d,
+        ops.cache + page * page_stride + at * D + d,
         quantized.to(gl.uint8, bitcast=True),
         mask=live & full,
     )
     s = gl.arange(0, D // 32, layout=gl.SliceLayout(1, groups.type.layout))
     gl.store(
-        ops.cache + page * PAGE_BYTES + PAGE_ROWS * D + at * RECORD_SCALES + s,
+        ops.cache + page * page_stride + PAGE_ROWS * D + at * RECORD_SCALES + s,
         exponent.to(gl.uint8),
         mask=live & (s < RECORD_SCALES),
     )
