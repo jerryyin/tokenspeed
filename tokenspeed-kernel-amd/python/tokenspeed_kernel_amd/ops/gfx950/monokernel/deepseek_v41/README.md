@@ -15,8 +15,14 @@ scratch areas), tested by
 and the first stages, the whole mHC seam (`seam.py`: `slice`, `norm`,
 and 1c as `mix` + `gate`), equal to the regular `mhc_post` /
 `mhc_apply_pre` / `mhc_apply_pre_quantize_fp8` / `mhc_mixes` bit for bit
-(`test_deepseek_v41_seam_gfx950.py`). The other stages are the plan, in the
-order of [Build order](#build-order).
+(`test_deepseek_v41_seam_gfx950.py`). The K1 attention front
+(`front.py`: `qkv_a`, `q_norm`, `kv_insert`, `wq_b`) and the K1 launches
+(`k1.py`: the front alone, and the seam + front as the K1 of an SWA layer)
+are written to the same bit target against the regular front kernels
+(`test_deepseek_v41_front_gfx950.py`); they compile for gfx950
+(`test_deepseek_v41_front_compile.py`, no GPU needed) and their GPU test
+is pending. The other stages are the plan, in the order of
+[Build order](#build-order).
 
 ## Why two launches, not one
 
@@ -60,9 +66,11 @@ Every layer uses the same split, so the indexer layers only add K2i.
   the FP4 index plane of `ops/gfx950/attention/dsv41/indexer.py`, and the
   compressor's ring state as `write_compressor_tail` keeps it. Prefill, the
   regular decode and the monokernel follow each other on one request.
-- Rows: request-major, chain 1 (decode) or 6 (verify of 5 drafts); the
-  verify's own tokens' SWA rows reach later rows of the launch through the
-  mailbox, not the cache (the cache write of another CTA need not be visible).
+- Rows: request-major, chain 1 (decode) or 6 (verify of 5 drafts). K1
+  writes every row's SWA record to the cache and K2, the next launch, reads
+  it there, so a verify's own tokens' rows reach the attention through the
+  cache (the kernel boundary makes them visible); a stage that read another
+  CTA's record within one launch would need the mailbox instead.
 - Routing: V4.1 routes every layer with its learned gate (`sqrtsoftplus` +
   `gate.bias`, top-6, renormalized, x 1.5); it has no hash-routed layers
   (TokenSpeed's model refuses `num_hash_layers != 0`, and `dims.
@@ -86,10 +94,10 @@ TokenSpeed's Gluon framework (`mailbox.py`, `mx.py`, `bf16.py`, `plan.py`,
 | 1a | `slice` | 160 (32 cols x 4 streams) | fold the pending post into the residual (`mhc_post` order), collapse with the incoming `pre_mix`, partial `hc_attn_fn` projection and sum of squares of the settled residual | `mhc_post`, `mhc_apply_pre` of the attention seam (15) | column-sliced seam: ATOM `kernels/attn_pre.py`, `kernels/mhc_cols.py` (MIT); vLLM `stages/seam.py` (Apache-2.0, from ATOM) |
 | 1b | `norm` | S | sum the slices' squares, `attn_norm` RMSNorm, group-32 E4M3 quantization of the input (the `wq_a_wkv` activation quant) | RMSNorm + FP8 quant nodes | same |
 | 1c | `mix`, `gate` | 160, S | the 24 mixes of the settled residual (the regular kernel's 160 decode K splits, then its split reduction) -> pre / post / comb (sigmoid, softmax, 20 Sinkhorn iterations) for this seam; off the critical path (only K2's FFN seam needs them) | `mhc_mixes` on the hc aux stream | vLLM `stages/seam.py` gate; ATOM attn_pre; the split itself is TokenSpeed's `gluon_mhc_mixes_*_gfx950` |
-| 1d | `qkv_a` | 112 (16 rows) | FP8 GEMV of the replicated `wq_a_wkv` (1792 rows) | `wq_a_wkv` FP8 GEMM (10) | FP8 GEMV with 32x32 UE8M0 blocks, rows packed into MFMA columns: ATOM `kernels/attn_pre.py` `gemv_fp8_mfmas`, `kernels/red.py` (MIT) |
-| 1e | `qkv_norm` | S | `q_norm` of the q latent (1280), `kv_norm` + RoPE of the latent KV row (512) | q/kv norm nodes | - |
-| 1f | `kv_insert` | S | SWA record of the row (E4M3 + E8M0 per 32, 528 B), into the cache and the mailbox | `write_decode_swa` | TokenSpeed's own record (`selected.py`) |
-| 1g | `wq_b` | 512 (16 rows) | FP8 GEMV of the rank's 16 heads x 512 + RoPE (+ the regular path's quantization of q) -> query buffer | `fused_q_weight` FP8 GEMM + RoPE/quant (14) | ATOM attn_pre `wqb` |
+| 1d | `qkv_a` | 112 x the regular GEMM's K splits (5 up to 32 rows: 560; 4 at 33-48: 448), in rounds | FP8 GEMV of the replicated `wq_a_wkv` (1792 rows, K 5120) -> FP32 split partials | `gluon_mm_mxfp8_decode_gfx950` of `wq_a_wkv` (9.4 traced, layer 5 of r0003-k1) | FP8 GEMV with the rows in the MFMA tile, split partials reduced by their consumer: ATOM `kernels/attn_pre.py`, `kernels/red.py` (MIT) |
+| 1e | `q_norm` | S | split sum (split order) -> BF16 `qkv`; `q_norm` of the q latent (1280) to BF16 (the indexer's input), group-32 E4M3 + UE8M0 | `_rmsnorm_fp8_group32_ue8m0` (6.2) | - |
+| 1f | `kv_insert` | S | split sum -> BF16 KV row; `kv_norm` to BF16, RoPE of dims 448-511, the 528 B record (512 E4M3, an UE8M0 per 32) into its page in place | `_swa_rope_insert` (`write_decode_swa`, 6.2) | TokenSpeed's own record and kernel |
+| 1g | `wq_b` | heads x 32 (512 at TP4, 2 rounds) | FP8 GEMV of the rank's heads x 512 (K 1280, unsplit) -> BF16, RoPE of each head's last 64 dims (the 4 tail tiles also compute their partner columns) -> the padded query buffer `[R, 64, 512]` | `gluon_mm_mxfp8_decode_gfx950` of `wq_b` + `_rope_pad_query` (8.1 + 7.4) | ATOM attn_pre `wqb` |
 | 1h | `compress` (owners 2, 8, 14, 20) | 64 (16 of 1024 or 512 cols) | compressor projection (`wkv` / `wgate`, BF16), the ratio-2 gate or ratio-1 pass, the ring update, `wk` + `k_norm` of the completed entry, the 288 B global record and the FP4 index key | `_write_global_kv`, `write_compressor_tail` (part of the 125-170 µs aux branch) | ATOM `kernels/compress.py` (MIT) |
 | 1i | `index_q` (index sources) | 256 + 2 | indexer `wq_b` (4096 rows, FP8) of the q latent, RoPE, FP4 quantization; `weights_proj` (32 rows, BF16) of the normed input | index query nodes of `_prepare_decode_index` | ATOM `kernels/index_query.py`; sgl-amd-mono `gfx950/attention/index_query.py` (Apache-2.0) |
 | 1j | `tap` (37, 38, 39) | S | `residual.mean(dim=1)` for the DSpark draft | the tap node | - |
@@ -154,9 +162,34 @@ its BF16 partial rows to the same offset of every peer's region on the
 framework's symmetric scratch (`mailbox.py` peer puts, system scope, tagged
 with the launch tag; bulk rows as plain words + one flag a task, as the design
 doc allows). The reducing task polls the flags of all ranks and sums in rank
-order in FP32, then rounds to BF16. The regular Iris one-shot all-reduce's
-order is pinned before this stage is written, so the attention output is the
-regular one bit for bit where the inputs are. Peer regions have two copies
+order in FP32, then rounds to BF16, in the regular all-reduce's order, so
+the attention output is the regular one bit for bit where the inputs are.
+
+The regular order K2's `attn_reduce` and `moe_reduce` reproduce
+(`tokenspeed_kernel/ops/communication/_iris/all_reduce.py`, the producer
+all-reduce the model's `wo_b` and MoE sum write into, and r0003-c1):
+
+- **One-shot** (`iris_pull_oneshot`): on rank `r`, element by element,
+  `acc = float(x_r)`, then `acc += float(x_p)` for `p = 0, 1, .., W-1`
+  skipping `r`, in FP32, then one BF16 rounding (RNE). The order starts at
+  the local rank, so from 3 ranks up the ranks' sums can differ in the last
+  bit (rank 0 sums `((x0 + x1) + x2) + x3`, rank 2 `((x2 + x0) + x1) + x3`);
+  K2 reproduces each rank's own order.
+- **Two-shot** (`iris_pull_twoshot`): the owner of each 1/W partition sums
+  `x_0 + x_1 + .. + x_{W-1}` in rank order in FP32 (`gl.sum` over the W
+  values one lane holds), rounds to BF16 and every rank gathers that
+  value, so all ranks agree.
+- **Which one**: the producer path takes the two-shot when the reduced
+  bytes reach `_PRODUCER_TWO_SHOT_MIN_BYTES` (`ops/communication/iris.py`):
+  160 KiB at 4 ranks (16 rows and more of 5120 BF16), 96 KiB at 8 ranks
+  (10 rows and more), when the payload splits into whole 8-byte words a
+  rank (`_use_two_stage_plain`; every row count of 5120 BF16 does); 2
+  ranks always take the one-shot. So K2 at TP4 sums
+  in the one-shot order up to 15 rows (decode C=1 and C=2 verify steps)
+  and in the two-shot order from 16 rows. Before writing K2, re-check
+  which kernel the model's all-reduce runs at each row count (the Lamport
+  variants in `iris.py` serve other paths; r0003-k1's trace showed
+  `iris_pull_oneshot` for both all-reduces at 6 rows). Peer regions have two copies
 picked by the launch parity; K1 and K2i make no peer traffic, so the parity
 flips once a layer, and a rank stays within one launch of its peers (each
 reduce waits on every rank's push).
@@ -196,8 +229,29 @@ trace (`trace.py`) decides every placement change.
   per-stage tolerances, and with the regular kernel; where a stage can follow
   the regular kernel's K order at no cost, it does and is tested with
   `torch.equal`.
-- Rows: every row of a 48-row launch equals its one-row launch bit for bit; a
-  verify of 6 tokens equals 6 decode steps.
+- The FP8 GEMVs follow the regular K order (decided for the front): the
+  regular `gluon_mm_mxfp8_decode_gfx950` (UE8M0 path) sums each output as
+  one BF16 16x16x32 MFMA a 32-wide scale group (exact products, the MFMA's
+  FP32 sum), `acc += partial * (row scale x column scale)` in group order
+  from zero within a K split, then the splits in split order. A 16-column
+  GEMV task with the same MFMA and operand layout reproduces every element
+  whatever its tile shape, so `qkv_a` and `wq_b` (and later `wo_a`, `wo_b`,
+  the shared expert) are tested with `torch.equal`, not a tolerance. The one
+  property this costs: the regular GEMM's K split depends on the row bucket
+  (`wq_a_wkv`: 5 splits up to 32 rows, 4 at 33-64), so `qkv_a` takes the
+  split of its row count (`front.qkv_splits`) and is bit-identical to the
+  regular kernel at every row count, while a row's `qkv` at 33-48 rows can
+  differ in the last bit from the same row at 1-32 rows, exactly as on the
+  regular path. Should a later performance change need another order (one
+  split count for all rows, a split for occupancy), that stage is compared
+  instead with an FP64 reference: each output within the FP32 summation
+  bound `n_terms x 2^-24 x sum_k |a_k w_k|` plus half a BF16 step, the same
+  bound the regular kernel meets, and the 5-layer, GSM8K and acceptance
+  gates decide; the change must say so in its commit.
+- Rows: every row of a 48-row launch equals its one-row launch bit for bit
+  except across the regular GEMMs' row buckets (above), where each row
+  equals the regular path's at that row count; a verify of 6 tokens equals
+  6 decode steps.
 - Layer and model: a 5-layer test (layers 0-4 at first, then 18-22 for the
   ratio switch and candidates, real checkpoint weights, TP4) against the
   regular `DeepseekV41DecoderLayer` chain; then GSM8K agreement, real DSpark
@@ -215,8 +269,14 @@ Each step lands with its tests passing, TP4 first:
    are done, and `gate` as two stages: `mix` (160 tasks, the regular
    mixes kernel's decode K splits) and `gate` (one task a row, its split
    reduction and Sinkhorn).
-3. K1 front: `qkv_a`, `qkv_norm`, `kv_insert`, `wq_b`; the whole K1 of an SWA
-   layer (0, 1, 3) against the regular attention front.
+3. K1 front: `qkv_a`, `q_norm`, `kv_insert`, `wq_b`; the whole K1 of an SWA
+   layer (0, 1, 3) against the regular attention front. Written
+   (`front.py`, `k1.py`; compiles for gfx950), GPU test pending
+   (`test_deepseek_v41_front_gfx950.py`: the front at 1/6/8/48 rows and
+   16/32 heads, alternating 6/48-row launches, and the seam + front K1, all
+   `torch.equal`). The K1 launch writes the SWA record to the cache only:
+   K2 is the next launch, so the record is visible to its attention without
+   a mailbox copy; a verify's own rows reach K2 through the cache.
 4. K2 attention back and attention all-reduce (`attn_split` to `attn_reduce`)
    at TP4 on 4 GPUs.
 5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
