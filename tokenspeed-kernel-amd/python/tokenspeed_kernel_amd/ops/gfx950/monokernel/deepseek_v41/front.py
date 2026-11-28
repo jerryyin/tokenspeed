@@ -71,8 +71,9 @@ Four stages run it, equal to those kernels bit for bit:
 * ``wq_b``, ``heads x 32`` tasks of 16 columns (two rounds at TP4): polls
   the rows' ``front_q`` flags, the same per-group MFMA chain over all of K
   (the regular decode configurations of ``wq_b`` never split K), BF16; the
-  four tiles of a head's RoPE tail also compute the partner columns
-  (``n ^ 1``) with the same chain and rotate as ``_rope_pad_query`` does.
+  four tiles of a head's RoPE tail take the partner columns (``n ^ 1``,
+  in the same 16-column tile) from their own accumulator and rotate as
+  ``_rope_pad_query`` does.
   The query goes to ``q_out`` ``[R, heads_padded, 512]``; padded heads are
   never written (the state allocates the buffer zeroed once).
 
@@ -519,6 +520,20 @@ def kv_insert_stage(
 
 
 @gluon.jit
+def _pair_swap(acc):
+    """``acc`` with columns ``n`` and ``n ^ 1`` exchanged: a tile's 16
+    columns start at a multiple of 16, so a RoPE partner is in the same
+    tile and its value is the tile's own (only moved, not recomputed)."""
+    NW: gl.constexpr = gl.num_warps()
+    mfma: gl.constexpr = _gemv_layouts()
+    whole: gl.constexpr = gl.BlockedLayout([1, TILE_N], [64, 1], [NW, 1], [1, 0])
+    pairs = gl.reshape(gl.convert_layout(acc, whole), [ROW_TILE, TILE_N // 2, 2])
+    even, odd = gl.split(pairs)
+    swapped = gl.reshape(gl.join(odd, even), [ROW_TILE, TILE_N])
+    return gl.convert_layout(swapped, mfma)
+
+
+@gluon.jit
 def wq_b_stage(mb, task, ops, HEADS_PADDED: gl.constexpr, STAGE: gl.constexpr):
     """Columns ``16 task ..`` of the rank's ``wq_b`` for every row, rounded
     to BF16, with ``_rope_pad_query``'s RoPE on a head's last 64 dims."""
@@ -540,17 +555,7 @@ def wq_b_stage(mb, task, ops, HEADS_PADDED: gl.constexpr, STAGE: gl.constexpr):
     d = n % D
     rows = gl.arange(0, ROW_TILE, gl.SliceLayout(1, mfma))
     if (task % (D // TILE_N)) * TILE_N >= ROPE_START:
-        partner = _gemv_chain(
-            ops.q_codes,
-            ops.q_scales,
-            ops.wq_b,
-            ops.wq_b_scales,
-            n ^ 1,
-            0,
-            GROUPS,
-            QR,
-            R,
-        )
+        partner = _pair_swap(acc)
         position = gl.load(ops.positions + gl.minimum(rows, R - 1)).to(gl.int64)
         position = gl.maximum(position, 0)
         pair = (d - ROPE_START) // 2
