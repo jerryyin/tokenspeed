@@ -1165,6 +1165,48 @@ calls the split launcher, which keeps one launch unless
 `split_select_slices_gfx950` cuts the rows; the block selector's step over
 block maxima stays on one launch.
 
+#### One-pass score and select (design; not built)
+
+The next step after one-tile captured scoring is to score inside the split
+select's launch 1: each `(row, slice)` CTA scores its slice's columns and
+keeps the slice's top `take` (column ordered, with their logits) in the
+`SPLIT` outputs it writes today, so launch 2 (`COL_MAP`) merges unchanged and
+no FP32 logits tensor exists. Exactness holds if the fused scores carry the
+scorer's bits: both must call one device function for a key tile (the
+`_score_token_chunk` MFMA sequence, compiled without FP contraction). Build
+that score-and-keep step as a device function
+(`_csa2_score_select_slice(q planes, weights, cache, table row, col0,
+ncols, take, LDS) -> survivors`) so a monokernel's in-kernel indexer (K2i)
+can call it with its own CTA-to-`(row, slice)` mapping.
+
+The selector reads its row twice (top-digit histogram, then the append of
+keys at or above the pivot digit; a region overflow takes a three-pass MSD
+radix), so a fused launch either keeps the slice's scores in LDS (at most
+about 32K FP32 columns, so at least 4 slices at 120K live rows) and runs the
+existing passes there, or streams: score a chunk, append in column order
+every key above the running threshold (the `take`-th key of what is kept)
+to an LDS buffer, and when the buffer fills, select its top `take` in LDS
+and raise the threshold. A later column never wins a tie against kept
+equal keys, so a strict comparison after the first compaction keeps the
+lowest-column ties, and the survivors equal the materialized `SPLIT`
+launch's. Neither needs width-sized scratch; the survivors take
+`Q x slices x take x 8` bytes (12.6 MB at 192 rows x 16 slices).
+
+Sizing, measured with `index_select_bench.py --indexer` on gfx950 (192
+rows, 120K live rows, 1M capacity, captured one tile): the layer takes
+354 us, the row select alone 74 us, so packing and scoring take about
+280 us. The FP32 logits round trip is 2 x 192 x 120K x 4 B = 184 MB, about
+23 us at 8 TB/s: dropping the logits saves that and part of the select's
+read, not more. Scoring is 189 GFLOP of scaled FP4 MFMA (about 19 us at
+peak) over 262 MB of distinct keys (32 requests x 8.2 MB, about 33 us), so
+the scorer, not the round trip, sets the layer time. A run where every row
+reads one stride-0 table row (`--shared-table`, the query-tile scorer, four
+queries a CTA) is no faster (363 us), so a request's rows already hit the
+cache for each other's keys. A fused launch pays off when its scoring loop
+is better than today's per-query CTAs of two warps (for example a request's
+6 rows x 32 heads as one 192-row MFMA operand per key tile, with
+multi-buffered page loads), not from removing the logits alone.
+
 #### Contract
 
 Visible lengths are bounded by the block table's row capacity in each consumer,
