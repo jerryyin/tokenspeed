@@ -30,11 +30,11 @@ instructions unchanged)."""
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 
 import pytest
+from test_deepseek_v41_front_compile import _isa_counts
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
@@ -69,14 +69,6 @@ SCALARS = {
     "global_capacity": "i32",
     "num_heads": "i32",
 }
-
-
-def _isa_counts(asm: str) -> dict[str, int]:
-    keys = ("vgpr_count", "sgpr_count", "vgpr_spill_count", "sgpr_spill_count")
-    counts = {k: int(re.search(rf"\.{k}:\s+(\d+)", asm).group(1)) for k in keys}
-    scratch = re.search(r"\.private_segment_fixed_size:\s+(\d+)", asm)
-    counts["scratch_bytes"] = int(scratch.group(1))
-    return counts
 
 
 def _attrs(fn, signature):
