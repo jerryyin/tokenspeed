@@ -633,26 +633,35 @@ def attn_reduce_stage(
     WORLD: gl.constexpr,
     TWO_SHOT: gl.constexpr,
     STAGE: gl.constexpr,
+    RED: gl.constexpr = "attn_red",
+    FLAG: gl.constexpr = "attn_red_flag",
+    SUM: gl.constexpr = "attn_sum",
+    PER_ROW: gl.constexpr = False,
 ):
     """Columns ``32 task ..`` of every row: the ranks' ``wo_b`` partials
-    summed in the regular Iris all-reduce's order, rounded to BF16 once."""
+    summed in the regular Iris all-reduce's order, rounded to BF16 once.
+
+    The MoE all-reduce runs the same stage on its own regions (``RED``,
+    ``FLAG``, ``SUM``: ``experts.py``'s ``moe_red``, ``moe_red_flag``,
+    ``moe_sum``) with ``PER_ROW`` producers (flag ``rank x 512 + row``, as
+    the split ``wo_b_sum`` raises them)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
     CT: gl.constexpr = front._ct(R)
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     i = gl.arange(0, WORLD * 64, fl)
-    if SPLITS == 1:
+    if SPLITS == 1 and not PER_ROW:
         producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
     else:
         producer = gl.minimum(i % 64, R - 1)
-    mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
+    mb.poll_flags(FLAG, (i // 64) * PROD + producer)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     WT: gl.constexpr = RED_COLS // 2  # words a row
     RP: gl.constexpr = 64  # rows, padded (MAX_ROWS <= 64)
     NWORDS: gl.constexpr = RP * WT
-    words_ptr = mb._words("attn_red")
+    words_ptr = mb._words(RED)
     if TWO_SHOT:
         lay: gl.constexpr = gl.BlockedLayout([WORLD, 1], [1, 64], [1, NW], [0, 1])
         n = gl.arange(0, NWORDS, gl.SliceLayout(0, lay))
@@ -691,7 +700,7 @@ def attn_reduce_stage(
     gl.amd.cdna4.buffer_store(
         hi.to(gl.bfloat16), reduced, col + 1, mask=r < R, cache=".wt"
     )
-    mb.raise_flag("attn_sum", task)
+    mb.raise_flag(SUM, task)
     mb.stamp(STAGE, trace.END)
 
 
