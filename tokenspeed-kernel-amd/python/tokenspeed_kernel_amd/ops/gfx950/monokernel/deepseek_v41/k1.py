@@ -95,6 +95,7 @@ def seam_plan(rows: int) -> Plan:
 @gluon.jit
 def _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT):
     G: gl.constexpr = schedule.grid(PLAN)
+    R: gl.constexpr = schedule.rows(PLAN)
     # Every round's weights of both GEMV stages are issued first: they need
     # nothing the launch computes, so their stream overlaps qkv_a's wait for
     # the seam and wq_b's wait for q_norm. A CTA with fewer rounds loads its
@@ -107,12 +108,12 @@ def _front_stages(mb, ops, num_pages, PLAN, Q_EPS, KV_EPS, SPLITS, HP, WAIT):
     qkv_w = ()
     for i in gl.static_range(QKV_ROUNDS):
         t = gl.minimum(first + i * G, QKV_TASKS - 1)
-        qkv_w += (front.qkv_a_weights(t, ops, SPLITS),)
+        qkv_w += (front.qkv_a_weights(t, ops, SPLITS, R),)
     first_b, rounds_b = schedule.stage_rounds(PLAN, "wq_b")
     wqb_w = ()
     for i in gl.static_range(WQB_ROUNDS):
         t = gl.minimum(first_b + i * G, WQB_TASKS - 1)
-        wqb_w += (front.wq_b_weights(t, ops),)
+        wqb_w += (front.wq_b_weights(t, ops, R),)
     for i in gl.static_range(QKV_ROUNDS):
         if i < rounds:
             front.qkv_a_stage(mb, first + i * G, ops, qkv_w[i], SPLITS, WAIT, "qkv_a")
