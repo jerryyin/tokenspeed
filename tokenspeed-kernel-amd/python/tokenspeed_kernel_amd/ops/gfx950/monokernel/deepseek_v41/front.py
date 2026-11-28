@@ -271,6 +271,24 @@ def _gemv_layouts(R: gl.constexpr):
     return mfma
 
 
+@gluon.jit
+def _gemv_cols(task, N: gl.constexpr, R: gl.constexpr):
+    """Output columns of a split GEMV task: tile ``task % (N / tile)`` of the
+    ``N`` columns (the split is ``task // (N / tile)``)."""
+    mfma: gl.constexpr = _gemv_layouts(R)
+    CT: gl.constexpr = _ct(R)
+    TILES: gl.constexpr = N // CT
+    return (task % TILES) * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
+
+
+@gluon.jit
+def _gemv_tile_cols(task, R: gl.constexpr):
+    """Output columns of an unsplit GEMV task: column tile ``task``."""
+    mfma: gl.constexpr = _gemv_layouts(R)
+    CT: gl.constexpr = _ct(R)
+    return task * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
+
+
 @gluon.constexpr_function
 def _gemv_raw_layouts(num_warps):
     """The load layouts of the GEMV chain: codes as 32-bit words (4 a lane;
@@ -443,35 +461,20 @@ def _gemv_chain(
 
 
 @gluon.jit
-def _qkv_cols(task, R: gl.constexpr):
-    mfma: gl.constexpr = _gemv_layouts(R)
-    CT: gl.constexpr = _ct(R)
-    TILES: gl.constexpr = QKVN // CT
-    return (task % TILES) * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
-
-
-@gluon.jit
 def qkv_a_weights(task, ops, SPLITS: gl.constexpr, R: gl.constexpr):
     """Issue the ``wq_a_wkv`` loads of ``qkv_a`` task ``task``."""
     GROUPS: gl.constexpr = H // GROUP // SPLITS
     TILES: gl.constexpr = QKVN // _ct(R)
     split = task // TILES
-    cols = _qkv_cols(task, R)
+    cols = _gemv_cols(task, QKVN, R)
     return gemv_weights(ops.wqkv, ops.wqkv_scales, cols, split * GROUPS, GROUPS, H, R)
-
-
-@gluon.jit
-def _wqb_cols(task, R: gl.constexpr):
-    mfma: gl.constexpr = _gemv_layouts(R)
-    CT: gl.constexpr = _ct(R)
-    return task * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
 
 
 @gluon.jit
 def wq_b_weights(task, ops, R: gl.constexpr):
     """Issue the ``wq_b`` loads of ``wq_b`` task ``task``."""
     GROUPS: gl.constexpr = QR // GROUP
-    cols = _wqb_cols(task, R)
+    cols = _gemv_tile_cols(task, R)
     return gemv_weights(ops.wq_b, ops.wq_b_scales, cols, 0, GROUPS, QR, R)
 
 
@@ -501,7 +504,7 @@ def qkv_a_stage(
     mb.stamp(STAGE, trace.READY)
     split = task // TILES
     mfma: gl.constexpr = _gemv_layouts(R)
-    cols = _qkv_cols(task, R)
+    cols = _gemv_cols(task, QKVN, R)
     acc = _gemv_chain(ops.codes, ops.scales, weights, split * GROUPS, GROUPS, H, R)
     mb.stamp(STAGE, trace.COMPUTED)
     rows = gl.arange(0, _rt(R), gl.SliceLayout(1, mfma))
@@ -677,7 +680,7 @@ def wq_b_stage(mb, task, ops, weights, HEADS_PADDED: gl.constexpr, STAGE: gl.con
     GROUPS: gl.constexpr = QR // GROUP
     mfma: gl.constexpr = _gemv_layouts(R)
     CT: gl.constexpr = _ct(R)
-    n = _wqb_cols(task, R)
+    n = _gemv_tile_cols(task, R)
     acc = _gemv_chain(ops.q_codes, ops.q_scales, weights, 0, GROUPS, QR, R)
     value = acc.to(gl.bfloat16)
     head = task // (D // CT)

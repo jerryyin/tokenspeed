@@ -187,14 +187,6 @@ class SharedOperands:
 
 
 @gluon.jit
-def _gu_cols(task, INTER: gl.constexpr, R: gl.constexpr):
-    mfma: gl.constexpr = front._gemv_layouts(R)
-    CT: gl.constexpr = front._ct(R)
-    TILES: gl.constexpr = 2 * INTER // CT
-    return (task % TILES) * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
-
-
-@gluon.jit
 def gate_up_weights(
     task, ops, INTER: gl.constexpr, SPLITS: gl.constexpr, R: gl.constexpr
 ):
@@ -202,7 +194,7 @@ def gate_up_weights(
     GROUPS: gl.constexpr = H // GROUP // SPLITS
     TILES: gl.constexpr = 2 * INTER // front._ct(R)
     split = task // TILES
-    cols = _gu_cols(task, INTER, R)
+    cols = front._gemv_cols(task, 2 * INTER, R)
     return front.gemv_weights(
         ops.w_gu, ops.w_gu_scales, cols, split * GROUPS, GROUPS, H, R
     )
@@ -233,7 +225,7 @@ def gate_up_stage(
     mb.stamp(STAGE, trace.READY)
     split = task // TILES
     mfma: gl.constexpr = front._gemv_layouts(R)
-    cols = _gu_cols(task, INTER, R)
+    cols = front._gemv_cols(task, 2 * INTER, R)
     acc = front._gemv_chain(
         ops.codes, ops.scales, weights, split * GROUPS, GROUPS, H, R
     )
@@ -325,19 +317,12 @@ def act_stage(
 
 
 @gluon.jit
-def _down_cols(task, R: gl.constexpr):
-    mfma: gl.constexpr = front._gemv_layouts(R)
-    CT: gl.constexpr = front._ct(R)
-    return task * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
-
-
-@gluon.jit
 def down_weights(task, ops, INTER: gl.constexpr, TAIL: gl.constexpr, R: gl.constexpr):
     """Issue the weight loads of ``sh_down`` task ``task``."""
     return front.gemv_weights(
         ops.w_down,
         ops.w_down_scales,
-        _down_cols(task, R),
+        front._gemv_tile_cols(task, R),
         0,
         INTER // GROUP,
         INTER,
@@ -366,7 +351,7 @@ def down_stage(
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     mfma: gl.constexpr = front._gemv_layouts(R)
-    cols = _down_cols(task, R)
+    cols = front._gemv_tile_cols(task, R)
     acc = front._gemv_chain(
         ops.act_codes, ops.act_scales, weights, 0, INTER // GROUP, INTER, R, TAIL
     )

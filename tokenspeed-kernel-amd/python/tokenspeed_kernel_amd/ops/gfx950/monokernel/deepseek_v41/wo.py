@@ -440,20 +440,12 @@ def wo_a_stages(
 
 
 @gluon.jit
-def _cols(task, R: gl.constexpr):
-    mfma: gl.constexpr = front._gemv_layouts(R)
-    CT: gl.constexpr = front._ct(R)
-    TILES: gl.constexpr = N // CT
-    return (task % TILES) * CT + gl.arange(0, CT, gl.SliceLayout(0, mfma))
-
-
-@gluon.jit
 def wo_b_weights(task, ops, K: gl.constexpr, SPLITS: gl.constexpr, R: gl.constexpr):
     """Issue the weight loads of ``wo_b`` task ``task``."""
     GROUPS: gl.constexpr = K // GROUP // SPLITS
     TILES: gl.constexpr = N // front._ct(R)
     split = task // TILES
-    cols = _cols(task, R)
+    cols = front._gemv_cols(task, N, R)
     return front.gemv_weights(ops.w, ops.w_scales, cols, split * GROUPS, GROUPS, K, R)
 
 
@@ -528,7 +520,7 @@ def wo_b_stage(
     mb.stamp(STAGE, trace.READY)
     split = task // TILES
     mfma: gl.constexpr = front._gemv_layouts(R)
-    cols = _cols(task, R)
+    cols = front._gemv_cols(task, N, R)
     acc = front._gemv_chain(
         ops.codes, ops.scales, weights, split * GROUPS, GROUPS, K, R
     )
