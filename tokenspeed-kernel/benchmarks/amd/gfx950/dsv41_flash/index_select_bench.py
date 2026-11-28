@@ -1,0 +1,256 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Time the DeepSeek V4.1 CSA2 row selector, one launch against the split one.
+
+Standalone (not a JSON-suite case): the selector is a step inside the
+``dsv41_index_topk`` operation, and this bench isolates it. Rows are the
+decode shapes of one TP4 verify step (6 query rows a request, 1-4 requests)
+over the full-scan widths of the ratio-2 and ratio-1 layers at a long
+context and the candidate width of the candidate layers. Each case checks
+the split select's ids and lengths equal the one-launch select's, then
+replays each variant ``--launches`` times in a CUDA graph and reports the
+median over ``--reps`` replays of the time a launch.
+
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/index_select_bench.py
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/index_select_bench.py \\
+        --rows 6 24 --widths 60000 120000 --slices 0 4 8 15 16
+
+``--compile-only`` compiles every selector variant for gfx950 without a GPU
+(no device is touched) and prints each variant's LDS and register use.
+"""
+
+import argparse
+import statistics
+
+import torch
+
+TOPK = 512
+CANDIDATE_BLOCKS = 512
+
+
+def _variants():
+    """(name, pointer dtypes, constexprs) of every selector specialization."""
+    base = dict(
+        TOPK=TOPK,
+        RADIX_BITS=11,
+        NUM_WARPS=16,
+        REGION=512,
+        SEGMENT=256,
+    )
+    out = []
+    for vec in (True, False):
+        for cand in ("fp32", "i32", "i64"):
+            for limits in ("fp32", "i32", "i64"):
+                out.append(
+                    (
+                        f"one cand={cand} limits={limits} vec={vec}",
+                        dict(candidates=cand, row_limits=limits, col_map="fp32"),
+                        dict(
+                            base,
+                            HAS_CANDIDATES=cand != "fp32",
+                            HAS_LIMITS=limits != "fp32",
+                            SPLIT=False,
+                            COL_MAP=False,
+                            VEC=vec,
+                        ),
+                    )
+                )
+        for limits in ("fp32", "i32", "i64"):
+            out.append(
+                (
+                    f"split limits={limits} vec={vec}",
+                    dict(candidates="fp32", row_limits=limits, col_map="fp32"),
+                    dict(
+                        base,
+                        HAS_CANDIDATES=False,
+                        HAS_LIMITS=limits != "fp32",
+                        SPLIT=True,
+                        COL_MAP=False,
+                        VEC=vec,
+                    ),
+                )
+            )
+        for cand in ("fp32", "i32", "i64"):
+            out.append(
+                (
+                    f"merge cand={cand} vec={vec}",
+                    dict(candidates=cand, row_limits="fp32", col_map="i32"),
+                    dict(
+                        base,
+                        HAS_CANDIDATES=cand != "fp32",
+                        HAS_LIMITS=False,
+                        SPLIT=False,
+                        COL_MAP=True,
+                        VEC=vec,
+                    ),
+                )
+            )
+    return out
+
+
+def compile_only() -> None:
+    from tokenspeed_kernel_amd._triton import triton
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        gluon_dsv41_index_topk_select_gfx950 as kernel,
+    )
+    from tokenspeed_triton.backends.compiler import GPUTarget
+    from tokenspeed_triton.experimental.gluon._runtime import GluonASTSource
+
+    target = GPUTarget("hip", "gfx950", 64)
+    names = kernel.arg_names
+    for name, pointers, constexprs in _variants():
+        signature = {}
+        for arg in names:
+            if arg in constexprs:
+                signature[arg] = "constexpr"
+            elif arg in pointers:
+                signature[arg] = "*" + pointers[arg]
+            elif arg in ("logits", "val_out"):
+                signature[arg] = "*fp32"
+            elif arg in ("row_out", "row_lens"):
+                signature[arg] = "*i32"
+            else:
+                signature[arg] = "i32"
+        src = GluonASTSource(kernel, signature, constexprs)
+        compiled = triton.compile(
+            src, target=target, options={"num_warps": constexprs["NUM_WARPS"]}
+        )
+        meta = compiled.metadata
+        print(
+            f"{name}: shared={meta.shared} B "
+            f"amdgcn={len(compiled.asm['amdgcn'])} chars",
+            flush=True,
+        )
+
+
+def _inputs(rows, width, candidates, levels, generator):
+    logits = torch.randn(rows, width, device="cuda", generator=generator)
+    if levels:
+        logits = (logits * levels).round()
+    cand = None
+    if candidates:
+        cand = torch.stack(
+            [
+                torch.randperm(1 << 20, device="cuda", generator=generator)[
+                    : width // 8
+                ]
+                for _ in range(rows)
+            ]
+        ).to(torch.int32)
+    return logits, cand
+
+
+def _time(fn, launches, reps):
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            fn()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        for _ in range(launches):
+            fn()
+    times = []
+    for _ in range(reps):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end) * 1000.0 / launches)
+    return statistics.median(times), min(times), max(times)
+
+
+def bench(args) -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        launch_gluon_dsv41_index_topk_select_gfx950 as launch_one,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        launch_gluon_dsv41_index_topk_select_split_gfx950 as launch_split,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        split_select_slices_gfx950,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(args.seed)
+    cases = [(r, w, False) for r in args.rows for w in args.widths]
+    cases += [(r, CANDIDATE_BLOCKS * 8, True) for r in args.rows]
+    print("rows width candidates levels variant slices median_us min_us max_us")
+    for rows, width, candidates in cases:
+        logits, cand = _inputs(rows, width, candidates, args.levels, generator)
+        expected = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+        expected_lens = torch.empty(rows, dtype=torch.int32, device="cuda")
+        launch_one(logits, cand, None, TOPK, expected, expected_lens)
+        variants = [("one", 1, launch_one, {})]
+        for slices in args.slices:
+            chosen = split_select_slices_gfx950(rows, width) if slices == 0 else slices
+            variants.append(("split", chosen, launch_split, {"slices": chosen}))
+        for name, slices, launch, kwargs in variants:
+            out = torch.empty_like(expected)
+            lens = torch.empty_like(expected_lens)
+
+            def fn(launch=launch, out=out, lens=lens, kwargs=kwargs):
+                launch(logits, cand, None, TOPK, out, lens, **kwargs)
+
+            fn()
+            torch.cuda.synchronize()
+            if not (torch.equal(out, expected) and torch.equal(lens, expected_lens)):
+                raise SystemExit(
+                    f"MISMATCH rows={rows} width={width} {name} slices={slices}"
+                )
+            median, low, high = _time(fn, args.launches, args.reps)
+            print(
+                f"{rows} {width} {int(candidates)} {args.levels} {name} {slices} "
+                f"{median:.2f} {low:.2f} {high:.2f}",
+                flush=True,
+            )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--rows", type=int, nargs="+", default=[6, 12, 24, 48])
+    parser.add_argument(
+        "--widths", type=int, nargs="+", default=[8192, 30000, 60000, 120000, 300000]
+    )
+    parser.add_argument(
+        "--slices",
+        type=int,
+        nargs="+",
+        default=[0, 2, 4, 8, 16],
+        help="split variants to time; 0 is the launcher's own choice",
+    )
+    parser.add_argument(
+        "--levels", type=int, default=0, help="round logits*levels: many ties"
+    )
+    parser.add_argument("--launches", type=int, default=20)
+    parser.add_argument("--reps", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=20261128)
+    args = parser.parse_args()
+    if args.compile_only:
+        compile_only()
+    else:
+        bench(args)
+
+
+if __name__ == "__main__":
+    main()
