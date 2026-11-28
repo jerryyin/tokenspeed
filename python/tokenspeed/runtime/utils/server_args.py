@@ -269,8 +269,9 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
 def _deepseek_v41_monokernel_layout(mapping: Mapping, is_gfx950: bool) -> list[str]:
     # The DeepSeek V4.1 K1 / K2 launches are built for attention TP4 over
     # MoE TP4 on gfx950 (tokenspeed_kernel_amd/ops/gfx950/monokernel/
-    # deepseek_v41/README.md); TP2, attention DP and the draft come later,
-    # and expert parallelism keeps the regular path.
+    # deepseek_v41/README.md): this admits only that layout (no attention DP,
+    # context or pipeline parallelism), and expert parallelism keeps the
+    # regular path.
     out = []
     if not is_gfx950:
         out.append("needs gfx950")
