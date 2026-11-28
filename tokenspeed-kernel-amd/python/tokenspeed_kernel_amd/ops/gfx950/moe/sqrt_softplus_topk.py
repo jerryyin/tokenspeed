@@ -25,13 +25,17 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
 
-__all__ = ["launch_gluon_sqrt_softplus_topk_gfx950"]
+__all__ = [
+    "launch_gluon_sqrt_softplus_topk_gfx950",
+    "sqrt_softplus_topk_program",
+]
 
 cdna4 = gl.amd.cdna4
 
 
 @gluon.jit
-def gluon_sqrt_softplus_topk_gfx950(
+def sqrt_softplus_topk_program(
+    token,
     router_logits,
     correction_bias,
     hash_indices_table,
@@ -61,10 +65,22 @@ def gluon_sqrt_softplus_topk_gfx950(
     NEED_SCORES: gl.constexpr,
     SCALE: gl.constexpr,
     SPLIT: gl.constexpr,
+    LOGITS_CACHE: gl.constexpr,
+    OUT_CACHE: gl.constexpr,
 ):
-    token = gl.program_id(0)
-    expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
-    topk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    """The body of ``gluon_sqrt_softplus_topk_gfx950`` for token ``token``.
+
+    The regular kernel calls it with its program id and ``""`` cache
+    modifiers (its gfx950 instructions are unchanged by the move); the
+    decode monokernel's ``route`` stage calls it with a row, ``".cv"`` for
+    the router partials other CTAs of the same launch wrote and ``".wt"``
+    for the selection.
+    """
+    # One wave in the regular kernel; the monokernel's stage runs with
+    # more. Every reduction below is exact or covers lanes of one wave
+    # (TKP < 64), so the bits do not depend on the wave count.
+    expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    topk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     expert = gl.arange(0, EP, layout=expert_layout)
     expert_mask = expert < E
 
@@ -73,6 +89,7 @@ def gluon_sqrt_softplus_topk_gfx950(
         (token * stride_lm + expert * stride_le).to(gl.int32),
         mask=expert_mask,
         other=0.0,
+        cache=LOGITS_CACHE,
     ).to(gl.float32)
     # Split-K router partials: add them in order, so the sum is batch invariant.
     for split in gl.static_range(1, SPLIT):
@@ -81,6 +98,7 @@ def gluon_sqrt_softplus_topk_gfx950(
             (split * stride_ls + token * stride_lm + expert * stride_le).to(gl.int32),
             mask=expert_mask,
             other=0.0,
+            cache=LOGITS_CACHE,
         )
     exp_neg_abs = gl.exp(-gl.abs(logits))
     # Gluon has no log1p; use its convergent series where 1 + x would round to 1.
@@ -154,12 +172,82 @@ def gluon_sqrt_softplus_topk_gfx950(
         topk_weights,
         (token * stride_wm + topk_lane * stride_wk).to(gl.int32),
         mask=topk_mask,
+        cache=OUT_CACHE,
     )
     cdna4.buffer_store(
         selected_ids,
         topk_ids,
         (token * stride_im + topk_lane * stride_ik).to(gl.int32),
         mask=topk_mask,
+        cache=OUT_CACHE,
+    )
+
+
+@gluon.jit
+def gluon_sqrt_softplus_topk_gfx950(
+    router_logits,
+    correction_bias,
+    hash_indices_table,
+    input_ids,
+    topk_weights,
+    topk_ids,
+    output_scores,
+    stride_ls,
+    stride_lm,
+    stride_le,
+    stride_be,
+    stride_hm,
+    stride_hk,
+    stride_wm,
+    stride_wk,
+    stride_im,
+    stride_ik,
+    stride_sm,
+    stride_se,
+    E: gl.constexpr,
+    EP: gl.constexpr,
+    TOPK: gl.constexpr,
+    TKP: gl.constexpr,
+    HAS_BIAS: gl.constexpr,
+    HASH_ROUTING: gl.constexpr,
+    RENORMALIZE: gl.constexpr,
+    NEED_SCORES: gl.constexpr,
+    SCALE: gl.constexpr,
+    SPLIT: gl.constexpr,
+):
+    sqrt_softplus_topk_program(
+        gl.program_id(0),
+        router_logits,
+        correction_bias,
+        hash_indices_table,
+        input_ids,
+        topk_weights,
+        topk_ids,
+        output_scores,
+        stride_ls,
+        stride_lm,
+        stride_le,
+        stride_be,
+        stride_hm,
+        stride_hk,
+        stride_wm,
+        stride_wk,
+        stride_im,
+        stride_ik,
+        stride_sm,
+        stride_se,
+        E,
+        EP,
+        TOPK,
+        TKP,
+        HAS_BIAS,
+        HASH_ROUTING,
+        RENORMALIZE,
+        NEED_SCORES,
+        SCALE,
+        SPLIT,
+        "",
+        "",
     )
 
 
