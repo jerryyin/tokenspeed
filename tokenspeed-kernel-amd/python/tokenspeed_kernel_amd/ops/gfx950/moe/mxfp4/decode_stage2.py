@@ -47,7 +47,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
 # until the matching direct stage1 path writes this row order with MXFP4 output.
 # ---------------------------------------------------------------------------
 @gluon.jit
-def _stage2_mxfp4_direct_mfma_gluon(
+def stage2_direct_program(
+    pid,
     inter_ptr,  # (M*TOPK, I/2) uint8 e2m1 packed, slot order
     inter_scale_ptr,  # (Kscale_pad*32, ceil((M*TOPK)/32)) uint8 CDNA4 swizzled
     w2_ptr,  # (E, I/2 padded, D padded) uint8 gdot128-shuffled
@@ -84,7 +85,25 @@ def _stage2_mxfp4_direct_mfma_gluon(
     PIPELINE_K: gl.constexpr,
     DEFER_FINALIZE: gl.constexpr,
     SLOT_PARALLEL: gl.constexpr,
+    join_ptr=None,
+    X_CACHE: gl.constexpr = None,
+    OUT_CACHE: gl.constexpr = None,
+    JOIN: gl.constexpr = False,
 ):
+    """The body of ``_stage2_mxfp4_direct_mfma_gluon`` for program ``pid``.
+
+    The regular kernel calls it with its program id, no cache modifiers and
+    no join (its gfx950 instructions are unchanged by the move). The
+    DeepSeek V4.1 decode monokernel's ``expert_down`` stage calls it with a
+    task, ``".cv"`` for the intermediate rows, top-k IDs and weights other
+    CTAs of its launch wrote (``X_CACHE``), ``".wt"`` for its output
+    (``OUT_CACHE``) and, with ``JOIN``, adds the BF16 tile of ``join_ptr``
+    (same strides as ``out_ptr``) to the finalized BF16 routed tile as
+    ``torch.add(routed, shared)`` does: ``bf16(f32(routed) + f32(shared))``.
+    Layouts follow ``gl.num_warps()`` (one wave in the regular launch); each
+    output element is one scaled-MFMA chain over the K tiles in order and
+    the routes are summed in slot order in one lane whatever the wave count.
+    """
     BLOCK_K_PACKED: gl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: gl.constexpr = BLOCK_K // 32
     gl.static_assert(
@@ -96,7 +115,6 @@ def _stage2_mxfp4_direct_mfma_gluon(
         "direct MXFP4 stage2 BLOCK_N must divide the gdot128 128-wide W tile",
     )
 
-    pid = gl.program_id(axis=0)
     num_n = gl.cdiv(D, BLOCK_N)
     route = pid // num_n
     if DEFER_FINALIZE:
@@ -109,7 +127,9 @@ def _stage2_mxfp4_direct_mfma_gluon(
         ROUTES_PER_PROGRAM: gl.constexpr = TOPK
     pid_n = pid % num_n
 
-    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(M_DUP, BLOCK_N, BLOCK_K_SCALE, 1)
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
+        M_DUP, BLOCK_N, BLOCK_K_SCALE, gl.num_warps()
+    )
     mfma_layout: gl.constexpr = layouts[0]
     dot_a_layout: gl.constexpr = layouts[1]
     dot_b_layout: gl.constexpr = layouts[2]
@@ -141,16 +161,20 @@ def _stage2_mxfp4_direct_mfma_gluon(
         accs = ()
         for slot in gl.static_range(TOPK):
             expert = (
-                gl.load(topk_ids_ptr + token * stride_tit + slot * stride_tis)
+                gl.load(
+                    topk_ids_ptr + token * stride_tit + slot * stride_tis,
+                    cache_modifier=X_CACHE,
+                )
                 - expert_start
             )
             owned = (expert >= 0) & (expert < num_local_experts)
             expert = gl.where(owned, expert, 0)
             owned_slots = owned_slots + (owned,)
             gates = gates + (
-                gl.load(topk_weights_ptr + token * stride_twt + slot * stride_tws).to(
-                    gl.float32
-                ),
+                gl.load(
+                    topk_weights_ptr + token * stride_twt + slot * stride_tws,
+                    cache_modifier=X_CACHE,
+                ).to(gl.float32),
             )
             w_offs = w_offs + (expert.to(gl.int64) * stride_we,)
             s_offs = s_offs + (expert.to(gl.int64) * stride_se,)
@@ -192,6 +216,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
                         False,
+                        X_CACHE,
                     ),
                 )
             updated = ()
@@ -210,14 +235,16 @@ def _stage2_mxfp4_direct_mfma_gluon(
         for slot_offset in gl.static_range(0, ROUTES_PER_PROGRAM):
             slot = route_slot + slot_offset
             global_expert = gl.load(
-                topk_ids_ptr + token * stride_tit + slot * stride_tis
+                topk_ids_ptr + token * stride_tit + slot * stride_tis,
+                cache_modifier=X_CACHE,
             )
             expert = global_expert - expert_start
             owned = (expert >= 0) & (expert < num_local_experts)
             expert = gl.where(owned, expert, 0)
             if not DEFER_FINALIZE:
                 gate = gl.load(
-                    topk_weights_ptr + token * stride_twt + slot * stride_tws
+                    topk_weights_ptr + token * stride_twt + slot * stride_tws,
+                    cache_modifier=X_CACHE,
                 ).to(gl.float32)
             row = token * TOPK + slot
             if DEFER_FINALIZE:
@@ -265,6 +292,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                     BLOCK_K_PACKED,
                     BLOCK_K_SCALE,
                     False,
+                    X_CACHE,
                 )
                 for kt in range(0, TOTAL_KT - 1):
                     next_a, next_b, next_a_scale, next_b_scale = (
@@ -298,6 +326,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                             BLOCK_K_PACKED,
                             BLOCK_K_SCALE,
                             False,
+                            X_CACHE,
                         )
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
@@ -340,6 +369,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
                         False,
+                        X_CACHE,
                     )
                     acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             # Match the reference combine epilogue ordering.  Its GEMM kernel first
@@ -377,14 +407,109 @@ def _stage2_mxfp4_direct_mfma_gluon(
         sm = gl.arange(0, M_DUP, layout=gl.SliceLayout(1, mfma_layout))[:, None]
         sn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, mfma_layout))[None, :]
         col = pid_n * BLOCK_N + sn
+        routed = acc_total.to(out_ptr.dtype.element_ty)
+        if JOIN:
+            shared = gl.load(
+                join_ptr
+                + token.to(gl.int64) * stride_om
+                + col.to(gl.int64) * stride_on
+                + sm.to(gl.int64) * 0,
+                mask=(token < M) & (sm == 0) & (col < D),
+                other=0.0,
+                cache_modifier=X_CACHE,
+            )
+            routed = (routed.to(gl.float32) + shared.to(gl.float32)).to(
+                out_ptr.dtype.element_ty
+            )
         gl.store(
             out_ptr
             + token.to(gl.int64) * stride_om
             + col.to(gl.int64) * stride_on
             + sm.to(gl.int64) * 0,
-            acc_total.to(out_ptr.dtype.element_ty),
+            routed,
             mask=(token < M) & (sm == 0) & (col < D),
+            cache_modifier=OUT_CACHE,
         )
+
+
+@gluon.jit
+def _stage2_mxfp4_direct_mfma_gluon(
+    inter_ptr,  # (M*TOPK, I/2) uint8 e2m1 packed, slot order
+    inter_scale_ptr,  # (Kscale_pad*32, ceil((M*TOPK)/32)) uint8 CDNA4 swizzled
+    w2_ptr,  # (E, I/2 padded, D padded) uint8 gdot128-shuffled
+    w2s_ptr,  # (E, Kscale*32, ceil(D/32)) uint8 CDNA4-swizzled
+    topk_ids_ptr,  # (M, TOPK) int32
+    topk_weights_ptr,  # (M, TOPK) float32
+    out_ptr,  # (M, D) bf16
+    expanded_idx_ptr,  # (M * TOPK) int32 when finalization is deferred
+    M,
+    D,
+    expert_start,
+    num_local_experts,
+    N_PHYS: gl.constexpr,
+    I_DIM,
+    stride_im,
+    stride_ik,
+    stride_xslin,
+    stride_xsnb,
+    stride_we,
+    stride_se,
+    stride_slin,
+    stride_snb,
+    stride_om,
+    stride_on,
+    stride_tit,
+    stride_tis,
+    stride_twt,
+    stride_tws,
+    I_PACKED: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    M_DUP: gl.constexpr,
+    PIPELINE_K: gl.constexpr,
+    DEFER_FINALIZE: gl.constexpr,
+    SLOT_PARALLEL: gl.constexpr,
+):
+    stage2_direct_program(
+        gl.program_id(axis=0),
+        inter_ptr,
+        inter_scale_ptr,
+        w2_ptr,
+        w2s_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        out_ptr,
+        expanded_idx_ptr,
+        M,
+        D,
+        expert_start,
+        num_local_experts,
+        N_PHYS,
+        I_DIM,
+        stride_im,
+        stride_ik,
+        stride_xslin,
+        stride_xsnb,
+        stride_we,
+        stride_se,
+        stride_slin,
+        stride_snb,
+        stride_om,
+        stride_on,
+        stride_tit,
+        stride_tis,
+        stride_twt,
+        stride_tws,
+        I_PACKED,
+        TOPK,
+        BLOCK_K,
+        BLOCK_N,
+        M_DUP,
+        PIPELINE_K,
+        DEFER_FINALIZE,
+        SLOT_PARALLEL,
+    )
 
 
 def invoke_stage2_mxfp4_mfma_decode_gluon(
@@ -478,6 +603,7 @@ def invoke_stage2_mxfp4_mfma_decode_gluon(
 
 __all__ = [
     "invoke_stage2_mxfp4_mfma_decode_gluon",
+    "stage2_direct_program",
 ]
 
 

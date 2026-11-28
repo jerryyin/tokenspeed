@@ -80,7 +80,8 @@ def _direct_swiglu_reduce(
 
 
 @gluon.jit
-def _stage1_mxfp4_direct_mfma_gluon(
+def stage1_direct_program(
+    pid,
     hidden_ptr,  # (M, D/2) uint8 e2m1 packed, token order
     hidden_scale_ptr,  # (Kscale_pad*32, ceil(M/32)) uint8 CDNA4 swizzled
     w1_ptr,  # (E, D/2 padded, 2*I) uint8 gdot128-shuffled
@@ -118,7 +119,20 @@ def _stage1_mxfp4_direct_mfma_gluon(
     SWIGLU_LIMIT: gl.constexpr,
     SWIGLU_BETA: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
+    X_CACHE: gl.constexpr = None,
+    OUT_CACHE: gl.constexpr = None,
 ):
+    """The body of ``_stage1_mxfp4_direct_mfma_gluon`` for program ``pid``.
+
+    The regular kernel calls it with its program id and no cache modifiers
+    (its gfx950 instructions are unchanged by the move); the DeepSeek V4.1
+    decode monokernel's ``expert_ug`` stage calls it with a task, ``".cv"``
+    for the activation rows and top-k IDs other CTAs of its launch wrote
+    (``X_CACHE``) and ``".wt"`` for the intermediate it publishes
+    (``OUT_CACHE``). Layouts follow ``gl.num_warps()``: every output element
+    is one scaled-MFMA chain over the K tiles in order whatever the wave
+    count, so the bits do not depend on it.
+    """
     BLOCK_K_PACKED: gl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: gl.constexpr = BLOCK_K // 32
     OUT_BLOCK_N: gl.constexpr = BLOCK_N // 2
@@ -132,13 +146,15 @@ def _stage1_mxfp4_direct_mfma_gluon(
         "direct MXFP4 stage1 BLOCK_N must divide the gdot128 128-wide W tile",
     )
 
-    pid = gl.program_id(axis=0)
     num_n = gl.cdiv(TWO_I, BLOCK_N)
     slot_flat = pid // num_n
     pid_n = pid % num_n
     token = slot_flat // TOPK
     slot = slot_flat - token * TOPK
-    global_expert = gl.load(topk_ids_ptr + token * stride_tit + slot * stride_tis)
+    global_expert = gl.load(
+        topk_ids_ptr + token * stride_tit + slot * stride_tis,
+        cache_modifier=X_CACHE,
+    )
     expert = global_expert - expert_start
     owned = (expert >= 0) & (expert < num_local_experts)
     expert = gl.where(owned, expert, 0)
@@ -203,6 +219,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
             BLOCK_K_SCALE,
             PREFETCH_TILES,
             False,
+            X_CACHE,
         )
 
         out_tile = _direct_swiglu_reduce(
@@ -241,6 +258,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
                 + packed_rows[:, None].to(gl.int64) * 0,
                 packed,
                 mask=(packed_rows[:, None] == 0) & (out_col < (TWO_I // 4)),
+                cache_modifier=OUT_CACHE,
             )
 
             scale_rows = gl.arange(
@@ -263,6 +281,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
                 scale_rows[:, None] == 0,
                 M_SWIZZLE=32,
                 K_SWIZZLE=8,
+                CACHE=OUT_CACHE,
             )
         else:
             sn = gl.arange(
@@ -278,7 +297,90 @@ def _stage1_mxfp4_direct_mfma_gluon(
                 + sm.to(gl.int64) * 0,
                 out_tile.to(out_ptr.dtype.element_ty),
                 mask=(sm == 0) & (out_col < (TWO_I // 2)),
+                cache_modifier=OUT_CACHE,
             )
+
+
+@gluon.jit
+def _stage1_mxfp4_direct_mfma_gluon(
+    hidden_ptr,  # (M, D/2) uint8 e2m1 packed, token order
+    hidden_scale_ptr,  # (Kscale_pad*32, ceil(M/32)) uint8 CDNA4 swizzled
+    w1_ptr,  # (E, D/2 padded, 2*I) uint8 gdot128-shuffled
+    w1s_ptr,  # (E, Kscale*32, ceil((2*I)/32)) uint8 CDNA4-swizzled
+    topk_ids_ptr,  # (M, TOPK) int32
+    out_ptr,  # BF16 (M*TOPK, I), or packed uint8 (M*TOPK, I/2)
+    out_scale_ptr,  # CDNA4-swizzled scales when QUANTIZE_OUTPUT
+    M,
+    D,
+    TWO_I,
+    expert_start,
+    num_local_experts,
+    N_PHYS: gl.constexpr,
+    stride_xm,
+    stride_xk,
+    stride_xslin,
+    stride_xsnb,
+    stride_we,
+    stride_se,
+    stride_slin,
+    stride_snb,
+    stride_om,
+    stride_on,
+    stride_oslin,
+    stride_osmb,
+    stride_tit,
+    stride_tis,
+    K_PACKED: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    M_DUP: gl.constexpr,
+    QUANTIZE_OUTPUT: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SWIGLU_BETA: gl.constexpr,
+    PREFETCH_TILES: gl.constexpr,
+):
+    stage1_direct_program(
+        gl.program_id(axis=0),
+        hidden_ptr,
+        hidden_scale_ptr,
+        w1_ptr,
+        w1s_ptr,
+        topk_ids_ptr,
+        out_ptr,
+        out_scale_ptr,
+        M,
+        D,
+        TWO_I,
+        expert_start,
+        num_local_experts,
+        N_PHYS,
+        stride_xm,
+        stride_xk,
+        stride_xslin,
+        stride_xsnb,
+        stride_we,
+        stride_se,
+        stride_slin,
+        stride_snb,
+        stride_om,
+        stride_on,
+        stride_oslin,
+        stride_osmb,
+        stride_tit,
+        stride_tis,
+        K_PACKED,
+        TOPK,
+        BLOCK_K,
+        BLOCK_N,
+        M_DUP,
+        QUANTIZE_OUTPUT,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SWIGLU_BETA,
+        PREFETCH_TILES,
+    )
 
 
 def invoke_stage1_mxfp4_mfma_decode_gluon(
@@ -374,6 +476,7 @@ def invoke_stage1_mxfp4_mfma_decode_gluon(
 
 __all__ = [
     "invoke_stage1_mxfp4_mfma_decode_gluon",
+    "stage1_direct_program",
 ]
 
 

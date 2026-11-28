@@ -187,6 +187,7 @@ def _direct_mxfp4_load_tile(
     BLOCK_K_PACKED: gl.constexpr,
     BLOCK_K_SCALE: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
+    X_CACHE: gl.constexpr = None,
 ):
     """Load one direct MXFP4xMXFP4 K tile into MFMA operand layouts."""
     a, a_scale = _direct_mxfp4_load_activation_tile(
@@ -206,6 +207,7 @@ def _direct_mxfp4_load_tile(
         K_PACKED,
         BLOCK_K_PACKED,
         BLOCK_K_SCALE,
+        X_CACHE,
     )
     b, b_scale = _direct_mxfp4_load_weight_tile(
         kt,
@@ -300,8 +302,11 @@ def _direct_mxfp4_load_activation_tile(
     K_PACKED: gl.constexpr,
     BLOCK_K_PACKED: gl.constexpr,
     BLOCK_K_SCALE: gl.constexpr,
+    X_CACHE: gl.constexpr = None,
 ):
-    """Load one K tile of the packed activation rows and their scales."""
+    """Load one K tile of the packed activation rows and their scales
+    (``X_CACHE``: their cache modifier; the regular kernels pass none, the
+    decode monokernel ``".cv"`` for rows other CTAs of its launch wrote)."""
     k_pack_a = kt * BLOCK_K_PACKED + ak
     k_scale_a = kt * BLOCK_K_SCALE + ask
     a_off = x_row_off + k_pack_a.to(gl.int64) * stride_xk + am.to(gl.int64) * 0
@@ -317,12 +322,14 @@ def _direct_mxfp4_load_activation_tile(
         offsets=a_off.to(gl.int32),
         mask=k_pack_a < K_PACKED,
         other=0,
+        cache=X_CACHE,
     )
     a_scale = gl.amd.cdna4.buffer_load(
         ptr=x_scale_ptr,
         offsets=a_scale_off.to(gl.int32),
         mask=k_scale_a < (K_DIM // 32),
         other=127,
+        cache=X_CACHE,
     )
     return a, a_scale
 
@@ -372,8 +379,10 @@ def _direct_mxfp4_k_loop(
     BLOCK_K_SCALE: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
+    X_CACHE: gl.constexpr = None,
 ):
-    """Accumulate every K tile in order into ``acc``.
+    """Accumulate every K tile in order into ``acc`` (``X_CACHE``: the
+    activation loads' cache modifier, see the activation tile load).
 
     ``PREFETCH_TILES`` is how many K tiles' loads are in flight ahead of the
     MFMA: 0 loads and multiplies one tile at a time; 1 holds one tile in
@@ -429,6 +438,7 @@ def _direct_mxfp4_k_loop(
                     K_PACKED,
                     BLOCK_K_PACKED,
                     BLOCK_K_SCALE,
+                    X_CACHE,
                 ),
             )
         for kt in gl.static_range(NUM_KT):
@@ -473,6 +483,7 @@ def _direct_mxfp4_k_loop(
                         K_PACKED,
                         BLOCK_K_PACKED,
                         BLOCK_K_SCALE,
+                        X_CACHE,
                     ),
                 )
             acc = _direct_mxfp4_mfma(
@@ -513,6 +524,7 @@ def _direct_mxfp4_k_loop(
             BLOCK_K_PACKED,
             BLOCK_K_SCALE,
             STREAM_WEIGHTS,
+            X_CACHE,
         )
         for kt in range(0, NUM_KT - 1):
             next_a, next_b, next_a_scale, next_b_scale = _direct_mxfp4_load_tile(
@@ -545,6 +557,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_PACKED,
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
+                X_CACHE,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             a, b, a_scale, b_scale = next_a, next_b, next_a_scale, next_b_scale
@@ -581,6 +594,7 @@ def _direct_mxfp4_k_loop(
                 BLOCK_K_PACKED,
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
+                X_CACHE,
             )
             acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
     return acc
