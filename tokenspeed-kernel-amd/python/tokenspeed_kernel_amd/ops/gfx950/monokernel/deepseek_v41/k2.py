@@ -65,8 +65,15 @@
   regular ``gluon_router_sqrt_softplus_topk_gfx950`` (split-K router GEMV,
   then the sqrt-softplus top-6) bit for bit.
 
-The MoE (router into this launch, shared and routed experts) joins
-this launch in later steps (README, build order). Placement: both stages run
+* ``shared_kernel`` / ``shared_plan``: the FFN's shared expert alone
+  (``shared.py``: ``sh_gate_up`` -> ``sh_act`` -> ``sh_down``) on the FFN
+  input's codes and scales the host supplies, equal to the regular
+  ``GatedMLP`` decode chain (``gluon_mm_mxfp8_decode_gfx950`` ->
+  ``silu_and_mul_quantize_fp8_group32`` -> ``gluon_mm_mxfp8_decode_gfx950``)
+  bit for bit, at TP4.
+
+The MoE (router and shared expert into this launch, then the routed
+experts) joins this launch in later steps (README, build order). Placement: both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
 order and polls nothing, so the launch is deadlock-free with all 256 CTAs
 resident. Launch with ``num_warps=attn.NUM_WARPS`` and
@@ -81,6 +88,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     attn,
     route,
     seam,
+    shared,
     wo,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
@@ -551,6 +559,54 @@ def router_plan(rows: int) -> Plan:
     )
 
 
+@gluon.jit
+def shared_kernel(
+    scratch,
+    step,
+    operands,
+    trace_buf,
+    PLAN: gl.constexpr,
+    INTER: gl.constexpr,
+    SPLITS: gl.constexpr,
+    TAIL: gl.constexpr,
+    LIMIT: gl.constexpr,
+):
+    """The shared expert of ``R`` rows (``shared.SharedOperands``) of a rank
+    with intermediate size ``INTER`` (``shared_constants``); launch with
+    ``num_warps=shared.NUM_WARPS``."""
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = shared.SharedOperands(*operands)
+    shared.shared_stages(mb, ops, PLAN, INTER, SPLITS, TAIL, LIMIT, False)
+    trace.flush(table, trace_buf)
+
+
+def shared_constants(rows: int, inter: int) -> dict[str, int]:
+    """``shared_kernel``'s constants: the regular gate/up split count
+    (``shared.gate_up_splits``), the down GEMV's K tail
+    (``shared.down_tail``) and the checkpoint's SwiGLU limit."""
+    return {
+        "INTER": inter,
+        "SPLITS": shared.gate_up_splits(rows, inter),
+        "TAIL": shared.down_tail(rows, inter),
+        "LIMIT": shared.LIMIT,
+    }
+
+
+def shared_plan(rows: int, inter: int) -> Plan:
+    # gate/up in rounds from CTA 0; one activation task a row on 160..;
+    # down from CTA 0 (one task a column tile, at most 160).
+    return Plan(
+        grid=GRID,
+        stages=shared.stages(
+            {"sh_gate_up": 0, "sh_act": 160, "sh_down": 0}, rows, inter
+        ),
+        regions=shared.REGIONS,
+        rows=rows,
+        chain=1,
+    )
+
+
 __all__ = [
     "GRID",
     "attn_constants",
@@ -561,6 +617,9 @@ __all__ = [
     "attn_wo_plan",
     "router_kernel",
     "router_plan",
+    "shared_constants",
+    "shared_kernel",
+    "shared_plan",
     "wo_a_kernel",
     "wo_a_plan",
     "wo_b_kernel",
