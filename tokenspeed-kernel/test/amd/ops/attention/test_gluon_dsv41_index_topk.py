@@ -104,13 +104,134 @@ def device():
     return torch.device("cuda:0")
 
 
+def test_gluon_index_topk_graph_budget_scores_decode_in_one_tile():
+    # A captured step scores up to the 256-row API chunk in one tile at a
+    # 1M-column capacity: 4 B x 256 x 1,048,576 = 1 GiB.
+    budget = gluon_indexer._GRAPH_LOGITS_BUDGET_BYTES
+    for rows in (6, 24, 48, 96, 192, 256):
+        assert gluon_indexer._score_query_tile(rows, 1 << 20, budget) == rows
+    assert gluon_indexer._score_query_tile(256, 1 << 20, 32 << 20) == 8
+    assert gluon_indexer._logits_budget_bytes() == gluon_indexer._LOGITS_BUDGET_BYTES
+
+
+@pytest.mark.parametrize("graph_tiles", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
-    # Force multiple score-query tiles so graph replay covers the bounded path.
+def test_index_scan_graph_oracle_gluon(device, dtype, graph_tiles, require, monkeypatch):
+    # Force multiple score-query tiles in eager steps; graph replay covers the
+    # bounded path (graph_tiles) or the captured one-tile path.
     monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 256)
+    if graph_tiles:
+        monkeypatch.setattr(gluon_indexer, "_GRAPH_LOGITS_BUDGET_BYTES", 256)
     run_index_scan_graph_oracle(
         device, 1, dtype, None, require, "gluon", rtol=0.1, atol=0.1
     )
+
+
+def _decode_capacity_inputs(device, rows, width, capacity, seed):
+    """Verify-step rows (6 a request) over page-table-capacity rows.
+
+    Each request reads ``width`` live rows through its own permutation of
+    the cache pages; its 6 rows see ``width - 5 .. width`` rows. Logical
+    pages past the live width point at page 0 and must not be read.
+    """
+    generator = torch.Generator(device=device).manual_seed(seed)
+    live_pages = (width + 63) // 64
+    keys = torch.randn(
+        (live_pages * 64, 128), device=device, generator=generator
+    ).to(torch.bfloat16)
+    cache = torch.zeros((live_pages, 64, 68), dtype=torch.uint8, device=device)
+    dsv41.cache_scatter(
+        keys, cache, torch.arange(live_pages * 64, device=device), "index"
+    )
+    requests = rows // 6
+    table = torch.zeros(
+        (requests, capacity // 64), dtype=torch.int32, device=device
+    )
+    for request in range(requests):
+        table[request, :live_pages] = torch.randperm(
+            live_pages, device=device, generator=generator
+        ).to(torch.int32)
+    table = table.repeat_interleave(6, dim=0).contiguous()
+    visible = (
+        width - 5 + torch.arange(rows, device=device) % 6
+    ).to(torch.int32)
+    q = torch.randn((rows, 32, 128), device=device, generator=generator).to(
+        torch.bfloat16
+    )
+    weights = torch.randn((rows, 32), device=device, generator=generator).to(
+        torch.bfloat16
+    )
+    return q, weights, cache, table, visible
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 512])
+@pytest.mark.parametrize("width", [60000, 120000])
+@pytest.mark.parametrize("rows", [24, 48, 96, 192])
+def test_index_topk_gluon_graph_one_tile_equals_tiled(
+    device, rows, width, candidate_topk, require, monkeypatch
+):
+    """A captured decode step scores all rows in one tile; ids and lengths
+    (rows and candidate blocks) equal the eager 32 MiB-tiled path's."""
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    capacity = 1 << 20
+    q, weights, cache, table, visible = _decode_capacity_inputs(
+        device, rows, width, capacity, seed=rows * 1000003 + width + candidate_topk
+    )
+    tiles = []
+    score_query_tile = gluon_indexer._score_query_tile
+
+    def spy(queries, columns, budget=None):
+        tile = score_query_tile(queries, columns, budget)
+        tiles.append((queries, columns, tile))
+        return tile
+
+    monkeypatch.setattr(gluon_indexer, "_score_query_tile", spy)
+    # The eager budget tiles a 1M-column capacity at 8 rows, as before the
+    # 1 GiB eager budget; a captured step takes the graph budget.
+    monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 32 << 20)
+
+    def run(out):
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            512,
+            candidate_topk,
+            8,
+            rows,
+            256,
+            None,
+            out,
+            solution="gluon",
+        )
+
+    expected = run(None)
+    torch.cuda.synchronize()
+    assert tiles == [(rows, capacity, 8)]
+    got = tuple(torch.full_like(x, -7) for x in expected)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(got)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    for x in got:
+        x.fill_(-7)
+    tiles.clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(got)
+    assert tiles == [(rows, capacity, rows)]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert int(expected[1].min()) == 512
+    if candidate_topk:
+        assert int(expected[3].min()) > 0
+    for name, want, have in zip(("rows", "lens", "blocks", "block_lens"), expected, got):
+        assert torch.equal(want, have), name
 
 
 # Every pair of top-k, block selection (none or 17 blocks) and head count.
