@@ -1148,6 +1148,18 @@ uses the portable Triton radix select (`tokenspeed_kernel`
 `index_block_select`). Both scorers take queries packed as MXFP4 values with
 one E8M0 scale per 32 values; the adapter packs a call's queries once.
 
+The gfx950 row selector runs one CTA per query row. A decode step has few
+rows (6 per request at five speculative tokens), so a long row leaves most
+compute units idle. `launch_gluon_dsv41_index_topk_select_split_gfx950` runs
+the same kernel in two launches: its `SPLIT` mode selects each row's column
+slices at once (`Q * slices` CTAs, each keeping its slice's top `take` in
+column order), and its `COL_MAP` mode selects among those survivors and maps
+each pick back to its column. A row's top `take` under the selector's order
+(larger key, then lower column) is inside its slice's top `take`, so the ids,
+their order, the boundary ties and the lengths equal the one-launch select's
+(`test_gluon_dsv41_index_select_split.py`). The one-launch variants compile to
+the same instructions as before the two modes existed.
+
 #### Contract
 
 Visible lengths are bounded by the block table's row capacity in each consumer,
