@@ -1,0 +1,118 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""DeepSeek V4.1 decode with ``--decode-monokernel`` equals the regular decode
+bit for bit (GPU test pending; 4 GPUs, the real checkpoint, TP4).
+
+Two headless TokenSpeed engines serve the same checkpoint one after the
+other, the regular one and one with ``--decode-monokernel``, and each
+generates greedily from the same prompts in one batch (decode steps of 1-4
+rows: every layer's K1 / K2 launches, the regular indexer chain between
+them and the regular MoE). The generated token ids and every generated
+token's logprob must be equal (the logprob compares the whole decode step's
+logits bit for bit through the LM head), in eager mode and with CUDA graphs.
+Prefill runs the regular code in both, so the KV caches the decode steps
+start from are the same; the monokernel's SWA records then flow into the
+caches the next steps read, so a wrong record shows as a later mismatch.
+
+This is the model-level form of the design's layer test: TokenSpeed's V4.1
+loader checks the checkpoint's 40-layer coverage, so a few-layer model of the
+real weights needs a loader option first; every layer here is a monokernel
+layer, which a few-layer test would only sample.
+
+Environment: ``DSV41_MONOKERNEL_MODEL`` (the checkpoint directory; the test
+skips without it) and ``DSV41_MONOKERNEL_ARGS`` (more server arguments, for
+example the serving recipe's, shell-quoted). The engines run at TP4 on the
+first 4 visible GPUs."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=1800, suite="runtime-4gpu")
+
+MODEL = os.environ.get("DSV41_MONOKERNEL_MODEL")
+if not MODEL:
+    pytest.skip("DSV41_MONOKERNEL_MODEL is not set", allow_module_level=True)
+
+from tokenspeed.runtime.entrypoints.wire_driver import (  # noqa: E402
+    WireDriver,
+    generate_request,
+)
+
+PROMPTS = (
+    "The capital of France is",
+    "def fibonacci(n):\n    ",
+    "Explain in one sentence why the sky is blue.",
+    "12 * 17 =",
+)
+GREEDY = {"temperature": 0.0, "max_new_tokens": 24, "ignore_eos": True}
+MODES = {
+    "eager": ["--enforce-eager"],
+    "graph": ["--cudagraph-capture-sizes", "1", "2", "4"],
+}
+
+
+def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+    args = [
+        "--model",
+        MODEL,
+        "--tensor-parallel-size",
+        "4",
+        "--max-model-len",
+        "4096",
+        *MODES[mode],
+        *shlex.split(os.environ.get("DSV41_MONOKERNEL_ARGS", "")),
+    ]
+    if monokernel:
+        args.append("--decode-monokernel")
+    with WireDriver(
+        args, num_engines=1, routing="round_robin", startup_timeout_s=3600
+    ) as driver:
+        completions = driver.generate(
+            [
+                generate_request(tokenizer.encode(p), GREEDY, return_logprob=True)
+                for p in prompts
+            ]
+        )
+    return [(c.output_ids, c.output_token_logprobs) for c in completions]
+
+
+@pytest.mark.parametrize("mode", sorted(MODES))
+@pytest.mark.parametrize("batch", [1, 4])
+def test_monokernel_decode_equals_regular_decode(mode: str, batch: int) -> None:
+    prompts = PROMPTS[:batch]
+    regular = _generate(mode, False, prompts)
+    monokernel = _generate(mode, True, prompts)
+    for i, ((ids, logprobs), (mk_ids, mk_logprobs)) in enumerate(
+        zip(regular, monokernel)
+    ):
+        assert mk_ids == ids, (mode, batch, i, ids, mk_ids)
+        assert mk_logprobs == logprobs, (mode, batch, i, logprobs, mk_logprobs)

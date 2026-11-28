@@ -206,6 +206,11 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.models.deepseek_v41_monokernel import (
+    DeepseekV41MonokernelLayer,
+    enable_decode_monokernels,
+    prepare_monokernel_state,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -2392,6 +2397,24 @@ class DeepseekV41DecoderLayer(nn.Module):
         return x
 
 
+class DeepseekV41MonokernelDecoderLayer(
+    DeepseekV41MonokernelLayer, DeepseekV41DecoderLayer
+):
+    """V4.1 decoder layer whose decode / verify steps of at most
+    ``deepseek_v41_monokernel.MAX_ROWS`` rows run as the K1 / K2 monokernel
+    launches (``--decode-monokernel``)."""
+
+
+def _decode_monokernel(config) -> bool:
+    """Whether the backbone of ``config`` builds the monokernel layer class:
+    the config's own ``decode_monokernel`` (a draft's, set by rank setup),
+    else ``--decode-monokernel``."""
+    switch = getattr(config, "decode_monokernel", None)
+    if switch is None:
+        switch = global_server_args_dict.get("decode_monokernel", False)
+    return bool(switch)
+
+
 def _ced_decoder_start(config) -> int:
     """First decoder layer of the causal encoder-decoder split.
 
@@ -2603,9 +2626,18 @@ class DeepseekV41Model(nn.Module):
         self.hc_stream = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
         )
+        layer_cls = (
+            DeepseekV41MonokernelDecoderLayer
+            if _decode_monokernel(config)
+            else DeepseekV41DecoderLayer
+        )
+        # The state the monokernel layers share, made by
+        # prepare_monokernel_state once the Iris heap exists. None with the
+        # regular layers.
+        self.monokernel_state = None
         self.layers = nn.ModuleList(
             [
-                DeepseekV41DecoderLayer(
+                layer_cls(
                     config,
                     mapping,
                     layer_id,
@@ -2699,6 +2731,8 @@ class DeepseekV41Model(nn.Module):
             )
         backend = ctx.attn_backend
         backend.begin_indexer_forward()
+        if self.monokernel_state is not None:
+            self.monokernel_state.start_step()
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
         geometry_builds = [] if ctx.forward_mode.is_decode() else None
@@ -2732,6 +2766,8 @@ class DeepseekV41Model(nn.Module):
                 )
             )
         hidden, captured = self.decoder_forward(state, ctx)
+        if self.monokernel_state is not None:
+            self.monokernel_state.finish_step()
         output = self.finish_forward(hidden, captured, ctx)
         if geometry_builds is not None:
             for done in geometry_builds:
@@ -3772,6 +3808,36 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         for module in self.modules():
             if isinstance(module, DeepseekV4MoE):
                 module.warmup()
+        if self.model is not None:
+            # --decode-monokernel: bind every layer's tensors (startup fails
+            # naming each layer the kernels cannot serve) and reserve the
+            # monokernel scratch on the Iris heap before the heap exists.
+            enable_decode_monokernels(self.model)
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """With ``--decode-monokernel``: create the attention group's Iris
+        all-reduce (and with it the heap), then the monokernel state on that
+        heap, before cache sizing and graph capture."""
+        del max_num_tokens  # the monokernel buffers are sized by MAX_ROWS
+        model = self.model
+        if model is None or not any(
+            isinstance(layer, DeepseekV41MonokernelLayer) for layer in model.layers
+        ):
+            return False
+        import torch.distributed as dist
+
+        from tokenspeed.runtime.distributed.comm_backend.registry import (
+            get_global_backend,
+        )
+
+        group = model.mapping.attn.tp_group
+        get_global_backend().prepare_all_reduce_runtime(group, torch.bfloat16)
+        prepare_monokernel_state(
+            model,
+            pg_manager.get_device_process_group(group),
+            group.index(dist.get_rank()),
+        )
+        return True
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens

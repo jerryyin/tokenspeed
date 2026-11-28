@@ -1082,6 +1082,29 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             return view.prefill, view.spans
         return None
 
+    def monokernel_decode_window(self, positions, requests, forward_mode):
+        """The decode window a monokernel step reads and writes for the
+        canonical decode rows ``(positions, requests)``: ``(swa_write_slots,
+        swa_read_slots, swa_read_lens)``, exactly what ``forward_v41``'s
+        decode uses, or None for any other rows (a free subset, the CED
+        decoder view, KV parallelism), which keep the regular path."""
+        if not forward_mode.is_decode() or self.kvp_size > 1:
+            return None
+        window = self._window(positions, requests, forward_mode)
+        meta = self.query_metadata(forward_mode)
+        if window is None or window[0] is not meta:
+            return None
+        return meta.swa_write_slots, meta.swa_read_slots, meta.swa_read_lens
+
+    def monokernel_layer_caches(self, layer_id: int):
+        """Layer ``layer_id``'s SWA pages and its KV owner's compressed pages
+        (None on an SWA-only layer), the caches ``forward_v41`` attends."""
+        if not 0 <= layer_id < len(self.spec.kv_owners):
+            raise ValueError("V4.1 layer_id is outside the backbone")
+        owner = self.spec.kv_owners[layer_id]
+        global_cache = self.cache_pool.global_kv(owner) if owner >= 0 else None
+        return self.cache_pool.swa(layer_id), global_cache
+
     def query_metadata(self, forward_mode: ForwardMode) -> V41Metadata:
         """Return token positions/request table rows and current per-group tables.
 
