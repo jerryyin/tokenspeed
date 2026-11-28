@@ -345,11 +345,14 @@ def launch_gfx1250_logits(
 
 
 def select_rows_gfx950(logits, candidates, live_widths, topk, row_out, row_lens):
+    # Splits long rows over column slices when few rows would leave most
+    # compute units idle (split_select_slices_gfx950); otherwise one launch.
+    # Both give the same ids, order and lengths.
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
-        launch_gluon_dsv41_index_topk_select_gfx950,
+        launch_gluon_dsv41_index_topk_select_split_gfx950,
     )
 
-    launch_gluon_dsv41_index_topk_select_gfx950(
+    launch_gluon_dsv41_index_topk_select_split_gfx950(
         logits, candidates, live_widths, topk, row_out, row_lens
     )
 
