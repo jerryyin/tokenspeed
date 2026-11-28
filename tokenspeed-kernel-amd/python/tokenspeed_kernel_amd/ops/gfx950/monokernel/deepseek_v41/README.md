@@ -119,7 +119,7 @@ the tie rule is pinned first (ties are the medium accuracy risk in the plan).
 |---|---|---|---|---|---|
 | 3a | `attn_split` | S x splits of <= 640 keys | flash-decoding over the window (128) and the selection (512) in TokenSpeed's two records, one online softmax with the sink; 16 heads = one MFMA tile | `selected.py` attention + its reduce (28) | split attention over the key table: vLLM `attention/back.py` (Apache-2.0); two-reader dequantization from TokenSpeed's own `selected.py` |
 | 3b | `attn_combine` | S x 16 | merge the splits, inverse RoPE, the regular path's group-32 FP8 quantization of the output | split reduce, inverse RoPE | ATOM `kernels/attn_post.py` `irq` |
-| 3c | `wo_a` | 64 (32 rows) | grouped FP8 GEMV (2 groups a rank, K = 4096) | `fused_wo_a_weight` grouped GEMM | ATOM attn_post |
+| 3c | `wo_a`, `wo_a_quant` | 2 groups x tiles x the regular split-K (128 at 6 and 48 rows, 256 at 32), then one a row | grouped BF16 GEMV (2 groups a rank at TP4, 1024 x 4096 each; the regular `BLOCK_K` chain of 16x16x32 MFMAs), split sum, BF16, wo_b's group-32 FP8 quantization | `gluon_mm_a16w16_medium_gfx950` (grouped, `QUANT_OUT`) | ATOM attn_post |
 | 3d | `wo_b` + push | 320 (16 rows) | FP8 GEMV of the rank's K share -> BF16 partial, put to every rank's peer region (system scope, tagged) | `wo_b` GEMM (26 with wo_a and the all-reduce) | framework peer puts (`mailbox.py`) |
 | 3e | `attn_reduce` | 160 | sum the ranks' partials in the regular all-reduce's order -> attention output | Iris one-shot all-reduce | rank-order exact sum: vLLM `stages/seam.py` reduce |
 | 3f | `ffn_slice`, `ffn_norm`, `ffn_gate` | 160, S, S | the FFN seam as 1a-1c with `hc_ffn_*`, the attention seam's pre / post / comb from 1c | `mhc_post`, `mhc_mixes`, `mhc_apply_pre`, `ffn_norm` (19) | as 1a-1c |
@@ -334,9 +334,16 @@ Each step lands with its tests passing, TP4 first:
    `wo_b_sum` row stage summing the partials in split order), BF16 out,
    `torch.equal` at K 2048 / 4096 and 1 / 6 / 8 / 32 / 48 rows. It does not
    yet poll `wo_a` or push to the peers.
-   Next: `wo_a` on the BF16 GEMM's K order (`gluon_mm_a16w16_medium_gfx950`
-   with its FP8 quantizing epilogue), the peer push and `attn_reduce` in
-   the Iris order above.
+   `wo_a` + `wo_a_quant` (`wo.py`, launched alone by `k2.wo_a_kernel`;
+   GPU-tested in the same file): the regular grouped decode GEMM's chain,
+   `acc = mfma(a, b, acc)` one `BLOCK_K` tile at a time (256 up to 16
+   rows, 512 above) over the split's K range, its split count (4, 2 at 48
+   rows), the split-order sum, BF16 rounding and the `QUANT_OUT` group-32
+   quantization; codes and scales `torch.equal` at 1 / 6 / 8 / 16 / 32 / 48
+   rows on the first 16 heads of a padded attention output. TP4 only (the
+   regular kernel has tuned configurations for 2 groups only).
+   Next: `wo_a` polling `attn_combine` and `wo_b` polling `wo_a_quant` in
+   one K2 launch, the peer push and `attn_reduce` in the Iris order above.
 5. K2 FFN seam, router, route, shared expert, MXFP4 experts, MoE all-reduce:
    the whole K2. Then the runtime seam (`models/deepseek_v41_monokernel.py`,
    `DeepseekV41ForCausalLM` in `DECODE_MONOKERNEL_ARCHITECTURES`) serving the
