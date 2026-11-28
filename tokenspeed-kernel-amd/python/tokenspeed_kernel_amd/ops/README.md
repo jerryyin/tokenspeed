@@ -1585,6 +1585,11 @@ each pick back to its column. A row's top `take` under the selector's order
 their order, the boundary ties and the lengths equal the one-launch select's
 (`test_gluon_dsv41_index_select_split.py`). The one-launch variants compile to
 the same instructions as before the two modes existed.
+With live widths (decode rows are page-table-capacity wide) the `SPLIT` launch
+cuts each row's live width, not the capacity, into its slices.
+`select_rows_gfx950` calls the split launcher, which keeps one launch unless
+`split_select_slices_gfx950` cuts the rows; the block selector's step over
+block maxima stays on one launch.
 
 #### Contract
 
