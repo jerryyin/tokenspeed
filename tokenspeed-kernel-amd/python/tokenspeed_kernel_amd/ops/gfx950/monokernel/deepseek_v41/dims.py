@@ -147,6 +147,13 @@ def config_mismatches(text_config: Mapping) -> list[str]:
     return out
 
 
+def inter(tp: int) -> int:
+    """A routed or shared expert's intermediate columns on a rank at MoE
+    tensor parallel ``tp`` (TokenSpeed splits the shared expert over the MoE
+    group like the routed experts)."""
+    return MOE_INTER // tp
+
+
 def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
@@ -262,7 +269,7 @@ class Dims:
     @property
     def inter(self) -> int:
         """A routed expert's intermediate columns on a rank."""
-        return MOE_INTER // self.moe_tp
+        return inter(self.moe_tp)
 
     @property
     def ug_parts(self) -> int:
@@ -271,9 +278,8 @@ class Dims:
 
     @property
     def shared_inter(self) -> int:
-        """The shared expert's intermediate columns on a rank (TokenSpeed
-        splits it over the MoE group like the routed experts)."""
-        return MOE_INTER // self.moe_tp
+        """The shared expert's intermediate columns on a rank (``inter``)."""
+        return self.inter
 
     @property
     def shared_tasks(self) -> int:
@@ -362,5 +368,6 @@ __all__ = [
     "config_mismatches",
     "dp_attention",
     "draft",
+    "inter",
     "tp",
 ]

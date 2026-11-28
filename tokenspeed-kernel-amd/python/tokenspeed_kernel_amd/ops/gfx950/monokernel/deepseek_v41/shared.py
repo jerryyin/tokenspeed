@@ -81,7 +81,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     HIDDEN,
     MAX_ROWS,
-    MOE_INTER,
     SWIGLU_LIMIT,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
@@ -99,11 +98,6 @@ REGIONS = (
     ("sh_act_row", MAX_ROWS),
     ("sh_out", HIDDEN // 32),  # one flag a down column tile (32 or 64 wide)
 )
-
-
-def inter(tp: int) -> int:
-    """The rank's shared-expert intermediate size at tensor parallel ``tp``."""
-    return MOE_INTER // tp
 
 
 def gate_up_splits(rows: int, inter: int) -> int:
@@ -428,7 +422,6 @@ __all__ = [
     "gate_up_stage",
     "gate_up_tasks",
     "gate_up_weights",
-    "inter",
     "shared_stages",
     "stages",
 ]

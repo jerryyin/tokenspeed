@@ -32,6 +32,7 @@ from test_deepseek_v41_front_compile import _isa_counts
 from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _choose_config
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import k2, shared
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import inter
 
 # SharedOperands' field types, in order.
 SHARED_TYPES = (
@@ -39,7 +40,7 @@ SHARED_TYPES = (
     *("*fp8e4nv", "*u8", "*fp8e4nv", "*u8", "*bf16"),
 )
 ROWS = [1, 6, 8, 16, 32, 48]
-INTER = shared.inter(4)  # TP4: 576
+INTER = inter(4)  # TP4: 576
 
 
 def compile_shared(rows: int, inter: int = INTER) -> dict[str, int]:
@@ -88,9 +89,9 @@ def test_shared_plan_follows_the_regular_gemms():
     # TP8's gate/up split (8 over 160 groups) is not whole GEMV chunks, and
     # TP2's down (36 groups, no regular K tail) is not either: refused.
     with pytest.raises(ValueError):
-        shared.gate_up_splits(6, shared.inter(8))
+        shared.gate_up_splits(6, inter(8))
     with pytest.raises(ValueError):
-        shared.down_tail(6, shared.inter(2))
+        shared.down_tail(6, inter(2))
 
 
 if __name__ == "__main__":

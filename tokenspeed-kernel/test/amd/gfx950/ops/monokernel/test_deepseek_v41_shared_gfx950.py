@@ -54,9 +54,10 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     HIDDEN,
     SWIGLU_LIMIT,
+    inter,
 )
 
-INTER = shared.inter(4)  # TP4
+INTER = inter(4)  # TP4
 # Weight scale codes: typical, and large enough that most gate / up
 # values pass the SwiGLU limit (the clamp branches).
 WEIGHT_SCALES = {"typical": (110, 118), "clamped": (119, 125)}

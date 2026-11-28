@@ -74,9 +74,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front, wo
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     HIDDEN,
     MAX_ROWS,
-    MOE_INTER,
     SWIGLU_LIMIT,
     TOPK,
+    inter,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     ROUTED as N_ROUTED,
@@ -105,11 +105,6 @@ S1_BK = gl.constexpr(STAGE1_BLOCK_K)
 MD = gl.constexpr(M_DUP)
 K6 = gl.constexpr(TOPK)
 E = gl.constexpr(N_ROUTED)
-
-
-def inter(tp: int) -> int:
-    """The rank's routed-expert intermediate size at MoE tensor parallel ``tp``."""
-    return MOE_INTER // tp
 
 
 def regular_config(rows: int, inter: int) -> dict[str, object]:
@@ -670,7 +665,6 @@ __all__ = [
     "down_stage",
     "down_tasks",
     "expert_stages",
-    "inter",
     "quant_stage",
     "regular_config",
     "load_strides",

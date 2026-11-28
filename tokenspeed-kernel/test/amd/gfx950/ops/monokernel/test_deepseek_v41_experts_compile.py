@@ -51,7 +51,7 @@ EXPERT_TYPES = (
     *("*u8", "*u8", "*u8", "*u8", "*bf16", "*bf16"),
 )
 ROWS = [1, 2, 6, 8, 16, 32]
-INTER = 576  # TP4: experts.inter(4)
+INTER = 576  # TP4: dims.inter(4)
 
 
 def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, int]:

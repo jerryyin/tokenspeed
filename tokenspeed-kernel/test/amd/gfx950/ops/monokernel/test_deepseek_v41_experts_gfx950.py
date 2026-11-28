@@ -63,6 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # n
     ROUTED,
     SWIGLU_LIMIT,
     TOPK,
+    inter,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage1 import (  # noqa: E402
     invoke_stage1_mxfp4_mfma_decode_gluon,
@@ -82,7 +83,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # no
     preprocess_gluon_mxfp4_gfx950_moe_weights,
 )
 
-INTER = experts.inter(4)  # TP4: 576
+INTER = inter(4)  # TP4: 576
 ROWS = [1, 2, 6, 8, 16, 32]
 PATTERNS = ["shared", "disjoint", "random"]
 SWIGLU = dict(swiglu_alpha=1.0, swiglu_limit=SWIGLU_LIMIT, swiglu_beta=0.0)
