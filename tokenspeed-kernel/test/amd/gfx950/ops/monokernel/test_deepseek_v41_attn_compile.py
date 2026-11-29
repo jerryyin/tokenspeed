@@ -313,10 +313,11 @@ def mono_isa(out: Path) -> None:
     a change to shared stages (``seam.py``, ``front.py``'s GEMV, ``wo.py``,
     ``shared.py``, ``experts.py``) may reach without meaning to:
     ``seam_kernel`` and ``k1_kernel`` (``test_deepseek_v41_front_compile.py``'s
-    builds), ``attn_wo_kernel`` at 4 ranks without the FFN seam and
-    ``shared_kernel`` at TP4 (``test_deepseek_v41_shared_compile.py``'s build)
-    at 1 / 6 / 48 rows, and ``experts_kernel`` at 4 ranks
-    (``test_deepseek_v41_experts_compile.py``'s build) at 1 / 6 rows (the
+    builds), ``attn_wo_kernel`` at 4 ranks without and with the FFN seam
+    (``attn_wo4seam``, the served K2) and ``shared_kernel`` at TP4
+    (``test_deepseek_v41_shared_compile.py``'s build) at 1 / 6 / 48 rows, and
+    ``experts_kernel`` at 4 ranks (``test_deepseek_v41_experts_compile.py``'s
+    build) at 1 / 6 rows (the
     regular dispatch refuses 48). Run this file of the newer revision against
     both trees (it builds older revisions too), then ``--compare`` the two
     directories."""
@@ -346,6 +347,11 @@ def mono_isa(out: Path) -> None:
                 f"attn_wo4-r{rows}",
                 module,
                 lambda r=rows: compile_attn_wo(r, 512, world=4, rank=1),
+            ),
+            (
+                f"attn_wo4seam-r{rows}",
+                module,
+                lambda r=rows: compile_attn_wo(r, 512, world=4, rank=1, ffn_seam=True),
             ),
             (
                 f"shared-r{rows}",
