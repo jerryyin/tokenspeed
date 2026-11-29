@@ -23,8 +23,8 @@
 With ``--decode-monokernel``, ``DeepseekV41Model`` builds its decoder layers
 from :class:`DeepseekV41MonokernelLayer`: the regular
 ``DeepseekV41DecoderLayer`` with :class:`MonokernelLayer` in front. Such a
-layer runs a decode or DSpark verify step of at most :data:`MAX_ROWS` token
-rows with the kernels of
+layer runs a decode or DSpark verify step of at most :data:`SERVED_MAX_ROWS`
+token rows with the kernels of
 ``tokenspeed_kernel_amd/ops/gfx950/monokernel/deepseek_v41`` (design and
 stage table in its ``README.md``), and every other forward (prefill, mixed
 batches, larger steps, steps with image rows) with the regular code.
@@ -88,12 +88,25 @@ from tokenspeed.runtime.models.monokernel import (
 
 logger = logging.getLogger(__name__)
 
-# Decode / verify steps of up to this many token rows a rank take the
-# monokernels; larger steps keep the regular path. The kernels' launches
-# serve 48 rows (dims.MAX_ROWS), but the regular MXFP4 expert dispatch the
-# K2 expert stages reproduce changes kernel above 32 rows
-# (experts.regular_config), so the switch serves 32 until that is matched.
+# The most token rows a rank of a step the monokernel layer is built for:
+# the state's buffers, mailbox scratch and launch plans cover this many. The
+# kernels' launches serve 48 rows (dims.MAX_ROWS), but the regular MXFP4
+# expert dispatch the K2 expert stages reproduce changes kernel above 32
+# rows (experts.regular_config), so this is 32 until that is matched.
 MAX_ROWS = 32
+# Decode / verify steps of up to this many token rows a rank take the
+# monokernels; larger steps keep the regular path. It is the largest row
+# count whose served round is no slower with the monokernels than without
+# (decode_step_bench.py: TP4, the checkpoint, DSpark verify steps with forced
+# acceptance 3.51, 64k / 128k context; on minus off a round, ms):
+# 6 rows (batch 1) -0.44 / -0.49 and 12 rows (batch 2) -0.16 / -0.29, but 18
+# rows (batch 3) +0.98 / +1.01 and 24 rows (batch 4) +1.44 / +1.04. On
+# k2_bench / k1_bench at 12 / 18 / 24 rows, K2 is +10.5 / +29.8 / +37.5 us a
+# layer over the regular chain and K1 -4.0 / +3.0 / +3.5 us: past 12 rows the
+# fused all-reduces no longer pay for K2. Raise it, up to MAX_ROWS, with the
+# same measurement of faster kernels. Plain decode steps take the same cap
+# (their 13-32 row rounds are not measured).
+SERVED_MAX_ROWS = 12
 # The layout the kernels are built for: attention TP4 (16 heads a rank, 2
 # wo_a groups), MoE TP4 over the same ranks.
 TP = 4
@@ -278,8 +291,8 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
     rows a rank that the monokernels serve, else None (fixed per graph).
 
     Served: decode (one token a request) and DSpark verify (``VERIFY_CHAIN``
-    tokens a request, request-major) steps of at most ``MAX_ROWS`` rows,
-    padded graph rows included, without a model query shard.
+    tokens a request, request-major) steps of at most ``SERVED_MAX_ROWS``
+    rows, padded graph rows included, without a model query shard.
     """
     mode = ctx.forward_mode
     if (
@@ -287,7 +300,7 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
         or not mode.is_decode()
         or ctx.query_shard is not None
         or ctx.bs < 1
-        or not 1 <= rows <= MAX_ROWS
+        or not 1 <= rows <= SERVED_MAX_ROWS
         or rows % ctx.bs
     ):
         return None
@@ -512,7 +525,7 @@ def heap_bytes() -> int:
 
 class DeepseekV41MonokernelLayer(MonokernelLayer):
     """A DeepSeek V4.1 decoder layer that runs a decode / verify step of at
-    most ``MAX_ROWS`` rows with the monokernels (module docstring) and every
+    most ``SERVED_MAX_ROWS`` rows with the monokernels (module docstring) and every
     other forward with the regular ``DeepseekV41DecoderLayer`` code. Put it
     before ``DeepseekV41DecoderLayer`` in the bases."""
 
@@ -987,6 +1000,7 @@ def prepare_monokernel_state(model, group, rank: int) -> None:
 
 __all__ = [
     "MAX_ROWS",
+    "SERVED_MAX_ROWS",
     "DeepseekV41MonokernelLayer",
     "DeepseekV41MonokernelState",
     "V41LayerWeights",

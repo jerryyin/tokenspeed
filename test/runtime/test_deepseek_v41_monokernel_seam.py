@@ -131,12 +131,17 @@ def test_a_checkpoint_of_other_geometry_is_refused() -> None:
     assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=False) == [NO_KERNEL]
 
 
-@pytest.mark.parametrize("bs", [1, 2, 8, 32])
-def test_decode_steps_up_to_32_rows_take_the_kernels(bs) -> None:
+def test_the_served_cap_is_within_the_buffers() -> None:
+    assert 1 <= mk.SERVED_MAX_ROWS <= mk.MAX_ROWS
+    assert mk.SERVED_MAX_ROWS == 12
+
+
+@pytest.mark.parametrize("bs", [1, 2, 8, 12])
+def test_decode_steps_up_to_the_cap_take_the_kernels(bs) -> None:
     assert mk.forward_chain(bs, _ctx(ForwardMode.DECODE, bs)) == 1
 
 
-@pytest.mark.parametrize("bs", [1, 2, 5])
+@pytest.mark.parametrize("bs", [1, 2])
 def test_dspark_verify_steps_take_the_kernels(bs) -> None:
     rows = bs * mk.VERIFY_CHAIN
     assert mk.forward_chain(rows, _ctx(ForwardMode.DECODE, bs)) == mk.VERIFY_CHAIN
@@ -145,7 +150,11 @@ def test_dspark_verify_steps_take_the_kernels(bs) -> None:
 @pytest.mark.parametrize(
     "rows, ctx",
     [
+        (13, _ctx(ForwardMode.DECODE, 13)),  # above SERVED_MAX_ROWS
+        (32, _ctx(ForwardMode.DECODE, 32)),  # MAX_ROWS: buffers, not served
         (33, _ctx(ForwardMode.DECODE, 33)),  # above MAX_ROWS
+        (18, _ctx(ForwardMode.DECODE, 3)),  # a 3-request verify: 18 rows
+        (24, _ctx(ForwardMode.DECODE, 4)),  # a 4-request verify: 24 rows
         (36, _ctx(ForwardMode.DECODE, 6)),  # a 6-request verify: 36 rows
         (0, _ctx(ForwardMode.DECODE, 1)),
         (8, _ctx(ForwardMode.EXTEND, 1)),  # prefill

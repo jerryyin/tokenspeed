@@ -2428,7 +2428,7 @@ class DeepseekV41MonokernelDecoderLayer(
     DeepseekV41MonokernelLayer, DeepseekV41DecoderLayer
 ):
     """V4.1 decoder layer whose decode / verify steps of at most
-    ``deepseek_v41_monokernel.MAX_ROWS`` rows run as the K1 / K2 monokernel
+    ``deepseek_v41_monokernel.SERVED_MAX_ROWS`` rows run as the K1 / K2 monokernel
     launches (``--decode-monokernel``)."""
 
 
