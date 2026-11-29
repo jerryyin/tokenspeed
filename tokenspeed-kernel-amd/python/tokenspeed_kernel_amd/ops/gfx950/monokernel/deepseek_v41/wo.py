@@ -92,7 +92,8 @@ sums the ranks' partials in FP32 in the regular Iris all-reduce's order
   in-thread reduction.
 
 The sum is written through to ``reduced`` (BF16 ``[R, 5120]``) and flag
-``task`` of ``attn_sum`` raised, for the FFN seam. Launch with ``num_warps=NUM_WARPS`` and
+``task`` of ``attn_sum`` raised. With the FFN seam in the launch the reduce
+is folded into its ``slice`` (``attn_reduce_tile``). Launch with ``num_warps=NUM_WARPS`` and
 ``_extern.extern_compile_options()``.
 
 Technique (FP8 GEMV with the rows in the MFMA tile, split partials reduced

@@ -260,8 +260,9 @@ def bind_layer(layer) -> V41LayerWeights:
 
 def paged(cache: torch.Tensor, record: int) -> torch.Tensor:
     """``[pages, 64, record]`` view of a cache field that the pool may give
-    with its page axis folded into rows. The K1 front writes SWA records at
-    ``slot * record`` from the field's start, so its pages must be dense."""
+    with its page axis folded into rows (then dense) or as pages, which may
+    be padded: the K1 front writes SWA records at the view's page stride
+    (``stride(0)``)."""
     if cache.dim() == 2 and cache.shape[1] == record and cache.is_contiguous():
         return cache.view(-1, PAGE_ROWS, record)
     if cache.dim() == 3 and tuple(cache.shape[1:]) == (PAGE_ROWS, record):
