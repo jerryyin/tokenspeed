@@ -80,16 +80,12 @@ The attention all-reduce (``WORLD`` > 1, chained K2 only): the producer of
 a BF16 partial (a ``wo_b`` task unsplit, a ``wo_b_sum`` task split)
 also puts it, as BF16 pairs in 32-bit words, to the same offset of every
 rank's copy of the peer region ``attn_red`` (``[source rank][5120 / 2]``
-words a row, write-through over the links) and raises flag ``RANK x 512 +
-producer`` of every rank's ``attn_red_flag`` (a ``wo_b_sum`` task's
-producer slot is ``block x 64 + row``, ``_sum_block_slot``). With ``wo_b``
-unsplit (``packed_puts``: up to 32 rows at TP4) the puts are tagged pairs
-instead (``Mailbox.store_pairs_peer``: each word in the low half of a pair
-whose high half is the launch tag, vector stores, ``attn_red`` twice the
-size): the producer neither drains its remote stores nor raises a flag, and
-the consumer polls the pairs of its columns (``_poll_red_pairs``).
-``attn_reduce``, 160 tasks of 32 columns, polls the flags (or pairs) of its
-columns' producers on every rank, then sums the ranks' partials in FP32 in
+words a row) as tagged pairs (``Mailbox.store_pairs_peer``: each word in
+the low half of a pair whose high half is the launch tag, 16-byte
+write-through stores over the links): the producer neither drains its
+remote stores nor raises a flag. ``attn_reduce``, 160 tasks of 32
+columns, polls the pairs of its columns from every rank
+(``_poll_red_pairs``), then sums the ranks' partials in FP32 in
 the regular Iris all-reduce's order (``README.md``, In-kernel all-reduce) and rounds once to BF16:
 
 * one-shot (``iris_pull_oneshot``, below the producer two-shot size):
@@ -163,23 +159,15 @@ REGIONS = (
 )
 
 
-def peer_regions(world: int, packed: bool = False) -> tuple[tuple[str, int], ...]:
+def peer_regions(world: int) -> tuple[tuple[str, int], ...]:
     """The all-reduce's peer regions at ``world`` ranks (per row; the plan
-    keeps two copies). ``packed`` (``wo_b`` unsplit, ``packed_puts``):
-    ``attn_red`` holds one tagged pair a 32-bit word instead of two words a
-    pair, and its flags go unused."""
+    keeps two copies): ``attn_red`` holds one tagged pair a 32-bit word.
+    ``attn_red_flag`` is no longer raised (the pairs are their own flags)
+    but stays in the plan, whose stage reads and writes name it."""
     return (
-        ("attn_red", world * RED_WORDS // (1 if packed else 2)),
+        ("attn_red", world * RED_WORDS),
         ("attn_red_flag", world * PRODUCERS),
     )
-
-
-def packed_puts(rows: int, k: int) -> bool:
-    """Whether the attention all-reduce's puts are tagged pairs: when
-    ``wo_b`` is unsplit (its tasks put their own tiles). The split launch
-    (48 rows at TP4) keeps words under ``wo_b_sum``'s flags: there a
-    consumer would poll a pair for each of 48 rows' words."""
-    return wo_b_splits(rows, k) == 1
 
 
 PEERS = ("attn_red", "attn_red_flag")
@@ -596,17 +584,6 @@ def _sum_tasks_per_row(plan):
 
 
 @gluon.jit
-def _sum_block_slot(PLAN: gl.constexpr, col):
-    """First producer slot of the ``wo_b_sum`` tasks that sum column
-    ``col``: slots are ``block x 64 + row`` (block-major), so a consumer
-    polls its rows' slots as before (``row``) from this scalar offset; a
-    vector ``row x 5 + block`` index spilled the 48-row launch without the
-    seam."""
-    NB: gl.constexpr = _sum_tasks_per_row(PLAN)
-    return (col // (N // NB)) * 64
-
-
-@gluon.jit
 def wo_b_sum_stage(
     mb,
     task,
@@ -656,11 +633,9 @@ def wo_b_sum_stage(
                 0, SUM_BLOCK // 2, words.type.layout
             )
             for p in gl.static_range(WORLD):
-                mb.store_words_peer(
-                    "attn_red", p, 2 * mb.row_offset(row) + RANK * RW + w, words
+                mb.store_pairs_peer(
+                    "attn_red", p, mb.row_offset(row) + RANK * RW + w, words
                 )
-    if WORLD > 1:
-        mb.raise_flag_peers("attn_red_flag", RANK * PROD + blk * 64 + row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -757,19 +732,10 @@ def attn_reduce_stage(
     NW: gl.constexpr = gl.num_warps()
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     i = gl.arange(0, WORLD * 64, fl)
-    # wo_b unsplit: the attention partials come as tagged pairs
-    PACKED: gl.constexpr = SPLITS == 1 and not PER_ROW
+    # the attention partials come as tagged pairs, the MoE's under flags
+    PACKED: gl.constexpr = not PER_ROW
     if PACKED:
         _poll_red_pairs(mb, task, WORLD)
-    elif SPLITS > 1 and not PER_ROW:
-        # the split wo_b_sum's slots of this task's column block
-        producer = gl.minimum(i % 64, R - 1)
-        mb.poll_flags(
-            FLAG,
-            (i // 64) * PROD + producer,
-            _sum_block_slot(mb.plan, task * RED_COLS),
-        )
-        gl.barrier()
     else:
         producer = gl.minimum(i % 64, R - 1)
         mb.poll_flags(FLAG, (i // 64) * PROD + producer)
@@ -842,7 +808,7 @@ def attn_reduce_tile(
     LAYOUT: gl.constexpr,
 ):
     """``attn_reduce_stage`` task ``task`` folded into its consumer: the
-    same polls and the same rank-order sums (one-shot from this rank's
+    same pair polls and the same rank-order sums (one-shot from this rank's
     partial, two-shot ``gl.sum`` over the ranks in registers), but for the
     rows ``r`` (``SliceLayout(1, LAYOUT)``) and columns ``c``
     (``SliceLayout(0, LAYOUT)``, inside ``32 task ..``) in the consumer's
@@ -851,22 +817,8 @@ def attn_reduce_tile(
     ``attn_sum`` flag and no reload."""
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
-    fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    i = gl.arange(0, WORLD * 64, fl)
-    PACKED: gl.constexpr = SPLITS == 1
-    if PACKED:
-        # wo_b unsplit: the partials come as tagged pairs
-        _poll_red_pairs(mb, task, WORLD)
-    else:
-        # the split wo_b_sum's slots of this task's column block
-        producer = gl.minimum(i % 64, R - 1)
-        mb.poll_flags(
-            "attn_red_flag",
-            (i // 64) * PROD + producer,
-            _sum_block_slot(mb.plan, task * RED_COLS),
-        )
-        gl.barrier()
-    SRC: gl.constexpr = _red_stride(PACKED)
+    _poll_red_pairs(mb, task, WORLD)
+    SRC: gl.constexpr = _red_stride(True)
     words_ptr = mb._words("attn_red")
     live = (r < R)[:, None] & (c >= 0)[None, :]
     if TWO_SHOT:
@@ -876,18 +828,11 @@ def attn_reduce_tile(
         r3 = gl.convert_layout(r, gl.SliceLayout(0, gl.SliceLayout(2, L3)))
         c3 = gl.convert_layout(c, gl.SliceLayout(0, gl.SliceLayout(1, L3)))
         src = gl.arange(0, WORLD, gl.SliceLayout(1, gl.SliceLayout(2, L3)))
-        if PACKED:
-            off = (
-                src[:, None, None] * SRC
-                + (2 * mb.row_offset(r3))[None, :, None]
-                + (2 * (c3 // 2))[None, None, :]
-            )
-        else:
-            off = (
-                src[:, None, None] * SRC
-                + (2 * mb.row_offset(r3))[None, :, None]
-                + (c3 // 2)[None, None, :]
-            )
+        off = (
+            src[:, None, None] * SRC
+            + (2 * mb.row_offset(r3))[None, :, None]
+            + (2 * (c3 // 2))[None, None, :]
+        )
         live3 = (
             (r3 < R)[None, :, None]
             & (c3 >= 0)[None, None, :]
@@ -902,10 +847,7 @@ def attn_reduce_tile(
         )
         acc = gl.convert_layout(gl.sum(vals, axis=0), LAYOUT)
     else:
-        if PACKED:
-            base = (2 * mb.row_offset(r))[:, None] + (2 * (c // 2))[None, :]
-        else:
-            base = (2 * mb.row_offset(r))[:, None] + (c // 2)[None, :]
+        base = (2 * mb.row_offset(r))[:, None] + (2 * (c // 2))[None, :]
         odd = (c % 2 == 1)[None, :]
         own = gl.amd.cdna4.buffer_load(
             words_ptr, RANK * SRC + base, mask=live, other=0, cache=".cv"

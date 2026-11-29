@@ -529,7 +529,7 @@ def attn_wo_plan(
     ``wo_b`` (every rank runs the same plan). ``ffn_seam`` (``world`` > 1)
     adds the FFN seam as K1 places it, with ``attn_reduce`` folded into
     ``slice`` (CTAs 0-159 after ``wo_b``: task ``t`` polls the ranks'
-    ``attn_red_flag`` of its columns itself), then ``mix`` there; ``norm``
+    tagged pairs of its columns in ``attn_red`` itself), then ``mix`` there; ``norm``
     and ``gate`` row tasks on CTAs 160.., after ``wo_a_quant`` /
     ``wo_b_sum``. ``live_heads``: ``attn.combine_tasks``."""
     if ffn_seam and world < 2:
@@ -576,7 +576,7 @@ def attn_wo_plan(
         + seam_stages,
         regions=attn.REGIONS
         + wo.REGIONS
-        + (wo.peer_regions(world, wo.packed_puts(rows, k)) if world > 1 else ())
+        + (wo.peer_regions(world) if world > 1 else ())
         + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
         rows=rows,
         chain=1,

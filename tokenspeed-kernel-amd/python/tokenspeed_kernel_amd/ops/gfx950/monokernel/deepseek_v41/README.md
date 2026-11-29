@@ -317,8 +317,10 @@ every placement change.
   CTA), each polling only earlier ones.
   At `world` > 1 (`attn_wo_plan(world=)`) the attention all-reduce joins
   the launch: the partial's producer (`wo_b` unsplit, `wo_b_sum` split)
-  puts BF16 pairs to every rank's `attn_red` copy and raises
-  `attn_red_flag` there; without the seam `attn_reduce` (160 tasks of 32
+  puts BF16 pairs to every rank's `attn_red` copy as tagged pairs (each
+  32-bit word in the low half of a pair carrying the launch tag, 16-byte
+  write-through stores, no drain and no flag; `Mailbox.store_pairs_peer`),
+  and the reduce polls the pairs of its columns; without the seam `attn_reduce` (160 tasks of 32
   columns, CTAs 0-159) sums in the one-shot order below 16 rows at 4 ranks
   and the two-shot `gl.sum` from 16 (`wo.attn_reduce_two_shot`), writes
   `reduced` through and raises `attn_sum` per task. With `ffn_seam=True`
