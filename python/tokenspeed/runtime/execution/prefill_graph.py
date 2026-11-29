@@ -110,6 +110,35 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 logger = get_colorful_logger(__name__)
 
+
+def release_warmup_cache(label: object) -> int:
+    """Return the blocks a capture's eager warmups left cached to the driver.
+
+    The warmups run the bucket eagerly on the capture stream and the caching
+    allocator keeps every block they freed; the capture then allocates in its
+    private graph pool, never from those blocks. The CUDA-graph probe's
+    memory observer empties the cache on entry, so the reserve it prices is
+    the capture alone. A serving capture has no observer: without this
+    release it kept the widest bucket's warmup activations cached beside the
+    reserve until the post-capture ``empty_cache`` (about 18 GB a rank for
+    V4.1 at TP2, 11 GB at TP4), ran free memory to zero, and the first RCCL
+    launch on a fresh queue failed to get its scratch. Releasing at every
+    capture site keeps the two paths on the same bytes. Called after the
+    warmups' synchronize; returns the bytes the driver got back, logged when
+    they reach 1 GiB.
+    """
+    free_before = torch.cuda.mem_get_info()[0]
+    torch.cuda.empty_cache()
+    returned = torch.cuda.mem_get_info()[0] - free_before
+    if returned >= 1 << 30:
+        logger.info(
+            f"prefill capture ({label}): returned {returned / 2**30:.2f} GiB its "
+            f"warmups left cached; driver free {free_before / 2**30:.2f} -> "
+            f"{(free_before + returned) / 2**30:.2f} GiB"
+        )
+    return returned
+
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
@@ -923,6 +952,7 @@ class PrefillGraph:
                 spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
+        release_warmup_cache(bucket)
         with observer, cap:
             output = self._land_output(CapturedForward(*self._run_inner(bucket)))
         if self._pool is None:
@@ -948,6 +978,7 @@ class PrefillGraph:
             for _ in range(self.num_warmup):
                 self._run_encoder(bucket)
         torch.cuda.synchronize()
+        release_warmup_cache(bucket)
         with observer, cap:
             state = self._run_encoder(bucket)
         if self._pool is None:
@@ -985,6 +1016,7 @@ class PrefillGraph:
                 )
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
+        release_warmup_cache("decoder")
         rearm()
         with observer, cap:
             output = self._land_output(

@@ -367,6 +367,8 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", on_stream)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: order.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty_cache"))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 0))
 
     def forward(*_args):
         assert active_stream is capture_stream
@@ -406,6 +408,8 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         *before_forward,
         "forward",
         "synchronize",
+        # The warmups' cached blocks go back before every capture, probe or not.
+        "empty_cache",
         *before_forward,
         "observe enter",
         "capture enter",
@@ -436,6 +440,114 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         "prefill_graph.py": 3,
         "forward_step.py": 1,
     }
+
+
+class _CachingDevice:
+    """A device whose caching allocator keeps what eager forwards free.
+
+    An eager forward takes ``activations`` bytes, from the cache when it holds
+    them and from the driver otherwise, and frees them back into the cache; a
+    forward under capture takes ``graph`` bytes into the graph's private pool,
+    which never draws on that cache, and keeps them.
+    """
+
+    def __init__(self, *, free: int, activations: int, graph: int) -> None:
+        self.free, self.activations, self.graph = free, activations, graph
+        self.reserved = self.allocated = 0
+        self.capturing = False
+
+    def forward(self, *_args):
+        if self.capturing:
+            self.free -= self.graph
+        else:
+            take = max(self.activations - (self.reserved - self.allocated), 0)
+            self.free -= take
+            self.reserved += take
+        return torch.zeros(1), None
+
+    def empty_cache(self) -> None:
+        self.free += self.reserved - self.allocated
+        self.reserved = self.allocated
+
+    def mem_get_info(self, *_device) -> tuple[int, int]:
+        return self.free, 1 << 40
+
+    def synchronize(self, *_device) -> None:
+        pass
+
+
+@pytest.mark.parametrize("stage", ["bucket", "encoder", "decoder"])
+def test_a_serving_capture_holds_what_the_probe_measured_of_it(
+    monkeypatch, stage
+) -> None:
+    """The probe prices a capture; a serving capture of that bucket takes no more.
+
+    The serving capture has no observer to empty the cache around it, so the
+    warmups' activations, cached on the capture stream, stayed beside the
+    reserve (18 GB a rank on V4.1 at TP2) unless the capture path releases
+    them itself.
+    """
+    from tokenspeed.runtime.execution.memory_delta import DriverMemoryDeltaObserver
+
+    gib = 1 << 30
+    taken = {}
+    for path in ("probe", "serving"):
+        fake = _CachingDevice(free=100 * gib, activations=18 * gib, graph=3 * gib)
+
+        class _Capture:
+            def __init__(self, pool, stream, handoff_storage):
+                self.pool = pool
+                self.stream = SimpleNamespace(wait_stream=lambda _stream: None)
+
+            def __enter__(self):
+                fake.capturing, self.pool = True, "pool"
+                return self
+
+            def __exit__(self, *exc):
+                fake.capturing = False
+
+            def replay(self):
+                pass
+
+        monkeypatch.setattr(prefill_graph, "BreakableCapture", _Capture)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+        monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        monkeypatch.setattr(torch.cuda, "empty_cache", fake.empty_cache)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", fake.mem_get_info)
+
+        graph = PrefillGraph.__new__(PrefillGraph)
+        graph.num_warmup = 2
+        graph._pool = None
+        graph._handoff_storage = {}
+        graph._encoder_handoff_storage = {}
+        graph.capture_buckets, graph.decoder_buckets = [8], [8]
+        graph._narrowing = (
+            None if stage == "bucket" else SimpleNamespace(decoder_forward=fake.forward)
+        )
+        graph._outputs = None
+        graph._ctx = object()
+        graph._run_inner = graph._run_encoder = fake.forward
+        probe = DriverMemoryDeltaObserver(fake, 0)
+        observer = (
+            probe.measure("prefill")
+            if path == "probe"
+            else NULL_MEMORY_DELTA_OBSERVER.measure("prefill")
+        )
+
+        free_before = fake.free
+        if stage == "bucket":
+            graph._capture_bucket(8, None, observer)
+        elif stage == "encoder":
+            graph._capture_encoder(8, None, observer)
+        else:
+            graph._capture_decoder(object(), lambda: None, None, observer)
+        # What the bucket keeps from the driver until the next one starts.
+        taken[path] = free_before - fake.free
+        if path == "probe":
+            assert probe.samples == {"prefill": [3 * gib]}
+
+    assert taken == {"probe": 3 * gib, "serving": 3 * gib}
 
 
 def test_every_capture_lands_its_output_in_one_shared_buffer() -> None:
@@ -500,6 +612,8 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 0))
     graph = PrefillGraph.__new__(PrefillGraph)
     graph.num_warmup, graph._pool, graph._ctx = 1, None, None
     graph.capture_buckets, graph.decoder_buckets = [64, 128], [8, 16]
