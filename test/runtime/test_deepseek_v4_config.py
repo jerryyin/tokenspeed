@@ -313,6 +313,8 @@ class TestDeepseekV4Config:
         moe = SimpleNamespace(
             use_mega_moe=False,
             use_gluon_petit=False,
+            # DeepseekV4MoE's default (set in __init__; False off Petit).
+            petit_tp_attention=False,
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
@@ -746,6 +748,7 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=True,
+            petit_tp_attention=False,
             config=SimpleNamespace(num_experts_per_tok=2, norm_topk_prob=True),
             n_shared_experts=1,
             shared_experts=shared_experts,
