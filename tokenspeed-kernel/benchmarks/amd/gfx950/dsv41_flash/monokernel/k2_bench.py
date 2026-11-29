@@ -60,7 +60,17 @@ rank's medians. ``--trace`` adds one traced launch's per-stage spans (rank
 0's for ``--part attn``; ``trace.py`` stamps, ``k1_bench._stage_spans``; the
 traced build is a separate compile). ``--part attn`` also times the regular
 chain's attention kernel alone (``regular_attention``), the part the K2
-``attn_split`` / ``attn_combine`` stages replace.
+``attn_split`` / ``attn_combine`` stages replace. ``--only-k2`` /
+``--only-regular`` time one side alone (a kernel trace then holds only it).
+
+``--att-dispatch {k2,regular}`` (``--part attn``) is the ATT hook: after the
+layer-0 check and the per-layer warm launches it skips graph capture and
+timing and runs ``--att-launches`` eager launches of K2 (or of the regular
+chain), each after ``torch.cuda.synchronize(); dist.barrier()`` so every rank
+enters the traced dispatch together, and prints each launch's per-kernel
+dispatch ordinal (1-based, counted per kernel name as rocprofv3's
+``ATT_KERNEL_ITERATION_RANGE`` counts them) to pass as
+``ATT_KERNEL_ITERATION_RANGE='[n-n]'``.
 """
 
 from __future__ import annotations
@@ -96,10 +106,22 @@ def _median_us(graph, replays: int) -> dict:
     return {"median": 1e3 * ms[len(ms) // 2], "min": 1e3 * ms[0], "max": 1e3 * ms[-1]}
 
 
-def _capture(layers: int, step, launch, regular, sync=None, extra=None) -> dict:
+def _warm(layers: int, step, launch, regular) -> None:
+    """One K2 launch (a step bump each) and one regular chain per layer, the
+    warm-up before capture (and before the ATT hook's eager launches)."""
+    for i in range(layers):
+        step.add_(1)
+        launch(i)
+        regular(i)
+
+
+def _capture(
+    layers: int, step, launch, regular, sync=None, extra=None, only=None
+) -> dict:
     """Graphs of ``layers`` K2 launches (a step bump each), of the bumps
     alone and of the regular chain (and of each ``extra`` body); ``sync``
-    runs before each capture (the TP group's barrier)."""
+    runs before each capture (the TP group's barrier). ``only="k2"`` keeps
+    the K2 and step graphs, ``only="regular"`` the regular ones."""
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graphs = {}
@@ -109,11 +131,12 @@ def _capture(layers: int, step, launch, regular, sync=None, extra=None) -> dict:
         "regular": regular,
         **(extra or {}),
     }
+    if only == "k2":
+        bodies = {n: b for n, b in bodies.items() if n in ("k2", "step")}
+    elif only == "regular":
+        bodies = {n: b for n, b in bodies.items() if n.startswith("regular")}
     with torch.cuda.stream(stream):
-        for i in range(layers):  # warm on the side stream before capture
-            step.add_(1)
-            launch(i)
-            regular(i)
+        _warm(layers, step, launch, regular)  # on the side stream before capture
         torch.cuda.synchronize()
         for name, body in bodies.items():
             if sync is not None:
@@ -139,13 +162,16 @@ def _spans(launch, plan, num_warps: int) -> dict:
 
 def _summary(us: dict, layers: int) -> dict:
     per = {name: {k: v / layers for k, v in d.items()} for name, d in us.items()}
-    k2_us = per["k2"]["median"] - per["step"]["median"]
+    k2_us = per["k2"]["median"] - per["step"]["median"] if "k2" in per else None
+    regular_us = per["regular"]["median"] if "regular" in per else None
     return {
         "us_per_layer": per,
         "k2_minus_step_us": k2_us,
         **{f"{n}_us": per[n]["median"] for n in per if n.startswith("regular_")},
-        "regular_us": per["regular"]["median"],
-        "saving_us": per["regular"]["median"] - k2_us,
+        "regular_us": regular_us,
+        "saving_us": (
+            regular_us - k2_us if k2_us is not None and regular_us is not None else None
+        ),
     }
 
 
@@ -341,7 +367,20 @@ def _k2_launcher(plan, scratch, step, inputs, weights, rank, world, bases, seam_
     return launch, (out_b, reduced, seam_operands)
 
 
-def _attn_worker(rank, port, world, rows, context, layers, replays, trace, results):
+def _attn_worker(
+    rank,
+    port,
+    world,
+    rows,
+    context,
+    layers,
+    replays,
+    trace,
+    results,
+    only=None,
+    att_dispatch=None,
+    att_launches=3,
+):
     import test_deepseek_v41_k2_gfx950 as tk
     import torch.distributed as dist
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
@@ -465,6 +504,13 @@ def _attn_worker(rank, port, world, rows, context, layers, replays, trace, resul
         except AssertionError:
             equal = False
         dist.barrier()
+        if att_dispatch is not None:
+            results[rank] = _att_launches(
+                rank, layers, step, layer, regular, att_dispatch, att_launches
+            )
+            torch.cuda.synchronize()
+            dist.barrier()
+            return
         graphs = _capture(
             layers,
             step,
@@ -472,6 +518,7 @@ def _attn_worker(rank, port, world, rows, context, layers, replays, trace, resul
             regular,
             sync=dist.barrier,
             extra={"regular_attention": lambda i: tk._reference(*layer[i][0])},
+            only=only,
         )
         us = {}
         for name, g in graphs.items():
@@ -500,7 +547,60 @@ def _attn_worker(rank, port, world, rows, context, layers, replays, trace, resul
         dist.destroy_process_group()
 
 
-def bench_attn(rows, world, context, layers, replays, trace=False) -> dict:
+def _att_launches(rank, layers, step, layer, regular, side, launches) -> dict:
+    """The ATT hook: warm as before capture, then ``launches`` eager
+    launches of ``side``, each after a device sync and a TP barrier.
+
+    A dispatch ordinal counts every dispatch of that kernel in the process
+    so far: the layer-0 check (one K2, one regular chain) and ``layers``
+    warm launches of each. Each kernel of the regular chain dispatches once
+    a chain, so one ordinal names launch n of every chain kernel (a kernel
+    the chain dispatches k times has its n-th chain at ``k`` times that)."""
+    import torch.distributed as dist
+
+    _warm(layers, step, lambda i: layer[i][3](), regular)
+    torch.cuda.synchronize()
+    out = []
+    for n in range(launches):
+        torch.cuda.synchronize()
+        dist.barrier()
+        if side == "k2":
+            step.add_(1)
+            layer[0][3]()
+        else:
+            regular(0)
+        torch.cuda.synchronize()
+        ordinal = 1 + layers + n + 1
+        if rank == 0:
+            print(
+                json.dumps(
+                    {
+                        "att_launch": n,
+                        "side": side,
+                        "kernel": "attn_wo_kernel"
+                        if side == "k2"
+                        else "each chain kernel",
+                        "dispatch_ordinal": ordinal,
+                        "ATT_KERNEL_ITERATION_RANGE": f"[{ordinal}-{ordinal}]",
+                    }
+                ),
+                flush=True,
+            )
+        out.append(ordinal)
+    return {"att_dispatch": side, "att_ordinals": out}
+
+
+def bench_attn(
+    rows,
+    world,
+    context,
+    layers,
+    replays,
+    trace=False,
+    only=None,
+    att_dispatch=None,
+    att_launches=3,
+) -> dict:
     import torch.multiprocessing as mp
 
     with socket.socket() as sock:
@@ -510,11 +610,31 @@ def bench_attn(rows, world, context, layers, replays, trace=False) -> dict:
     results = manager.dict()
     mp.spawn(
         _attn_worker,
-        args=(port, world, rows, context, layers, replays, trace, results),
+        args=(
+            port,
+            world,
+            rows,
+            context,
+            layers,
+            replays,
+            trace,
+            results,
+            only,
+            att_dispatch,
+            att_launches,
+        ),
         nprocs=world,
         join=True,
     )
     ranks = [results[r] for r in range(world)]
+    if att_dispatch is not None:
+        return {
+            "part": "attn",
+            "rows": rows,
+            "world": world,
+            "att_dispatch": att_dispatch,
+            "att_ordinals_rank0": ranks[0]["att_ordinals"],
+        }
     return {
         "part": "attn",
         "rows": rows,
@@ -525,7 +645,7 @@ def bench_attn(rows, world, context, layers, replays, trace=False) -> dict:
         "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
         **{k: ranks[0][k] for k in ("us_per_layer", "k2_minus_step_us")},
         "regular_us": ranks[0]["regular_us"],
-        "regular_attention_us": ranks[0]["regular_attention_us"],
+        "regular_attention_us": ranks[0].get("regular_attention_us"),
         "saving_us": ranks[0]["saving_us"],
         "ranks_k2_minus_step_us": [r["k2_minus_step_us"] for r in ranks],
         "ranks_regular_us": [r["regular_us"] for r in ranks],
@@ -549,7 +669,25 @@ def main() -> None:
         help="also run one traced launch and report each stage's first and "
         "last wave start / ready / computed / end (us)",
     )
+    side = parser.add_mutually_exclusive_group()
+    side.add_argument("--only-k2", action="store_true", help="time K2 alone")
+    side.add_argument(
+        "--only-regular", action="store_true", help="time the regular chain alone"
+    )
+    side.add_argument(
+        "--att-dispatch",
+        choices=("k2", "regular"),
+        default=None,
+        help="attn: no graphs or timing; eager launches of one side for ATT, "
+        "each after a sync and TP barrier, printing per-kernel dispatch ordinals",
+    )
+    parser.add_argument(
+        "--att-launches", type=int, default=3, help="eager launches for --att-dispatch"
+    )
     args = parser.parse_args()
+    only = "k2" if args.only_k2 else "regular" if args.only_regular else None
+    if args.att_dispatch is not None and args.part != "attn":
+        parser.error("--att-dispatch needs --part attn")
     for rows in args.rows:
         if args.part == "shared":
             result = bench_shared(rows, args.layers or 16, args.replays, args.trace)
@@ -561,6 +699,9 @@ def main() -> None:
                 args.layers or 4,
                 args.replays,
                 args.trace,
+                only,
+                args.att_dispatch,
+                args.att_launches,
             )
         print(json.dumps(result), flush=True)
 
