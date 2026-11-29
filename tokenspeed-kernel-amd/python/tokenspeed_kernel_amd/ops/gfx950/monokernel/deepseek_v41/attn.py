@@ -374,18 +374,42 @@ def attn_combine_stage(
     if LIVE16 < GROUPS16:
         if live:
             _combine_program(
-                mb, token, task // (R * LIVE_B), task % LIVE_B, ops, shp,
-                SPLITS, HEAD_BLOCKS, HEAD_GROUPS, LIVE_DB,
+                mb,
+                token,
+                task // (R * LIVE_B),
+                task % LIVE_B,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HEAD_GROUPS,
+                LIVE_DB,
             )
         else:
             _combine_program(
-                mb, token, LIVE16 + pad // (R * PAD_B), pad % PAD_B, ops, shp,
-                SPLITS, HEAD_BLOCKS, HEAD_GROUPS, PAD_DB,
+                mb,
+                token,
+                LIVE16 + pad // (R * PAD_B),
+                pad % PAD_B,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HEAD_GROUPS,
+                PAD_DB,
             )
     else:
         _combine_program(
-            mb, token, task // (R * LIVE_B), task % LIVE_B, ops, shp,
-            SPLITS, HEAD_BLOCKS, HEAD_GROUPS, LIVE_DB,
+            mb,
+            token,
+            task // (R * LIVE_B),
+            task % LIVE_B,
+            ops,
+            shp,
+            SPLITS,
+            HEAD_BLOCKS,
+            HEAD_GROUPS,
+            LIVE_DB,
         )
     mb.stamp(STAGE, trace.COMPUTED)
     mb.raise_flag("attn_out", task)

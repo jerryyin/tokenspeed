@@ -762,9 +762,11 @@ def attn_reduce_tile(
             + (2 * mb.row_offset(r3))[None, :, None]
             + (c3 // 2)[None, None, :]
         )
-        live3 = (r3 < R)[None, :, None] & (c3 >= 0)[None, None, :] & (src >= 0)[
-            :, None, None
-        ]
+        live3 = (
+            (r3 < R)[None, :, None]
+            & (c3 >= 0)[None, None, :]
+            & (src >= 0)[:, None, None]
+        )
         got = gl.amd.cdna4.buffer_load(words_ptr, off, mask=live3, other=0, cache=".cv")
         odd3 = (c3 % 2 == 1)[None, None, :]
         vals = gl.where(
