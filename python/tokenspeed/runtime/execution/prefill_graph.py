@@ -451,6 +451,34 @@ class CapturedDecoder(NamedTuple):
     output: CapturedForward
 
 
+@contextmanager
+def _pinned_decoder_bounds(ctx: ForwardContext, bounds: list[int] | None):
+    """Pin the live round's CED row bounds on ``ctx`` for the scope (no-op for None)."""
+    previous = ctx.decoder_row_bounds
+    if bounds is not None:
+        ctx.decoder_row_bounds = list(bounds)
+    try:
+        yield
+    finally:
+        ctx.decoder_row_bounds = previous
+
+
+@contextmanager
+def _uniform_decoder_rows(ctx: ForwardContext):
+    """Mark the decoder stage's rows as the same on every DP rank (a decoder
+    bucket) for the scope, so its collectives size by them on every rank
+    (no-op without a context)."""
+    if ctx is None:
+        yield
+        return
+    previous = ctx.decoder_rows_uniform
+    ctx.decoder_rows_uniform = True
+    try:
+        yield
+    finally:
+        ctx.decoder_rows_uniform = previous
+
+
 class PrefillGraph:
     """The breakable prefill (extend) CUDA graphs.
 
@@ -547,24 +575,12 @@ class PrefillGraph:
                 config.data_parallel_size > 1
                 and model_runner.model_config.is_multimodal_active
             )
-            # The narrowed row count is rank-local (which prompts complete on
-            # this rank), so the decoder bucket -- and the collective shapes
-            # its graph bakes -- would differ across ranks; the stages also
-            # size their collectives from their own rows, which the DP
-            # gather does not carry. Until narrowed counts are exchanged,
-            # the split graph stays off under attention DP.
-            or (config.data_parallel_size > 1 and self._narrowing is not None)
+            # A narrowing model under attention DP is admitted: its narrowed
+            # row count is rank-local, so every rank picks the decoder bucket
+            # from the rank-identical row bounds of the gathered DP metadata
+            # (_decoder_rows_for_bucket) and the decoder graphs bake the same
+            # per-rank rows on every rank (ctx.decoder_rows_uniform).
         )
-        if (
-            self._narrowing is not None
-            and config.data_parallel_size > 1
-            and not config.enforce_eager
-            and not config.disable_prefill_graph
-        ):
-            logger.info(
-                "Prefill CUDA graphs disabled: the narrowing prefill model's "
-                "decoder rows are rank-local under attention DP"
-            )
 
         self.decoder_buckets: list[int] = (
             get_decoder_row_buckets(
@@ -1009,16 +1025,17 @@ class PrefillGraph:
             spec = None
             for _ in range(self.num_warmup):
                 rearm()
-                spec = _output_spec(
-                    CapturedForward(
-                        *self._narrowing.decoder_forward(statics, self._ctx)
+                with _uniform_decoder_rows(self._ctx):
+                    spec = _output_spec(
+                        CapturedForward(
+                            *self._narrowing.decoder_forward(statics, self._ctx)
+                        )
                     )
-                )
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
         release_warmup_cache("decoder")
         rearm()
-        with observer, cap:
+        with observer, cap, _uniform_decoder_rows(self._ctx):
             output = self._land_output(
                 CapturedForward(*self._narrowing.decoder_forward(statics, self._ctx))
             )
@@ -1578,7 +1595,10 @@ class PrefillGraph:
                 bucket, ctx.bs, ctx.forward_mode, capture=False
             )
         rows = model.decoder_rows(ctx)
-        decoder_bucket = self._decoder_bucket(rows)
+        # Before _padded_to pins the ambient DP counts to the bucket: the
+        # narrowing and decoder stages size by the live round's bounds.
+        bounds = self._dp_decoder_bounds(ctx, rows)
+        decoder_bucket = self._decoder_bucket(rows if bounds is None else max(bounds))
         route = "decoder graph" if decoder_bucket is not None else "decoder eager"
         if route not in self._engaged_logged:
             self._engaged_logged.add(route)
@@ -1586,7 +1606,7 @@ class PrefillGraph:
                 f"prefill breakable graph {route!s} ENGAGED: bucket={bucket:d} "
                 f"rows={rows:d} decoder_bucket={decoder_bucket!s}"
             )
-        with self._padded_to(ctx, bucket):
+        with self._padded_to(ctx, bucket), _pinned_decoder_bounds(ctx, bounds):
             encoder.capture.replay(
                 valid_rows=num_tokens, noted_waits_done=noted_waits_done
             )
@@ -1601,11 +1621,27 @@ class PrefillGraph:
             else:
                 decoder = self._decoders[decoder_bucket]
                 narrowed.land_into(decoder.statics)
-                decoder.capture.replay(
-                    valid_rows=rows, noted_waits_done=noted_waits_done
-                )
+                with _uniform_decoder_rows(ctx):
+                    decoder.capture.replay(
+                        valid_rows=rows, noted_waits_done=noted_waits_done
+                    )
                 hidden, captured = decoder.output.sliced(rows)
         return model.finish_forward(hidden, list(captured), ctx)
+
+    def _dp_decoder_bounds(self, ctx: ForwardContext, rows: int) -> list[int] | None:
+        """The round's rank-identical CED row bounds under attention DP (None
+        under one DP rank, or when the model sizes no CED collectives)."""
+        if self.dp_size == 1:
+            return None
+        return self._narrowing.decoder_collective_counts(ctx, rows)
+
+    def _decoder_rows_for_bucket(self, ctx: ForwardContext, rows: int) -> int:
+        """Rows the decoder bucket must hold: this rank's under one DP rank;
+        under attention DP the largest rank-identical row bound of the round,
+        so every rank replays the same decoder bucket (or every rank runs the
+        decoder stage eager) and the bucket's baked collectives agree."""
+        counts = self._dp_decoder_bounds(ctx, rows)
+        return rows if counts is None else max(counts)
 
     def _decoder_bucket(self, rows: int) -> int | None:
         """Smallest decoder bucket >= ``rows``, or ``None`` to run the decoder eager."""

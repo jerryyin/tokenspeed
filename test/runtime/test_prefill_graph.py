@@ -1243,22 +1243,26 @@ class TestNarrowingPrefillGraphTest:
             assert (graph._narrowing) is (inner if expected_buckets else None)
             assert (graph.decoder_buckets) == (expected_buckets)
 
-    def test_narrowing_model_stays_eager_under_attention_dp(self):
-        """The narrowed row count is rank-local, so decoder buckets (and the
-        collective shapes their graphs bake) could differ across DP ranks:
-        the split graph is off under DP; an ordinary model keeps its graph."""
+    def test_narrowing_model_takes_the_graph_under_attention_dp(self):
+        """The narrowed row count is rank-local, but every DP rank picks the
+        decoder bucket from the rank-identical row bounds, so a text-only
+        narrowing model keeps its split graph under DP, as an ordinary model
+        does; a multimodal-active model stays eager under DP (a forward's
+        multimodal-ness is rank-local)."""
         from unittest import mock
 
         model, _ = self._model(128, [])
-        for inner, expected_disable in (
-            (model, True),
-            (SimpleNamespace(embed_tokens=object()), False),
+        for inner, multimodal, expected_disable in (
+            (model, False, False),
+            (SimpleNamespace(embed_tokens=object()), False, False),
+            (model, True, True),
         ):
             inner.embed_tokens = object()
             model_runner = SimpleNamespace(
                 model=SimpleNamespace(model=inner),
                 model_config=SimpleNamespace(
-                    requires_request_token_history=False, is_multimodal_active=False
+                    requires_request_token_history=False,
+                    is_multimodal_active=multimodal,
                 ),
                 is_generation=True,
                 is_multimodal=False,
@@ -1284,7 +1288,34 @@ class TestNarrowingPrefillGraphTest:
                     memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
                 )
             assert (graph.disable) == (expected_disable)
-            assert (graph.decoder_buckets) == ([])
+            if inner is model and not expected_disable:
+                assert graph.decoder_buckets
+            else:
+                assert (graph.decoder_buckets) == ([])
+
+    def test_dp_decoder_bucket_comes_from_the_largest_rank_bound(self):
+        """Under attention DP every rank sizes the decoder bucket by the
+        round's largest rank-identical row bound, not its own rows, so ranks
+        with different narrowed rows replay the same bucket (or all run the
+        decoder eager); one DP rank keeps its own rows."""
+        graph = self.mod.PrefillGraph.__new__(self.mod.PrefillGraph)
+        calls = []
+
+        def counts(ctx, rows):
+            calls.append(rows)
+            return [3, 130]
+
+        graph._narrowing = SimpleNamespace(decoder_collective_counts=counts)
+        graph.decoder_buckets = [64, 128, 256]
+        graph.dp_size = 2
+        assert graph._decoder_rows_for_bucket(object(), 3) == 130
+        assert graph._decoder_bucket(graph._decoder_rows_for_bucket(object(), 3)) == 256
+        assert calls == [3, 3]
+        graph._narrowing = SimpleNamespace(decoder_collective_counts=lambda c, r: None)
+        assert graph._decoder_rows_for_bucket(object(), 3) == 3
+        graph.dp_size = 1
+        graph._narrowing = None
+        assert graph._decoder_rows_for_bucket(object(), 3) == 3
 
     def _bare(self, model, State, decoder_buckets, calls):
         pg = self.mod.PrefillGraph.__new__(self.mod.PrefillGraph)
