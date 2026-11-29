@@ -86,6 +86,7 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import statistics
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -98,12 +99,6 @@ sys.path[:0] = [
     str(_TEST),
     str(_TEST / "amd" / "gfx950" / "ops" / "monokernel"),
 ]
-
-
-def _med(values: list) -> float:
-    v = sorted(values)
-    n = len(v)
-    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
 
 
 def summarize(paths: list) -> list:
@@ -126,7 +121,7 @@ def summarize(paths: list) -> list:
                     "rows": rows,
                     "runs": len(rs),
                     "k2_minus_step_us": [round(x, 2) for x in k2],
-                    "k2_median": round(_med(k2), 2),
+                    "k2_median": round(statistics.median(k2), 2),
                     "k2_min": round(min(k2), 2),
                     "k2_max": round(max(k2), 2),
                     "k2_replay_min": round(
@@ -135,7 +130,7 @@ def summarize(paths: list) -> list:
                     "k2_replay_max": round(
                         max(r["us_per_layer"]["k2"]["max"] for r in rs), 2
                     ),
-                    "regular_median": round(_med(reg), 2),
+                    "regular_median": round(statistics.median(reg), 2),
                     "regular_min": round(min(reg), 2),
                     "regular_max": round(max(reg), 2),
                     "rank_spread_us": round(
