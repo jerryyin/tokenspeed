@@ -913,8 +913,9 @@ class Mailbox:
         return gl.amd.cdna4.buffer_load(self._words(region), index, cache=".cv")
 
     @gluon.jit
-    def poll_flags(self, region: gl.constexpr, indices):
-        """Wait for all flag pairs at ``indices`` of ``region`` (any layout).
+    def poll_flags(self, region: gl.constexpr, indices, offset=0):
+        """Wait for all flag pairs at ``offset + indices`` of ``region`` (any
+        layout; ``offset`` a scalar added to the region's base).
 
         Flags carry exactly ``(tag << 32) | 1``. A timeout records the failed
         pair, when a stuck buffer is supplied, and stops the kernel. A peer
@@ -925,7 +926,7 @@ class Mailbox:
             or schedule.is_flag(self.plan, region),
             "poll_flags on a peer region needs it declared in Plan.flags",
         )
-        ptrs = self.scratch + self._base(region) + indices
+        ptrs = self.scratch + (self._base(region) + offset) + indices
         expected = (self.tag.to(gl.int64) << 32) | 1
         # The clock reads serve only the stuck record: a mailbox without a
         # stuck buffer skips them.

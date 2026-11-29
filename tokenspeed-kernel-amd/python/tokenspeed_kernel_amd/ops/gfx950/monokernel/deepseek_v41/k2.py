@@ -522,7 +522,8 @@ def attn_wo_plan(
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
-    its split sum on 160..). Every CTA runs the stages in this order and
+    its split sum, a task a row and column block, from 160 on, wrapping
+    round). Every CTA runs the stages in this order and
     each polls only earlier stages, so all 256 resident CTAs cannot
     deadlock. ``world`` > 1 adds ``attn_reduce`` on CTAs 0-159 after
     ``wo_b`` (every rank runs the same plan). ``ffn_seam`` (``world`` > 1)

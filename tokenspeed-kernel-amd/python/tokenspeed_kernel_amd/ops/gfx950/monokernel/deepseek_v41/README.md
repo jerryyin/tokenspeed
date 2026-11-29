@@ -296,8 +296,8 @@ every placement change.
   and is not built.
 - **`wo_b`** (`wo.py`): the rank's 5120 x K FP8 GEMV on `front._gemv_chain`
   with the regular `gluon_mm_mxfp8_decode_gfx950` split count (1 up to 32
-  rows, 2 at 48 rows and K 2048, then a `wo_b_sum` row stage summing the
-  partials in split order), BF16 out.
+  rows, 2 at 48 rows and K 2048, then a `wo_b_sum` stage of one task a
+  row and 1024-column block summing the partials in split order), BF16 out.
 - **`wo_a` + `wo_a_quant`** (`wo.py`): the regular grouped decode GEMM's
   chain, `acc = mfma(a, b, acc)` one `BLOCK_K` tile at a time (256 up to 16
   rows, 512 above) over the split's K range, its split count (4, 2 at 48
@@ -313,7 +313,8 @@ every placement change.
   its chain; `wo_a_quant` writes codes and scales through and raises one
   `wo_a_row` flag a row; a `wo_b` task issues its weights, then polls every
   row's flag. The stages run in that order on every CTA (`wo_a` from CTA 0,
-  `wo_a_quant` and `wo_b_sum` on 160..), each polling only earlier ones.
+  `wo_a_quant` on 160.., `wo_b_sum` from 160 on, wrapping round every
+  CTA), each polling only earlier ones.
   At `world` > 1 (`attn_wo_plan(world=)`) the attention all-reduce joins
   the launch: the partial's producer (`wo_b` unsplit, `wo_b_sum` split)
   puts BF16 pairs to every rank's `attn_red` copy and raises

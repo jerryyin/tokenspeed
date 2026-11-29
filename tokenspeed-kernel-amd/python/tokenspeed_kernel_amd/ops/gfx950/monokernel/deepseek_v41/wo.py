@@ -66,19 +66,23 @@ Two stages run it, equal to that kernel bit for bit:
   row count (``wo_b_splits``: 1 up to 32 rows, 2 at 48 at TP4). Unsplit,
   the task rounds to BF16 and stores the output; split, it stores its FP32
   partial (written through) and raises flag ``t`` of ``wo_b_part``.
-* ``wo_b_sum`` (split launches only), one task a row: polls every
-  ``wo_b`` flag, sums the row's partials in split order from split 0 (as
-  the regular kernel's last split does) and rounds to BF16.
+* ``wo_b_sum`` (split launches only), ``SUM_BLOCKS`` (5) tasks a row,
+  one per 1024-column block (``rows x 5``, 240 at 48 rows, on every CTA
+  rather than one CTA a row): polls only the ``wo_b`` flags of its block's
+  column tiles (every split), issues every split's partial load, then
+  sums them in split order from split 0 (as the regular kernel's last
+  split does) and rounds to BF16.
 
 The weights are issued before anything is polled (``front.gemv_weights``),
 as K1's front does.
 
 The attention all-reduce (``WORLD`` > 1, chained K2 only): the producer of
-a BF16 partial (a ``wo_b`` task unsplit, a ``wo_b_sum`` row task split)
+a BF16 partial (a ``wo_b`` task unsplit, a ``wo_b_sum`` task split)
 also puts it, as BF16 pairs in 32-bit words, to the same offset of every
 rank's copy of the peer region ``attn_red`` (``[source rank][5120 / 2]``
 words a row, write-through over the links) and raises flag ``RANK x 512 +
-producer`` of every rank's ``attn_red_flag``. ``attn_reduce``, 160 tasks of
+producer`` of every rank's ``attn_red_flag`` (a ``wo_b_sum`` task's
+producer slot is ``block x 64 + row``, ``_sum_block_slot``). ``attn_reduce``, 160 tasks of
 32 columns, polls the flags of its columns' producers on every rank, then
 sums the ranks' partials in FP32 in the regular Iris all-reduce's order
 (``README.md``, In-kernel all-reduce) and rounds once to BF16:
@@ -124,6 +128,9 @@ MAX_SPLITS = 2
 N = gl.constexpr(HIDDEN)
 GROUP = front.GROUP
 SUM_BLOCK = gl.constexpr(1024)  # columns a wo_b_sum step covers
+SUM_BLOCKS = HIDDEN // 1024  # wo_b_sum tasks a row (one a column block)
+# wo_b_sum producer slots ``block x 64 + row`` fit a source rank's slots.
+assert MAX_ROWS <= 64 and (SUM_BLOCKS - 1) * 64 + MAX_ROWS <= 512
 WOA_N = O_RANK  # wo_a's output columns a group (o_lora_rank, 1024)
 WOA_K = Q_HEADS // O_GROUPS * HEAD_DIM  # wo_a's K a group (8 heads x 512)
 WN = gl.constexpr(WOA_N)  # the same, for the stages
@@ -272,7 +279,13 @@ def stages(
     first, first_sum = placement(bases, ("wo_b", "wo_b_sum"))
     return (
         Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads, writes=("wo_b_part",)),
-        Stage("wo_b_sum", rows, first_sum, reads=("wo_b_part",), writes=push),
+        Stage(
+            "wo_b_sum",
+            rows * SUM_BLOCKS,
+            first_sum,
+            reads=("wo_b_part",),
+            writes=push,
+        ),
     )
 
 
@@ -561,29 +574,60 @@ def wo_b_stage(
     mb.stamp(STAGE, trace.END)
 
 
+@gluon.constexpr_function
+def _sum_tasks_per_row(plan):
+    return plan.plan.stage("wo_b_sum").tasks // plan.plan.rows
+
+
+@gluon.jit
+def _sum_block_slot(PLAN: gl.constexpr, col):
+    """First producer slot of the ``wo_b_sum`` tasks that sum column
+    ``col``: slots are ``block x 64 + row`` (block-major), so a consumer
+    polls its rows' slots as before (``row``) from this scalar offset; a
+    vector ``row x 5 + block`` index spilled the 48-row launch without the
+    seam."""
+    NB: gl.constexpr = _sum_tasks_per_row(PLAN)
+    return (col // (N // NB)) * 64
+
+
 @gluon.jit
 def wo_b_sum_stage(
     mb,
-    row,
+    task,
     ops,
     SPLITS: gl.constexpr,
     RANK: gl.constexpr,
     WORLD: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Row ``row``'s BF16 output: the split partials summed in split order
-    from split 0 (``acc = p_0; acc += p_s``), then rounded."""
+    """Block ``task % NB`` (``N / NB`` columns) of row ``task // NB``'s BF16
+    output, ``NB`` the stage's tasks a row: the split partials summed in
+    split order from split 0 (``acc = p_0; acc += p_s``), then rounded.
+    Polls only the flags of the ``wo_b`` tiles of its columns (every
+    split); at 5 tasks a row a task sums one block, so both splits' loads
+    are in flight before the sum."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
-    TASKS: gl.constexpr = N // front._ct(R) * SPLITS
+    NB: gl.constexpr = _sum_tasks_per_row(mb.plan)
+    BLOCKS: gl.constexpr = N // SUM_BLOCK // NB  # SUM_BLOCKs a task
+    TILES: gl.constexpr = N // front._ct(R)
+    TPB: gl.constexpr = TILES // NB  # wo_b column tiles a task
+    gl.static_assert(TILES % NB == 0 and (N // SUM_BLOCK) % NB == 0)
+    row = task // NB
+    blk = task % NB
     flags: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    mb.poll_flags("wo_b_part", gl.minimum(gl.arange(0, 1024, flags), TASKS - 1))
+    # One flag a lane: a block's tiles (both splits) fit one lane each (64
+    # at 48 rows); one task a row keeps the 1024 lanes it polled before.
+    LANES: gl.constexpr = 1024 if NB == 1 else 64 * NW
+    gl.static_assert(SPLITS * TPB <= LANES, "wo_b_sum poll covers its flags")
+    j = gl.minimum(gl.arange(0, LANES, flags), SPLITS * TPB - 1)
+    mb.poll_flags("wo_b_part", (j // TPB) * TILES + blk * TPB + j % TPB)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     layout: gl.constexpr = gl.BlockedLayout([4], [64], [NW], [0])
-    for b in gl.static_range(N // SUM_BLOCK):
-        col = b * SUM_BLOCK + gl.arange(0, SUM_BLOCK, layout)
+    for b in gl.static_range(BLOCKS):
+        col = (blk * BLOCKS + b) * SUM_BLOCK + gl.arange(0, SUM_BLOCK, layout)
         acc = gl.amd.cdna4.buffer_load(ops.partial, row * N + col, cache=".cv")
         for s in gl.static_range(1, SPLITS):
             acc += gl.amd.cdna4.buffer_load(
@@ -592,13 +636,15 @@ def wo_b_sum_stage(
         gl.amd.cdna4.buffer_store(acc.to(gl.bfloat16), ops.out, row * N + col)
         if WORLD > 1:
             words = _pack_pairs_1d(acc, SUM_BLOCK)
-            w = b * (SUM_BLOCK // 2) + gl.arange(0, SUM_BLOCK // 2, words.type.layout)
+            w = (blk * BLOCKS + b) * (SUM_BLOCK // 2) + gl.arange(
+                0, SUM_BLOCK // 2, words.type.layout
+            )
             for p in gl.static_range(WORLD):
                 mb.store_words_peer(
                     "attn_red", p, 2 * mb.row_offset(row) + RANK * RW + w, words
                 )
     if WORLD > 1:
-        mb.raise_flag_peers("attn_red_flag", RANK * PROD + row)
+        mb.raise_flag_peers("attn_red_flag", RANK * PROD + blk * 64 + row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -667,7 +713,15 @@ def attn_reduce_stage(
         producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
     else:
         producer = gl.minimum(i % 64, R - 1)
-    mb.poll_flags(FLAG, (i // 64) * PROD + producer)
+    if SPLITS > 1 and not PER_ROW:
+        # the split wo_b_sum's slots of this task's column block
+        mb.poll_flags(
+            FLAG,
+            (i // 64) * PROD + producer,
+            _sum_block_slot(mb.plan, task * RED_COLS),
+        )
+    else:
+        mb.poll_flags(FLAG, (i // 64) * PROD + producer)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     WT: gl.constexpr = RED_COLS // 2  # words a row
@@ -744,9 +798,15 @@ def attn_reduce_tile(
     i = gl.arange(0, WORLD * 64, fl)
     if SPLITS == 1:
         producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
+        mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
     else:
+        # the split wo_b_sum's slots of this task's column block
         producer = gl.minimum(i % 64, R - 1)
-    mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
+        mb.poll_flags(
+            "attn_red_flag",
+            (i // 64) * PROD + producer,
+            _sum_block_slot(mb.plan, task * RED_COLS),
+        )
     gl.barrier()
     words_ptr = mb._words("attn_red")
     live = (r < R)[:, None] & (c >= 0)[None, :]
