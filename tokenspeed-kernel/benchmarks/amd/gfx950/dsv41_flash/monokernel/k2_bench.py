@@ -71,6 +71,14 @@ enters the traced dispatch together, and prints each launch's per-kernel
 dispatch ordinal (1-based, counted per kernel name as rocprofv3's
 ``ATT_KERNEL_ITERATION_RANGE`` counts them) to pass as
 ``ATT_KERNEL_ITERATION_RANGE='[n-n]'``.
+
+``--summarize FILE...`` (no GPU) reads files of these JSON lines, one file a
+tree or variant, and prints per file and row count: the runs, rank 0's K2
+per layer minus the step (``k2_minus_step_us``) of each run with their median
+[min, max], the lowest and highest single K2 replay over the runs, the
+regular chain's median [min, max] of the run medians, the widest spread of
+the ranks' K2 medians in a run, and whether every run had layer 0 equal bit
+for bit.
 """
 
 from __future__ import annotations
@@ -90,6 +98,58 @@ sys.path[:0] = [
     str(_TEST),
     str(_TEST / "amd" / "gfx950" / "ops" / "monokernel"),
 ]
+
+
+def _med(values: list) -> float:
+    v = sorted(values)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def summarize(paths: list) -> list:
+    """``--summarize``: one row a (file, row count) of the runs in ``paths``
+    (``k2_bench --part attn`` JSON lines), as dicts."""
+    out = []
+    for path in paths:
+        runs: dict = {}
+        for line in Path(path).read_text().splitlines():
+            if line.strip():
+                d = json.loads(line)
+                runs.setdefault(d["rows"], []).append(d)
+        for rows in sorted(runs):
+            rs = runs[rows]
+            k2 = [r["k2_minus_step_us"] for r in rs]
+            reg = [r["regular_us"] for r in rs]
+            out.append(
+                {
+                    "file": str(path),
+                    "rows": rows,
+                    "runs": len(rs),
+                    "k2_minus_step_us": [round(x, 2) for x in k2],
+                    "k2_median": round(_med(k2), 2),
+                    "k2_min": round(min(k2), 2),
+                    "k2_max": round(max(k2), 2),
+                    "k2_replay_min": round(
+                        min(r["us_per_layer"]["k2"]["min"] for r in rs), 2
+                    ),
+                    "k2_replay_max": round(
+                        max(r["us_per_layer"]["k2"]["max"] for r in rs), 2
+                    ),
+                    "regular_median": round(_med(reg), 2),
+                    "regular_min": round(min(reg), 2),
+                    "regular_max": round(max(reg), 2),
+                    "rank_spread_us": round(
+                        max(
+                            max(r["ranks_k2_minus_step_us"])
+                            - min(r["ranks_k2_minus_step_us"])
+                            for r in rs
+                        ),
+                        2,
+                    ),
+                    "bits_equal_layer0": all(r["bits_equal_layer0"] for r in rs),
+                }
+            )
+    return out
 
 
 def _median_us(graph, replays: int) -> dict:
@@ -654,6 +714,12 @@ def bench_attn(
 
 
 def main() -> None:
+    if "--summarize" in sys.argv[1:]:
+        summary = argparse.ArgumentParser(description="summarize k2_bench JSON lines")
+        summary.add_argument("--summarize", nargs="+", required=True, metavar="FILE")
+        for row in summarize(summary.parse_args().summarize):
+            print(json.dumps(row), flush=True)
+        return
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--part", choices=("shared", "attn"), required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=[6, 48])
