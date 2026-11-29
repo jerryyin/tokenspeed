@@ -112,7 +112,7 @@ CASES = {
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_bound_covers_the_exchanged_counts_on_every_rank(case):
     ranks = CASES[case]
-    exchanged = []  # what the gloo exchange used to return
+    exchanged = []  # each rank's real decoder rows
     tokens, bs, decodes = [], [], []
     for extends, num_decodes in ranks:
         rows, total = _real_decoder_rows(extends, num_decodes)

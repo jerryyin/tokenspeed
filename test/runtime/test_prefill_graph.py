@@ -1244,9 +1244,9 @@ class TestNarrowingPrefillGraphTest:
             assert (graph.decoder_buckets) == (expected_buckets)
 
     def test_narrowing_model_stays_eager_under_attention_dp(self):
-        """A narrowing model's split graph stays off under attention DP (a
-        DP2 V4.1 server replaying it hung both ranks under load, cause not
-        yet found), with no decoder buckets; one DP rank keeps it. An ordinary
+        """A narrowing model's split graph stays off under attention DP
+        (replaying it there can hang every rank under load, cause not yet
+        found), with no decoder buckets; one DP rank keeps it. An ordinary
         model keeps its graph under DP; a multimodal-active model stays eager
         under DP (a forward's multimodal-ness is rank-local)."""
         from unittest import mock
@@ -1297,7 +1297,7 @@ class TestNarrowingPrefillGraphTest:
     def test_dp_replay_decision_is_rank_identical_through_the_drain_transition(
         self,
     ):
-        """The DP2 rounds r0005-s9 hung on: both ranks extend (replay), then
+        """A drain transition at two DP ranks: both ranks extend (replay), then
         rank 1 finishes a prompt tail beside its decodes (MIXED), decodes or
         idles while rank 0 keeps extending 8192, then both extend again. Each
         rank decides replay-or-eager and the bucket from its own context built

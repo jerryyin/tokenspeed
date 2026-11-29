@@ -35,9 +35,9 @@ MiB = 1 << 20
 GiB = 1 << 30
 
 
-def test_rccl_scratch_on_mi355x_is_the_measured_queue_scratch():
-    # 256 CUs: the 876 MiB drop at the first all-reduce on a new stream is this
-    # plus the 4 MiB every new stream takes.
+def test_rccl_scratch_at_256_cus_is_the_queue_scratch():
+    # 256 CUs (MI355X): the device-memory drop at the first all-reduce on a new
+    # stream is this queue scratch plus the 4 MiB every new stream takes.
     assert scratch_bytes(RCCL_PRIVATE_SEGMENT_BYTES, 256) == 914_358_272
     assert scratch_bytes(RCCL_PRIVATE_SEGMENT_BYTES, 256) + 4 * MiB == 876 * MiB
 

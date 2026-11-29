@@ -26,7 +26,7 @@ largest such kernel this engine launches is RCCL's ``ncclDevKernel_Generic_*``
 (``.private_segment_fixed_size: 1744``, ``.uses_dynamic_stack: true``), and the
 runtime sizes a queue's scratch for every wave slot on the device:
 ``private bytes x 64 lanes x compute units x 32 wave slots`` (872 MiB on a
-256-CU MI355X, measured as the device-memory drop at the first all-reduce on a
+256-CU MI355X; it shows as the device-memory drop at the first all-reduce on a
 new stream). When the KV pool and the caching allocator leave less free than
 that, the launch fails with ``HSA_STATUS_ERROR_OUT_OF_RESOURCES`` /
 ``hipErrorLaunchOutOfResources``, at capture or at a later replay.

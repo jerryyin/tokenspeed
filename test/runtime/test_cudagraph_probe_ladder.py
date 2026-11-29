@@ -483,9 +483,8 @@ def test_a_serving_capture_holds_what_the_probe_measured_of_it(
     """The probe prices a capture; a serving capture of that bucket takes no more.
 
     The serving capture has no observer to empty the cache around it, so the
-    warmups' activations, cached on the capture stream, stayed beside the
-    reserve (18 GB a rank on V4.1 at TP2) unless the capture path releases
-    them itself.
+    warmups' activations, cached on the capture stream, stay beside the
+    reserve unless the capture path releases them itself.
     """
     from tokenspeed.runtime.execution.memory_delta import DriverMemoryDeltaObserver
 

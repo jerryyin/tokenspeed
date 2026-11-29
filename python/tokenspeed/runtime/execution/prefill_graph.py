@@ -53,7 +53,7 @@ decoder-row bucket (``decoder_forward`` from a fixed-row static state). The
 decoder graphs depend only on their row count, so they are shared by every
 token bucket; a forward whose narrowed rows exceed the largest decoder bucket
 runs its decoder stage eager after the encoder replay. Under attention DP the
-narrowed row count is rank-local, so the split graph is disabled there.
+split graph stays off and prefill runs eager (``PrefillGraph.__init__``).
 """
 
 from __future__ import annotations
@@ -119,13 +119,12 @@ def release_warmup_cache(label: object) -> int:
     private graph pool, never from those blocks. The CUDA-graph probe's
     memory observer empties the cache on entry, so the reserve it prices is
     the capture alone. A serving capture has no observer: without this
-    release it kept the widest bucket's warmup activations cached beside the
-    reserve until the post-capture ``empty_cache`` (about 18 GB a rank for
-    V4.1 at TP2, 11 GB at TP4), ran free memory to zero, and the first RCCL
-    launch on a fresh queue failed to get its scratch. Releasing at every
-    capture site keeps the two paths on the same bytes. Called after the
-    warmups' synchronize; returns the bytes the driver got back, logged when
-    they reach 1 GiB.
+    release it would keep the widest bucket's warmup activations cached
+    beside the reserve until the post-capture ``empty_cache``, which can run
+    free memory to zero and leave a later RCCL launch on a fresh queue
+    without its dispatch-time scratch. Releasing at every capture site keeps
+    the two paths on the same bytes. Called after the warmups' synchronize;
+    returns the bytes the driver got back, logged when they reach 1 GiB.
     """
     free_before = torch.cuda.mem_get_info()[0]
     torch.cuda.empty_cache()
@@ -575,14 +574,13 @@ class PrefillGraph:
                 config.data_parallel_size > 1
                 and model_runner.model_config.is_multimodal_active
             )
-            # A narrowing model under attention DP stays eager. Its replay
-            # decisions are rank-identical (the decoder bucket comes from the
-            # rank-identical row bounds, _decoder_rows_for_bucket, and the
-            # decoder graphs bake the same rows on every rank), yet a DP2
-            # V4.1 server replaying this graph hung both ranks under AgentX
-            # C=128 load (each rank's host in Event.synchronize, both GPUs
-            # 100% busy) with a cause not yet found. Until it is, the split
-            # graph stays off under attention DP.
+            # A narrowing model under attention DP stays eager: replaying
+            # this graph under attention DP can hang every rank under load,
+            # for a cause not yet found. The replay path keeps its DP support
+            # (rank-identical replay decisions and decoder buckets from the
+            # rank-identical row bounds, _decoder_rows_for_bucket; decoder
+            # graphs that bake the same rows on every rank), which only tests
+            # reach while this refusal stands.
             or (config.data_parallel_size > 1 and self._narrowing is not None)
         )
         if (

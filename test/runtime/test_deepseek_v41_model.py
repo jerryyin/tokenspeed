@@ -940,7 +940,8 @@ def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
 
 
 def test_ordinary_dp_prefill_counts_under_capture(monkeypatch, ordinary_dp_model):
-    # A prefill graph captures the CED stage: no host exchange, and the
+    # A prefill graph capture of the CED stage (the DP replay path, which
+    # PrefillGraph keeps off under attention DP): no host exchange, and the
     # counts are the same rank-identical bounds as eager.
     ctx = _ctx(None, 3, ForwardMode.EXTEND)
     ctx.global_num_tokens = [9, 7]

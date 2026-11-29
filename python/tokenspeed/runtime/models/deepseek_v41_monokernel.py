@@ -96,16 +96,11 @@ logger = logging.getLogger(__name__)
 MAX_ROWS = 32
 # Decode / verify steps of up to this many token rows a rank take the
 # monokernels; larger steps keep the regular path. It is the largest row
-# count whose served round is no slower with the monokernels than without
-# (decode_step_bench.py: TP4, the checkpoint, DSpark verify steps with forced
-# acceptance 3.51, 64k / 128k context; on minus off a round, ms):
-# 6 rows (batch 1) -0.44 / -0.49 and 12 rows (batch 2) -0.16 / -0.29, but 18
-# rows (batch 3) +0.98 / +1.01 and 24 rows (batch 4) +1.44 / +1.04. On
-# k2_bench / k1_bench at 12 / 18 / 24 rows, K2 is +10.5 / +29.8 / +37.5 us a
-# layer over the regular chain and K1 -4.0 / +3.0 / +3.5 us: past 12 rows the
-# fused all-reduces no longer pay for K2. Raise it, up to MAX_ROWS, with the
-# same measurement of faster kernels. Plain decode steps take the same cap
-# (their 13-32 row rounds are not measured).
+# count whose served decode round is no slower with the monokernels than
+# without (decode_step_bench.py, with k2_bench.py / k1_bench.py per layer):
+# above it K2 costs more than the regular chain, as its fused all-reduces no
+# longer pay for it. Raise it, up to MAX_ROWS, when the same benches show
+# faster kernels there. Plain decode steps take the same cap.
 SERVED_MAX_ROWS = 12
 # The layout the kernels are built for: attention TP4 (16 heads a rank, 2
 # wo_a groups), MoE TP4 over the same ranks.
