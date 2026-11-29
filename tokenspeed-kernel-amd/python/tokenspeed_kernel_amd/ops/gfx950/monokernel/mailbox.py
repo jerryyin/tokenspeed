@@ -853,6 +853,30 @@ class Mailbox:
         )
 
     @gluon.jit
+    def store_pairs_peer(self, region: gl.constexpr, peer, index, values, mask=None):
+        """Put 32-bit ``values`` as tagged pairs at pair ``index`` of rank
+        ``peer``'s copy of peer region ``region`` (``peer`` may be this rank)
+        with vector write-through stores (a thread's consecutive pairs go
+        out as 16-byte stores, each holding two whole pairs).
+
+        Each pair is its own ready flag, as :meth:`put_peer`'s are, so the
+        producer neither drains its stores nor raises a flag: a consumer
+        polls the pairs (:meth:`poll_many`) and then reads their payload
+        words. Unlike :meth:`put_peer` (one 64-bit atomic store a pair) the
+        stores stay vectorised; each 8-byte half of a 16-byte store is
+        single-copy atomic, as the 64-bit store of a pair is."""
+        gl.static_assert(
+            schedule.is_peer(self.plan, region), "store_pairs_peer needs a peer region"
+        )
+        self._check_world()
+        bits = values.to(gl.int32, bitcast=True).to(gl.int64) & 0xFFFFFFFF
+        pairs = (self.tag.to(gl.int64) << 32) | bits
+        base = self.peers.translate(self.scratch + self._base(region), peer)
+        # Regions start REGION_ALIGN_PAIRS-aligned on every rank's heap.
+        base = gl.multiple_of(base, 16)
+        gl.amd.cdna4.buffer_store(pairs, base, index, mask=mask, cache=".wt")
+
+    @gluon.jit
     def raise_flag_peers(self, region: gl.constexpr, index):
         """Publish the CTA's earlier :meth:`store_words_peer` with the flag
         pair ``index`` of every rank's copy of peer region ``region``: every

@@ -576,7 +576,7 @@ def attn_wo_plan(
         + seam_stages,
         regions=attn.REGIONS
         + wo.REGIONS
-        + (wo.peer_regions(world) if world > 1 else ())
+        + (wo.peer_regions(world, wo.packed_puts(rows, k)) if world > 1 else ())
         + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
         rows=rows,
         chain=1,

@@ -82,10 +82,15 @@ also puts it, as BF16 pairs in 32-bit words, to the same offset of every
 rank's copy of the peer region ``attn_red`` (``[source rank][5120 / 2]``
 words a row, write-through over the links) and raises flag ``RANK x 512 +
 producer`` of every rank's ``attn_red_flag`` (a ``wo_b_sum`` task's
-producer slot is ``block x 64 + row``, ``_sum_block_slot``). ``attn_reduce``, 160 tasks of
-32 columns, polls the flags of its columns' producers on every rank, then
-sums the ranks' partials in FP32 in the regular Iris all-reduce's order
-(``README.md``, In-kernel all-reduce) and rounds once to BF16:
+producer slot is ``block x 64 + row``, ``_sum_block_slot``). With ``wo_b``
+unsplit (``packed_puts``: up to 32 rows at TP4) the puts are tagged pairs
+instead (``Mailbox.store_pairs_peer``: each word in the low half of a pair
+whose high half is the launch tag, vector stores, ``attn_red`` twice the
+size): the producer neither drains its remote stores nor raises a flag, and
+the consumer polls the pairs of its columns (``_poll_red_pairs``).
+``attn_reduce``, 160 tasks of 32 columns, polls the flags (or pairs) of its
+columns' producers on every rank, then sums the ranks' partials in FP32 in
+the regular Iris all-reduce's order (``README.md``, In-kernel all-reduce) and rounds once to BF16:
 
 * one-shot (``iris_pull_oneshot``, below the producer two-shot size):
   ``acc = x_RANK``, then ``acc += x_p`` for ``p = 0 .. W-1`` skipping
@@ -158,13 +163,23 @@ REGIONS = (
 )
 
 
-def peer_regions(world: int) -> tuple[tuple[str, int], ...]:
+def peer_regions(world: int, packed: bool = False) -> tuple[tuple[str, int], ...]:
     """The all-reduce's peer regions at ``world`` ranks (per row; the plan
-    keeps two copies)."""
+    keeps two copies). ``packed`` (``wo_b`` unsplit, ``packed_puts``):
+    ``attn_red`` holds one tagged pair a 32-bit word instead of two words a
+    pair, and its flags go unused."""
     return (
-        ("attn_red", world * RED_WORDS // 2),
+        ("attn_red", world * RED_WORDS // (1 if packed else 2)),
         ("attn_red_flag", world * PRODUCERS),
     )
+
+
+def packed_puts(rows: int, k: int) -> bool:
+    """Whether the attention all-reduce's puts are tagged pairs: when
+    ``wo_b`` is unsplit (its tasks put their own tiles). The split launch
+    (48 rows at TP4) keeps words under ``wo_b_sum``'s flags: there a
+    consumer would poll a pair for each of 48 rows' words."""
+    return wo_b_splits(rows, k) == 1
 
 
 PEERS = ("attn_red", "attn_red_flag")
@@ -504,7 +519,7 @@ def _pack_pairs_1d(values, COLS: gl.constexpr):
 @gluon.jit
 def _push_tile(mb, acc, task, RANK: gl.constexpr, WORLD: gl.constexpr, R: gl.constexpr):
     """Put ``wo_b`` task ``task``'s BF16 tile (unsplit: the final partial)
-    to every rank's ``attn_red`` and raise its flag there."""
+    to every rank's ``attn_red`` as tagged pairs (``_poll_red_pairs``)."""
     NW: gl.constexpr = gl.num_warps()
     RT: gl.constexpr = front._rt(R)
     CT: gl.constexpr = front._ct(R)
@@ -514,11 +529,12 @@ def _push_tile(mb, acc, task, RANK: gl.constexpr, WORLD: gl.constexpr, R: gl.con
     wl: gl.constexpr = words.type.layout
     r = gl.arange(0, RT, gl.SliceLayout(1, wl))
     w = (task % TILES) * (CT // 2) + gl.arange(0, CT // 2, gl.SliceLayout(0, wl))
-    index = 2 * mb.row_offset(r)[:, None] + RANK * RW + w[None, :]
     mask = (r < R)[:, None] & (w >= 0)[None, :]
+    # Tagged pairs (pair index = word index of the unpacked layout, rows
+    # ``row_offset`` pairs apart): no drain, no flag.
+    index = mb.row_offset(r)[:, None] + RANK * RW + w[None, :]
     for p in gl.static_range(WORLD):
-        mb.store_words_peer("attn_red", p, index, words, mask=mask)
-    mb.raise_flag_peers("attn_red_flag", RANK * PROD + task)
+        mb.store_pairs_peer("attn_red", p, index, words, mask=mask)
 
 
 @gluon.jit
@@ -681,6 +697,39 @@ def wo_b_stages(
             wo_b_sum_stage(mb, task, ops, SPLITS, RANK, WORLD, "wo_b_sum")
 
 
+@gluon.constexpr_function
+def _pow2_rows(rows):
+    return 1 << (int(rows) - 1).bit_length()
+
+
+@gluon.jit
+def _poll_red_pairs(mb, task, WORLD: gl.constexpr):
+    """Wait for every rank's tagged pairs of ``attn_reduce`` task
+    ``task``'s 32 columns (``_push_tile``) in every row, at most four pairs
+    a thread a round trip, then meet at a barrier; the CTA then reads the
+    payload words (``_red_stride``)."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    WT: gl.constexpr = RED_COLS // 2
+    RP: gl.constexpr = _pow2_rows(R)
+    TOTAL: gl.constexpr = WORLD * RP * WT
+    CH: gl.constexpr = 4 * 64 * NW if TOTAL > 4 * 64 * NW else TOTAL
+    lay: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    for k in gl.static_range(TOTAL // CH):
+        n = k * CH + gl.arange(0, CH, lay)
+        src = n // (RP * WT)
+        r = (n // WT) % RP
+        mb.poll_many(("attn_red",), (mb.row_offset(r) + src * RW + task * WT + n % WT,))
+    gl.barrier()
+
+
+@gluon.constexpr_function
+def _red_stride(packed):
+    """Words between two source ranks' copies of a row in ``attn_red``:
+    tagged pairs keep each word in the low half of a pair."""
+    return 2 * RED_WORDS if packed else RED_WORDS
+
+
 @gluon.jit
 def attn_reduce_stage(
     mb,
@@ -706,37 +755,43 @@ def attn_reduce_stage(
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
-    CT: gl.constexpr = front._ct(R)
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     i = gl.arange(0, WORLD * 64, fl)
-    if SPLITS == 1 and not PER_ROW:
-        producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
-    else:
-        producer = gl.minimum(i % 64, R - 1)
-    if SPLITS > 1 and not PER_ROW:
+    # wo_b unsplit: the attention partials come as tagged pairs
+    PACKED: gl.constexpr = SPLITS == 1 and not PER_ROW
+    if PACKED:
+        _poll_red_pairs(mb, task, WORLD)
+    elif SPLITS > 1 and not PER_ROW:
         # the split wo_b_sum's slots of this task's column block
+        producer = gl.minimum(i % 64, R - 1)
         mb.poll_flags(
             FLAG,
             (i // 64) * PROD + producer,
             _sum_block_slot(mb.plan, task * RED_COLS),
         )
+        gl.barrier()
     else:
+        producer = gl.minimum(i % 64, R - 1)
         mb.poll_flags(FLAG, (i // 64) * PROD + producer)
-    gl.barrier()
+        gl.barrier()
     mb.stamp(STAGE, trace.READY)
     WT: gl.constexpr = RED_COLS // 2  # words a row
     RP: gl.constexpr = 64  # rows, padded (MAX_ROWS <= 64)
     NWORDS: gl.constexpr = RP * WT
+    SRC: gl.constexpr = _red_stride(PACKED)
     words_ptr = mb._words(RED)
     if TWO_SHOT:
         lay: gl.constexpr = gl.BlockedLayout([WORLD, 1], [1, 64], [1, NW], [0, 1])
         n = gl.arange(0, NWORDS, gl.SliceLayout(0, lay))
         src = gl.arange(0, WORLD, gl.SliceLayout(1, lay))
         r = n // WT
-        base = 2 * mb.row_offset(r) + task * WT + n % WT
+        if PACKED:
+            base = 2 * mb.row_offset(r) + 2 * (task * WT + n % WT)
+        else:
+            base = 2 * mb.row_offset(r) + task * WT + n % WT
         got = gl.amd.cdna4.buffer_load(
             words_ptr,
-            src[:, None] * RW + base[None, :],
+            src[:, None] * SRC + base[None, :],
             mask=(r < R)[None, :] & (src >= 0)[:, None],
             other=0,
             cache=".cv",
@@ -747,16 +802,19 @@ def attn_reduce_stage(
         lay1: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
         n = gl.arange(0, NWORDS, lay1)
         r = n // WT
-        base = 2 * mb.row_offset(r) + task * WT + n % WT
+        if PACKED:
+            base = 2 * mb.row_offset(r) + 2 * (task * WT + n % WT)
+        else:
+            base = 2 * mb.row_offset(r) + task * WT + n % WT
         own = gl.amd.cdna4.buffer_load(
-            words_ptr, RANK * RW + base, mask=r < R, other=0, cache=".cv"
+            words_ptr, RANK * SRC + base, mask=r < R, other=0, cache=".cv"
         )
         lo = (own << 16).to(gl.float32, bitcast=True)
         hi = (own & -65536).to(gl.float32, bitcast=True)
         for p in gl.static_range(WORLD):
             if p != RANK:
                 got = gl.amd.cdna4.buffer_load(
-                    words_ptr, p * RW + base, mask=r < R, other=0, cache=".cv"
+                    words_ptr, p * SRC + base, mask=r < R, other=0, cache=".cv"
                 )
                 lo += (got << 16).to(gl.float32, bitcast=True)
                 hi += (got & -65536).to(gl.float32, bitcast=True)
@@ -793,12 +851,12 @@ def attn_reduce_tile(
     ``attn_sum`` flag and no reload."""
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
-    CT: gl.constexpr = front._ct(R)
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     i = gl.arange(0, WORLD * 64, fl)
-    if SPLITS == 1:
-        producer = gl.full(i.shape, 0, gl.int32, fl) + (task * RED_COLS) // CT
-        mb.poll_flags("attn_red_flag", (i // 64) * PROD + producer)
+    PACKED: gl.constexpr = SPLITS == 1
+    if PACKED:
+        # wo_b unsplit: the partials come as tagged pairs
+        _poll_red_pairs(mb, task, WORLD)
     else:
         # the split wo_b_sum's slots of this task's column block
         producer = gl.minimum(i % 64, R - 1)
@@ -807,7 +865,8 @@ def attn_reduce_tile(
             (i // 64) * PROD + producer,
             _sum_block_slot(mb.plan, task * RED_COLS),
         )
-    gl.barrier()
+        gl.barrier()
+    SRC: gl.constexpr = _red_stride(PACKED)
     words_ptr = mb._words("attn_red")
     live = (r < R)[:, None] & (c >= 0)[None, :]
     if TWO_SHOT:
@@ -817,11 +876,18 @@ def attn_reduce_tile(
         r3 = gl.convert_layout(r, gl.SliceLayout(0, gl.SliceLayout(2, L3)))
         c3 = gl.convert_layout(c, gl.SliceLayout(0, gl.SliceLayout(1, L3)))
         src = gl.arange(0, WORLD, gl.SliceLayout(1, gl.SliceLayout(2, L3)))
-        off = (
-            src[:, None, None] * RW
-            + (2 * mb.row_offset(r3))[None, :, None]
-            + (c3 // 2)[None, None, :]
-        )
+        if PACKED:
+            off = (
+                src[:, None, None] * SRC
+                + (2 * mb.row_offset(r3))[None, :, None]
+                + (2 * (c3 // 2))[None, None, :]
+            )
+        else:
+            off = (
+                src[:, None, None] * SRC
+                + (2 * mb.row_offset(r3))[None, :, None]
+                + (c3 // 2)[None, None, :]
+            )
         live3 = (
             (r3 < R)[None, :, None]
             & (c3 >= 0)[None, None, :]
@@ -836,10 +902,13 @@ def attn_reduce_tile(
         )
         acc = gl.convert_layout(gl.sum(vals, axis=0), LAYOUT)
     else:
-        base = (2 * mb.row_offset(r))[:, None] + (c // 2)[None, :]
+        if PACKED:
+            base = (2 * mb.row_offset(r))[:, None] + (2 * (c // 2))[None, :]
+        else:
+            base = (2 * mb.row_offset(r))[:, None] + (c // 2)[None, :]
         odd = (c % 2 == 1)[None, :]
         own = gl.amd.cdna4.buffer_load(
-            words_ptr, RANK * RW + base, mask=live, other=0, cache=".cv"
+            words_ptr, RANK * SRC + base, mask=live, other=0, cache=".cv"
         )
         acc = gl.where(
             odd,
@@ -849,7 +918,7 @@ def attn_reduce_tile(
         for p in gl.static_range(WORLD):
             if p != RANK:
                 got = gl.amd.cdna4.buffer_load(
-                    words_ptr, p * RW + base, mask=live, other=0, cache=".cv"
+                    words_ptr, p * SRC + base, mask=live, other=0, cache=".cv"
                 )
                 acc += gl.where(
                     odd,
