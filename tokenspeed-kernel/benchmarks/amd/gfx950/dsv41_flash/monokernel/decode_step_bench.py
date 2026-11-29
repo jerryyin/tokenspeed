@@ -79,8 +79,40 @@ import statistics
 import sys
 import time
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 6))
+# DECODE_STEP_BENCH_REPO: the checkout whose decode test builds the engines
+# (default: the one holding this file, e.g. when the bench runs from a copy).
+REPO = os.environ.get("DECODE_STEP_BENCH_REPO") or os.path.abspath(
+    os.path.join(os.path.dirname(__file__), *[".."] * 6))
 TEST = os.path.join(REPO, "test", "runtime", "test_deepseek_v41_monokernel_decode.py")
+# --stop-group-grace S: stop each engine by SIGTERM to its whole process group
+# and wait up to S s for every rank to exit before the SIGKILL. Under
+# rocprofv3 (profiling/prof.sh trace) the launcher's SIGTERM is taken by the
+# profiler's own handler, so the ranks never get the launcher's stop and the
+# driver's SIGKILL of the group lands while they hold their unwritten kernel
+# traces; a SIGTERM to each rank lets its profiler write its CSV first.
+STOP_GROUP_GRACE_S = 0.0
+
+
+def _stop_group(self) -> None:
+    import signal
+    pgid = self.process.pid  # start_new_session: the launcher leads the group
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + STOP_GROUP_GRACE_S
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        self.process.poll()
+        time.sleep(0.5)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    self.process.wait()
 
 
 def _decode_test(model: str):
@@ -90,6 +122,8 @@ def _decode_test(model: str):
     spec = importlib.util.spec_from_file_location("_dsv41_mono_decode_test", TEST)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if STOP_GROUP_GRACE_S > 0:
+        module.WireDriver._stop_process = _stop_group
     return module
 
 
@@ -306,7 +340,12 @@ def main() -> None:
     p.add_argument("--extra-args", nargs=argparse.REMAINDER, default=[],
                    help="more engine arguments (last)")
     p.add_argument("--out", required=True)
+    p.add_argument("--stop-group-grace", type=float, default=0.0,
+                   help="stop each engine by SIGTERM to its process group, waiting "
+                        "this many s for its ranks (a rocprofv3 trace of the ranks)")
     args = p.parse_args()
+    global STOP_GROUP_GRACE_S
+    STOP_GROUP_GRACE_S = args.stop_group_grace
     with open(args.out, "a") as f:
         def emit(row):
             row = {"time": time.time(), **row}
