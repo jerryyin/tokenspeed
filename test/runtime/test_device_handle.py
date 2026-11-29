@@ -220,6 +220,8 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         lambda owner, server_args: events.append(("plan-check",)),
     )
     monkeypatch.setattr(device, "probe_arena_floor", lambda *args, **kwargs: 1)
+    # No device to price the runtime scratch reserve on (test_runtime_scratch.py).
+    monkeypatch.setenv("TOKENSPEED_RUNTIME_SCRATCH_PRIVATE_BYTES", "0")
     monkeypatch.setattr(
         device,
         "current_platform",

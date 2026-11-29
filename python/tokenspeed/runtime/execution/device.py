@@ -167,6 +167,10 @@ from tokenspeed.runtime.distributed.nccl_suspend import (
 from tokenspeed.runtime.engine.scheduler_utils import is_device_cache_op
 from tokenspeed.runtime.epd.recv_pool import recv_pool_bytes
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.runtime_scratch import (
+    cap_allocator_below_scratch,
+    runtime_scratch_reserve_bytes,
+)
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     ModelExecutionResult,
@@ -1747,6 +1751,25 @@ def build_device_side(
             f"KV cache budget leaves out the {post_profile_bytes / (1 << 30):.2f} GiB "
             "EPD receive pool (TOKENSPEED_EPD_RECV_POOL_SLOTS x "
             "TOKENSPEED_EPD_RECV_POOL_SLOT_MB)"
+        )
+    # Dispatch-time scratch (RCCL's kernels on ROCm) comes from free device memory,
+    # outside the allocator: leave it out of the cache and cap the allocator below it.
+    scratch_reserve = runtime_scratch_reserve_bytes(
+        is_hip=current_platform().is_amd,
+        compute_units=lambda: torch.get_device_module(server_args.device)
+        .get_device_properties(gpu_id)
+        .multi_processor_count,
+        private_segment_bytes=envs.TOKENSPEED_RUNTIME_SCRATCH_PRIVATE_BYTES.get(),
+    )
+    if scratch_reserve:
+        fraction = cap_allocator_below_scratch(
+            torch.get_device_module(server_args.device), gpu_id, scratch_reserve
+        )
+        post_profile_bytes += scratch_reserve
+        logger.info(
+            f"KV cache budget leaves out the {scratch_reserve / (1 << 30):.3f} GiB "
+            "runtime scratch reserve (TOKENSPEED_RUNTIME_SCRATCH_PRIVATE_BYTES); "
+            f"allocator capped at {fraction:.6f} of the device"
         )
 
     @startup_phase("kv.build")

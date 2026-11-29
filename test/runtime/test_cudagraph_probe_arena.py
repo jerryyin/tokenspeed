@@ -445,6 +445,9 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         mem_get_info=lambda gpu: reads.append(gpu) or (free[0], 1 << 40),
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: driver)
+    # The fake driver reads only the startup residue: no runtime scratch reserve
+    # (priced and capped in test_runtime_scratch.py).
+    monkeypatch.setenv("TOKENSPEED_RUNTIME_SCRATCH_PRIVATE_BYTES", "0")
     monkeypatch.setattr(
         device,
         "current_platform",

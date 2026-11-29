@@ -2001,14 +2001,24 @@ def _receive_pool_env(monkeypatch, slots, slot_mb):
         ("null", False, True, 0),
     ],
 )
+@pytest.mark.parametrize("scratch", [0, 1 << 30])
 def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
-    monkeypatch, rank, probe, mode, active, external, pool
+    monkeypatch, rank, probe, mode, active, external, pool, scratch
 ) -> None:
     from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
     from tokenspeed.runtime.execution import device, factory
     from tokenspeed.runtime.layers.attention import utils as attention_utils
 
     _receive_pool_env(monkeypatch, 16, 256)
+    # The runtime scratch reserve comes out of the budget beside the pool,
+    # and the allocator is capped below it once.
+    caps = []
+    monkeypatch.setattr(device, "runtime_scratch_reserve_bytes", lambda **k: scratch)
+    monkeypatch.setattr(
+        device,
+        "cap_allocator_below_scratch",
+        lambda module, gpu, reserve: caps.append((gpu, reserve)) or 0.5,
+    )
     _fake_around_the_budget(monkeypatch, lambda: 60 << 30)
     groups = ProcessGroupManager()
     groups.register_process_group(
@@ -2059,7 +2069,8 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     budget, rows = sized.value.args
     assert (rows is not None) == probe
     # 60 GiB free, 100 GiB at startup, 0.9 utilization: 10 GiB of headroom.
-    assert abs(budget - ((50 << 30) - pool)) < (1 << 20)
+    assert abs(budget - ((50 << 30) - pool - scratch)) < (1 << 20)
+    assert caps == ([(0, scratch)] if scratch else [])
 
 
 def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> None:

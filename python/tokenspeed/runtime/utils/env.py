@@ -398,6 +398,9 @@ class Envs:
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB = EnvInt(0)
     TOKENSPEED_EPD_RECV_POOL_SLOTS = EnvInt(16)
     TOKENSPEED_EPD_RECV_POOL_SLOT_MB = EnvInt(256)
+    # Private-segment bytes a lane of the largest dispatch-time scratch kernel needs
+    # (unset: RCCL's 1744 on ROCm, none on CUDA; 0: no runtime scratch reserve).
+    TOKENSPEED_RUNTIME_SCRATCH_PRIVATE_BYTES = EnvInt(None)
     TOKENSPEED_EPD_EMBEDDING_SHARD = EnvBool(True)
     TOKENSPEED_PD_LAYERWISE_DEBUG = EnvBool(False)
     TOKENSPEED_PD_PREFILL_METADATA_TIMEOUT = EnvFloat(5.0)
