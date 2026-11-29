@@ -356,6 +356,16 @@ def _run_round(model, reference_model, rank, name, round_index, transport):
         _case_rows(name, 1)[0],
     ]
     ctx.all_decode_or_idle = False
+    ctx.global_bs = [
+        1 if _case_rows(name, source_rank)[0] else 0 for source_rank in range(2)
+    ]
+    ctx.global_num_decodes = [
+        int(
+            name in ("decode_prefill", "prefill_decode")
+            and (name == "decode_prefill") == (source_rank == 0)
+        )
+        for source_rank in range(2)
+    ]
 
     gathered_before = len(transport.gathered)
     output, captured = model(
@@ -375,12 +385,26 @@ def _run_round(model, reference_model, rank, name, round_index, transport):
         assert output.abs().sum() > 0
     assert len(transport.gathered) - gathered_before == model.config.num_hidden_layers
 
-    # The first gather is before CED; later gathers use counts returned by the
-    # two real _exchange_decoder_counts calls (candidate layer and decoder).
+    # The first gather is before CED; the CED gathers (candidate layer and
+    # decoder) carry every rank's rank-identical row bound, here its whole
+    # chunk (shorter than the window), with zero rows past its real tail rows.
     round_gathers = transport.gathered[gathered_before:]
-    expected_rows = [local_rows + peer_rows, local_tail_rows + peer_tail_rows]
-    expected_rows.extend([local_tail_rows + peer_tail_rows] * (len(round_gathers) - 2))
+    bounds = v41.decoder_row_bounds(
+        ctx.global_num_tokens,
+        ctx.global_bs,
+        ctx.global_num_decodes,
+        window=model.max_decoder_rows_per_request,
+        decode_rows=model.max_decode_rows_per_request,
+    )
+    assert bounds == ctx.global_num_tokens
+    expected_rows = [local_rows + peer_rows] * len(round_gathers)
     assert [gather.shape[0] for gather in round_gathers] == expected_rows
+    for gather in round_gathers[1:]:
+        tails = [_case_rows(name, source_rank)[1] for source_rank in range(2)]
+        offset = 0
+        for bound, tail in zip(bounds, tails):
+            assert not gather[offset + tail : offset + bound].any()
+            offset += bound
 
     first_layer_gather = round_gathers[0]
     if local_tail_rows == 0:

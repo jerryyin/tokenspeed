@@ -252,14 +252,22 @@ def test_dp_budget_agreement_and_native_fallback():
             == 24
         )
     drafter._verify_calibrations = profiles
-    # CED prefill may narrow each rank to a different count, including zero.
-    from tokenspeed.runtime.models.deepseek_v41 import _exchange_decoder_counts
+    # CED prefill may narrow each rank to a different count, including zero:
+    # every rank derives the same bounds from the gathered DP rows, with no
+    # host exchange.
+    from tokenspeed.runtime.models.deepseek_v41 import decoder_row_bounds
 
-    process_group_manager.init_process_group(
-        tuple(range(world)), backend="gloo", name="v41_decoder_counts"
+    bounds = decoder_row_bounds(
+        [i * 3 for i in range(world)],
+        [i for i in range(world)],
+        [0] * world,
+        window=128,
+        decode_rows=6,
     )
-    assert _exchange_decoder_counts(rank * 3, world) == [i * 3 for i in range(world)]
-    assert _exchange_decoder_counts(0, world) == [0] * world
+    assert bounds == [i * 3 for i in range(world)]
+    gathered = [None] * world
+    torch.distributed.all_gather_object(gathered, bounds)
+    assert gathered == [bounds] * world
     torch.distributed.barrier()
 
 

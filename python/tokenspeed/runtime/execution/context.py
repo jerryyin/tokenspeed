@@ -185,6 +185,14 @@ class ForwardContext:
     # back to ``input_num_tokens`` / ``global_num_tokens``.
     collective_num_tokens: int | None = None
     collective_global_num_tokens: list[int] | None = None
+    # Set while a narrowing model's decoder stage runs a row count every DP
+    # rank shares (a prefill graph's decoder bucket): its collectives then
+    # size by that count on every rank instead of per-rank row bounds.
+    decoder_rows_uniform: bool = False
+    # The round's CED row bounds (decoder_row_bounds of the live DP metadata),
+    # pinned by a prefill graph replay before it pads the ambient DP counts to
+    # its bucket; None derives them from global_num_tokens / global_bs.
+    decoder_row_bounds: list[int] | None = None
 
     # Set by models that explicitly select their logits rows.
     logits_rows_selected: bool = False

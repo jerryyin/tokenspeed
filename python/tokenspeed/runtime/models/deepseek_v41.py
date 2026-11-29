@@ -2347,6 +2347,27 @@ class DeepseekV41DecoderLayer(nn.Module):
         # Fused EP returns this rank's rows, including an empty tensor on idle
         # ranks. HC residuals therefore stay local across dispatch/combine.
         if self.ffn.owns_ep_communication:
+            return self._forward_ffn_rows(x, image_mask, ctx, defer_reduce)
+        # A DP prefill's CED stage sizes its collectives by rank-identical
+        # row bounds (decoder_collective_counts): this rank sends zero rows up
+        # to its bound and keeps its real rows of the result.
+        rows = x.shape[0]
+        sized = ctx.collective_num_tokens
+        if (
+            self.attn.mapping.attn.has_dp
+            and ctx.query_shard is None
+            and sized is not None
+            and sized > rows
+        ):
+            x = _pad_rows(x, sized)
+            if image_mask is not None:
+                image_mask = _pad_rows(image_mask, sized)
+            return self._forward_ffn_rows(x, image_mask, ctx, defer_reduce)[:rows]
+        return self._forward_ffn_rows(x, image_mask, ctx, defer_reduce)
+
+    def _forward_ffn_rows(self, x, image_mask, ctx, defer_reduce: bool):
+        """``_forward_ffn`` on rows already sized to this rank's collectives."""
+        if self.ffn.owns_ep_communication:
             if defer_reduce:
                 raise ValueError(
                     "Expert-owned communication cannot defer its reduction"
@@ -2438,16 +2459,41 @@ def _ced_decoder_start(config) -> int:
     return start
 
 
-def _exchange_decoder_counts(num_rows: int, world_size: int) -> list[int]:
-    counts = [0] * world_size
-    torch.distributed.all_gather_object(
-        counts,
-        num_rows,
-        group=pg_manager.get_process_group(
-            "gloo", tuple(range(world_size)), name="v41_decoder_counts"
-        ),
-    )
-    return counts
+def decoder_row_bounds(
+    global_num_tokens: list[int],
+    global_bs: list[int] | None,
+    global_num_decodes: list[int] | None,
+    *,
+    window: int,
+    decode_rows: int,
+) -> list[int]:
+    """Per-rank upper bounds on the CED decoder stage's rows, rank-identical.
+
+    The decoder view keeps at most ``window`` rows of every extend request
+    (the last window of a completed chunk, one row or none of an open one)
+    and every decode row, at most ``decode_rows`` per decode request. Every
+    DP rank computes the same list from the round's gathered DP metadata, so
+    the narrowed collectives need no host exchange: each rank pads its own
+    decoder rows up to its entry. Without per-rank request counts the token
+    count itself bounds the rows.
+    """
+    if global_bs is None or global_num_decodes is None:
+        return list(global_num_tokens)
+    return [
+        min(tokens, (bs - decodes) * window + decodes * decode_rows)
+        for tokens, bs, decodes in zip(
+            global_num_tokens, global_bs, global_num_decodes, strict=True
+        )
+    ]
+
+
+def _pad_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
+    """``t`` with zero rows appended up to ``rows`` (``t`` itself if it has them)."""
+    if t.shape[0] >= rows:
+        return t
+    padded = t.new_zeros((rows, *t.shape[1:]))
+    padded[: t.shape[0]].copy_(t)
+    return padded
 
 
 @dataclass
@@ -2566,15 +2612,6 @@ class DeepseekV41Model(nn.Module):
                     "V4.1 ordinary attention DP requires attention/dense TP1 and "
                     "MoE TP1 or an MoE TPxEP group of every rank"
                 )
-            if not global_server_args_dict["disable_prefill_graph"]:
-                raise ValueError("V4.1 ordinary DP/EP requires --disable-prefill-graph")
-            # Forward and scheduler threads must not interleave collectives
-            # on the scheduler's shared CPU communicator.
-            pg_manager.init_process_group(
-                tuple(range(mapping.world_size)),
-                backend="gloo",
-                name="v41_decoder_counts",
-            )
         if config.hc_mult != 4 or config.hc_sinkhorn_iters < 1:
             raise ValueError(
                 "V4.1 requires four HC copies and at least one Sinkhorn iteration"
@@ -2658,6 +2695,11 @@ class DeepseekV41Model(nn.Module):
         # request (and one row per decode request), which bounds the rows the
         # decoder stage can see for a given request count.
         self.max_decoder_rows_per_request = int(config.sliding_window)
+        # Decode rows per decode request in a mixed DP round: the server's
+        # fixed verify width (packed adaptive verification never exceeds it).
+        self.max_decode_rows_per_request = max(
+            1, int(global_server_args_dict.get("speculative_num_draft_tokens") or 1)
+        )
         # Engram history only travels past the narrowing while a decoder
         # layer still reads it.
         self.decoder_uses_engram = any(
@@ -2714,7 +2756,9 @@ class DeepseekV41Model(nn.Module):
                     # still participate in their expert collectives with zero rows.
                     if index in (self.ced_decoder_start, self.ced_decoder_start + 1):
                         counts = self.decoder_collective_counts(ctx, 0)
-                    with report_collective_sizing(ctx, 0, counts):
+                    with report_collective_sizing(
+                        ctx, self._decoder_sizing(ctx, 0, counts), counts
+                    ):
                         hidden, pre_mix, _, _ = layer(
                             hidden,
                             pre_mix,
@@ -2923,10 +2967,15 @@ class DeepseekV41Model(nn.Module):
     def decoder_collective_counts(
         self, ctx: ForwardContext, num_rows: int
     ) -> list[int] | None:
-        """Exchange the CED stage row counts, including idle DP ranks.
+        """The CED stage's per-rank collective rows, including idle DP ranks.
 
         Decode does not narrow and uses the scheduler's graph-compatible
-        counts. Eager prefill exchanges host shape metadata, not CUDA data.
+        counts. A DP prefill round sizes by ``decoder_row_bounds`` of the
+        gathered DP metadata, which every rank computes alike; each rank pads
+        its ``num_rows`` real rows to its own entry at the expert collectives
+        (``_forward_ffn``). Under ``ctx.decoder_rows_uniform`` (a prefill
+        graph's decoder bucket, the same on every rank) every rank holds
+        ``num_rows``.
         """
         if (
             not self.mapping.attn.has_dp
@@ -2936,9 +2985,31 @@ class DeepseekV41Model(nn.Module):
             return None
         if ctx.global_num_tokens is None or ctx.all_decode_or_idle:
             return ctx.global_num_tokens
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("V4.1 DP prefill requires --disable-prefill-graph")
-        return _exchange_decoder_counts(num_rows, self.mapping.world_size)
+        if ctx.decoder_rows_uniform:
+            return [num_rows] * self.mapping.world_size
+        counts = (
+            list(ctx.decoder_row_bounds)
+            if ctx.decoder_row_bounds is not None
+            else decoder_row_bounds(
+                ctx.global_num_tokens,
+                ctx.global_bs,
+                ctx.global_num_decodes,
+                window=self.max_decoder_rows_per_request,
+                decode_rows=self.max_decode_rows_per_request,
+            )
+        )
+        if num_rows > counts[self.mapping.rank]:
+            raise RuntimeError(
+                f"V4.1 DP rank {self.mapping.rank} holds {num_rows} decoder rows "
+                f"above its bound {counts[self.mapping.rank]}"
+            )
+        return counts
+
+    def _decoder_sizing(
+        self, ctx: ForwardContext, num_rows: int, counts: list[int] | None
+    ) -> int:
+        """The rows this rank reports to the CED collectives: its padded bound."""
+        return num_rows if counts is None else counts[self.mapping.rank]
 
     def narrowing_forward(self, state: V41RowState, ctx: ForwardContext) -> V41RowState:
         """Run the candidate source layer and narrow to the decoder view.
@@ -2965,10 +3036,13 @@ class DeepseekV41Model(nn.Module):
         if state.rows > rows:
             state = state.leading(rows)
         view = backend.decoder_view()
-        counts = self.decoder_collective_counts(ctx, view.metadata.positions.numel())
+        view_rows = view.metadata.positions.numel()
+        counts = self.decoder_collective_counts(ctx, view_rows)
         captured = list(state.captured)
         # Ordinary EP needs the narrowed rows; fused EP exchanges counts itself.
-        with report_collective_sizing(ctx, view.metadata.positions.numel(), counts):
+        with report_collective_sizing(
+            ctx, self._decoder_sizing(ctx, view_rows, counts), counts
+        ):
             hidden, pre_mix, pending_post = self._run_layer(
                 self.layers[start],
                 state.hidden,
@@ -3033,7 +3107,9 @@ class DeepseekV41Model(nn.Module):
         layers = self.layers[start + 1 :]
         if layers:
             counts = self.decoder_collective_counts(ctx, state.rows)
-            with report_collective_sizing(ctx, state.rows, counts):
+            with report_collective_sizing(
+                ctx, self._decoder_sizing(ctx, state.rows, counts), counts
+            ):
                 for layer in layers:
                     h, pre_mix, pending_post = self._run_layer(
                         layer,

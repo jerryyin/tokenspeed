@@ -724,19 +724,17 @@ def ordinary_dp_model(monkeypatch, request):
         moe_ep_size=moe_ep_size,
     )
     manager = ProcessGroupManager()
-    group = object()
-    manager.register_process_group("gloo", (0, 1), group, name="v41_decoder_counts")
-    monkeypatch.setattr(manager, "init_process_group", lambda *args, **kwargs: None)
+
+    def no_host_group(*args, **kwargs):
+        raise AssertionError("V4.1 DP prefill must not create a host process group")
+
+    monkeypatch.setattr(manager, "init_process_group", no_host_group)
     monkeypatch.setattr(v41, "pg_manager", manager)
     monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.TRITON)
-    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
 
-    def exchange(counts, local, *, group):
-        assert group is manager.get_process_group(
-            "gloo", (0, 1), name="v41_decoder_counts"
-        )
-        counts[:] = [local, 2]
+    def exchange(*args, **kwargs):
+        raise AssertionError("V4.1 DP prefill must not exchange host counts")
 
     def gather(x, group, scattered_num_tokens):
         assert tuple(group) == (0, 1)
@@ -874,9 +872,26 @@ def test_ordinary_dp_tp_moe_needs_tp1_dense_and_a_group_of_every_rank(
         DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
 
 
-def test_ordinary_dp_ep_requires_disabled_prefill_graph(monkeypatch):
+@pytest.mark.parametrize("disable_prefill_graph", [True, False])
+def test_ordinary_dp_ep_builds_without_a_host_exchange_group(
+    monkeypatch, disable_prefill_graph
+):
+    # The CED counts come from the gathered DP metadata, so ordinary DP needs
+    # neither a gloo group nor --disable-prefill-graph.
+    from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
+
+    manager = ProcessGroupManager()
+
+    def no_host_group(*args, **kwargs):
+        raise AssertionError("V4.1 DP prefill must not create a host process group")
+
+    monkeypatch.setattr(manager, "init_process_group", no_host_group)
+    monkeypatch.setattr(v41, "pg_manager", manager)
     monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.TRITON)
-    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", False)
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setitem(
+        global_server_args_dict, "disable_prefill_graph", disable_prefill_graph
+    )
     mapping = v41.Mapping(
         rank=0,
         world_size=2,
@@ -885,8 +900,7 @@ def test_ordinary_dp_ep_requires_disabled_prefill_graph(monkeypatch):
         moe_tp_size=1,
         moe_ep_size=2,
     )
-    with pytest.raises(ValueError, match="requires --disable-prefill-graph"):
-        DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+    DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
 
 
 def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
@@ -895,13 +909,29 @@ def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
     model = ordinary_dp_model
     ctx = _ctx(None, 3, ForwardMode.EXTEND)
     ctx.global_num_tokens = [9, 7]
-    assert model.decoder_collective_counts(ctx, 3) == [3, 2]
-    assert ctx.global_num_tokens == [9, 7]
+    # Without per-rank request counts the tokens bound the rows.
+    assert model.decoder_collective_counts(ctx, 3) == [9, 7]
+    # One 300-token extend and one decode (width 6 at most) beside a rank of
+    # two extends: at most 128 rows per extend, every decode row.
+    ctx.global_num_tokens = [306, 260]
+    ctx.global_bs = [2, 2]
+    ctx.global_num_decodes = [1, 0]
+    model.max_decode_rows_per_request = 6
+    assert model.decoder_collective_counts(ctx, 3) == [134, 256]
+    assert ctx.global_num_tokens == [306, 260]
+    with pytest.raises(RuntimeError, match="above its bound"):
+        model.decoder_collective_counts(ctx, 135)
+    ctx.decoder_rows_uniform = True
+    assert model.decoder_collective_counts(ctx, 64) == [64, 64]
+    ctx.decoder_rows_uniform = False
+    # A prefill graph replay pins the live round's bounds before it pads the
+    # ambient DP counts to its bucket (global_bs becomes [1, 1] there).
+    ctx.decoder_row_bounds = [134, 256]
+    ctx.global_bs = [1, 1]
+    assert model.decoder_collective_counts(ctx, 129) == [134, 256]
+    ctx.decoder_row_bounds = None
+    ctx.global_bs = [2, 2]
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("decode and fused EP must not exchange host counts")
-
-    monkeypatch.setattr(torch.distributed, "all_gather_object", forbidden)
     ctx.all_decode_or_idle = True
     assert model.decoder_collective_counts(ctx, 3) is ctx.global_num_tokens
     ctx.all_decode_or_idle = False
@@ -909,13 +939,34 @@ def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
     assert model.decoder_collective_counts(ctx, 3) is None
 
 
-def test_ordinary_dp_prefill_rejects_capture(monkeypatch, ordinary_dp_model):
+def test_ordinary_dp_prefill_counts_under_capture(monkeypatch, ordinary_dp_model):
+    # A prefill graph captures the CED stage: no host exchange, and the
+    # counts are the same rank-identical bounds as eager.
     ctx = _ctx(None, 3, ForwardMode.EXTEND)
     ctx.global_num_tokens = [9, 7]
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="requires --disable-prefill-graph"):
-        ordinary_dp_model.decoder_collective_counts(ctx, 3)
+    assert ordinary_dp_model.decoder_collective_counts(ctx, 3) == [9, 7]
+
+
+def test_ordinary_dp_pads_ced_rows_to_the_rank_bound(monkeypatch, ordinary_dp_model):
+    # A rank with fewer real rows than its bound sends zero rows up to the
+    # bound and keeps exactly its real rows of the result.
+    layer = ordinary_dp_model.layers[ordinary_dp_model.ced_decoder_start]
+    x = torch.arange(2 * 128, dtype=torch.bfloat16).reshape(2, 128)
+    ctx = _ctx(None, 9, ForwardMode.EXTEND)
+    ctx.global_num_tokens = [9, 7]
+    seen = []
+
+    def ffn(x, image_mask, total, maximum, ctx, comm_manager, out=None):
+        seen.append((x.shape[0], total, maximum))
+        return x * 2
+
+    monkeypatch.setattr(layer.ffn, "forward", ffn)
+    with v41.report_collective_sizing(ctx, 5, [5, 4]):
+        actual = layer._forward_ffn(x, None, ctx, defer_reduce=False)
+    assert seen == [(9, 9, 5)]
+    torch.testing.assert_close(actual, x * 2)
 
 
 def test_ordinary_dp_idle_rank_joins_narrowed_expert_collectives(ordinary_dp_model):
@@ -2440,11 +2491,16 @@ def test_decoder_narrowing_projects_global_from_all_rows_then_runs_the_tail(
     )
     for handle in handles:
         handle.remove()
-    counts = [3, 2] if attention_dp else None
+    # Under attention DP the CED collectives size by the rank-identical row
+    # bounds (here the token counts: the gathered rows carry no request
+    # counts), and this rank pads its three real rows to its bound of six at
+    # the expert collectives; the layers still run the three real rows.
+    counts = [6, 2] if attention_dp else None
+    sized = 6 if attention_dp else 3
     assert seen[19] == (6, [0, 1, 2, 3, 0, 1], None, None, False)
-    assert seen[20] == (6, [0, 1, 2, 3, 0, 1], 3, counts, True)
-    assert seen[21] == (3, [3, 0, 1], 3, counts, False)
-    assert seen[39] == (3, [3, 0, 1], 3, counts, False)
+    assert seen[20] == (6, [0, 1, 2, 3, 0, 1], sized, counts, True)
+    assert seen[21] == (3, [3, 0, 1], sized, counts, False)
+    assert seen[39] == (3, [3, 0, 1], sized, counts, False)
     # Changing these batch shapes can change split-K/quantized arithmetic
     # for the retained rows. Only zero-output chunks may bypass projections.
     assert projection_rows == {"hc": 6, "qkv": 6}
