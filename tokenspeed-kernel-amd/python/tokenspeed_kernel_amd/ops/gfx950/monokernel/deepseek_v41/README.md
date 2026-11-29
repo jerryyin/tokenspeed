@@ -316,8 +316,10 @@ every placement change.
   `wo_a_quant` on 160.., `wo_b_sum` from 160 on, wrapping round every
   CTA), each polling only earlier ones.
   At `world` > 1 (`attn_wo_plan(world=)`) the attention all-reduce joins
-  the launch: the partial's producer (`wo_b` unsplit, `wo_b_sum` split)
-  puts BF16 pairs to every rank's `attn_red` copy as tagged pairs (each
+  the launch: the partial's producer, `wo_b_sum` (split or not: an
+  unsplit tile stores its FP32 partial for it, `wo.wo_b_row_push`, as the
+  tiles' own 32-64-pair row pieces reached the peers 16-55 us late at
+  6-24 rows), puts BF16 pairs to every rank's `attn_red` copy as tagged pairs (each
   32-bit word in the low half of a pair carrying the launch tag, 16-byte
   write-through stores, no drain and no flag; `Mailbox.store_pairs_peer`),
   and the reduce polls the pairs of its columns; without the seam `attn_reduce` (160 tasks of 32

@@ -66,7 +66,10 @@ Two stages run it, equal to that kernel bit for bit:
   row count (``wo_b_splits``: 1 up to 32 rows, 2 at 48 at TP4). Unsplit,
   the task rounds to BF16 and stores the output; split, it stores its FP32
   partial (written through) and raises flag ``t`` of ``wo_b_part``.
-* ``wo_b_sum`` (split launches only), ``SUM_BLOCKS`` (5) tasks a row,
+* ``wo_b_sum`` (split launches, and every launch at ``WORLD`` > 1:
+  ``wo_b_row_push``, where the one split's tile stores its FP32 partial
+  as a split does and the sum is that partial), ``SUM_BLOCKS`` (5) tasks
+  a row,
   one per 1024-column block (``rows x 5``, 240 at 48 rows, on every CTA
   rather than one CTA a row): polls only the ``wo_b`` flags of its block's
   column tiles (every split), issues every split's partial load, then
@@ -77,7 +80,7 @@ The weights are issued before anything is polled (``front.gemv_weights``),
 as K1's front does.
 
 The attention all-reduce (``WORLD`` > 1, chained K2 only): the producer of
-a BF16 partial (a ``wo_b`` task unsplit, a ``wo_b_sum`` task split)
+a BF16 partial (a ``wo_b_sum`` task, split or not)
 also puts it, as BF16 pairs in 32-bit words, to the same offset of every
 rank's copy of the peer region ``attn_red`` (``[source rank][5120 / 2]``
 words a row) as tagged pairs (``Mailbox.store_pairs_peer``: each word in
@@ -267,16 +270,28 @@ def wo_b_tasks(rows: int, k: int) -> int:
     return HIDDEN // front.gemv_tile(rows)[1] * wo_b_splits(rows, k)
 
 
+def wo_b_row_push(rows: int, k: int, world: int) -> bool:
+    """Whether an unsplit ``wo_b`` stores its FP32 tile and leaves the BF16
+    output and the peer puts to ``wo_b_sum`` (one split: the sum is the
+    partial itself, the same bits): at every row count when ``world`` > 1.
+    A tile's rows are short (32-64 pairs a row and rank); put from the
+    tiles they reached the peers 16 us (6 rows) to 55 us (24 rows) after
+    the GEMM, against about 2 us as ``wo_b_sum``'s 1024-column row blocks
+    (512 pairs a row and rank)."""
+    return world > 1 and wo_b_splits(rows, k) == 1
+
+
 def stages(
     bases: dict[str, int], rows: int, k: int, chained: bool = False, world: int = 1
 ) -> tuple[Stage, ...]:
-    """``wo_b`` (and ``wo_b_sum`` when the regular GEMM splits K) at
-    ``bases``; ``chained``: ``wo_b`` polls ``wo_a_quant``'s row flags;
-    ``world`` > 1: the partial's producer puts it to every rank."""
+    """``wo_b`` (and ``wo_b_sum`` when the regular GEMM splits K, or when
+    ``wo_b_row_push``) at ``bases``; ``chained``: ``wo_b`` polls
+    ``wo_a_quant``'s row flags; ``world`` > 1: the partial's producer puts
+    it to every rank."""
     splits = wo_b_splits(rows, k)
     reads = ("wo_a_row",) if chained else ()
     push = PEERS if world > 1 else ()
-    if splits == 1:
+    if splits == 1 and not wo_b_row_push(rows, k, world):
         (first,) = placement({"wo_b": bases["wo_b"]}, ("wo_b",))
         return (Stage("wo_b", wo_b_tasks(rows, k), first, reads=reads, writes=push),)
     first, first_sum = placement(bases, ("wo_b", "wo_b_sum"))
@@ -490,39 +505,11 @@ def _pair_words(lo, hi):
 
 
 @gluon.jit
-def _pack_pairs_2d(values, ROWS: gl.constexpr, COLS: gl.constexpr):
-    """Words of the BF16-rounded column pairs ``(2 i, 2 i + 1)`` of FP32
-    ``[ROWS, COLS]`` ``values`` (a blocked layout of whole pairs)."""
-    lo, hi = gl.split(gl.reshape(values, [ROWS, COLS // 2, 2]))
-    return _pair_words(lo, hi)
-
-
-@gluon.jit
 def _pack_pairs_1d(values, COLS: gl.constexpr):
-    """``_pack_pairs_2d`` of one row."""
+    """Words of the BF16-rounded column pairs ``(2 i, 2 i + 1)`` of FP32
+    ``[COLS]`` ``values`` (a blocked layout of whole pairs)."""
     lo, hi = gl.split(gl.reshape(values, [COLS // 2, 2]))
     return _pair_words(lo, hi)
-
-
-@gluon.jit
-def _push_tile(mb, acc, task, RANK: gl.constexpr, WORLD: gl.constexpr, R: gl.constexpr):
-    """Put ``wo_b`` task ``task``'s BF16 tile (unsplit: the final partial)
-    to every rank's ``attn_red`` as tagged pairs (``_poll_red_pairs``)."""
-    NW: gl.constexpr = gl.num_warps()
-    RT: gl.constexpr = front._rt(R)
-    CT: gl.constexpr = front._ct(R)
-    TILES: gl.constexpr = N // CT
-    whole: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, NW], [1, 0])
-    words = _pack_pairs_2d(gl.convert_layout(acc, whole), RT, CT)
-    wl: gl.constexpr = words.type.layout
-    r = gl.arange(0, RT, gl.SliceLayout(1, wl))
-    w = (task % TILES) * (CT // 2) + gl.arange(0, CT // 2, gl.SliceLayout(0, wl))
-    mask = (r < R)[:, None] & (w >= 0)[None, :]
-    # Tagged pairs (pair index = word index of the unpacked layout, rows
-    # ``row_offset`` pairs apart): no drain, no flag.
-    index = mb.row_offset(r)[:, None] + RANK * RW + w[None, :]
-    for p in gl.static_range(WORLD):
-        mb.store_pairs_peer("attn_red", p, index, words, mask=mask)
 
 
 @gluon.jit
@@ -560,12 +547,11 @@ def wo_b_stage(
     mb.stamp(STAGE, trace.COMPUTED)
     rows = gl.arange(0, front._rt(R), gl.SliceLayout(1, mfma))
     mask = (rows < R)[:, None] & (cols < N)[None, :]
-    if SPLITS == 1:
+    if not schedule.has_stage(mb.plan, "wo_b_sum"):
+        gl.static_assert(WORLD == 1, "wo_b_sum puts the partial to the peers")
         gl.amd.cdna4.buffer_store(
             acc.to(gl.bfloat16), ops.out, rows[:, None] * N + cols[None, :], mask=mask
         )
-        if WORLD > 1:
-            _push_tile(mb, acc, task, RANK, WORLD, R)
     else:
         gl.amd.cdna4.buffer_store(
             acc,
@@ -666,7 +652,7 @@ def wo_b_stages(
             wo_b_stage(
                 mb, first + i * G, ops, w[i], K, SPLITS, POLL_ROWS, RANK, WORLD, "wo_b"
             )
-    if SPLITS > 1:
+    if schedule.has_stage(PLAN, "wo_b_sum"):
         task, active = schedule.stage_task(PLAN, "wo_b_sum")
         if active:
             wo_b_sum_stage(mb, task, ops, SPLITS, RANK, WORLD, "wo_b_sum")
@@ -680,7 +666,7 @@ def _pow2_rows(rows):
 @gluon.jit
 def _poll_red_pairs(mb, task, WORLD: gl.constexpr):
     """Wait for every rank's tagged pairs of ``attn_reduce`` task
-    ``task``'s 32 columns (``_push_tile``) in every row, at most four pairs
+    ``task``'s 32 columns (``wo_b_sum``'s puts) in every row, at most four pairs
     a thread a round trip, then meet at a barrier; the CTA then reads the
     payload words (``_red_stride``)."""
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -905,6 +891,7 @@ __all__ = [
     "wo_a_stages",
     "wo_a_tasks",
     "stages",
+    "wo_b_row_push",
     "wo_b_splits",
     "wo_b_stage",
     "wo_b_stages",

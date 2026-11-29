@@ -469,15 +469,20 @@ def test_attn_wo_reduce_kernel_compiles(rows):
 
 
 def test_attn_wo_reduce_plan():
-    """At 4 ranks attn_reduce follows the partial's producer (wo_b
-    unsplit, wo_b_sum split) and the two-shot starts at 16 rows (160 KiB
-    of BF16 at 4 ranks); 2 ranks are always one-shot."""
+    """At 4 ranks attn_reduce follows the partial's producer, wo_b_sum
+    (unsplit wo_b too: ``wo.wo_b_row_push``), and the two-shot starts at 16
+    rows (160 KiB of BF16 at 4 ranks); 2 ranks are always one-shot."""
     plan = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=4)
-    names = [(s.name, s.reads, s.writes) for s in plan.stages][-2:]
+    names = [(s.name, s.tasks, s.reads, s.writes) for s in plan.stages][-3:]
     assert names == [
-        ("wo_b", ("wo_a_row",), ("attn_red", "attn_red_flag")),
-        ("attn_reduce", ("attn_red", "attn_red_flag"), ("attn_sum",)),
+        ("wo_b", 80, ("wo_a_row",), ("wo_b_part",)),
+        ("wo_b_sum", 6 * wo.SUM_BLOCKS, ("wo_b_part",), ("attn_red", "attn_red_flag")),
+        ("attn_reduce", wo.RED_TASKS, ("attn_red", "attn_red_flag"), ("attn_sum",)),
     ]
+    assert wo.wo_b_row_push(6, 2048, 4) and not wo.wo_b_row_push(6, 2048, 1)
+    assert not wo.wo_b_row_push(48, 2048, 4)  # split: wo_b_sum anyway
+    single = k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048)
+    assert [s.name for s in single.stages][-1] == "wo_b"
     assert plan.world == 4 and plan.flags == ("attn_red_flag",)
     plan = k2.attn_wo_plan(48, HEADS, 128, 512, 2, 2048, world=4)
     assert [s.name for s in plan.stages][-2:] == ["wo_b_sum", "attn_reduce"]
