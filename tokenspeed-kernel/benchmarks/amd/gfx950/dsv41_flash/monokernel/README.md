@@ -18,3 +18,10 @@ a step tag per launch.
   on `--world` GPUs (one process a rank, Iris all-reduce on the regular side),
   `--part shared` the shared-expert launch on one GPU. Inputs and references
   are the GPU tests' own. Enablement numbers, not claims.
+- `decode_step_bench.py`: the served decode round at TP4 on the checkpoint,
+  one headless engine with and one without `--decode-monokernel` (built with
+  `test/runtime/test_deepseek_v41_monokernel_decode.py`'s `engine_args`),
+  timed from the driver's per-chunk receive times (`WireDriver`'s
+  `Completion.chunk_times`); `--summarize FILE...` tabulates its JSON lines
+  without a GPU. Enablement numbers, not claims. Its docstring shows how to
+  run it.
