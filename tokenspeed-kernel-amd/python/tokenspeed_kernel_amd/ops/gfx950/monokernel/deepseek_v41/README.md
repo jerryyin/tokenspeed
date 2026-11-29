@@ -471,16 +471,16 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
 
 ## Placement techniques from the references
 
-Status: item 1b (the reduce folded into `slice`) is built; item 2's
-32-dim combine tasks were measured slower at 6 rows than the regular
-64-dim ones and are not used (the padded head groups take 128-dim tasks
-instead); item 3's placement of `wo_a` past the combine's live tasks was
-within the replay spread and is not used; tagged pairs (item 1) were
-slower as one 64-bit atomic a word. The chained K2 is otherwise not yet
-placed for overlap: `wo_a` / `wo_b` weights are
-issued only after the attention, the peer puts are a separate
-hand-off, and at large S the split and combine rounds serialize on the
-same CTAs. The reference engines' answers, read by feature at the commits
+What K2 takes from the items below: the reduce is folded into `slice`
+(item 1's second half; the peer puts stay plain stores, a store drain and
+a flag, not tagged pairs); `attn_combine` keeps the regular reduce's
+64-dim column tasks for the live head groups and merges the padded ones
+in 128-dim tasks (item 2), and starts on the CTAs past the split's only
+when both fit in one round (item 4's offset); `wo_a` and `wo_b` issue
+their weights before they poll their activations (`wo_a` up to 32 rows),
+with `wo_a` from CTA 0 and `wo_b` on the same CTAs (item 3's weight
+rule, not its placement). At large S the split and combine rounds still
+serialize on the same CTAs. The reference engines' answers, read by feature at the commits
 of the table below (no code is taken):
 
 1. **Peer puts and the reduce + seam tail.** `wo_b`'s producer stores plain

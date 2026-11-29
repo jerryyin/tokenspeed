@@ -1192,20 +1192,17 @@ lowest-column ties, and the survivors equal the materialized `SPLIT`
 launch's. Neither needs width-sized scratch; the survivors take
 `Q x slices x take x 8` bytes (12.6 MB at 192 rows x 16 slices).
 
-Sizing, measured with `index_select_bench.py --indexer` on gfx950 (192
-rows, 120K live rows, 1M capacity, captured one tile): the layer takes
-354 us, the row select alone 74 us, so packing and scoring take about
-280 us. The FP32 logits round trip is 2 x 192 x 120K x 4 B = 184 MB, about
-23 us at 8 TB/s: dropping the logits saves that and part of the select's
-read, not more. Scoring is 189 GFLOP of scaled FP4 MFMA (about 19 us at
-peak) over 262 MB of distinct keys (32 requests x 8.2 MB, about 33 us), so
-the scorer, not the round trip, sets the layer time. A run where every row
-reads one stride-0 table row (`--shared-table`, the query-tile scorer, four
-queries a CTA) is no faster (363 us), so a request's rows already hit the
-cache for each other's keys. A fused launch pays off when its scoring loop
-is better than today's per-query CTAs of two warps (for example a request's
-6 rows x 32 heads as one 192-row MFMA operand per key tile, with
-multi-buffered page loads), not from removing the logits alone.
+Sizing at the shapes this targets (192 rows, 120K live rows, 1M
+capacity): the FP32 logits round trip is 2 x 192 x 120K x 4 B = 184 MB,
+while scoring is 189 GFLOP of scaled FP4 MFMA over 262 MB of distinct keys
+(32 requests x 8.2 MB), so dropping the logits removes a share of the
+traffic the scorer already pays, not the scoring itself. A fused launch
+pays off when its scoring loop is better than today's per-query CTAs of
+two warps (for example a request's 6 rows x 32 heads as one 192-row MFMA
+operand per key tile, with multi-buffered page loads), not from removing
+the logits alone. `index_select_bench.py --indexer` times the layer
+(`--shared-table` reads one stride-0 table row for every query) to size
+it.
 
 #### Contract
 

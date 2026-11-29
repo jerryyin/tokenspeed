@@ -102,8 +102,8 @@ DIM_BLOCKS = _HEAD_DIM // _REDUCE_DIM_BLOCK  # 8 reduce tasks a 16-head group
 # merge of a column does not depend on the block width (each thread sums
 # its splits in registers in split order, and the inverse RoPE pairs dims
 # 2i, 2i + 1 inside every even block), so the bits are the regular reduce
-# program's. 32-dim live tasks (16 a group, ATOM's irq width) measured
-# slower at 6 rows (k2_bench: 90.41 vs 89.84 us a layer with the fold).
+# program's. The live groups keep the regular 64 dims rather than 32-dim
+# tasks (16 a group, ATOM's irq width), which were not faster.
 LIVE_DIM_BLOCK = 64
 LIVE_BLOCKS = _HEAD_DIM // LIVE_DIM_BLOCK
 PAD_DIM_BLOCK = 128

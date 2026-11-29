@@ -329,9 +329,9 @@ def wo_a_stage(
     g = (task // TILES) % GROUPS
     split = task // (TILES * GROUPS)
     # Up to 32 rows (every step the runtime serves) the task's weights are
-    # issued before it polls its activations; at 48 rows that was slower
-    # (k2_bench: 177.1 vs 171.7 us), so there each chunk loads with its
-    # activations.
+    # issued before it polls its activations; at 48 rows, where holding
+    # every chunk's weights in registers was slower, each chunk loads with
+    # its activations.
     EARLY: gl.constexpr = R <= 32
     kb = gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
     nb = tile * CT + gl.arange(0, CT, gl.SliceLayout(0, dot_b))
