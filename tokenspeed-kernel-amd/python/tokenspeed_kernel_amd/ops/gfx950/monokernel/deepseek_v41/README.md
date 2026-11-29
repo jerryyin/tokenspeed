@@ -157,13 +157,15 @@ regular path: the monokernel serves the MoE-TP layouts only.
 
 ## In-kernel all-reduce
 
-Only K2 talks to peers. Each rank's `wo_b` (and later `expert_down`) task puts
-its BF16 partial rows to the same offset of every peer's region on the
-framework's symmetric scratch (`mailbox.py` peer puts, system scope, tagged
-with the launch tag; bulk rows as plain words + one flag a task, as the design
-doc allows). The reducing task polls the flags of all ranks and sums in rank
-order in FP32, then rounds to BF16, in the regular all-reduce's order, so
-the attention output is the regular one bit for bit where the inputs are.
+Only K2 talks to peers. Each rank's attention partial (`wo_b_sum`) and MoE
+partial (`expert_down`) are put as BF16 rows to the same offset of every
+peer's region on the framework's symmetric scratch (`mailbox.py` peer puts,
+system scope, tagged with the launch tag): the attention partial as tagged
+pairs (`Mailbox.store_pairs_peer`, each pair its own ready flag), the MoE
+partial as plain words + one flag a row. The reducing task polls the pairs
+(or flags) of all ranks and sums in rank order in FP32, then rounds to BF16,
+in the regular all-reduce's order, so the attention output is the regular
+one bit for bit where the inputs are.
 
 The regular order K2's `attn_reduce` and `moe_reduce` reproduce
 (`tokenspeed_kernel/ops/communication/_iris/all_reduce.py`, the producer
@@ -317,9 +319,9 @@ every placement change.
   CTA), each polling only earlier ones.
   At `world` > 1 (`attn_wo_plan(world=)`) the attention all-reduce joins
   the launch: the partial's producer, `wo_b_sum` (split or not: an
-  unsplit tile stores its FP32 partial for it, `wo.wo_b_row_push`, as the
-  tiles' own 32-64-pair row pieces reached the peers 16-55 us late at
-  6-24 rows), puts BF16 pairs to every rank's `attn_red` copy as tagged pairs (each
+  unsplit tile stores its FP32 partial for it, `wo.wo_b_row_push`, since a
+  tile's own 32-64-pair row pieces reach the peers much later than
+  `wo_b_sum`'s 512-pair row blocks), puts BF16 pairs to every rank's `attn_red` copy as tagged pairs (each
   32-bit word in the low half of a pair carrying the launch tag, 16-byte
   write-through stores, no drain and no flag; `Mailbox.store_pairs_peer`),
   and the reduce polls the pairs of its columns; without the seam `attn_reduce` (160 tasks of 32
@@ -328,7 +330,7 @@ every placement change.
   `reduced` through and raises `attn_sum` per task. With `ffn_seam=True`
   (`world` > 1 only) 1a-1c's stages follow with `hc_ffn_*` and `ffn_norm`
   (`FFN_SEAM`) and the reduce is folded into `slice`: task `t` loads its
-  operands (`seam.slice_operands`), polls the ranks' `attn_red_flag`s of
+  operands (`seam.slice_operands`), polls the ranks' tagged pairs of
   its 32 columns and sums them in registers in the same order
   (`wo.attn_reduce_tile`), writes `reduced` through and settles the
   streams on that value (`seam.slice_finish`); no `attn_sum` hop, no
@@ -444,10 +446,11 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
   weights are prepared, or the MoE owns EP communication (the regular path
   then runs other GEMMs than the ones the stages reproduce).
 - **Steps** (`forward_chain`): decode steps (one token a request) and DSpark
-  verify steps (6 tokens a request, request-major) of 1-32 rows a rank
-  (graph padding included) without a query shard, CED narrowing or image
-  rows. Everything else (prefill, mixed batches, 33+ rows) runs the regular
-  layer's code, on the same caches.
+  verify steps (6 tokens a request, request-major) of at most
+  `SERVED_MAX_ROWS` (12) rows a rank (graph padding included; the buffers
+  cover `MAX_ROWS`, 32) without a query shard, CED narrowing or image
+  rows. Everything else (prefill, mixed batches, larger steps) runs the
+  regular layer's code, on the same caches.
 - **A layer's step**: K1 (`k1_kernel`; on a settled input, layer 0 and the
   Engram layers 1 and 14, the regular seam kernels then `front_kernel`) ->
   the regular compressor write on the KV owners, the regular indexer and
@@ -477,8 +480,7 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
 ## Placement techniques from the references
 
 What K2 takes from the items below: the reduce is folded into `slice`
-(item 1's second half; the peer puts stay plain stores, a store drain and
-a flag, not tagged pairs); `attn_combine` keeps the regular reduce's
+and the attention partial's peer puts are tagged pairs (item 1); `attn_combine` keeps the regular reduce's
 64-dim column tasks for the live head groups and merges the padded ones
 in 128-dim tasks (item 2), and starts on the CTAs past the split's only
 when both fit in one round (item 4's offset); `wo_a` and `wo_b` issue
@@ -488,10 +490,10 @@ rule, not its placement). At large S the split and combine rounds still
 serialize on the same CTAs. The reference engines' answers, read by feature at the commits
 of the table below (no code is taken):
 
-1. **Peer puts and the reduce + seam tail.** `wo_b`'s producer stores plain
-   words, waits for every remote store to be acknowledged (`vmcnt`), meets
-   at a barrier and only then raises the flag; `attn_reduce` then sums,
-   raises `attn_sum`, and `slice` polls that again before the seam. ATOM
+1. **Peer puts and the reduce + seam tail.** A producer that stores plain
+   words waits for every remote store to be acknowledged (`vmcnt`), meets
+   at a barrier and only then raises the flag; a separate `attn_reduce`
+   then sums, raises `attn_sum`, and `slice` polls that again. ATOM
    and vLLM push **tagged pairs**: every 32-bit value stored next to the
    launch's tag, the consumer polling the payload until all tags match, "so
    a hand-off costs one round trip (no store drain, no separate flag)"
@@ -506,9 +508,9 @@ of the table below (no code is taken):
    hop. At larger S ATOM also shortens the tail by a reduce-scatter:
    `wob_push` sends a column (sharded seam, `shard_f`) or a token
    (`tok_par`) to its owner rank only, the seam runs on the owner's share,
-   and the normed rows are gathered once. For TokenSpeed: tagged-pair puts
-   in `mailbox.py` (the bits are the same; only the hand-off changes), then
-   `attn_reduce` folded into `slice`.
+   and the normed rows are gathered once. TokenSpeed takes the tagged-pair
+   puts (`Mailbox.store_pairs_peer`; the bits are the same, only the
+   hand-off changes) and `attn_reduce` folded into `slice`.
 2. **The attention.** ATOM splits it as `score` (S x 8 tasks a head tile, 8
    key splits a task) and `irq` (S x 16 tasks a head tile, 32 output
    columns a task: PV, split combine, inverse RoPE and the FP8

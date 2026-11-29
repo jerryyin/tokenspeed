@@ -165,8 +165,8 @@ REGIONS = (
 def peer_regions(world: int) -> tuple[tuple[str, int], ...]:
     """The all-reduce's peer regions at ``world`` ranks (per row; the plan
     keeps two copies): ``attn_red`` holds one tagged pair a 32-bit word.
-    ``attn_red_flag`` is no longer raised (the pairs are their own flags)
-    but stays in the plan, whose stage reads and writes name it."""
+    ``attn_red_flag`` is not raised (the pairs are their own flags) but
+    stays in the plan, whose stage reads and writes name it."""
     return (
         ("attn_red", world * RED_WORDS),
         ("attn_red_flag", world * PRODUCERS),
@@ -274,10 +274,9 @@ def wo_b_row_push(rows: int, k: int, world: int) -> bool:
     """Whether an unsplit ``wo_b`` stores its FP32 tile and leaves the BF16
     output and the peer puts to ``wo_b_sum`` (one split: the sum is the
     partial itself, the same bits): at every row count when ``world`` > 1.
-    A tile's rows are short (32-64 pairs a row and rank); put from the
-    tiles they reached the peers 16 us (6 rows) to 55 us (24 rows) after
-    the GEMM, against about 2 us as ``wo_b_sum``'s 1024-column row blocks
-    (512 pairs a row and rank)."""
+    A tile's rows are short (32-64 pairs a row and rank) and put from the
+    tiles they reach the peers much later after the GEMM than as
+    ``wo_b_sum``'s 1024-column row blocks (512 pairs a row and rank)."""
     return world > 1 and wo_b_splits(rows, k) == 1
 
 
@@ -712,7 +711,7 @@ def attn_reduce_stage(
     The MoE all-reduce runs the same stage on its own regions (``RED``,
     ``FLAG``, ``SUM``: ``experts.py``'s ``moe_red``, ``moe_red_flag``,
     ``moe_sum``) with ``PER_ROW`` producers (flag ``rank x 512 + row``, as
-    the split ``wo_b_sum`` raises them)."""
+    ``experts.py``'s producer raises them)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
