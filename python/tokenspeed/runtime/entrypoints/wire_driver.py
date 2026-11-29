@@ -99,6 +99,9 @@ class Completion:
     # With speculative decoding: verify rounds, and accepted tokens per round.
     spec_verify_ct: int | None = None
     accept_draft_tokens: float | None = None
+    # time.monotonic() when the driver received each chunk (one a decode
+    # round with stream_interval 1), for benches timing the rounds.
+    chunk_times: list[float] = dataclasses.field(default_factory=list)
 
     def add(self, chunk: dict) -> None:
         cumulative_probs = chunk["output_token_cumulative_probs"]
@@ -252,6 +255,7 @@ class WireDriver:
                 if isinstance(chunk, Exception):
                     raise chunk
                 completions[rid].add(chunk)
+                completions[rid].chunk_times.append(time.monotonic())
                 if chunk["finish_reason"] is not None:
                     unfinished.discard(rid)
         return [completions[request.rid] for request in requests]

@@ -77,26 +77,43 @@ MODES = {
 }
 
 
-def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+def engine_args(
+    mode_args: list[str],
+    monokernel: bool,
+    max_model_len: int = 4096,
+    logprobs: bool = True,
+) -> list[str]:
+    """The engine command line of this test's TP4 engines: ``mode_args``
+    (``MODES``' values or other graph flags), ``DSV41_MONOKERNEL_ARGS`` and
+    ``--decode-monokernel`` when ``monokernel``; ``logprobs=False`` drops
+    ``--enable-output-logprobs`` (synthetic acceptance refuses it). The
+    decode-step bench
+    (``tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/
+    decode_step_bench.py``) builds its engines with it too."""
     args = [
         "--model",
         MODEL,
         "--tensor-parallel-size",
         "4",
         "--max-model-len",
-        "4096",
+        str(max_model_len),
         # The checkpoint's tokenizer runs its encoding/encoding.py.
         "--trust-remote-code",
         # Without it the engine refuses (aborts) a request for logprobs.
-        "--enable-output-logprobs",
-        *MODES[mode],
+        *(["--enable-output-logprobs"] if logprobs else []),
+        *mode_args,
         *shlex.split(os.environ.get("DSV41_MONOKERNEL_ARGS", "")),
     ]
     if monokernel:
         args.append("--decode-monokernel")
+    return args
+
+
+def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+    args = engine_args(MODES[mode], monokernel)
     with WireDriver(
         args, num_engines=1, routing="round_robin", startup_timeout_s=3600
     ) as driver:
