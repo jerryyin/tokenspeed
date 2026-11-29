@@ -575,12 +575,26 @@ class PrefillGraph:
                 config.data_parallel_size > 1
                 and model_runner.model_config.is_multimodal_active
             )
-            # A narrowing model under attention DP is admitted: its narrowed
-            # row count is rank-local, so every rank picks the decoder bucket
-            # from the rank-identical row bounds of the gathered DP metadata
-            # (_decoder_rows_for_bucket) and the decoder graphs bake the same
-            # per-rank rows on every rank (ctx.decoder_rows_uniform).
+            # A narrowing model under attention DP stays eager. Its replay
+            # decisions are rank-identical (the decoder bucket comes from the
+            # rank-identical row bounds, _decoder_rows_for_bucket, and the
+            # decoder graphs bake the same rows on every rank), yet a DP2
+            # V4.1 server replaying this graph hung both ranks under AgentX
+            # C=128 load (each rank's host in Event.synchronize, both GPUs
+            # 100% busy) with a cause not yet found. Until it is, the split
+            # graph stays off under attention DP.
+            or (config.data_parallel_size > 1 and self._narrowing is not None)
         )
+        if (
+            self._narrowing is not None
+            and config.data_parallel_size > 1
+            and not config.enforce_eager
+            and not config.disable_prefill_graph
+        ):
+            logger.warning(
+                "Prefill CUDA graphs disabled: the narrowing prefill graph under "
+                "attention DP hung both ranks under load; prefill runs eager"
+            )
 
         self.decoder_buckets: list[int] = (
             get_decoder_row_buckets(

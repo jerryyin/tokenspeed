@@ -1243,19 +1243,20 @@ class TestNarrowingPrefillGraphTest:
             assert (graph._narrowing) is (inner if expected_buckets else None)
             assert (graph.decoder_buckets) == (expected_buckets)
 
-    def test_narrowing_model_takes_the_graph_under_attention_dp(self):
-        """The narrowed row count is rank-local, but every DP rank picks the
-        decoder bucket from the rank-identical row bounds, so a text-only
-        narrowing model keeps its split graph under DP, as an ordinary model
-        does; a multimodal-active model stays eager under DP (a forward's
-        multimodal-ness is rank-local)."""
+    def test_narrowing_model_stays_eager_under_attention_dp(self):
+        """A narrowing model's split graph stays off under attention DP (a
+        DP2 V4.1 server replaying it hung both ranks under load, cause not
+        yet found), with no decoder buckets; one DP rank keeps it. An ordinary
+        model keeps its graph under DP; a multimodal-active model stays eager
+        under DP (a forward's multimodal-ness is rank-local)."""
         from unittest import mock
 
         model, _ = self._model(128, [])
-        for inner, multimodal, expected_disable in (
-            (model, False, False),
-            (SimpleNamespace(embed_tokens=object()), False, False),
-            (model, True, True),
+        for inner, multimodal, dp_size, expected_disable in (
+            (model, False, 2, True),
+            (model, False, 1, False),
+            (SimpleNamespace(embed_tokens=object()), False, 2, False),
+            (model, True, 2, True),
         ):
             inner.embed_tokens = object()
             model_runner = SimpleNamespace(
@@ -1270,7 +1271,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
-                data_parallel_size=2,
+                data_parallel_size=dp_size,
                 max_num_seqs=8,
             )
             with (
@@ -1292,6 +1293,58 @@ class TestNarrowingPrefillGraphTest:
                 assert graph.decoder_buckets
             else:
                 assert (graph.decoder_buckets) == ([])
+
+    def test_dp_replay_decision_is_rank_identical_through_the_drain_transition(
+        self,
+    ):
+        """The DP2 rounds r0005-s9 hung on: both ranks extend (replay), then
+        rank 1 finishes a prompt tail beside its decodes (MIXED), decodes or
+        idles while rank 0 keeps extending 8192, then both extend again. Each
+        rank decides replay-or-eager and the bucket from its own context built
+        off the round's gathered DP metadata; every round the two ranks must
+        reach the same decision and bucket, or their collectives desync."""
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.types import DpForwardMetadata
+
+        graph = self.mod.PrefillGraph.__new__(self.mod.PrefillGraph)
+        graph.disable = False
+        graph.dp_size = 2
+        graph.config = SimpleNamespace(world_size=2)
+        graph.capture_buckets = [256, 2048, 7168, 8192]
+        graph._captured_hidden_mode = "full"
+        graph._narrowing = SimpleNamespace()
+        graph._encoders = {bucket: object() for bucket in graph.capture_buckets}
+        graph._captures = {}
+        # (tokens, requests, extends) per rank, in rank order.
+        rounds = [
+            ("both extend", [(8192, 1, 1), (8192, 2, 2)], 8192),
+            ("rank 1 prompt tail + 3 decodes", [(8192, 1, 1), (439 + 18, 4, 1)], None),
+            ("rank 1 decodes", [(8192, 1, 1), (18, 3, 0)], None),
+            ("rank 1 idle", [(8192, 1, 1), (0, 0, 0)], None),
+            ("both extend again", [(8192, 1, 1), (2048, 1, 1)], 8192),
+            ("both extend, short", [(300, 2, 2), (2000, 1, 1)], 2048),
+        ]
+        for label, ranks, expected in rounds:
+            meta = DpForwardMetadata.from_ranks(
+                global_num_tokens=[t for t, _, _ in ranks],
+                global_batch_size=[b for _, b, _ in ranks],
+                global_num_extends=[e for _, _, e in ranks],
+                need_idle_forward=False,
+            )
+            decisions = []
+            for tokens, bs, extends in ranks:
+                ctx = SimpleNamespace(
+                    forward_mode=ForwardMode.from_num_extends(extends, bs),
+                    num_extends=extends,
+                    bs=bs,
+                    input_num_tokens=tokens,
+                    draft_narrowing=None,
+                    capture_hidden_mode="full",
+                    global_num_tokens=meta.global_num_tokens,
+                    all_extend=meta.all_extend,
+                )
+                decisions.append(graph._replay_bucket(ctx))
+            assert decisions == [expected, expected], label
 
     def test_dp_decoder_bucket_comes_from_the_largest_rank_bound(self):
         """Under attention DP every rank sizes the decoder bucket by the
