@@ -1049,6 +1049,15 @@ class Mailbox:
         )
 
     @gluon.jit
+    def poll_peer_pairs(self, offsets):
+        """:meth:`poll_pairs` of :meth:`pairs` offsets of peer regions (a
+        system-scope poll), for a tuple built in a loop (``poll_many`` takes
+        one region name per index tensor)."""
+        return _poll_many(
+            self.scratch, offsets, self.tag, "system", self.stuck, self.plan
+        )
+
+    @gluon.jit
     def poll_rows(self, regions: gl.constexpr, indices, ROWS: gl.constexpr):
         """Poll ``indices[k]`` of region ``regions[k]`` in rows
         ``0 .. ROWS - 1`` (see :meth:`poll_many`).

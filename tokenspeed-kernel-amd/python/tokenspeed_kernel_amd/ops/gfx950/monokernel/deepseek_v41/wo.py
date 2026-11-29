@@ -795,6 +795,35 @@ def attn_reduce_stage(
 
 
 @gluon.jit
+def _sum_red_pairs(mb, task, WORLD: gl.constexpr):
+    """The two-shot sum of ``attn_reduce`` task ``task``'s 32 columns of
+    every row (``[64, 32]`` FP32, rows past the launch's rows padding), from
+    the polled pairs themselves: each source rank's ``[64, 16]`` pairs are
+    polled in one layout (four pairs a thread, the poll's round trips four
+    sources each), their payload words' BF16 halves added in rank order from
+    rank 0 (``gl.sum`` over the ranks in one thread, as the two-shot reduce
+    layout adds them), then interleaved back into columns. No barrier and
+    no second read of the words."""
+    NW: gl.constexpr = gl.num_warps()
+    WT: gl.constexpr = RED_COLS // 2
+    RP: gl.constexpr = 64  # rows, padded (MAX_ROWS <= 64)
+    lay: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [NW, 1], [1, 0])
+    rr = gl.arange(0, RP, gl.SliceLayout(1, lay))
+    ww = gl.arange(0, WT, gl.SliceLayout(0, lay))
+    at = mb.row_offset(rr)[:, None] + (task * WT + ww)[None, :]
+    offsets = ()
+    for p in gl.static_range(WORLD):
+        offsets += (mb.pairs("attn_red", at + p * RW),)
+    got = mb.poll_peer_pairs(offsets)
+    lo = (got[0] << 16).to(gl.float32, bitcast=True)
+    hi = (got[0] & -65536).to(gl.float32, bitcast=True)
+    for p in gl.static_range(1, WORLD):
+        lo += (got[p] << 16).to(gl.float32, bitcast=True)
+        hi += (got[p] & -65536).to(gl.float32, bitcast=True)
+    return gl.reshape(gl.join(lo, hi), [RP, RED_COLS])
+
+
+@gluon.jit
 def attn_reduce_tile(
     mb,
     task,
@@ -817,36 +846,14 @@ def attn_reduce_tile(
     ``attn_sum`` flag and no reload."""
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
-    _poll_red_pairs(mb, task, WORLD)
-    SRC: gl.constexpr = _red_stride(True)
-    words_ptr = mb._words("attn_red")
-    live = (r < R)[:, None] & (c >= 0)[None, :]
     if TWO_SHOT:
-        L3: gl.constexpr = gl.BlockedLayout(
-            [WORLD, 1, 8], [1, 16, 4], [1, NW, 1], [2, 1, 0]
-        )
-        r3 = gl.convert_layout(r, gl.SliceLayout(0, gl.SliceLayout(2, L3)))
-        c3 = gl.convert_layout(c, gl.SliceLayout(0, gl.SliceLayout(1, L3)))
-        src = gl.arange(0, WORLD, gl.SliceLayout(1, gl.SliceLayout(2, L3)))
-        off = (
-            src[:, None, None] * SRC
-            + (2 * mb.row_offset(r3))[None, :, None]
-            + (2 * (c3 // 2))[None, None, :]
-        )
-        live3 = (
-            (r3 < R)[None, :, None]
-            & (c3 >= 0)[None, None, :]
-            & (src >= 0)[:, None, None]
-        )
-        got = gl.amd.cdna4.buffer_load(words_ptr, off, mask=live3, other=0, cache=".cv")
-        odd3 = (c3 % 2 == 1)[None, None, :]
-        vals = gl.where(
-            odd3,
-            (got & -65536).to(gl.float32, bitcast=True),
-            (got << 16).to(gl.float32, bitcast=True),
-        )
-        acc = gl.convert_layout(gl.sum(vals, axis=0), LAYOUT)
+        live = (r < R)[:, None] & (c >= 0)[None, :]
+        acc = gl.convert_layout(_sum_red_pairs(mb, task, WORLD), LAYOUT)
     else:
+        _poll_red_pairs(mb, task, WORLD)
+        SRC: gl.constexpr = _red_stride(True)
+        words_ptr = mb._words("attn_red")
+        live = (r < R)[:, None] & (c >= 0)[None, :]
         base = (2 * mb.row_offset(r))[:, None] + (2 * (c // 2))[None, :]
         odd = (c % 2 == 1)[None, :]
         own = gl.amd.cdna4.buffer_load(
