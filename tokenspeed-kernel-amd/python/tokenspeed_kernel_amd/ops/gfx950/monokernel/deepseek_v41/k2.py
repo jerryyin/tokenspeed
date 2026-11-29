@@ -539,7 +539,6 @@ def attn_wo_plan(
             {"slice": 0, "norm": slices, "mix": 0, "gate": slices + rows},
             rows,
             publish=True,
-            wait=True,
             reduce_reads=("attn_red", "attn_red_flag"),
         )
         if ffn_seam

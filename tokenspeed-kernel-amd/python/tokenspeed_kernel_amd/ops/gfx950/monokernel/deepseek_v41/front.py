@@ -135,7 +135,6 @@ ROPE_START = gl.constexpr(HEAD_DIM - ROPE_DIM)  # 448
 Q_BLOCK = gl.constexpr(2048)  # next_power_of_2(Q_RANK), the regular block
 PAGE_ROWS = gl.constexpr(KV_PAGE_ROWS)
 RECORD_SCALES = gl.constexpr(SWA_RECORD_BYTES - HEAD_DIM)  # 16
-PAGE_BYTES = gl.constexpr(KV_PAGE_ROWS * SWA_RECORD_BYTES)
 # The waves of a launch with these stages: the regular norms' reduction trees.
 NUM_WARPS = 4
 

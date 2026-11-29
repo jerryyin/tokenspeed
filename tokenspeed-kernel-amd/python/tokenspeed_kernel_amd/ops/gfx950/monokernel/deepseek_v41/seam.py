@@ -69,9 +69,10 @@ regular decode FFN seam is the same kernels (``DeepseekV41DecoderLayer.
 forward``: ``V41HCPost.finish`` -> ``mhc_post`` of the all-reduced attention
 output with the attention seam's post / comb, ``_v41_hc_input`` ->
 ``mhc_apply_pre`` with the attention seam's pre, ``v41_hc_mixes`` ->
-``mhc_mixes``). There ``slice`` polls the attention all-reduce
-(``WAIT``: ``attn_reduce`` task ``t`` sums exactly slice ``t``'s columns)
-and ``norm`` publishes the BF16 input with its group-32 codes and scales
+``mhc_mixes``). There ``slice`` task ``t`` sums the attention all-reduce
+of its own columns itself (``slice_operands``, ``wo.attn_reduce_tile``,
+``slice_finish``: ``attn_reduce`` task ``t``'s columns and order) and
+``norm`` publishes the BF16 input with its group-32 codes and scales
 (the shared expert's ``v41_quantize_fp8`` of that input, the same
 quantization).
 
@@ -131,16 +132,14 @@ def stages(
     bases: dict[str, int],
     rows: int,
     publish: bool = False,
-    wait: bool = False,
     reduce_reads: tuple[str, ...] = (),
 ) -> tuple[Stage, ...]:
     """The seam's stages at ``bases`` (``slice``, ``norm``, ``mix``,
     ``gate``); with ``publish``, ``norm`` raises ``seam_in``
-    (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``); with ``wait``
-    (K2's FFN seam), ``slice`` task ``t`` polls flag ``t`` of the attention
-    all-reduce's ``attn_sum`` (``slice_stage(..., WAIT=True)``); with
-    ``reduce_reads`` (K2 with the all-reduce folded into ``slice``) it
-    polls those regions instead (``slice_operands`` + ``slice_finish``)."""
+    (``PUBLISH_REGIONS``, ``norm_stage(..., PUBLISH=True)``); with
+    ``reduce_reads`` (K2's FFN seam, the attention all-reduce folded into
+    ``slice``) ``slice`` polls those regions (``slice_operands`` +
+    ``slice_finish``)."""
     first_slice, first_norm, first_mix, first_gate = placement(
         bases, ("slice", "norm", "mix", "gate")
     )
@@ -149,7 +148,7 @@ def stages(
             "slice",
             int(SLICES),
             first_slice,
-            reads=reduce_reads or (("attn_sum",) if wait else ()),
+            reads=reduce_reads,
             writes=("seam_lin",),
         ),
         Stage(
@@ -331,27 +330,14 @@ def slice_finish(mb, task, ops, operands, x, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def slice_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
+def slice_stage(mb, task, ops, STAGE: gl.constexpr):
     """Columns ``32 task ..`` of every row: settle the streams, collapse.
-    With ``WAIT`` (K2's FFN seam) ``x`` is the same launch's attention
-    all-reduce output: the task polls flag ``task`` of ``attn_sum``
-    (``wo.attn_reduce_stage`` task ``task`` sums exactly these 32 columns of
-    every row) and loads ``x`` past the caches."""
+    K2's FFN seam computes its ``x`` itself and runs ``slice_operands`` and
+    ``slice_finish`` around ``wo.attn_reduce_tile`` instead."""
     mb.stamp(STAGE, trace.START)
-    # The operands that do not depend on x load first: with WAIT their
-    # latency then overlaps the poll instead of following it.
     operands = slice_operands(mb, task, ops)
     r, c, mask = operands[0], operands[1], operands[2]
-    if WAIT:
-        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [gl.num_warps()], [0]))
-        mb.poll_flags("attn_sum", lanes * 0 + task)
-        gl.barrier()
-        mb.stamp(STAGE, trace.READY)
-        x = cdna4.buffer_load(
-            ops.x, r[:, None] * H + c[None, :], mask=mask, other=0.0, cache=".cv"
-        )
-    else:
-        x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
+    x = gl.load(ops.x + r[:, None] * H + c[None, :], mask=mask, other=0.0)
     slice_finish(mb, task, ops, operands, x.to(gl.float32), STAGE)
 
 

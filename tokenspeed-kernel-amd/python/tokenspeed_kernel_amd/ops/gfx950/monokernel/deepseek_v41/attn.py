@@ -118,7 +118,6 @@ BLOCK_H = gl.constexpr(_BLOCK_H)
 TILE_K = gl.constexpr(_TILE_K)
 D = gl.constexpr(_HEAD_DIM)
 SPLITS_CAP = gl.constexpr(_MAX_SPLITS)
-DIM_BLOCK = gl.constexpr(_REDUCE_DIM_BLOCK)
 ROPE = gl.constexpr(ROPE_DIM)
 # One flag a split task, polled in row 0's copy.
 # One flag a combine task (row, 16-head group, dim block), row 0's copy.
