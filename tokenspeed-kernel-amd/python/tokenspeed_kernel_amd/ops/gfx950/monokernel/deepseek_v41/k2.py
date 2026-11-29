@@ -415,7 +415,7 @@ def attn_wo_kernel(
         X_ROW,
         BLOCK_K,
         WOA_SPLITS,
-        GROUPS16 * attn.DIMB,
+        GROUPS16 * attn.LIVE_B,
     )
     wo.wo_b_stages(
         mb, wo.WoOperands(*wo_operands), PLAN, K, WO_SPLITS, True, RANK, WORLD

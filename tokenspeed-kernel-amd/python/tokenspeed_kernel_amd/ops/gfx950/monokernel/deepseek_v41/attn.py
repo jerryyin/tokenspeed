@@ -95,7 +95,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 NUM_WARPS = 4  # the regular selected-attention kernels' waves
 MAX_HEAD_BLOCKS = 2  # 128 padded heads; 64 (every TP of this model) is 1
-DIM_BLOCKS = _HEAD_DIM // _REDUCE_DIM_BLOCK  # 8 reduce tasks a 16-head group
 # attn_combine merges a live 16-head group (one wo_a reads) in the regular
 # reduce's 8 column tasks of 64 dims and a padded group (zero-query heads
 # past the rank's real ones, which no wo_a task reads) in 4 of 128: the
@@ -104,7 +103,7 @@ DIM_BLOCKS = _HEAD_DIM // _REDUCE_DIM_BLOCK  # 8 reduce tasks a 16-head group
 # 2i, 2i + 1 inside every even block), so the bits are the regular reduce
 # program's. The live groups keep the regular 64 dims rather than 32-dim
 # tasks (16 a group, ATOM's irq width), which were not faster.
-LIVE_DIM_BLOCK = 64
+LIVE_DIM_BLOCK = _REDUCE_DIM_BLOCK  # the regular reduce's: 8 tasks a group
 LIVE_BLOCKS = _HEAD_DIM // LIVE_DIM_BLOCK
 PAD_DIM_BLOCK = 128
 PAD_BLOCKS = _HEAD_DIM // PAD_DIM_BLOCK
@@ -113,7 +112,6 @@ LIVE_B = gl.constexpr(LIVE_BLOCKS)
 PAD_DB = gl.constexpr(PAD_DIM_BLOCK)
 PAD_B = gl.constexpr(PAD_BLOCKS)
 # The same and selected.py's constants, for the stages.
-DIMB = gl.constexpr(DIM_BLOCKS)
 BLOCK_H = gl.constexpr(_BLOCK_H)
 TILE_K = gl.constexpr(_TILE_K)
 D = gl.constexpr(_HEAD_DIM)
@@ -397,7 +395,6 @@ def attn_combine_stage(
 __all__ = [
     "AttnOperands",
     "AttnShape",
-    "DIM_BLOCKS",
     "LIVE_BLOCKS",
     "PAD_BLOCKS",
     "MAX_GROUPS16",
