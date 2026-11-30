@@ -42,7 +42,12 @@ skips without it), ``DSV41_MONOKERNEL_ARGS`` (more server arguments, for
 example the serving recipe's, shell-quoted) and ``DSV41_MONOKERNEL_TP`` (the
 engines' tensor-parallel size, 4 by default or 2: attention TP over MoE TP,
 the layouts ``--decode-monokernel`` serves). The engines run on the first
-``DSV41_MONOKERNEL_TP`` visible GPUs."""
+``DSV41_MONOKERNEL_TP`` visible GPUs.
+
+``test_chained_moe_decode_equals_regular_decode`` (TP4) starts the
+monokernel engine with ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1``, which chains
+the MoE into every layer's K2 launch (build step 5), against the same
+regular engine."""
 
 from __future__ import annotations
 
@@ -144,6 +149,26 @@ def _generate(mode: str, monokernel: bool, prompts) -> list[tuple[list, list]]:
 def test_monokernel_decode_equals_regular_decode(mode: str, batch: int) -> None:
     prompts = PROMPTS[:batch]
     regular = _generate(mode, False, prompts)
+    monokernel = _generate(mode, True, prompts)
+    for i, ((ids, logprobs), (mk_ids, mk_logprobs)) in enumerate(
+        zip(regular, monokernel)
+    ):
+        assert mk_ids == ids, (mode, batch, i, ids, mk_ids)
+        assert mk_logprobs == logprobs, (mode, batch, i, logprobs, mk_logprobs)
+
+
+@pytest.mark.parametrize("mode", sorted(MODES))
+@pytest.mark.parametrize("batch", [1, 4])
+def test_chained_moe_decode_equals_regular_decode(
+    mode: str, batch: int, monkeypatch
+) -> None:
+    """The monokernel engine with the MoE chained into K2 (the switch in
+    its environment) against the regular engine."""
+    if TP != 4:
+        pytest.skip("the chained MoE builds at TP4 only")
+    prompts = PROMPTS[:batch]
+    regular = _generate(mode, False, prompts)
+    monkeypatch.setenv("TOKENSPEED_DSV41_MONOKERNEL_MOE", "1")
     monokernel = _generate(mode, True, prompts)
     for i, ((ids, logprobs), (mk_ids, mk_logprobs)) in enumerate(
         zip(regular, monokernel)

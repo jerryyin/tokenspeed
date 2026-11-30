@@ -415,3 +415,151 @@ def test_each_launch_has_its_own_tag_and_a_step_moves_all_of_them() -> None:
     state.finish_step()
     assert int(state.tag(0, 0)) == 80 and int(state.tag(39, 1)) == 159
     assert int(state.step[0]) == 1
+
+
+# --- the chained MoE (TOKENSPEED_DSV41_MONOKERNEL_MOE=1, build step 5) -------
+
+
+def test_the_chained_moe_is_off_by_default() -> None:
+    """Without the switch K2's plans have no MoE stage and a bound layer has
+    no MoE tensors: the served K2 is the step-4 launch."""
+    if os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_MOE", "0") == "1":
+        pytest.skip("the switch is on in this environment")
+    assert not mk.CHAINED_MOE
+    assert mk.bind_layer(_layer()).moe is None
+    for plan in mk._k2_plans(6, 4):
+        assert "router" not in [s.name for s in plan.stages]
+
+
+def _moe_ffn(tp=4, **changes):
+    """A loaded MoE's tensors at the checkpoint's shapes (CPU), its routed
+    experts as their raw prepared storage (``bind_moe`` extracts it)."""
+    width = dims.inter(tp)
+    ffn = SimpleNamespace(
+        gate=SimpleNamespace(
+            weight=torch.zeros(dims.ROUTED, dims.HIDDEN, dtype=torch.bfloat16),
+            e_score_correction_bias=torch.zeros(dims.ROUTED),
+            tid2eid=None,
+        ),
+        use_mega_moe=False,
+        use_gluon_petit=False,
+        petit_tp_attention=False,
+        owns_ep_communication=False,
+        shared_experts=SimpleNamespace(
+            gate_up_proj=_fp8(2 * width, dims.HIDDEN),
+            down_proj=_fp8(dims.HIDDEN, width),
+        ),
+        experts=SimpleNamespace(
+            w13_weight_triton_tensor=torch.zeros(
+                dims.ROUTED, dims.HIDDEN // 2, 2 * width, dtype=torch.uint8
+            ),
+            w2_weight_triton_tensor=torch.zeros(
+                dims.ROUTED, width // 2, dims.HIDDEN, dtype=torch.uint8
+            ),
+            w13_precision_config=SimpleNamespace(b_mx_scale=torch.zeros(1)),
+            w2_precision_config=SimpleNamespace(b_mx_scale=torch.zeros(2)),
+            supports_deferred_cuda_finalize=False,
+        ),
+    )
+    for key, value in changes.items():
+        setattr(ffn, key, value)
+    return ffn
+
+
+@pytest.fixture
+def raw_experts(monkeypatch):
+    """``bind_moe``'s extraction of the prepared experts' storage as the
+    identity (the CPU stand-ins are the raw tensors already)."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import fused
+
+    monkeypatch.setattr(fused, "_extract_gluon_raw_w", lambda t: t)
+    monkeypatch.setattr(fused, "_extract_gluon_raw_s", lambda t: t)
+
+
+def test_the_chained_moe_binds_the_moe_tensors_in_place(raw_experts) -> None:
+    ffn = _moe_ffn()
+    out: list[str] = []
+    m = mk.bind_moe(ffn, 4, out)
+    assert out == []
+    assert m.gate is ffn.gate.weight
+    assert m.bias is ffn.gate.e_score_correction_bias
+    assert m.w_gu is ffn.shared_experts.gate_up_proj.weight
+    assert m.w_down_scales is ffn.shared_experts.down_proj.weight_scale_inv
+    assert m.w13 is ffn.experts.w13_weight_triton_tensor
+    assert m.w2_scale is ffn.experts.w2_precision_config.b_mx_scale
+
+
+@pytest.mark.parametrize(
+    "changes, words",
+    [
+        ({"use_mega_moe": True}, "use_mega_moe"),
+        ({"use_gluon_petit": True}, "use_gluon_petit"),
+        ({"shared_experts": None}, "no shared expert"),
+        (
+            {"gate": SimpleNamespace(weight=torch.zeros(384, 5120), tid2eid=None)},
+            "not BF16",
+        ),
+        (
+            {
+                "gate": SimpleNamespace(
+                    weight=torch.zeros(384, 5120, dtype=torch.bfloat16),
+                    e_score_correction_bias=None,
+                    tid2eid=torch.zeros(1),
+                )
+            },
+            "hash routing",
+        ),
+        ({"experts": SimpleNamespace()}, "not the prepared gfx950 MXFP4"),
+    ],
+)
+def test_the_chained_moe_refuses_moe_layouts_it_does_not_read(
+    raw_experts, changes, words
+) -> None:
+    out: list[str] = []
+    assert mk.bind_moe(_moe_ffn(**changes), 4, out) is None
+    assert any(words in r for r in out), out
+
+
+def test_the_chained_moe_is_refused_at_tp2(monkeypatch) -> None:
+    """The switch at TP2 fails startup naming it (the shared expert's down
+    GEMV refuses TP2's K); TP4 stays admitted."""
+    monkeypatch.setattr(mk, "CHAINED_MOE", True)
+    tp2 = _mapping(tp=2, head_tp=2, moe_tp=2)
+    reasons = mk.model_reasons(_arch_config(), tp2, is_gfx950=True)
+    assert any("TOKENSPEED_DSV41_MONOKERNEL_MOE" in r for r in reasons), reasons
+    assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=True) == []
+
+
+def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch) -> None:
+    """With the switch the state's MoE buffers and its mailbox scratch hold
+    every served K2 with the MoE at TP4: the router's and the shared
+    expert's split partials, the routed experts' scratch and the plans'
+    scratch pairs (the MoE regions and peers beside the attention's)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        k2,
+        route,
+        shared,
+    )
+
+    monkeypatch.setattr(mk, "CHAINED_MOE", True)
+    width = dims.inter(4)
+    buffers = mk._Buffers(torch.device("cpu"), 4)
+    pairs = mk.scratch_pairs(4)
+    for rows in range(1, mk.SERVED_MAX_ROWS + 1):
+        need = {
+            "router_partial": route.SPLITS * rows * dims.ROUTED,
+            "gu_partial": shared.gate_up_splits(rows, width) * rows * 2 * width,
+            "q_inter": rows * dims.TOPK * width // 2,
+            "moe_reduced": rows * dims.HIDDEN,
+        }
+        for name, numel in need.items():
+            assert numel <= buffers.flat[name].numel(), (rows, name)
+        plans = mk._k2_plans(rows, 4)
+        assert plans
+        for plan in plans:
+            assert [s.name for s in plan.stages][-1] == "moe_reduce"
+            assert "moe_red" in plan.peers and plan.scratch_pairs <= pairs
+        c = k2.attn_wo_constants(
+            rows, 64, 128, 512, 2, 2048, 1, 4, True, **mk._moe_args(4)
+        )
+        assert c["MOE"] and c["INTER"] == width

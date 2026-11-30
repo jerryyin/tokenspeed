@@ -52,8 +52,14 @@ A served step of one layer runs:
    seam (settled residual, ``mhc_apply_pre`` + ``ffn_norm``, the shared
    expert's E4M3 codes, the FFN seam's pre / post / comb).
 4. The MoE: the regular ``DeepseekV41DecoderLayer._forward_ffn`` (router,
-   shared expert, routed MXFP4 experts, the MoE all-reduce) on K2's FFN input;
-   K2's router / shared / routed-expert stages are not launched here.
+   shared expert, routed MXFP4 experts, the MoE all-reduce) on K2's FFN input.
+   With ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1`` (default off; TP4 only) K2
+   runs the MoE itself instead (``k2.attn_wo_plan(moe=True)``, build step
+   5): the router and route, the shared expert, the routed MXFP4 experts
+   with the shared join and the MoE all-reduce over peer puts, after the
+   FFN seam in the same launch, on the layer's loaded gate, shared-expert
+   and prepared expert tensors (``bind_layer``'s ``moe``); the layer then
+   returns K2's all-reduced MoE output.
 
 A layer step takes and returns the regular layer's boundary, ``(residual,
 pre_mix, V41HCPost, tap)``, with the MoE output already reduced
@@ -129,6 +135,12 @@ MAX_ATTN_SPLITS = 16
 # off unless TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN=1. It is held to a stated
 # tolerance, not to the regular attention's bits.
 FUSED_ATTN = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN", "0") == "1"
+# The MoE chained into K2 (k2.attn_wo_plan(moe=True), build step 5): off
+# unless TOKENSPEED_DSV41_MONOKERNEL_MOE=1. TP4 only: the shared expert's
+# down GEMV refuses TP2's K (shared.down_tail). Held to the regular MoE
+# block's bits (test_deepseek_v41_k2_gfx950.py test_attn_wo_moe_equals_regular).
+CHAINED_MOE = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_MOE", "0") == "1"
+CHAINED_MOE_TP = (4,)
 
 
 def _config_dict(config) -> dict:
@@ -163,6 +175,11 @@ def model_reasons(config, mapping, *, is_gfx950: bool) -> list[str]:
         )
     if getattr(mapping, "pp_size", 1) != 1:
         out.append("pipeline parallelism")
+    if CHAINED_MOE and attn.tp_size not in CHAINED_MOE_TP:
+        out.append(
+            f"TOKENSPEED_DSV41_MONOKERNEL_MOE=1 at attention TP {attn.tp_size} "
+            "(the chained MoE builds at TP4 only)"
+        )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
 
     out += [f"checkpoint {m}" for m in dims.config_mismatches(_config_dict(config))]
@@ -221,6 +238,107 @@ class V41LayerWeights:
     hc_ffn: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     rope: torch.Tensor  # FP32 [positions, 64]: the layer's RoPE table
     inverse_rope: torch.Tensor  # FP32 [positions, 64]: its inverse
+    # The chained MoE's tensors (CHAINED_MOE; else None): bind_moe's.
+    moe: V41MoeWeights | None = None
+
+
+@dataclass(frozen=True)
+class V41MoeWeights:
+    """One layer's MoE tensors the chained K2 reads in place."""
+
+    gate: torch.Tensor  # BF16 [384, 5120]: the router gate
+    bias: torch.Tensor  # FP32 [384]: its correction bias
+    w_gu: torch.Tensor  # E4M3 [2 inter, 5120]: the shared gate rows, up rows
+    w_gu_scales: torch.Tensor  # UE8M0 [2 inter, 160]
+    w_down: torch.Tensor  # E4M3 [5120, inter]
+    w_down_scales: torch.Tensor  # UE8M0 [5120, inter / 32]
+    w13: torch.Tensor  # uint8 [384, 2560, 2 inter]: prepared MXFP4 gate/up
+    w13_scale: torch.Tensor  # uint8 CDNA4-swizzled
+    w2: torch.Tensor  # uint8 [384, inter / 2, 5120]: prepared MXFP4 down
+    w2_scale: torch.Tensor  # uint8 CDNA4-swizzled
+
+
+def bind_moe(ffn, tp: int, out: list[str]) -> V41MoeWeights | None:
+    """The tensors of ``ffn`` (a loaded ``DeepseekV41MoE`` at MoE TP ``tp``)
+    the chained K2 reads, appending to ``out`` why it cannot (then None):
+    the BF16 gate with its correction bias and no hash table (the regular
+    path's fused router GEMV + sqrt-softplus top-6), the shared expert's FP8
+    gate/up and down with canonical scales, and the routed experts as the
+    regular gfx950 MXFP4 MoE prepared them (finalized direct decode joined
+    with ``torch.add``: no MegaMoE, Petit or deferred finalize)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
+
+    width = dims.inter(tp)
+    before = len(out)
+    gate = getattr(ffn, "gate", None)
+    weight = getattr(gate, "weight", None)
+    if weight is None or weight.dtype != torch.bfloat16:
+        out.append("the router gate is not BF16 (the chained router reads BF16)")
+    elif tuple(weight.shape) != (dims.ROUTED, HIDDEN) or not weight.is_contiguous():
+        out.append(f"the router gate is not [{dims.ROUTED}, {HIDDEN}]")
+    bias = getattr(gate, "e_score_correction_bias", None)
+    if getattr(gate, "tid2eid", None) is not None:
+        out.append("hash routing (the chained route is the learned gate's)")
+    if bias is None or bias.dtype != torch.float32 or bias.numel() != dims.ROUTED:
+        out.append("the router has no FP32 correction bias")
+    for name in ("use_mega_moe", "use_gluon_petit", "petit_tp_attention"):
+        if getattr(ffn, name, False):
+            out.append(f"the MoE runs {name} (the chained MoE reproduces MoE TP)")
+    shared = getattr(ffn, "shared_experts", None)
+    gu = down = None
+    if shared is None:
+        out.append("no shared expert (the chained K2 joins one)")
+    else:
+        for name, proj in (
+            ("gate_up", shared.gate_up_proj),
+            ("down", shared.down_proj),
+        ):
+            method = getattr(proj, "quant_method", None)
+            if (
+                getattr(method, "prepared_weight_scales", None) is not None
+                or getattr(method, "projection_weight_scales", None) is not None
+            ):
+                out.append(f"shared {name} holds prepared FP8 scales (another GEMM)")
+        gu = _fp8_projection(
+            shared.gate_up_proj, 2 * width, HIDDEN, "shared gate_up", out
+        )
+        down = _fp8_projection(shared.down_proj, HIDDEN, width, "shared down", out)
+    experts = getattr(ffn, "experts", None)
+    raw = None
+    if experts is None or not hasattr(experts, "w13_weight_triton_tensor"):
+        out.append("the routed experts are not the prepared gfx950 MXFP4 MoE")
+    elif getattr(experts, "supports_deferred_cuda_finalize", False):
+        out.append("the routed experts defer their finalize (another join)")
+    else:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
+            _extract_gluon_raw_s,
+            _extract_gluon_raw_w,
+        )
+
+        raw = (
+            _extract_gluon_raw_w(experts.w13_weight_triton_tensor),
+            _extract_gluon_raw_s(experts.w13_precision_config.b_mx_scale),
+            _extract_gluon_raw_w(experts.w2_weight_triton_tensor),
+            _extract_gluon_raw_s(experts.w2_precision_config.b_mx_scale),
+        )
+        if raw[0].shape[0] != dims.ROUTED or raw[0].shape[2] != 2 * width:
+            out.append(f"the expert gate/up is not [{dims.ROUTED}, *, {2 * width}]")
+        if raw[2].shape[0] != dims.ROUTED or raw[2].shape[2] != HIDDEN:
+            out.append(f"the expert down is not [{dims.ROUTED}, *, {HIDDEN}]")
+    if len(out) > before:
+        return None
+    return V41MoeWeights(
+        gate=weight,
+        bias=bias,
+        w_gu=gu[0],
+        w_gu_scales=gu[1],
+        w_down=down[0],
+        w_down_scales=down[1],
+        w13=raw[0],
+        w13_scale=raw[1],
+        w2=raw[2],
+        w2_scale=raw[3],
+    )
 
 
 def bind_layer(layer) -> V41LayerWeights:
@@ -269,6 +387,7 @@ def bind_layer(layer) -> V41LayerWeights:
     wo_a = attn.wo_a.weight
     if wo_a.dtype != torch.bfloat16 or tuple(wo_a.shape) != (d.o_rows, d.group_k):
         out.append(f"wo_a is not BF16 [{d.o_rows}, {d.group_k}]")
+    moe = bind_moe(layer.ffn, tp, out) if CHAINED_MOE else None
     if out:
         raise NoMonokernel(*out)
     attn.rotary_emb._prepare_cache(wo_a.device)
@@ -288,6 +407,7 @@ def bind_layer(layer) -> V41LayerWeights:
         hc_ffn=(layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base),
         rope=attn.rotary_emb.cos_sin_cache,
         inverse_rope=attn.rotary_emb.inverse_cos_sin_cache,
+        moe=moe,
     )
 
 
@@ -392,6 +512,22 @@ class _Buffers:
             "wob_out": make(R * HIDDEN, bf16),
             "reduced": make(R * HIDDEN, bf16),
         }
+        if CHAINED_MOE:
+            self.flat.update(_moe_flat(device, tp, make))
+            from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+                empty_swizzled_cdna4_mxfp4_scale,
+            )
+
+            width = dims.inter(tp)
+            # The CDNA4-swizzled activation scales at MAX_ROWS rows: a launch
+            # of fewer rows writes and reads them with these strides
+            # (experts.stride_table), within the one launch.
+            self.q_hidden_scale = empty_swizzled_cdna4_mxfp4_scale(
+                R, HIDDEN // 32, device=device
+            )
+            self.q_inter_scale = empty_swizzled_cdna4_mxfp4_scale(
+                R * dims.TOPK, width // 32, device=device
+            )
 
     def view(self, name: str, *shape: int) -> torch.Tensor:
         n = 1
@@ -437,6 +573,12 @@ class DeepseekV41MonokernelState(MonokernelState):
         self.tags = torch.arange(slots, dtype=torch.int32, device=device)
         self.seam_tables = {
             layer.layer_id: self.ffn_seam_table(layer.weights) for layer in layers
+        }
+        # The chained MoE's operand tables (CHAINED_MOE), one a layer.
+        self.moe_tables = {
+            layer.layer_id: self.moe_table(layer.weights)
+            for layer in layers
+            if layer.weights.moe is not None
         }
         # The step's decode window (SWA write slots, read slots and lengths),
         # made by the first launching layer; start_step resets it.
@@ -487,6 +629,60 @@ class DeepseekV41MonokernelState(MonokernelState):
             )
         )
 
+    def moe_table(self, w: V41LayerWeights) -> torch.Tensor:
+        """K2's chained-MoE operands (``k2.MOE_OPERANDS``) of a layer as the
+        device address table the launch reads: the FFN seam's outputs, the
+        layer's MoE weights and the state's MoE buffers, all fixed
+        addresses, so one table serves every row count and every graph."""
+        from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+            experts,
+            k2,
+        )
+
+        b = self.buffers
+        f = b.flat
+        m = w.moe
+        strides = torch.tensor(
+            experts.stride_table(
+                b.q_hidden_scale, m.w13, m.w13_scale, b.q_inter_scale, m.w2, m.w2_scale
+            ),
+            dtype=torch.int32,
+            device=f["moe_out"].device,
+        )
+        # The table holds the address only: keep the stride table alive.
+        self.moe_strides = getattr(self, "moe_strides", []) + [strides]
+        return k2.moe_operand_table(
+            (
+                f["ffn_in"],
+                f["ffn_codes"],
+                f["ffn_scales"],
+                m.gate,
+                f["router_partial"],
+                m.bias,
+                f["topk_weights"],
+                f["topk_ids"],
+                m.w_gu,
+                m.w_gu_scales,
+                f["gu_partial"],
+                f["act_codes"],
+                f["act_scales"],
+                m.w_down,
+                m.w_down_scales,
+                f["shared_out"],
+                f["q_hidden"],
+                b.q_hidden_scale,
+                m.w13,
+                m.w13_scale,
+                f["q_inter"],
+                b.q_inter_scale,
+                m.w2,
+                m.w2_scale,
+                f["moe_out"],
+                strides,
+                f["moe_reduced"],
+            )
+        )
+
     def decode_window(self, backend, positions, requests, mode):
         """The step's ``(swa_write_slots int64 [R], swa_read_slots,
         swa_read_lens)``, made once a step."""
@@ -500,6 +696,34 @@ class DeepseekV41MonokernelState(MonokernelState):
             write, read, lens = window
             self.window = (write.to(torch.int64), read, lens)
         return self.window
+
+
+def _moe_flat(device, tp: int, make) -> dict:
+    """The chained MoE's flat buffers at ``MAX_ROWS`` rows (``k2.MOE_OPERANDS``'
+    launch scratch and outputs)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        dims,
+        route,
+        shared,
+    )
+
+    R = MAX_ROWS
+    width = dims.inter(tp)
+    bf16, f32, u8 = torch.bfloat16, torch.float32, torch.uint8
+    sh_splits = max(shared.gate_up_splits(r, width) for r in range(1, R + 1))
+    return {
+        "router_partial": make(route.SPLITS * R * dims.ROUTED, f32),
+        "topk_weights": make(R * dims.TOPK, f32),
+        "topk_ids": make(R * dims.TOPK, torch.int32),
+        "gu_partial": make(sh_splits * R * 2 * width, f32),
+        "act_codes": make(R * width, u8),
+        "act_scales": make(R * width // 32, u8),
+        "shared_out": make(R * HIDDEN, bf16),
+        "q_hidden": make(R * HIDDEN // 2, u8),
+        "q_inter": make(R * dims.TOPK * width // 2, u8),
+        "moe_out": make(R * HIDDEN, bf16),
+        "moe_reduced": make(R * HIDDEN, bf16),
+    }
 
 
 def _k2_plans(rows: int, tp: int):
@@ -521,11 +745,20 @@ def _k2_plans(rows: int, tp: int):
                     ffn_seam=True,
                     live_heads=d.heads,
                     fused_attn=FUSED_ATTN,
+                    **_moe_args(tp),
                 )
             )
         except ValueError:
             pass
     return plans
+
+
+def _moe_args(tp: int) -> dict:
+    """``k2.attn_wo_plan`` / ``attn_wo_constants``' chained-MoE arguments
+    (none when ``CHAINED_MOE`` is off)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
+
+    return dict(moe=True, inter=dims.inter(tp)) if CHAINED_MOE else {}
 
 
 def scratch_pairs(tp: int) -> int:
@@ -840,6 +1073,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             self.hc_eps,
             live_heads=d.heads,
             fused_attn=FUSED_ATTN,
+            **_moe_args(state.tp),
         )
         splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
         plan = k2.attn_wo_plan(
@@ -853,6 +1087,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             ffn_seam=True,
             live_heads=d.heads,
             fused_attn=FUSED_ATTN,
+            **_moe_args(state.tp),
         )
         q = b.view("q", rows, HEADS_PADDED, HEAD_DIM)
         out = b.view("attn_out", rows, HEADS_PADDED, HEAD_DIM)
@@ -921,6 +1156,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             w.inverse_rope.stride(0),
             PLAN=plan.key,
             **constants,
+            moe_table=state.moe_tables.get(self.layer_id),
             num_warps=attn.NUM_WARPS,
             **extern_compile_options(),
         )
@@ -959,10 +1195,14 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
         self._k2(
             rows, positions, swa_cache, read_slots, read_lens, selection, global_cache
         )
-        # The regular MoE on K2's FFN input, reduced over the MoE group.
-        moe = self._forward_ffn(
-            b.view("ffn_in", rows, HIDDEN), None, ctx, defer_reduce=False
-        )
+        if CHAINED_MOE:
+            # K2 ran the MoE and its all-reduce (k2.attn_wo_plan(moe=True)).
+            moe = b.view("moe_reduced", rows, HIDDEN)
+        else:
+            # The regular MoE on K2's FFN input, reduced over the MoE group.
+            moe = self._forward_ffn(
+                b.view("ffn_in", rows, HIDDEN), None, ctx, defer_reduce=False
+            )
         return (
             b.view("res_ffn", rows, HC, HIDDEN),
             b.view("ffn_pre", rows, HC),
@@ -1009,7 +1249,12 @@ def enable_decode_monokernels(model) -> None:
     reserve_iris_heap("deepseek_v41_monokernel", heap_bytes(model.mapping.attn.tp_size))
     logger.info(
         f"Decode monokernel: all {len(layers)} {type(model).__name__} layers "
-        f"(K1 + K2 a layer; the indexer and the MoE keep the regular kernels)"
+        + (
+            "(K1 + K2 a layer, the MoE chained into K2; the indexer keeps the "
+            "regular kernels)"
+            if CHAINED_MOE
+            else "(K1 + K2 a layer; the indexer and the MoE keep the regular kernels)"
+        )
     )
 
 
@@ -1032,12 +1277,15 @@ def prepare_monokernel_state(model, group, rank: int) -> None:
 
 
 __all__ = [
+    "CHAINED_MOE",
     "MAX_ROWS",
     "SERVED_MAX_ROWS",
     "DeepseekV41MonokernelLayer",
     "DeepseekV41MonokernelState",
     "V41LayerWeights",
+    "V41MoeWeights",
     "bind_layer",
+    "bind_moe",
     "enable_decode_monokernels",
     "forward_chain",
     "layer_tp",
