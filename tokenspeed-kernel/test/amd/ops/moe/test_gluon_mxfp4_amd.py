@@ -430,20 +430,38 @@ def test_dynamic_mxfp4_precomputed_moe_unaligned_intermediate(num_tokens: int) -
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("num_tokens", [6, 32])
-def test_dynamic_mxfp4_dsv41_tp8_decode_takes_slot_parallel(
-    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+@pytest.mark.parametrize(
+    ("intermediate_size", "table_key", "num_tokens", "takes_slot_parallel"),
+    (
+        # MoE TP8: I = 288, padded to 320 by the weight preprocess.
+        (288, (5120, 320, 384, 6), 6, True),
+        (288, (5120, 320, 384, 6), 32, True),
+        # MoE TP2: I = 1152, slot-parallel through 12 rows (two verifies).
+        (1152, (5120, 1152, 384, 6), 6, True),
+        (1152, (5120, 1152, 384, 6), 12, True),
+        (1152, (5120, 1152, 384, 6), 24, False),
+    ),
+)
+def test_dynamic_mxfp4_dsv41_decode_takes_slot_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+    intermediate_size: int,
+    table_key: tuple[int, int, int, int],
+    num_tokens: int,
+    takes_slot_parallel: bool,
 ) -> None:
-    """DeepSeek V4.1 Flash MoE at TP8 (I = 288, padded to 320): DSpark decode
-    rows (6 per request, up to 32) take the slot-parallel direct decode and
-    match the ragged path the shape took without the table entry."""
+    """DeepSeek V4.1 Flash MoE at TP8 and TP2: DSpark decode rows (6 per
+    request) up to the shape's table bound take the slot-parallel direct
+    decode and match the path the shape took without its table entry (ragged
+    through 8 rows, package prefill above); rows past the bound keep that
+    path."""
     if not is_cdna4():
         pytest.skip("Dynamic MXFP4 activation is unavailable on this GPU")
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import decode_stage2
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
 
-    generator = torch.Generator(device="cuda").manual_seed(20261125 + num_tokens)
-    num_experts, hidden_size, intermediate_size, top_k = 384, 5120, 288, 6
+    seed = 20261125 + num_tokens + (0 if intermediate_size == 288 else 1000)
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    num_experts, hidden_size, top_k = 384, 5120, 6
     raw = make_mxfp4_moe_weights(
         num_experts=num_experts,
         hidden_size=hidden_size,
@@ -499,16 +517,22 @@ def test_dynamic_mxfp4_dsv41_tp8_decode_takes_slot_parallel(
     )
     actual = run()
     torch.cuda.synchronize()
-    assert slot_parallel == [True]
-    monkeypatch.setattr(
-        moe, "_SLOT_PARALLEL_DIRECT_DECODE_MAX_M", {(5120, 576, 384, 6): 32}
-    )
+    assert slot_parallel == ([True] if takes_slot_parallel else [])
+    table = dict(moe._SLOT_PARALLEL_DIRECT_DECODE_MAX_M)
+    del table[table_key]
+    monkeypatch.setattr(moe, "_SLOT_PARALLEL_DIRECT_DECODE_MAX_M", table)
     expected = run()
     torch.cuda.synchronize()
-    # Without the TP8 entry the shape takes the ragged path, which does not
-    # call the decode stage 2: the record still holds only the first run.
-    assert slot_parallel == [True]
-    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+    # Without the entry the shape takes the ragged path or package prefill,
+    # neither of which calls the decode stage 2: the record still holds only
+    # the first run.
+    assert slot_parallel == ([True] if takes_slot_parallel else [])
+    if takes_slot_parallel:
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=2e-2, rtol=2e-2
+        )
+    else:
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize(
