@@ -644,6 +644,8 @@ def test_k2i_binds_the_index_sources_selection(monkeypatch) -> None:
     assert op.args[0] is state.k2i_scratch
     assert int(op.args[1]) == int(state.tag(8, 0)) == 16
     assert op.args[1].data_ptr() == state.tags[16:].data_ptr()
+    # A decode step of 6 requests: one token a request.
+    assert op.args[2] == mk.forward_chain(6, _ctx(ForwardMode.DECODE, 6)) == 1
     (_, kwargs), _ = _selection_layer(9, indexer=False)
     assert "index_topk" not in kwargs
     monkeypatch.setattr(mk, "K2I", False)
@@ -683,6 +685,7 @@ def test_k2i_index_topk_keeps_the_regular_op_for_unserved_inputs(
         )
 
     scratch, step = torch.zeros(4, dtype=torch.int64), torch.zeros(1)
+    chain = 1
     cases = [
         (*args(), object(), None, None),
         (*args(), None, None, "triton"),
@@ -691,5 +694,7 @@ def test_k2i_index_topk_keeps_the_regular_op_for_unserved_inputs(
         (*args(row_bytes=132), None, None, None),
     ]
     for case in cases:
-        assert mk.k2i_index_topk(scratch, step, *case, None, slots="s") == "regular"
+        assert (
+            mk.k2i_index_topk(scratch, step, chain, *case, None, slots="s") == "regular"
+        )
         assert calls.pop() == (case + (None,), "s")

@@ -173,7 +173,16 @@ def _regular_logits(q, w, cache, table, visible, candidates):
 
 
 class _Launcher:
-    """K2i launches on one scratch, a new step (tag) each."""
+    """K2i launches on one scratch, a new step (tag) each; ``chain``: the
+    rows of a request ``_tables`` built (6 from 6 rows), which a Full layer
+    scores from one key load, or 1 (each row alone)."""
+
+    chain = None
+
+    def _chain(self, rows):
+        if self.chain is not None:
+            return self.chain
+        return CHAIN if rows % CHAIN == 0 else 1
 
     def __init__(self):
         self.scratch = torch.zeros(
@@ -201,6 +210,7 @@ class _Launcher:
             None,
             self.scratch,
             self.step,
+            self._chain(q.shape[0]),
         )
         torch.cuda.synchronize()
         return out
@@ -222,6 +232,7 @@ class _Launcher:
             candidates,
             *out,
             0,
+            chain=self._chain(rows),
         )
         torch.cuda.synchronize()
         width = (
@@ -324,6 +335,16 @@ def test_k2i_short_history_selects_everything():
     """Fewer visible rows than 512: every row is picked, the rest -1."""
     _case(6, 600, 2, "full", 41)
     _case(6, 600, 1, "source", 42)
+
+
+@pytest.mark.parametrize("rows", [6, 12])
+def test_k2i_rows_scored_alone_equal_regular(rows):
+    """``chain`` 1: every row's keys loaded for it alone (a decode step of
+    ``rows`` requests is scored so); the same bits and selections."""
+    launcher = _Launcher()
+    launcher.chain = 1
+    _case(rows, CONTEXTS["110k"], 2, "full", 60 + rows, launcher=launcher)
+    _case(rows, CONTEXTS["110k"], 1, "source", 70 + rows, launcher=launcher)
 
 
 def test_k2i_alternating_rows_share_scratch():

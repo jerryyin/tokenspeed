@@ -75,20 +75,30 @@ ROWS = [1, 6, 12]
 FULL_WIDTHS = (1 << 20, 4096)
 
 
-def build_config(rows: int, kind: str, width: int | None = None) -> dict:
+def default_chain(rows: int) -> int:
+    """The served steps' request chain: DSpark verify steps of 6 tokens a
+    request from 6 rows, decode steps (one row a request) below."""
+    return 6 if rows % 6 == 0 else 1
+
+
+def build_config(
+    rows: int, kind: str, width: int | None = None, chain: int | None = None
+) -> dict:
     """The constants a ``kind`` launch of ``rows`` rows compiles with."""
     if kind == "reindex":
         width = k2i.CANDIDATE_BLOCKS * 8
     elif width is None:
         width = FULL_WIDTHS[0]
-    cfg = k2i.config(rows, width, kind == "reindex")
+    chain = default_chain(rows) if chain is None else chain
+    cfg = k2i.config(rows, width, kind == "reindex", chain)
     blocks = kind == "source"
     block_topk = min(k2i.CANDIDATE_BLOCKS, width // 8) if kind == "source" else 0
     return {
         "width": width,
-        "plan": k2i.k2i_plan(rows, cfg["NS"], cfg["SUB"], blocks),
+        "plan": k2i.k2i_plan(rows, cfg["NS"], cfg["G"], cfg["T"], blocks),
         "NS": cfg["NS"],
-        "SUB": cfg["SUB"],
+        "G": cfg["G"],
+        "T": cfg["T"],
         "CANDIDATES": k2i.CANDIDATE_BLOCKS if kind == "reindex" else -1,
         "BLOCKS": blocks,
         "TOPK_B": k2i.block_topk_capacity(max(block_topk, 1)),
@@ -99,13 +109,15 @@ def build_config(rows: int, kind: str, width: int | None = None) -> dict:
     }
 
 
-def compile_k2i(rows: int, kind: str, width: int | None = None) -> dict[str, int]:
+def compile_k2i(
+    rows: int, kind: str, width: int | None = None, chain: int | None = None
+) -> dict[str, int]:
     """k2i_kernel for ``kind`` at ``rows``: no VGPR spill, no scratch, LDS
     within the CU's 160 KB. Scalar registers spill to VGPR lanes (no
     memory) in the selection stages, as they do in the regular select kernel
     whose body those stages run (``test_regular_select_compiles`` prints
     its counts: 22 to 31 SGPRs spilled at 16 waves)."""
-    cfg = build_config(rows, kind, width)
+    cfg = build_config(rows, kind, width, chain)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -115,7 +127,7 @@ def compile_k2i(rows: int, kind: str, width: int | None = None) -> dict[str, int
     constants = {
         "trace_buf": None,
         "PLAN": cfg["plan"].key,
-        **{k: cfg[k] for k in ("NS", "SUB", "CANDIDATES", "BLOCKS", "TOPK_B")},
+        **{k: cfg[k] for k in ("NS", "G", "T", "CANDIDATES", "BLOCKS", "TOPK_B")},
         **{k: cfg[k] for k in ("VEC", "BVEC", "MVEC", "HEADS_IN")},
     }
     options = {
@@ -199,7 +211,8 @@ def test_k2i_plans():
                 expect += ["select_merge", "block_part", "block_merge"]
             assert names == expect, names
             score = plan.stage("score")
-            assert score.tasks == rows * cfg["NS"] * cfg["SUB"] <= plan.grid
+            assert score.tasks == rows // cfg["G"] * cfg["T"] <= plan.grid
+            assert cfg["G"] == (1 if kind == "reindex" else default_chain(rows))
             assert plan.stage("select_part").tasks == rows * cfg["NS"]
             assert plan.scratch_pairs <= k2i.scratch_pairs()
 
@@ -210,7 +223,16 @@ def test_k2i_slices_follow_the_regular_split_select():
     assert k2i.config(6, 1 << 20, False)["NS"] == 16
     assert k2i.config(12, 1 << 20, False)["NS"] == 16
     assert k2i.config(1, 4096, False)["NS"] == 1
-    assert k2i.config(6, 16384, True) == {"NS": 2, "SUB": 21, "slice_cols": 8192}
+    assert k2i.config(6, 16384, True, 6) == {
+        "NS": 2,
+        "slice_cols": 8192,
+        "G": 1,
+        "T": 42,
+    }
+    assert k2i.config(6, 1 << 20, False, 6)["G"] == 6
+    assert k2i.config(6, 1 << 20, False, 6)["T"] == 256
+    assert k2i.config(12, 1 << 20, False, 6)["T"] == 128
+    assert k2i.config(8, 1 << 20, False, 6)["G"] == 1
     assert k2i.config(48, 1 << 20, False)["NS"] == 5
 
 
@@ -225,6 +247,13 @@ def test_k2i_kernel_compiles_one_slice(kind):
     compile_k2i(6, kind, FULL_WIDTHS[1])
 
 
+@pytest.mark.parametrize("kind", ("full", "source"))
+@pytest.mark.parametrize("rows", [6, 12])
+def test_k2i_kernel_compiles_ungrouped(rows, kind):
+    """Decode steps of 6 and 12 requests (one row each: no shared tables)."""
+    compile_k2i(rows, kind, chain=1)
+
+
 @pytest.mark.parametrize("variant", SELECT_VARIANTS, ids=lambda v: v[0])
 def test_regular_select_compiles(variant):
     counts = _isa_counts(regular_select_isa(variant))
@@ -234,7 +263,7 @@ def test_regular_select_compiles(variant):
 def registers() -> None:
     """``--registers``: the register table of every K2i build (TP2 and TP4
     run the same build: the index heads are replicated)."""
-    head = "| launch | TP | rows | NS x SUB | VGPR | SGPR | VGPR spill | SGPR spill |"
+    head = "| launch | TP | rows | NS; G x T | VGPR | SGPR | VGPR spill | SGPR spill |"
     print(head + " scratch B | LDS B |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for kind in KINDS:
@@ -242,7 +271,7 @@ def registers() -> None:
             cfg = build_config(rows, kind)
             c = compile_k2i(rows, kind)
             print(
-                f"| K2i {kind} | 2, 4 | {rows} | {cfg['NS']} x {cfg['SUB']} | "
+                f"| K2i {kind} | 2, 4 | {rows} | {cfg['NS']}; {cfg['G']} x {cfg['T']} | "
                 f"{c['vgpr_count']} | {c['sgpr_count']} | {c['vgpr_spill_count']} | "
                 f"{c['sgpr_spill_count']} | {c['scratch_bytes']} | "
                 f"{c['lds_bytes']} |",

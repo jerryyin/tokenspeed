@@ -39,8 +39,10 @@ through the mailbox (``mailbox.py``) instead of kernel boundaries:
   reciprocal of six, UE8M0 ceil-log2 scale, correctly rounded division,
   E2M1 nearest with ties to the even code; FP32 weights), into the work
   buffer, then its ``k2i_pack`` flag (every score task of the row polls it).
-* ``score``, ``R x NS x SUB`` tasks: task ``(r, s, j)`` scores row ``r``'s
-  64-column tiles ``j, j + SUB, ..`` of column slice ``s`` with the regular
+* ``score``, ``R / G x T`` tasks: task ``(g, k)`` scores the 64-column
+  tiles ``k, k + T, ..`` of row group ``g`` (``G`` rows of one request on a
+  Full layer, sharing its page table, so a key tile is loaded once for all
+  of them; one row on a Reindex layer) with the regular
   scorer's arithmetic (one ``mfma_scaled`` e2m1 16 x 64 x 128 tile a head
   group, ``max(., 0)``, times the head weight, summed over the 16 heads of a
   wave's columns, the two head groups added; launched with
@@ -48,8 +50,8 @@ through the mailbox (``mailbox.py``) instead of kernel boundaries:
   the regular kernel's bits; it writes them through (``.wt``), ``-inf`` where
   no row is scored, up to the regular scorer's width (the last visible
   8-row block), and raises its ``k2i_score`` flag.
-* ``select_part``, ``R x NS`` tasks: task ``(r, s)`` polls its slice's
-  ``SUB`` score flags and runs the regular select kernel's own body
+* ``select_part``, ``R x NS`` tasks: task ``(r, s)`` polls its group's
+  ``T`` score flags and runs the regular select kernel's own body
   (``index_topk_select_program``) on slice ``s`` (``SPLIT``), as launch 1 of
   the split select does, keeping the slice's top 512 in column order.
 * ``block_max`` (candidate source only), ``R x NS`` tasks: the maxima of the
@@ -68,11 +70,11 @@ at the launch's rows and logits width; a Full row's live width cut into
 256-column multiples on the device), and the select body is exact with the
 regular tie rule (equal logits: the lowest columns), so the selection, its
 order and its count equal the regular path's, and so do the logits. The
-score sub-slices (``SUB``) only spread a slice's tiles over more CTAs.
+score tasks' tiles do not follow the select slices: they spread a group's
+tiles over up to 256 CTAs, and each select task waits for its group's.
 
 Placement: ``pack`` on the last ``R`` CTAs, ``score`` from CTA 0 (at most
-256 tasks), ``select_part`` from
-CTA 0 (its task ``(r, s)`` polls score tasks on CTAs at or after its own),
+256 tasks), ``select_part`` from CTA 0,
 ``block_max`` and ``block_part`` from CTA ``R x NS``, the merges after them;
 every stage polls only earlier stages, so any placement is deadlock-free
 with all 256 CTAs resident. K2i makes no peer traffic. Launch with
@@ -138,12 +140,15 @@ REGIONS = ("k2i_pack", "k2i_score", "k2i_part", "k2i_bmax", "k2i_bpart")
 assert INDEX_HEADS == 32 and INDEX_DIM == 128 and PAGE_ROWS % TILE == 0
 
 
-def config(rows: int, width: int, candidates: bool) -> dict[str, int]:
-    """The launch's slices: ``NS`` (the regular split select's for ``rows``
-    query rows of ``width`` logits columns, recomputed from the slice width
-    as its launcher does), the host slice width (used without live widths,
-    i.e. on a Reindex layer), and the score sub-slices ``SUB`` that spread a
-    slice's tiles over up to ``GRID`` score tasks."""
+def config(rows: int, width: int, candidates: bool, chain: int = 1) -> dict[str, int]:
+    """The launch's split: ``NS`` select slices a row (the regular split
+    select's for ``rows`` query rows of ``width`` logits columns, recomputed
+    from the slice width as its launcher does) and the host slice width
+    (used without live widths, i.e. on a Reindex row); ``G``, the rows a
+    score task scores together (``chain`` on a Full row when it divides the
+    rows: one request's tokens, which share the request's page table; 1 on
+    a Reindex row, whose candidates are its own), and ``T``, the score tasks
+    of a row group (up to ``GRID`` score tasks in all)."""
     if not 1 <= rows <= MAX_ROWS:
         raise ValueError(f"K2i serves 1..{MAX_ROWS} rows, got {rows}")
     if width < 1:
@@ -151,23 +156,29 @@ def config(rows: int, width: int, candidates: bool) -> dict[str, int]:
     slices = split_select_slices_gfx950(rows, width)
     slice_cols = triton.cdiv(triton.cdiv(width, slices), SLICE_ALIGN) * SLICE_ALIGN
     slices = triton.cdiv(width, slice_cols)
-    sub = max(1, GRID // (rows * slices))
-    del candidates  # the regular slices depend on rows and width alone
-    return {"NS": slices, "SUB": sub, "slice_cols": slice_cols}
+    group = chain if not candidates and chain >= 1 and rows % chain == 0 else 1
+    tasks = max(1, GRID // (rows // group))
+    return {"NS": slices, "slice_cols": slice_cols, "G": group, "T": tasks}
 
 
-def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
+def k2i_plan(rows: int, slices: int, group: int, tasks: int, blocks: bool) -> Plan:
     """The K2i launch of ``rows`` query rows: ``pack`` (``rows``), ``score``
-    (``rows x slices x sub``), ``select_part`` (``rows x slices``), ``select_merge`` (``rows``)
+    (``rows / group x tasks``), ``select_part`` (``rows x slices``), ``select_merge`` (``rows``)
     and, with ``blocks`` (the candidate source), ``block_max``, ``block_part``
     and ``block_merge``."""
-    if rows * slices * sub > GRID:
-        raise ValueError("K2i score tasks must fit one round")
+    if rows % group or (rows // group) * tasks > GRID:
+        raise ValueError("K2i score tasks must fit one round of whole groups")
     parts = rows * slices
     second = parts % GRID
     stages = [
         Stage("pack", rows, (GRID - rows) % GRID, writes=("k2i_pack",)),
-        Stage("score", parts * sub, 0, reads=("k2i_pack",), writes=("k2i_score",)),
+        Stage(
+            "score",
+            rows // group * tasks,
+            0,
+            reads=("k2i_pack",),
+            writes=("k2i_score",),
+        ),
         Stage("select_part", parts, 0, reads=("k2i_score",), writes=("k2i_part",)),
     ]
     if blocks:
@@ -197,7 +208,7 @@ def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
         stages=tuple(stages),
         regions=(
             ("k2i_pack", 1),
-            ("k2i_score", slices * sub),
+            ("k2i_score", tasks),
             ("k2i_part", slices),
             ("k2i_bmax", slices),
             ("k2i_bpart", slices),
@@ -210,7 +221,7 @@ def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
 def scratch_pairs(rows: int = MAX_ROWS) -> int:
     """Mailbox pairs that serve every K2i plan of up to ``rows`` rows."""
     return max(
-        k2i_plan(r, ns, max(1, GRID // (r * ns)), True).scratch_pairs
+        k2i_plan(r, ns, 1, GRID // r, True).scratch_pairs
         for r in range(1, rows + 1)
         for ns in range(1, min(16, GRID // r) + 1)
     )
@@ -720,6 +731,75 @@ def _slice_bounds(vis, s, cap, host_cols, NS: gl.constexpr, CANDIDATES: gl.const
 
 
 @gluon.jit
+def _group_store(
+    logits,
+    cap,
+    r0,
+    tile_start,
+    ends,
+    viss,
+    queries,
+    key,
+    key_scales,
+    page_ok,
+    G: gl.constexpr,
+    mfma: gl.constexpr,
+):
+    """One Full tile's logits for each row of a group (``_score_store``),
+    the group's shared keys scored with each row's query, each row's live
+    columns its own (below its visible rows, on a valid page)."""
+    columns = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    for i in gl.static_range(G):
+        q0, qs0, w0, q1, qs1, w1 = queries[i]
+        live = (columns < ends[i]) & (columns < viss[i]) & page_ok
+        _score_store(
+            logits + (r0 + i) * cap,
+            tile_start,
+            ends[i],
+            q0,
+            qs0,
+            w0,
+            q1,
+            qs1,
+            w1,
+            key,
+            key_scales,
+            live,
+            mfma,
+        )
+
+
+@gluon.jit
+def _group_tile(
+    ops,
+    pages,
+    tile_start,
+    end,
+    page_stride,
+    num_pages,
+    mfma: gl.constexpr,
+    dot_b: gl.constexpr,
+    b_scale: gl.constexpr,
+):
+    """A Full tile's keys and scales for the whole group (``_full_tile``
+    with the group's widest scored end) and its pages' validity."""
+    key, key_scales, _ = _full_tile(
+        ops,
+        pages,
+        tile_start,
+        end,
+        end,
+        page_stride,
+        num_pages,
+        mfma,
+        dot_b,
+        b_scale,
+    )
+    out_page = pages[2]
+    return key, key_scales, (out_page >= 0) & (out_page < num_pages)
+
+
+@gluon.jit
 def score_stage(
     mb,
     task,
@@ -732,14 +812,18 @@ def score_stage(
     host_cols,
     block_topk,
     NS: gl.constexpr,
-    SUB: gl.constexpr,
+    G: gl.constexpr,
+    T: gl.constexpr,
     CANDIDATES: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Row ``r``'s 64-column tiles ``j, j + SUB, ..`` of slice ``s`` (task
-    ``(r, s, j)``): the regular scorer's logits, written through, then flag
-    ``s SUB + j`` of the row's ``k2i_score``."""
+    """Tiles ``k, k + T, ..`` (64 columns each) of row group ``g`` (task
+    ``(g, k)``; rows ``g G .. g G + G - 1``, one request's tokens on a Full
+    layer, which share its page table, so each key tile is loaded once for
+    the group): the regular scorer's logits of every row, written through,
+    then flag ``k`` of the group's first row's ``k2i_score``."""
     mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
     (
         logits,
         part_vals,
@@ -750,30 +834,42 @@ def score_stage(
         bpart_vals,
         bpart_cols,
         bpart_lens,
-    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
-    r = task // (NS * SUB)
-    s = (task // SUB) % NS
-    j = task % SUB
+    ) = _parts(ops, cap, block_topk, R, NS)
+    g = task // T
+    k = task % T
+    r0 = g * G
     layouts: gl.constexpr = _layouts(gl.num_warps())
     mfma: gl.constexpr = layouts[0]
     dot_a: gl.constexpr = layouts[1]
     dot_b: gl.constexpr = layouts[2]
     a_scale: gl.constexpr = layouts[3]
     b_scale: gl.constexpr = layouts[4]
-    vis = _row_visible(ops, r, table_width)
-    col0, cols, end = _slice_bounds(vis, s, cap, host_cols, NS, CANDIDATES)
-    end = gl.minimum(end, col0 + cols)
+    viss = ()
+    ends = ()
+    end = 0
+    for i in gl.static_range(G):
+        vis_i = _row_visible(ops, r0 + i, table_width)
+        _, _, end_i = _slice_bounds(vis_i, 0, cap, host_cols, NS, CANDIDATES)
+        viss += (vis_i,)
+        ends += (end_i,)
+        end = gl.maximum(end, end_i)
     lanes = _flag_lanes(64 * gl.num_warps())
-    mb.row(r).poll_flags("k2i_pack", lanes * 0)
+    mb.row(r0).poll_flags(
+        "k2i_pack", gl.minimum(lanes, G - 1) * schedule.row_pairs(mb.plan)
+    )
     gl.barrier()
-    values, scales, weights = _packed(ops, cap, block_topk, schedule.rows(mb.plan), NS)
-    q0, qs0, w0 = _queries(values, scales, weights, r, 0, mfma, dot_a, a_scale)
-    q1, qs1, w1 = _queries(values, scales, weights, r, 16, mfma, dot_a, a_scale)
+    values, scales, weights = _packed(ops, cap, block_topk, R, NS)
+    queries = ()
+    for i in gl.static_range(G):
+        q0, qs0, w0 = _queries(values, scales, weights, r0 + i, 0, mfma, dot_a, a_scale)
+        q1, qs1, w1 = _queries(
+            values, scales, weights, r0 + i, 16, mfma, dot_a, a_scale
+        )
+        queries += ((q0, qs0, w0, q1, qs1, w1),)
     mb.stamp(STAGE, trace.READY)
-    table_row = ops.table + r * table_stride
-    out_row = logits + r * cap
-    first = col0 + j * TILE_C
-    STEP: gl.constexpr = SUB * TILE_C
+    table_row = ops.table + r0 * table_stride
+    first = k * TILE_C
+    STEP: gl.constexpr = T * TILE_C
     if CANDIDATES < 0:
         # Three key tiles in flight behind the MFMAs, and the page ids two
         # tiles ahead of the key loads that need them: waiting for a page id
@@ -785,33 +881,23 @@ def score_stage(
         pc = _page_of(
             table_row, first + 2 * STEP, end, table_width, mfma, dot_b, b_scale
         )
-        k0, s0, l0 = _full_tile(
-            ops, pa, first, end, vis, page_stride, num_pages, mfma, dot_b, b_scale
+        k0, s0, o0 = _group_tile(
+            ops, pa, first, end, page_stride, num_pages, mfma, dot_b, b_scale
         )
         p3 = _page_of(
             table_row, first + 3 * STEP, end, table_width, mfma, dot_b, b_scale
         )
-        k1, s1, l1 = _full_tile(
-            ops,
-            pb,
-            first + STEP,
-            end,
-            vis,
-            page_stride,
-            num_pages,
-            mfma,
-            dot_b,
-            b_scale,
+        k1, s1, o1 = _group_tile(
+            ops, pb, first + STEP, end, page_stride, num_pages, mfma, dot_b, b_scale
         )
         p4 = _page_of(
             table_row, first + 4 * STEP, end, table_width, mfma, dot_b, b_scale
         )
-        k2, s2, l2 = _full_tile(
+        k2, s2, o2 = _group_tile(
             ops,
             pc,
             first + 2 * STEP,
             end,
-            vis,
             page_stride,
             num_pages,
             mfma,
@@ -822,81 +908,103 @@ def score_stage(
             p5 = _page_of(
                 table_row, t + 5 * STEP, end, table_width, mfma, dot_b, b_scale
             )
-            k3, s3, l3 = _full_tile(
+            k3, s3, o3 = _group_tile(
                 ops,
                 p3,
                 t + 3 * STEP,
                 end,
-                vis,
                 page_stride,
                 num_pages,
                 mfma,
                 dot_b,
                 b_scale,
             )
-            _score_store(out_row, t, end, q0, qs0, w0, q1, qs1, w1, k0, s0, l0, mfma)
+            _group_store(logits, cap, r0, t, ends, viss, queries, k0, s0, o0, G, mfma)
             p6 = _page_of(
                 table_row, t + 6 * STEP, end, table_width, mfma, dot_b, b_scale
             )
-            k0, s0, l0 = _full_tile(
+            k0, s0, o0 = _group_tile(
                 ops,
                 p4,
                 t + 4 * STEP,
                 end,
-                vis,
                 page_stride,
                 num_pages,
                 mfma,
                 dot_b,
                 b_scale,
             )
-            _score_store(
-                out_row, t + STEP, end, q0, qs0, w0, q1, qs1, w1, k1, s1, l1, mfma
+            _group_store(
+                logits, cap, r0, t + STEP, ends, viss, queries, k1, s1, o1, G, mfma
             )
             p7 = _page_of(
                 table_row, t + 7 * STEP, end, table_width, mfma, dot_b, b_scale
             )
-            k1, s1, l1 = _full_tile(
+            k1, s1, o1 = _group_tile(
                 ops,
                 p5,
                 t + 5 * STEP,
                 end,
-                vis,
                 page_stride,
                 num_pages,
                 mfma,
                 dot_b,
                 b_scale,
             )
-            _score_store(
-                out_row, t + 2 * STEP, end, q0, qs0, w0, q1, qs1, w1, k2, s2, l2, mfma
+            _group_store(
+                logits,
+                cap,
+                r0,
+                t + 2 * STEP,
+                ends,
+                viss,
+                queries,
+                k2,
+                s2,
+                o2,
+                G,
+                mfma,
             )
             p8 = _page_of(
                 table_row, t + 8 * STEP, end, table_width, mfma, dot_b, b_scale
             )
-            k2, s2, l2 = _full_tile(
+            k2, s2, o2 = _group_tile(
                 ops,
                 p6,
                 t + 6 * STEP,
                 end,
-                vis,
                 page_stride,
                 num_pages,
                 mfma,
                 dot_b,
                 b_scale,
             )
-            _score_store(
-                out_row, t + 3 * STEP, end, q0, qs0, w0, q1, qs1, w1, k3, s3, l3, mfma
+            _group_store(
+                logits,
+                cap,
+                r0,
+                t + 3 * STEP,
+                ends,
+                viss,
+                queries,
+                k3,
+                s3,
+                o3,
+                G,
+                mfma,
             )
             p3 = p7
             p4 = p8
     else:
-        # A candidate tile's keys wait on its candidate and page lookups;
-        # the next tile's are issued before this tile's MFMAs.
+        # A Reindex row (G = 1): a candidate tile's keys wait on its
+        # candidate and page lookups; the next tile's are issued before this
+        # tile's MFMAs.
+        q0, qs0, w0, q1, qs1, w1 = queries[0]
+        out_row = logits + r0 * cap
+        vis = viss[0]
         key, key_scales, live = _tile_keys(
             ops,
-            r,
+            r0,
             table_row,
             first,
             end,
@@ -912,7 +1020,7 @@ def score_stage(
         for tile_start in range(first, end, STEP):
             next_key, next_scales, next_live = _tile_keys(
                 ops,
-                r,
+                r0,
                 table_row,
                 tile_start + STEP,
                 end,
@@ -944,7 +1052,7 @@ def score_stage(
             key_scales = next_scales
             live = next_live
     mb.stamp(STAGE, trace.COMPUTED)
-    mb.row(r).raise_flag("k2i_score", s * SUB + j)
+    mb.row(r0).raise_flag("k2i_score", k)
     mb.stamp(STAGE, trace.END)
 
 
@@ -958,7 +1066,8 @@ def select_part_stage(
     take,
     block_topk,
     NS: gl.constexpr,
-    SUB: gl.constexpr,
+    G: gl.constexpr,
+    T: gl.constexpr,
     CANDIDATES: gl.constexpr,
     VEC: gl.constexpr,
     STAGE: gl.constexpr,
@@ -980,7 +1089,7 @@ def select_part_stage(
     r = task // NS
     s = task % NS
     lanes = _flag_lanes(64 * gl.num_warps())
-    mb.row(r).poll_flags("k2i_score", gl.minimum(lanes, SUB - 1) + s * SUB)
+    mb.row(r // G * G).poll_flags("k2i_score", gl.minimum(lanes, T - 1))
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     index_topk_select_program(
@@ -1098,7 +1207,8 @@ def block_max_stage(
     cap,
     block_topk,
     NS: gl.constexpr,
-    SUB: gl.constexpr,
+    G: gl.constexpr,
+    T: gl.constexpr,
     STAGE: gl.constexpr,
 ):
     """The maxima of the visible 8-row blocks in slice ``s`` of row ``r``
@@ -1120,7 +1230,7 @@ def block_max_stage(
     r = task // NS
     s = task % NS
     lanes = _flag_lanes(64 * gl.num_warps())
-    mb.row(r).poll_flags("k2i_score", gl.minimum(lanes, SUB - 1) + s * SUB)
+    mb.row(r // G * G).poll_flags("k2i_score", gl.minimum(lanes, T - 1))
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     NW: gl.constexpr = gl.num_warps()
@@ -1326,7 +1436,8 @@ def k2i_kernel(
     trace_buf,
     PLAN: gl.constexpr,
     NS: gl.constexpr,
-    SUB: gl.constexpr,
+    G: gl.constexpr,
+    T: gl.constexpr,
     CANDIDATES: gl.constexpr,
     BLOCKS: gl.constexpr,
     TOPK_B: gl.constexpr,
@@ -1375,7 +1486,8 @@ def k2i_kernel(
                 host_cols,
                 block_topk,
                 NS,
-                SUB,
+                G,
+                T,
                 CANDIDATES,
                 "score",
             )
@@ -1391,7 +1503,8 @@ def k2i_kernel(
                 take,
                 block_topk,
                 NS,
-                SUB,
+                G,
+                T,
                 CANDIDATES,
                 VEC,
                 "select_part",
@@ -1400,7 +1513,7 @@ def k2i_kernel(
         task, active = schedule.stage_task(PLAN, "block_max")
         if active:
             block_max_stage(
-                mb, task, ops, table_width, cap, block_topk, NS, SUB, "block_max"
+                mb, task, ops, table_width, cap, block_topk, NS, G, T, "block_max"
             )
     if schedule.has_stage(PLAN, "select_merge"):
         task, active = schedule.stage_task(PLAN, "select_merge")
@@ -1462,6 +1575,7 @@ def launch_k2i(
     block_lens,
     block_take,
     trace_buf=None,
+    chain=1,
 ):
     """Pack, score and select ``R`` index queries in one K2i launch.
 
@@ -1482,6 +1596,10 @@ def launch_k2i(
             blocks when ``block_take`` > 0 (the candidate source); otherwise
             ``block_lens`` is zeroed, as the regular pack does.
         block_take: the regular block select's ``k`` (0: no blocks).
+        chain: rows of one request a Full score task scores together
+            (``config``'s ``G`` when it divides the rows): every ``chain``
+            consecutive rows must have the same page-table row (one
+            request's tokens, as ``dsv41.selection_table`` gives them).
 
     Returns:
         The work buffer, whose first ``R x width`` words are the logits
@@ -1499,10 +1617,10 @@ def launch_k2i(
     )
     if candidates is not None and candidates.shape[1] != CANDIDATE_BLOCKS:
         raise ValueError(f"K2i candidates are [{rows}, {CANDIDATE_BLOCKS}]")
-    cfg = config(rows, width, candidates is not None)
-    ns, sub = cfg["NS"], cfg["SUB"]
+    cfg = config(rows, width, candidates is not None, chain)
+    ns, group, tasks = cfg["NS"], cfg["G"], cfg["T"]
     blocks = block_take > 0
-    plan = k2i_plan(rows, ns, sub, blocks)
+    plan = k2i_plan(rows, ns, group, tasks, blocks)
     block_topk = int(block_out.shape[1]) if blocks else 0
     topk_b = block_topk_capacity(max(block_topk, 1))
     work = torch.empty(
@@ -1545,7 +1663,8 @@ def launch_k2i(
         trace_buf,
         plan.key,
         ns,
-        sub,
+        group,
+        tasks,
         -1 if candidates is None else CANDIDATE_BLOCKS,
         blocks,
         topk_b,

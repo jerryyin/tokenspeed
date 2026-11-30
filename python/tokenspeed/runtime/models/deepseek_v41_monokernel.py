@@ -211,6 +211,7 @@ def layer_tp(heads: int) -> int | None:
 def k2i_index_topk(
     scratch,
     step,
+    chain,
     index_q,
     weights,
     index_cache,
@@ -228,11 +229,14 @@ def k2i_index_topk(
     index_metadata=None,
     slots=None,
 ):
-    """``dsv41.index_topk`` (same arguments and contract after ``scratch``
-    and ``step``) with the gfx950 path's scorer and select launches replaced
-    by one K2i launch (``run_dsv41_csa2_index_topk_k2i``) on K2i's mailbox
-    ``scratch``, tagged by the device word ``step`` (the layer's K1 tag:
-    one K2i launch a layer and step). Inputs K2i does not serve
+    """``dsv41.index_topk`` (same arguments and contract after ``scratch``,
+    ``step`` and ``chain``) with the gfx950 path's query pack, scorer and
+    select launches replaced by one K2i launch
+    (``run_dsv41_csa2_index_topk_k2i``) on K2i's mailbox ``scratch``,
+    tagged by the device word ``step`` (the layer's K1 tag: one K2i launch a
+    layer and step); ``chain`` is the step's tokens a request
+    (``forward_chain``: request-major rows whose page-table rows are their
+    request's, so a Full layer scores a request's rows from one key load). Inputs K2i does not serve
     (``k2i_serves``, a head process group, a solution restriction) take
     ``dsv41.index_topk`` unchanged. Like the regular gfx950 kernel, K2i takes
     post-RoPE queries, so an ``IndexQueryInput`` is rotated first as the
@@ -295,6 +299,7 @@ def k2i_index_topk(
         index_metadata,
         scratch,
         step,
+        chain,
     )
     if slots is not None:
         slots.out.copy_(
@@ -1160,7 +1165,10 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
         if K2I and index_q is not None:
             state = self.monokernel_state
             extra["index_topk"] = functools.partial(
-                k2i_index_topk, state.k2i_scratch, state.tag(self.layer_id, 0)
+                k2i_index_topk,
+                state.k2i_scratch,
+                state.tag(self.layer_id, 0),
+                forward_chain(rows, ctx) or 1,
             )
         return backend.select_global(
             self.layer_id,

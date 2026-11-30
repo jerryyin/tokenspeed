@@ -441,16 +441,21 @@ every placement change.
   arithmetic (group-32 amax times the rounded reciprocal of six, UE8M0
   ceil-log2 scale, correctly rounded division, E2M1 nearest with ties to
   the even code, FP32 weights; heads past H zero) into the work buffer,
-  flagged per row. `score`, `R x NS x SUB` tasks
-  (at most 256): task `(r, s, j)` scores row `r`'s 64-column tiles `j,
-  j + SUB, ..` of select slice `s` once its row's pack flag is up, each
-  wave the regular scorer's
+  flagged per row. `score`, `R / G x T` tasks
+  (at most 256): task `(g, k)` scores the 64-column tiles `k, k + T, ..`
+  of row group `g` once its rows' pack flags are up; on a Full layer a
+  group is one request's `G` tokens (`chain`, the step's tokens a
+  request: 6 on a verify step), which share the request's page table, so
+  a key tile is loaded once and scored with each row's query (a Reindex
+  row's candidates are its own: `G` 1). Page ids go two tiles ahead of the
+  key loads and keys three tiles ahead of the MFMAs. Each wave runs the
+  regular scorer's
   16 x 16 x 128 `mfma_scaled` e2m1 tile a head group, `max(., 0)`, weight
   and 16-head sum (`_qtile_score` at 4 waves x 16 columns; the launch is
   compiled with `enable_fp_fusion=False` as the scorer is), so the logits
   are the regular bits; it writes them through, `-inf` up to the last
   visible 8-row block, into the launch's work buffer and raises its flag.
-  `select_part` (`R x NS`) polls its slice's `SUB` score flags and runs the
+  `select_part` (`R x NS`) polls its group's `T` score flags and runs the
   regular select kernel's body (`index_topk_select_program`, which
   `gluon_dsv41_index_topk_select_gfx950` also calls; `".cv"` loads, `".wt"`
   stores) as launch 1 of the split select; `select_merge` (`R`) runs it

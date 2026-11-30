@@ -111,9 +111,13 @@ def bench(kind, rows, context, layers, replays, trace=False) -> dict:
         blocks = ls[i]["blocks"]
         return (q, w, cache, table, visible, candidates, 512, blocks, 8, rows, 256)
 
+    # The inputs' tables are one a request of 6 verify rows (a decode step
+    # below 6 rows), so a Full layer scores a request's rows together.
+    chain = 6 if rows % 6 == 0 else 1
+
     def launch(i, trace_buf=None):
         run_dsv41_csa2_index_topk_k2i(
-            *common(i), None, ls[i]["k2i_out"], None, scratch, step
+            *common(i), None, ls[i]["k2i_out"], None, scratch, step, chain
         )
 
     def regular(i):
@@ -158,9 +162,10 @@ def bench(kind, rows, context, layers, replays, trace=False) -> dict:
                 else table.shape[1] * 64
             ),
             candidates is not None,
+            chain,
         )
         blocks = ls[0]["blocks"]
-        plan = k2i.k2i_plan(rows, cfg["NS"], cfg["SUB"], blocks > 0)
+        plan = k2i.k2i_plan(rows, cfg["NS"], cfg["G"], cfg["T"], blocks > 0)
 
         def traced(buf):
             step.add_(1)
@@ -176,6 +181,7 @@ def bench(kind, rows, context, layers, replays, trace=False) -> dict:
                 *out,
                 min(2048, table.shape[1] * 8) if blocks else 0,
                 trace_buf=buf,
+                chain=chain,
             )
 
         result["k2i_stages"] = _spans(traced, plan, k2i.NUM_WARPS)

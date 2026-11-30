@@ -368,6 +368,7 @@ def run_dsv41_csa2_index_topk_k2i(
     index_metadata,
     scratch,
     step,
+    chain=1,
 ):
     """``run_dsv41_csa2_index_topk`` with its gfx950 kernels (the query pack,
     scorer, split row select, block maxima and block select) replaced by one
@@ -378,7 +379,11 @@ def run_dsv41_csa2_index_topk_k2i(
     ``scratch`` is K2i's int64 mailbox scratch (``k2i.scratch_pairs()``
     pairs, zeroed once) and ``step`` an int32 device word whose value gives
     the launch its tag (``step * 64 + 1``): a new value for every launch on
-    that scratch. The inputs must satisfy ``k2i_serves``.
+    that scratch. ``chain`` > 1 states that every ``chain`` consecutive rows
+    are one request's tokens with one page-table row (as
+    ``dsv41.selection_table`` gives a request-major decode or verify
+    window), so a Full layer scores them from one key load (``k2i.config``);
+    1 assumes nothing. The inputs must satisfy ``k2i_serves``.
     """
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.k2i import (
         launch_k2i,
@@ -430,6 +435,7 @@ def run_dsv41_csa2_index_topk_k2i(
         block_out,
         block_lens,
         take,
+        chain=chain,
     )
     return out
 
