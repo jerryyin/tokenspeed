@@ -212,6 +212,15 @@ def test_experts_tp2_follows_the_regular_dispatch():
     )
 
 
+def test_expert_ug_takes_the_w13_offset_in_base_at_tp2():
+    """The regular launch's W_EXPERT_IN_BASE choice (``num_local_experts x
+    w1.stride(0) > 2**31``, ``decode_stage1``) at the unpadded W13 sizes:
+    TP2's 384 x 2560 x 2304 bytes end past 2**31, TP4's and TP8's do not."""
+    assert experts.w13_expert_in_base(TP2_INTER)
+    assert not experts.w13_expert_in_base(INTER)
+    assert not experts.w13_expert_in_base(320)
+
+
 def test_experts_kernel_compiles_without_join():
     compile_experts(6, join=False)
 

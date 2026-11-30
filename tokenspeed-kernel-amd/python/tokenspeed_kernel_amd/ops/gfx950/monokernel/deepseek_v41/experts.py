@@ -114,6 +114,19 @@ S1_BK = gl.constexpr(STAGE1_BLOCK_K)
 MD = gl.constexpr(M_DUP)
 K6 = gl.constexpr(TOPK)
 E = gl.constexpr(N_ROUTED)
+W13_OFFSET_LIMIT = 2**31  # the int32 buffer offsets of stage 1's W13 loads
+
+
+@gluon.constexpr_function
+def w13_expert_in_base(inter):
+    """Whether the rank's W13 (``N_ROUTED x HIDDEN / 2 x 2 inter`` bytes)
+    ends past 2**31 bytes, so ``expert_ug`` moves the expert's offset into
+    the buffer base (``stage1_direct_program``'s ``W_EXPERT_IN_BASE``, as
+    the regular ``fused/moe.py`` launch chooses it from the same size): at
+    MoE TP2 (inter 1152) the int32 offsets of experts 364 and above wrap
+    and their loads read zeros; TP4's W13 stays below. Host code calls it
+    too (a plain ``bool`` there)."""
+    return N_ROUTED * (HIDDEN // 2) * 2 * inter > W13_OFFSET_LIMIT
 
 
 def regular_config(rows: int, inter: int) -> dict[str, object]:
@@ -234,6 +247,12 @@ def stride_table(q_hidden_scale, w13, w13_scale, q_inter_scale, w2, w2_scale):
                 f"{name} expert stride {w.stride(0)} is not a multiple of "
                 f"{W_STRIDE_ALIGN_BYTES} bytes"
             )
+    in_base = w13_expert_in_base(w13.shape[2] // 2)
+    if (w13.shape[0] * w13.stride(0) > W13_OFFSET_LIMIT) != in_base:
+        raise ValueError(
+            f"w13 of {w13.shape[0]} x {w13.stride(0)} bytes: expert_ug takes "
+            f"W_EXPERT_IN_BASE={in_base} from its unpadded size"
+        )
     return [
         q_hidden_scale.stride(0),
         q_hidden_scale.stride(1),
@@ -506,7 +525,9 @@ def ug_stage(
 ):
     """Stage 1's program ``task`` (route ``task // slices``, gate/up slice
     ``task % slices`` of ``UG_BLOCK_N`` columns) after its row's ``ex_q``
-    flag (``CHAIN``: and its row's ``route_row`` flag first)."""
+    flag (``CHAIN``: and its row's ``route_row`` flag first); the expert's
+    W13 offset in the buffer base where W13 ends past 2**31 bytes
+    (``w13_expert_in_base``)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     SLICES: gl.constexpr = 2 * INTER // UG_BLOCK_N
@@ -558,6 +579,7 @@ def ug_stage(
         PREFETCH,
         X_CACHE,
         ".wt",
+        w13_expert_in_base(INTER),
     )
     mb.raise_flag("ex_ug", task)
     mb.stamp(STAGE, trace.END)
@@ -811,4 +833,5 @@ __all__ = [
     "stride_table",
     "ug_stage",
     "ug_tasks",
+    "w13_expert_in_base",
 ]
