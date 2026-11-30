@@ -1,0 +1,1228 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""K2i: the indexer's score and selection of a DeepSeek V4.1 index source
+layer (2, 8, 14, 20, 24, 28, 32, 36) as one persistent launch (build step 6).
+
+TokenSpeed's regular gfx950 decode selects a source layer's compressed rows
+with ``run_dsv41_csa2_index_topk`` (``tokenspeed_kernel/ops/attention/dsv41/
+_gluon/indexer.py``): it packs the 32 index heads to MXFP4
+(``_pack_index_q``), scores every visible row (Full: layers 2, 8, 14, 20) or
+every candidate row (Reindex: 24-36) into FP32 logits
+(``dsv41_index_logits_gfx950``), selects the top 512 in two launches
+(``launch_gluon_dsv41_index_topk_select_split_gfx950``: column slices, then
+their survivors) and, on the candidate source (20), the best 2048 8-row
+blocks (``launch_gluon_dsv41_index_block_select_gfx950``: block maxima, then
+a select). K2i runs everything after the pack in one launch, as stages that
+hand over through the mailbox (``mailbox.py``) instead of kernel
+boundaries:
+
+* ``score``, ``R x NS x SUB`` tasks: task ``(r, s, j)`` scores row ``r``'s
+  64-column tiles ``j, j + SUB, ..`` of column slice ``s`` with the regular
+  scorer's arithmetic (one ``mfma_scaled`` e2m1 16 x 64 x 128 tile a head
+  group, ``max(., 0)``, times the head weight, summed over the 16 heads of a
+  wave's columns, the two head groups added; launched with
+  ``enable_fp_fusion=False`` as the regular scorer is), so every logit is
+  the regular kernel's bits; it writes them through (``.wt``), ``-inf`` where
+  no row is scored, up to the regular scorer's width (the last visible
+  8-row block), and raises its ``k2i_score`` flag.
+* ``select_part``, ``R x NS`` tasks: task ``(r, s)`` polls its slice's
+  ``SUB`` score flags and runs the regular select kernel's own body
+  (``index_topk_select_program``) on slice ``s`` (``SPLIT``), as launch 1 of
+  the split select does, keeping the slice's top 512 in column order.
+* ``block_max`` (candidate source only), ``R x NS`` tasks: the maxima of the
+  slice's visible 8-row blocks, the newest finite one forced to ``+inf``
+  (``gluon_dsv41_index_block_max_gfx950``'s arithmetic).
+* ``select_merge``, ``R`` tasks: polls the row's ``NS`` part flags and runs
+  the select body over the survivors (``COL_MAP``, and the candidate map on
+  a Reindex layer), as launch 2 of the split select does: the row's top-512
+  logical ids, ascending, and their count.
+* ``block_part``, ``block_merge`` (candidate source only): the same two
+  selections over the block maxima (``take`` = the regular block select's,
+  2048 slots).
+
+The slices are the regular split select's (``split_select_slices_gfx950``
+at the launch's rows and logits width; a Full row's live width cut into
+256-column multiples on the device), and the select body is exact with the
+regular tie rule (equal logits: the lowest columns), so the selection, its
+order and its count equal the regular path's, and so do the logits. The
+score sub-slices (``SUB``) only spread a slice's tiles over more CTAs.
+
+Placement: ``score`` from CTA 0 (at most 256 tasks), ``select_part`` from
+CTA 0 (its task ``(r, s)`` polls score tasks on CTAs at or after its own),
+``block_max`` and ``block_part`` from CTA ``R x NS``, the merges after them;
+every stage polls only earlier stages, so any placement is deadlock-free
+with all 256 CTAs resident. K2i makes no peer traffic. Launch with
+``num_warps=NUM_WARPS``, ``enable_fp_fusion=False`` and
+``_extern.extern_compile_options()``.
+
+Technique (the indexer's score and exact top-k as stages of one persistent
+launch, slices reduced by their consumer): sgl-amd-mono
+``sgl_amd_mono/deepseek_v41/`` ``gfx950/indexer/`` (K2i as its own launch)
+at 36f580fcff7cc53087c24fb395e807cd68495f5f (Apache-2.0) and ATOM
+``atom/models/deepseek_v41/mono/`` ``kernels/index_score_fp4.py``,
+``kernels/topk.py`` at 380aeb8a094e6506ae08d31f6e0189af302420c5 (MIT), as
+the design table cites; no code of either is used: the arithmetic and the
+selection are TokenSpeed's own regular kernels'.
+"""
+
+from __future__ import annotations
+
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+    _SELECT_RADIX_BITS,
+    _csa2_page_rows,
+    _load_query_group,
+    index_topk_select_program,
+    split_select_slices_gfx950,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    CANDIDATE_BLOCK_ROWS,
+    CANDIDATE_BLOCKS,
+    INDEX_DIM,
+    INDEX_HEADS,
+    INDEX_TOPK,
+    MAX_ROWS,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
+
+GRID = 256
+NUM_WARPS = 4
+PAGE_ROWS = 64  # index rows a page of the index plane
+INDEX_ROW_BYTES = 68  # 64 B E2M1 + 4 UE8M0 scales a row (page-planar)
+TILE = 16 * NUM_WARPS  # score columns a tile: one page, 16 a wave
+SLICE_ALIGN = 256  # the split select's slice granularity (columns)
+# The select body's LDS shape at 4 waves: a wave's region of collected keys
+# and the columns it scans a step. 4 x (REGION - SEGMENT) collected keys
+# fit the row's 512 picks (1024) and the blocks' 2048 (3072), so the exact
+# in-LDS selection serves both (the three-pass fallback stays for overflow).
+ROW_REGION, BLOCK_REGION, SEGMENT = 512, 1024, 256
+
+TILE_C = gl.constexpr(TILE)
+HEADS = gl.constexpr(INDEX_HEADS)
+PACKED = gl.constexpr(INDEX_DIM // 2)  # E2M1 bytes of an index row
+SCALES = gl.constexpr(INDEX_DIM // 32)  # UE8M0 scales of an index row
+PAGE = gl.constexpr(PAGE_ROWS)
+BLOCK_ROWS = gl.constexpr(CANDIDATE_BLOCK_ROWS)
+TOPK_C = gl.constexpr(INDEX_TOPK)
+RADIX = gl.constexpr(_SELECT_RADIX_BITS)
+ROW_REGION_C = gl.constexpr(ROW_REGION)
+BLOCK_REGION_C = gl.constexpr(BLOCK_REGION)
+SEGMENT_C = gl.constexpr(SEGMENT)
+
+REGIONS = ("k2i_score", "k2i_part", "k2i_bmax", "k2i_bpart")
+
+assert INDEX_HEADS == 32 and INDEX_DIM == 128 and PAGE_ROWS % TILE == 0
+
+
+def config(rows: int, width: int, candidates: bool) -> dict[str, int]:
+    """The launch's slices: ``NS`` (the regular split select's for ``rows``
+    query rows of ``width`` logits columns, recomputed from the slice width
+    as its launcher does), the host slice width (used without live widths,
+    i.e. on a Reindex layer), and the score sub-slices ``SUB`` that spread a
+    slice's tiles over up to ``GRID`` score tasks."""
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"K2i serves 1..{MAX_ROWS} rows, got {rows}")
+    if width < 1:
+        raise ValueError("K2i needs a logits width of one column at least")
+    slices = split_select_slices_gfx950(rows, width)
+    slice_cols = triton.cdiv(triton.cdiv(width, slices), SLICE_ALIGN) * SLICE_ALIGN
+    slices = triton.cdiv(width, slice_cols)
+    sub = max(1, GRID // (rows * slices))
+    del candidates  # the regular slices depend on rows and width alone
+    return {"NS": slices, "SUB": sub, "slice_cols": slice_cols}
+
+
+def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
+    """The K2i launch of ``rows`` query rows: ``score`` (``rows x slices x
+    sub``), ``select_part`` (``rows x slices``), ``select_merge`` (``rows``)
+    and, with ``blocks`` (the candidate source), ``block_max``, ``block_part``
+    and ``block_merge``."""
+    if rows * slices * sub > GRID:
+        raise ValueError("K2i score tasks must fit one round")
+    parts = rows * slices
+    second = parts % GRID
+    stages = [
+        Stage("score", parts * sub, 0, writes=("k2i_score",)),
+        Stage("select_part", parts, 0, reads=("k2i_score",), writes=("k2i_part",)),
+    ]
+    if blocks:
+        stages.append(
+            Stage(
+                "block_max",
+                parts,
+                second,
+                reads=("k2i_score",),
+                writes=("k2i_bmax",),
+            )
+        )
+    stages.append(Stage("select_merge", rows, (2 * parts) % GRID, reads=("k2i_part",)))
+    if blocks:
+        stages += [
+            Stage(
+                "block_part",
+                parts,
+                second,
+                reads=("k2i_bmax",),
+                writes=("k2i_bpart",),
+            ),
+            Stage("block_merge", rows, (2 * parts + rows) % GRID, reads=("k2i_bpart",)),
+        ]
+    return Plan(
+        grid=GRID,
+        stages=tuple(stages),
+        regions=(
+            ("k2i_score", slices * sub),
+            ("k2i_part", slices),
+            ("k2i_bmax", slices),
+            ("k2i_bpart", slices),
+        ),
+        rows=rows,
+        chain=1,
+    )
+
+
+def scratch_pairs(rows: int = MAX_ROWS) -> int:
+    """Mailbox pairs that serve every K2i plan of up to ``rows`` rows."""
+    return max(
+        k2i_plan(r, ns, max(1, GRID // (r * ns)), True).scratch_pairs
+        for r in range(1, rows + 1)
+        for ns in range(1, min(16, GRID // r) + 1)
+    )
+
+
+@aggregate
+class K2iOperands:
+    """The tensors of one K2i launch (``R`` rows; ``NS`` slices)."""
+
+    q_values: gl.tensor  # u8 [R, 32, 64]: the packed E2M1 index query
+    q_scales: gl.tensor  # u8 [R, 32, 4]: its UE8M0 scales
+    q_weights: gl.tensor  # fp32 [R, 32]: the folded head weights
+    cache: gl.tensor  # u8 [pages, 64 * 68]: the owner's index plane
+    table: gl.tensor  # int [R, table_stride]: index pages of each row
+    visible: gl.tensor  # int [R]: visible index rows of each row
+    candidates: gl.tensor  # int32 [R, 2048] block ids (Reindex), else any
+    work: gl.tensor  # fp32 [work_words(..)]: the launch's scratch (``_parts``)
+    row_out: gl.tensor  # int32 [R, 512]: the selected logical rows
+    row_lens: gl.tensor  # int32 [R]
+    block_out: gl.tensor  # int32 [R, block_topk]: the candidate blocks
+    block_lens: gl.tensor  # int32 [R]
+
+
+def _pad16(n):
+    return (n + 15) // 16 * 16
+
+
+def work_words(rows: int, slices: int, cap: int, block_topk: int) -> int:
+    """FP32 words of a launch's work buffer (``_parts``' layout): the logits
+    ``[R, cap]``, the row parts (values, columns ``[R NS, 512]``, counts),
+    then on the candidate source the block maxima ``[R, cap / 8]``, the
+    block counts and the block parts (``[R NS, block_topk]``), each from a
+    16-word boundary."""
+    parts = rows * slices
+    n = rows * cap + 2 * parts * INDEX_TOPK + _pad16(parts)
+    n += _pad16(rows * (cap // 8)) + _pad16(rows)
+    return n + 2 * _pad16(parts * block_topk) + _pad16(parts)
+
+
+@gluon.jit
+def _pad(n):
+    return (n + 15) // 16 * 16
+
+
+@gluon.jit
+def _parts(ops, cap, block_topk, R: gl.constexpr, NS: gl.constexpr):
+    """The work buffer's arrays (``work_words``): logits, part values,
+    part columns, part counts, block maxima, block counts, block part
+    values, block part columns, block part counts."""
+    P: gl.constexpr = R * NS
+    words = ops.work.to(gl.pointer_type(gl.int32), bitcast=True)
+    part_vals = R * cap
+    part_cols = part_vals + P * TOPK_C
+    part_lens = part_cols + P * TOPK_C
+    bmax = part_lens + _pad(P)
+    bcount = bmax + _pad(R * (cap // 8))
+    bpart_vals = bcount + _pad(R)
+    bpart_cols = bpart_vals + _pad(P * block_topk)
+    bpart_lens = bpart_cols + _pad(P * block_topk)
+    return (
+        ops.work,
+        gl.multiple_of(ops.work + part_vals, 16),
+        gl.multiple_of(words + part_cols, 16),
+        gl.multiple_of(words + part_lens, 16),
+        gl.multiple_of(ops.work + bmax, 16),
+        gl.multiple_of(words + bcount, 16),
+        gl.multiple_of(ops.work + bpart_vals, 16),
+        gl.multiple_of(words + bpart_cols, 16),
+        gl.multiple_of(words + bpart_lens, 16),
+    )
+
+
+@gluon.constexpr_function
+def _layouts(num_warps):
+    """The regular scorer's MFMA and operand layouts with ``num_warps`` waves
+    side by side, 16 key columns a wave (``_indexer_mfma_layouts`` at two
+    waves and 32 columns)."""
+    mfma = gl.amd.cdna4.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 128],
+        transposed=True,
+        warps_per_cta=[1, num_warps],
+    )
+    dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
+    dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
+    a_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [16, INDEX_DIM // 32])
+    b_scale = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_b, [16 * num_warps, INDEX_DIM // 32]
+    )
+    return mfma, dot_a, dot_b, a_scale, b_scale
+
+
+@gluon.jit
+def _flag_lanes(N: gl.constexpr):
+    """``N`` flag indices, one a thread (``N`` <= 64 x waves)."""
+    NW: gl.constexpr = gl.num_warps()
+    return gl.arange(0, N, gl.BlockedLayout([1], [64], [NW], [0]))
+
+
+@gluon.jit
+def _page_keys(
+    cache,
+    table_row,
+    tile_start,
+    end,
+    page_stride,
+    num_pages,
+    table_width,
+    dot_b: gl.constexpr,
+    b_scale: gl.constexpr,
+):
+    """A Full tile: the 64 rows of one page (``_qtile_load_keys``'s loads,
+    64 columns wide); columns at or past ``end`` load as zero."""
+    page = gl.load(table_row + gl.minimum(tile_start // PAGE, table_width - 1)).to(
+        gl.int64
+    )
+    page_ok = (page >= 0) & (page < num_pages)
+    base = cache + gl.where(page_ok, page, 0) * page_stride
+    row0 = tile_start % PAGE
+    dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
+    columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+    key = gl.load(
+        base + ((row0 + columns) * PACKED + dims),
+        mask=(tile_start + columns) < end,
+        other=0,
+    )
+    scale_columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
+    groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, b_scale))[None, :]
+    key_scales = gl.load(
+        base + (PAGE * PACKED + (row0 + scale_columns) * SCALES + groups),
+        mask=(tile_start + scale_columns) < end,
+        other=127,
+    )
+    return key, key_scales, page_ok
+
+
+@gluon.jit
+def _tile_keys(
+    ops,
+    row,
+    table_row,
+    tile_start,
+    end,
+    vis,
+    page_stride,
+    num_pages,
+    table_width,
+    CANDIDATES: gl.constexpr,
+    mfma: gl.constexpr,
+    dot_b: gl.constexpr,
+    b_scale: gl.constexpr,
+):
+    """One row's 64-column key tile, its scales and its live columns
+    (``_token_tile_keys`` at 64 columns)."""
+    out_columns = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    if CANDIDATES < 0:
+        key, key_scales, page_ok = _page_keys(
+            ops.cache,
+            table_row,
+            tile_start,
+            end,
+            page_stride,
+            num_pages,
+            table_width,
+            dot_b,
+            b_scale,
+        )
+        live = (out_columns < end) & (out_columns < vis) & page_ok
+    else:
+        dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
+        columns = (
+            tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+        )
+        pages, page_rows, valid = _csa2_page_rows(
+            columns,
+            columns < end,
+            table_row,
+            ops.candidates,
+            row,
+            0,
+            CANDIDATES,
+            num_pages,
+            vis,
+            64,
+            table_width,
+            CANDIDATES,
+        )
+        key = gl.load(
+            ops.cache + (pages * page_stride + page_rows.to(gl.int64) * PACKED) + dims,
+            mask=valid,
+            other=0,
+        )
+        scale_columns = (
+            tile_start
+            + gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
+        )
+        groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, b_scale))[None, :]
+        scale_pages, scale_rows, scale_valid = _csa2_page_rows(
+            scale_columns,
+            scale_columns < end,
+            table_row,
+            ops.candidates,
+            row,
+            0,
+            CANDIDATES,
+            num_pages,
+            vis,
+            64,
+            table_width,
+            CANDIDATES,
+        )
+        key_scales = gl.load(
+            ops.cache
+            + (
+                scale_pages * page_stride
+                + PAGE * PACKED
+                + scale_rows.to(gl.int64) * SCALES
+            )
+            + groups,
+            mask=scale_valid,
+            other=127,
+        )
+        _, _, live = _csa2_page_rows(
+            out_columns,
+            out_columns < end,
+            table_row,
+            ops.candidates,
+            row,
+            0,
+            CANDIDATES,
+            num_pages,
+            vis,
+            64,
+            table_width,
+            CANDIDATES,
+        )
+    return key, key_scales, live
+
+
+@gluon.jit
+def _score(q0, qs0, w0, q1, qs1, w1, key, key_scales, mfma: gl.constexpr):
+    """``_qtile_score`` on a 64-column tile: per wave the same 16 x 16 x 128
+    scaled MFMA, ``max(., 0)``, weight product and 16-head sum a column."""
+    zero = gl.zeros([16, TILE_C], dtype=gl.float32, layout=mfma)
+    heads_0 = gl.amd.cdna4.mfma_scaled(
+        a=q0,
+        a_scale=qs0,
+        a_format="e2m1",
+        b=key,
+        b_scale=key_scales,
+        b_format="e2m1",
+        acc=zero,
+    )
+    heads_0 = gl.maximum(heads_0, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    scores = gl.sum(heads_0 * w0[:, None], axis=0)
+    heads_1 = gl.amd.cdna4.mfma_scaled(
+        a=q1,
+        a_scale=qs1,
+        a_format="e2m1",
+        b=key,
+        b_scale=key_scales,
+        b_format="e2m1",
+        acc=zero,
+    )
+    heads_1 = gl.maximum(heads_1, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    return scores + gl.sum(heads_1 * w1[:, None], axis=0)
+
+
+@gluon.jit
+def _row_visible(ops, row, table_width):
+    """Row ``row``'s visible index rows, clamped to the table's capacity
+    before narrowing (as the regular scorer does)."""
+    vis = gl.load(ops.visible + row).to(gl.int64)
+    return gl.minimum(gl.maximum(vis, 0), table_width * PAGE).to(gl.int32)
+
+
+@gluon.jit
+def _slice_bounds(vis, s, cap, host_cols, NS: gl.constexpr, CANDIDATES: gl.constexpr):
+    """Slice ``s``'s first column, its width and the row's scored end: the
+    regular split select's slices (a Full row's live width cut on the
+    device, the host width on a Reindex row) and the regular scorer's width
+    (the last visible 8-row block; every candidate column)."""
+    if CANDIDATES < 0:
+        live = gl.minimum(vis, cap)
+        cols = ((live + NS - 1) // NS + 255) // 256 * 256
+        end = gl.minimum((vis + 7) // 8 * 8, cap)
+    else:
+        cols = host_cols
+        end = gl.minimum(CANDIDATES * 8, cap)
+    return s * cols, cols, end
+
+
+@gluon.jit
+def score_stage(
+    mb,
+    task,
+    ops,
+    table_stride,
+    table_width,
+    num_pages,
+    page_stride,
+    cap,
+    host_cols,
+    block_topk,
+    NS: gl.constexpr,
+    SUB: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Row ``r``'s 64-column tiles ``j, j + SUB, ..`` of slice ``s`` (task
+    ``(r, s, j)``): the regular scorer's logits, written through, then flag
+    ``s SUB + j`` of the row's ``k2i_score``."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    r = task // (NS * SUB)
+    s = (task // SUB) % NS
+    j = task % SUB
+    layouts: gl.constexpr = _layouts(gl.num_warps())
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_scale: gl.constexpr = layouts[3]
+    b_scale: gl.constexpr = layouts[4]
+    vis = _row_visible(ops, r, table_width)
+    col0, cols, end = _slice_bounds(vis, s, cap, host_cols, NS, CANDIDATES)
+    end = gl.minimum(end, col0 + cols)
+    q0, qs0, w0 = _load_query_group(
+        ops.q_values,
+        ops.q_scales,
+        ops.q_weights,
+        r,
+        0,
+        HEADS * PACKED,
+        PACKED,
+        HEADS * SCALES,
+        SCALES,
+        HEADS,
+        1,
+        mfma,
+        dot_a,
+        a_scale,
+    )
+    q1, qs1, w1 = _load_query_group(
+        ops.q_values,
+        ops.q_scales,
+        ops.q_weights,
+        r,
+        16,
+        HEADS * PACKED,
+        PACKED,
+        HEADS * SCALES,
+        SCALES,
+        HEADS,
+        1,
+        mfma,
+        dot_a,
+        a_scale,
+    )
+    mb.stamp(STAGE, trace.READY)
+    table_row = ops.table + r * table_stride
+    out_row = logits + r * cap
+    out_columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    first = col0 + j * TILE_C
+    key, key_scales, live = _tile_keys(
+        ops,
+        r,
+        table_row,
+        first,
+        end,
+        vis,
+        page_stride,
+        num_pages,
+        table_width,
+        CANDIDATES,
+        mfma,
+        dot_b,
+        b_scale,
+    )
+    for tile_start in range(first, end, SUB * TILE_C):
+        # The next tile's loads are in flight during this tile's MFMAs.
+        next_key, next_scales, next_live = _tile_keys(
+            ops,
+            r,
+            table_row,
+            tile_start + SUB * TILE_C,
+            end,
+            vis,
+            page_stride,
+            num_pages,
+            table_width,
+            CANDIDATES,
+            mfma,
+            dot_b,
+            b_scale,
+        )
+        scores = _score(q0, qs0, w0, q1, qs1, w1, key, key_scales, mfma)
+        positions = tile_start + out_columns
+        gl.store(
+            out_row + positions,
+            gl.where(live, scores, -float("inf")),
+            mask=positions < end,
+            cache_modifier=".wt",
+        )
+        key = next_key
+        key_scales = next_scales
+        live = next_live
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.row(r).raise_flag("k2i_score", s * SUB + j)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def select_part_stage(
+    mb,
+    task,
+    ops,
+    cap,
+    host_cols,
+    take,
+    block_topk,
+    NS: gl.constexpr,
+    SUB: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    VEC: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Slice ``s`` of row ``r`` (task ``(r, s)``): launch 1 of the regular
+    split select on the slice's logits once its score tasks are done."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    r = task // NS
+    s = task % NS
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(r).poll_flags("k2i_score", gl.minimum(lanes, SUB - 1) + s * SUB)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    index_topk_select_program(
+        r.to(gl.int64),
+        s,
+        NS,
+        logits,
+        logits,
+        ops.visible,
+        part_cols,
+        part_lens,
+        cap,
+        0,
+        TOPK_C,
+        1,
+        cap,
+        TOPK_C,
+        take,
+        part_vals,
+        logits,
+        0,
+        host_cols,
+        TOPK_C,
+        False,
+        CANDIDATES < 0,
+        True,
+        False,
+        RADIX,
+        gl.num_warps(),
+        ROW_REGION_C,
+        SEGMENT_C,
+        VEC,
+        ".cv",
+        ".wt",
+    )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.row(r).raise_flag("k2i_part", s)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def select_merge_stage(
+    mb,
+    row,
+    ops,
+    cap,
+    take,
+    block_topk,
+    NS: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Row ``row``'s top 512 among its slices' survivors: launch 2 of the
+    regular split select (column map, then the candidate map on a Reindex
+    row), the ids ascending, then ``-1``, and their count."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(row).poll_flags("k2i_part", gl.minimum(lanes, NS - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    W: gl.constexpr = NS * TOPK_C
+    index_topk_select_program(
+        row.to(gl.int64),
+        0,
+        1,
+        part_vals,
+        ops.candidates,
+        part_vals,
+        ops.row_out,
+        ops.row_lens,
+        W,
+        CANDIDATES if CANDIDATES >= 0 else 0,
+        TOPK_C,
+        0,
+        W,
+        TOPK_C,
+        take,
+        part_vals,
+        part_cols,
+        W,
+        0,
+        TOPK_C,
+        CANDIDATES >= 0,
+        False,
+        False,
+        True,
+        RADIX,
+        gl.num_warps(),
+        ROW_REGION_C,
+        SEGMENT_C,
+        W % 4 == 0,
+        ".cv",
+        "",
+    )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def block_max_stage(
+    mb,
+    task,
+    ops,
+    table_width,
+    cap,
+    block_topk,
+    NS: gl.constexpr,
+    SUB: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """The maxima of the visible 8-row blocks in slice ``s`` of row ``r``
+    (task ``(r, s)``), the block of the newest visible row ``+inf`` when it
+    has a finite score (``gluon_dsv41_index_block_max_gfx950``'s arithmetic);
+    slice 0 also stores the row's block count."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    r = task // NS
+    s = task % NS
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(r).poll_flags("k2i_score", gl.minimum(lanes, SUB - 1) + s * SUB)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    NW: gl.constexpr = gl.num_warps()
+    LB: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [NW, 1], [1, 0])
+    LO: gl.constexpr = gl.SliceLayout(1, LB)
+    BLOCKS: gl.constexpr = 64 * NW
+    vis = _row_visible(ops, r, table_width)
+    seen = gl.minimum(vis, cap)
+    blocks = cap // 8
+    n = gl.minimum(blocks, (seen + 7) // 8)
+    latest = gl.where(seen > 0, (seen - 1) // 8, -1)
+    col0, cols, _ = _slice_bounds(vis, s, cap, cap, NS, -1)
+    if s == 0:
+        gl.store(bcount + r, n, cache_modifier=".wt")
+    row = logits + r * cap
+    lane = gl.arange(0, 8, layout=gl.SliceLayout(0, LB))[None, :]
+    last = gl.minimum(n, (col0 + cols) // 8)
+    for j0 in range(col0 // 8, last, BLOCKS):
+        block = j0 + gl.arange(0, BLOCKS, layout=LO)
+        column = block[:, None] * 8 + lane
+        x = gl.load(
+            row + column,
+            mask=block[:, None] < last,
+            other=-float("inf"),
+            cache_modifier=".cv",
+        )
+        x = gl.max(gl.where(column < seen, x, -float("inf")), axis=1)
+        x = gl.where((block == latest) & (x > -float("inf")), float("inf"), x)
+        gl.store(bmax + r * blocks + block, x, mask=block < last, cache_modifier=".wt")
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.row(r).raise_flag("k2i_bmax", s)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def block_part_stage(
+    mb,
+    task,
+    ops,
+    cap,
+    block_topk,
+    block_take,
+    NS: gl.constexpr,
+    TOPK_B: gl.constexpr,
+    BVEC: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Slice ``s`` of row ``r``'s block maxima (task ``(r, s)``): launch 1
+    of a split select over them (live width: the row's block count)."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    r = task // NS
+    s = task % NS
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(r).poll_flags("k2i_bmax", gl.minimum(lanes, NS - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    blocks = cap // 8
+    index_topk_select_program(
+        r.to(gl.int64),
+        s,
+        NS,
+        bmax,
+        bmax,
+        bcount,
+        bpart_cols,
+        bpart_lens,
+        blocks,
+        0,
+        block_topk,
+        1,
+        blocks,
+        block_topk,
+        block_take,
+        bpart_vals,
+        bmax,
+        0,
+        0,
+        TOPK_B,
+        False,
+        True,
+        True,
+        False,
+        RADIX,
+        gl.num_warps(),
+        BLOCK_REGION_C,
+        SEGMENT_C,
+        BVEC,
+        ".cv",
+        ".wt",
+    )
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.row(r).raise_flag("k2i_bpart", s)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def block_merge_stage(
+    mb,
+    row,
+    ops,
+    cap,
+    block_topk,
+    block_take,
+    NS: gl.constexpr,
+    TOPK_B: gl.constexpr,
+    MVEC: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Row ``row``'s best ``block_take`` blocks among its slices' survivors,
+    ascending, then ``-1``, and their count (the regular block select's)."""
+    mb.stamp(STAGE, trace.START)
+    (
+        logits,
+        part_vals,
+        part_cols,
+        part_lens,
+        bmax,
+        bcount,
+        bpart_vals,
+        bpart_cols,
+        bpart_lens,
+    ) = _parts(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(row).poll_flags("k2i_bpart", gl.minimum(lanes, NS - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    W = NS * block_topk
+    index_topk_select_program(
+        row.to(gl.int64),
+        0,
+        1,
+        bpart_vals,
+        bpart_vals,
+        bpart_vals,
+        ops.block_out,
+        ops.block_lens,
+        W,
+        0,
+        block_topk,
+        0,
+        W,
+        block_topk,
+        block_take,
+        bpart_vals,
+        bpart_cols,
+        W,
+        0,
+        TOPK_B,
+        False,
+        False,
+        False,
+        True,
+        RADIX,
+        gl.num_warps(),
+        BLOCK_REGION_C,
+        SEGMENT_C,
+        MVEC,
+        ".cv",
+        "",
+    )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit(
+    do_not_specialize=(
+        "table_stride",
+        "table_width",
+        "num_pages",
+        "host_cols",
+        "take",
+        "block_topk",
+        "block_take",
+    )
+)
+def k2i_kernel(
+    scratch,
+    step,
+    operands,
+    table_stride,
+    table_width,
+    num_pages,
+    page_stride: tl.int64,
+    cap,
+    host_cols,
+    take,
+    block_topk,
+    block_take,
+    trace_buf,
+    PLAN: gl.constexpr,
+    NS: gl.constexpr,
+    SUB: gl.constexpr,
+    CANDIDATES: gl.constexpr,
+    BLOCKS: gl.constexpr,
+    TOPK_B: gl.constexpr,
+    VEC: gl.constexpr,
+    BVEC: gl.constexpr,
+    MVEC: gl.constexpr,
+):
+    """K2i of ``R`` rows (``K2iOperands``): score, select and, with
+    ``BLOCKS`` (the candidate source), the candidate blocks. ``CANDIDATES``
+    is -1 on a Full layer, else the candidate table's width (2048)."""
+    table = trace.allocate(trace_buf)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    ops = K2iOperands(*operands)
+    # Each stage runs when the plan has it (``Plan.only`` builds a subset).
+    if schedule.has_stage(PLAN, "score"):
+        task, active = schedule.stage_task(PLAN, "score")
+        if active:
+            score_stage(
+                mb,
+                task,
+                ops,
+                table_stride,
+                table_width,
+                num_pages,
+                page_stride,
+                cap,
+                host_cols,
+                block_topk,
+                NS,
+                SUB,
+                CANDIDATES,
+                "score",
+            )
+    if schedule.has_stage(PLAN, "select_part"):
+        task, active = schedule.stage_task(PLAN, "select_part")
+        if active:
+            select_part_stage(
+                mb,
+                task,
+                ops,
+                cap,
+                host_cols,
+                take,
+                block_topk,
+                NS,
+                SUB,
+                CANDIDATES,
+                VEC,
+                "select_part",
+            )
+    if schedule.has_stage(PLAN, "block_max"):
+        task, active = schedule.stage_task(PLAN, "block_max")
+        if active:
+            block_max_stage(
+                mb, task, ops, table_width, cap, block_topk, NS, SUB, "block_max"
+            )
+    if schedule.has_stage(PLAN, "select_merge"):
+        task, active = schedule.stage_task(PLAN, "select_merge")
+        if active:
+            select_merge_stage(
+                mb, task, ops, cap, take, block_topk, NS, CANDIDATES, "select_merge"
+            )
+    if schedule.has_stage(PLAN, "block_part"):
+        task, active = schedule.stage_task(PLAN, "block_part")
+        if active:
+            block_part_stage(
+                mb,
+                task,
+                ops,
+                cap,
+                block_topk,
+                block_take,
+                NS,
+                TOPK_B,
+                BVEC,
+                "block_part",
+            )
+    if schedule.has_stage(PLAN, "block_merge"):
+        task, active = schedule.stage_task(PLAN, "block_merge")
+        if active:
+            block_merge_stage(
+                mb,
+                task,
+                ops,
+                cap,
+                block_topk,
+                block_take,
+                NS,
+                TOPK_B,
+                MVEC,
+                "block_merge",
+            )
+    trace.flush(table, trace_buf)
+
+
+def block_topk_capacity(block_topk: int) -> int:
+    """The select body's power-of-two pick capacity for ``block_topk``
+    output slots (the regular launcher's ``TOPK``)."""
+    return max(INDEX_TOPK, triton.next_power_of_2(int(block_topk)))
+
+
+def launch_k2i(
+    scratch,
+    step,
+    values,
+    scales,
+    weights,
+    cache_2d,
+    table,
+    visible,
+    candidates,
+    row_out,
+    row_lens,
+    block_out,
+    block_lens,
+    block_take,
+    trace_buf=None,
+):
+    """Score and select ``R`` packed index queries in one K2i launch.
+
+    Args:
+        scratch: int64 mailbox scratch of ``scratch_pairs()`` pairs at least
+            (zeros once; any launch tags after that).
+        step: int32 [1] device step counter: the launch tag is
+            ``step * 64 + 1``; a new value every launch on this scratch.
+        values, scales, weights: ``_pack_index_q``'s planes, ``[R, 32, 64]``
+            u8, ``[R, 32]`` int32 (UE8M0 words) and ``[R, 32]`` FP32.
+        cache_2d: ``[pages, 64 * 68]`` u8 index plane (unit inner stride).
+        table: int ``[R, pages]`` (rows may repeat) index page ids.
+        visible: int ``[R]`` visible index rows.
+        candidates: None (Full) or int32 ``[R, 2048]`` candidate blocks.
+        row_out, row_lens: int32 ``[R, 512]`` and ``[R]`` destinations.
+        block_out, block_lens: int32 ``[R, n]`` and ``[R]``: the candidate
+            blocks when ``block_take`` > 0 (the candidate source).
+        block_take: the regular block select's ``k`` (0: no blocks).
+
+    Returns:
+        The work buffer, whose first ``R x width`` words are the logits
+        (``[R, width]`` FP32), for tests.
+    """
+    import torch
+
+    rows = values.shape[0]
+    width = (
+        int(candidates.shape[1]) * CANDIDATE_BLOCK_ROWS
+        if candidates is not None
+        else int(table.shape[1]) * PAGE_ROWS
+    )
+    if candidates is not None and candidates.shape[1] != CANDIDATE_BLOCKS:
+        raise ValueError(f"K2i candidates are [{rows}, {CANDIDATE_BLOCKS}]")
+    cfg = config(rows, width, candidates is not None)
+    ns, sub = cfg["NS"], cfg["SUB"]
+    blocks = block_take > 0
+    plan = k2i_plan(rows, ns, sub, blocks)
+    block_topk = int(block_out.shape[1]) if blocks else 0
+    topk_b = block_topk_capacity(max(block_topk, 1))
+    work = torch.empty(
+        work_words(rows, ns, width, block_topk),
+        dtype=torch.float32,
+        device=values.device,
+    )
+    if table.stride(1) != 1:
+        raise ValueError("K2i needs a unit inner page-table stride")
+    operands = (
+        values,
+        scales.view(torch.uint8).reshape(rows, INDEX_HEADS, INDEX_DIM // 32),
+        weights,
+        cache_2d,
+        table,
+        visible,
+        work if candidates is None else candidates,
+        work,
+        row_out,
+        row_lens,
+        block_out if blocks else row_out,
+        block_lens if blocks else row_lens,
+    )
+    k2i_kernel[(plan.grid,)](
+        scratch,
+        step,
+        operands,
+        table.stride(0),
+        int(table.shape[1]),
+        int(cache_2d.shape[0]),
+        int(cache_2d.stride(0)),
+        width,
+        cfg["slice_cols"],
+        min(INDEX_TOPK, width),
+        block_topk,
+        int(block_take),
+        trace_buf,
+        plan.key,
+        ns,
+        sub,
+        -1 if candidates is None else CANDIDATE_BLOCKS,
+        blocks,
+        topk_b,
+        width % 4 == 0,
+        (width // 8) % 4 == 0,
+        (ns * block_topk) % 4 == 0,
+        num_warps=NUM_WARPS,
+        enable_fp_fusion=False,
+        **_compile_options(),
+    )
+    return work
+
+
+def _compile_options() -> dict:
+    from tokenspeed_kernel_amd._extern import extern_compile_options
+
+    return extern_compile_options()
+
+
+__all__ = [
+    "GRID",
+    "K2iOperands",
+    "NUM_WARPS",
+    "REGIONS",
+    "block_topk_capacity",
+    "config",
+    "k2i_kernel",
+    "k2i_plan",
+    "launch_k2i",
+    "scratch_pairs",
+    "work_words",
+]
