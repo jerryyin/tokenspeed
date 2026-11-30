@@ -60,7 +60,6 @@ from tokenspeed_kernel.benchmark.graph import PreparedInvocation
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
 
-HIDDEN = 5120
 # (name, N, K) per layout; one decoder layer's decode GEMMs.
 SHAPES = {
     "tp4": [
