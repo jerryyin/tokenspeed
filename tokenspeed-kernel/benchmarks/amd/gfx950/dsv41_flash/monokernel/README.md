@@ -16,8 +16,13 @@ a step tag per launch.
   bit-for-bit check of one layer: `--part attn` runs the chained
   attention -> `wo_a` -> `wo_b` -> in-kernel all-reduce -> FFN mHC seam launch
   on `--world` GPUs (one process a rank, Iris all-reduce on the regular side),
-  `--part shared` the shared-expert launch on one GPU. Inputs and references
-  are the GPU tests' own. Enablement numbers, not claims.
+  `--part shared` the shared-expert launch on one GPU, `--part moe` the
+  stand-alone MoE launches (router -> shared expert -> routed experts with
+  the shared join and the in-kernel MoE all-reduce) on `--world` GPUs
+  against the regular MoE block (router, shared expert, routed MXFP4 MoE,
+  `torch.add`, Iris all-reduce), with each part timed alone, `--trace`
+  spans of the experts launch and its tile / prefetch probes. Inputs and
+  references are the GPU tests' own. Enablement numbers, not claims.
 - `decode_step_bench.py`: the served decode round at TP4 on the checkpoint,
   one headless engine with and one without `--decode-monokernel` (built with
   `test/runtime/test_deepseek_v41_monokernel_decode.py`'s `engine_args`),

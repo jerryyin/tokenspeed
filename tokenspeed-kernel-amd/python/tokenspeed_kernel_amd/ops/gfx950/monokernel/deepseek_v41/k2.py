@@ -690,13 +690,20 @@ def experts_kernel(
     RANK: gl.constexpr,
     WORLD: gl.constexpr,
     TWO_SHOT: gl.constexpr,
+    X_CACHE: gl.constexpr = ".cv",
 ):
     """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
     ``strides`` the int32 ``experts.stride_table``) of a rank, joined with its shared partial
     when ``JOIN`` (``experts_constants``); launch with
     ``num_warps=experts.NUM_WARPS``. At ``WORLD`` > 1 the rank's MoE
     partial is all-reduced in the launch into ``reduced`` (``bases``: the
-    peers' scratch bases, as ``attn_wo_kernel`` takes them)."""
+    peers' scratch bases, as ``attn_wo_kernel`` takes them). ``X_CACHE``:
+    the stage programs' cache modifier for the activation rows and top-k
+    IDs other CTAs wrote, ``".cv"``. ``".cg"`` (not volatile) is a speed
+    probe only (``k2_bench.py --experts-x-cache``): it is not coherent with
+    another CTA's write-through stores, so it is never served or tested;
+    measured, it was no faster, so the volatile loads are not what makes
+    the stage tasks slow."""
     table = trace.allocate(trace_buf)
     if WORLD > 1:
         peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
@@ -723,6 +730,7 @@ def experts_kernel(
         RANK,
         WORLD,
         TWO_SHOT,
+        X_CACHE,
     )
     trace.flush(table, trace_buf)
 
@@ -754,12 +762,26 @@ def experts_constants(
     }
 
 
-def experts_plan(rows: int, inter: int, world: int = 1) -> Plan:
+def experts_plan(
+    rows: int,
+    inter: int,
+    world: int = 1,
+    grid: int = GRID,
+    block_n: int | None = None,
+) -> Plan:
     # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
     # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
-    block_n = experts.regular_config(rows, inter)["S2_BLOCK_N"]
+    # ``grid``: resident CTAs (512 = two 4-wave CTAs a CU, which a build of
+    # at most 256 / 2 VGPR pairs allows: the regular tiles' 205 VGPRs do,
+    # prefetch 8's 253 do not, and a 512 grid then hangs until the
+    # stuck-poll fail-stop; a probe of how much the rounds of latency-bound
+    # tasks cost, not a served layout). ``block_n``: the
+    # down tile's columns (the regular dispatch's by default; the launch's
+    # ``S2_BLOCK_N`` must be the same).
+    if block_n is None:
+        block_n = experts.regular_config(rows, inter)["S2_BLOCK_N"]
     return Plan(
-        grid=GRID,
+        grid=grid,
         stages=experts.stages(
             {
                 "ex_quant": 160,

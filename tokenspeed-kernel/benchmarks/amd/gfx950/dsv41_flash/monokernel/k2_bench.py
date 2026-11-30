@@ -72,6 +72,27 @@ dispatch ordinal (1-based, counted per kernel name as rocprofv3's
 ``ATT_KERNEL_ITERATION_RANGE`` counts them) to pass as
 ``ATT_KERNEL_ITERATION_RANGE='[n-n]'``.
 
+``--part moe`` (``--world`` GPUs, one process a GPU): the stand-alone MoE
+launches, ``k2.router_kernel`` -> ``k2.shared_kernel`` -> ``k2.experts_kernel``
+(``JOIN`` of the shared partial, in-kernel MoE all-reduce), against the
+regular MoE block on one stream: the router GEMV + sqrt-softplus top-6, the
+shared expert's ``mm`` -> ``silu_and_mul_quantize_fp8_group32`` -> ``mm``,
+the precomputed-route MXFP4 MoE, ``torch.add(routed, shared)`` into the Iris
+producer buffer and ``iris_all_reduce_symmetric``. The router and shared
+expert are also timed alone on both sides (``k2_router_minus_step_us``,
+``regular_router_us``, ...), and the experts launch alone
+(``k2_experts_minus_step_us``); ``--trace`` adds rank 0's per-stage spans of
+one traced experts launch (``experts_trace_us``). Probes of the experts
+launch (enablement only): ``--experts-prefetch`` (stage 1's K-loop
+prefetch depth), ``--experts-block-n`` (the down tile; the bits are
+checked), ``--experts-grid 512`` (two CTAs a CU: the launch hangs until the
+stuck-poll fail-stop when its build allows one CTA a CU only) and
+``--experts-x-cache .cg`` (non-volatile loads of rows other CTAs wrote:
+a speed probe, not coherent). Serving runs the shared expert on an aux stream,
+so the regular chain is the serialized cost, the ceiling of chaining these
+stages into the K2 launch. Inputs are the stage tests' own
+(``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
+
 ``--summarize FILE...`` (no GPU) reads files of these JSON lines, one file a
 tree or variant, and prints per file and row count: the runs, rank 0's K2
 per layer minus the step (``k2_minus_step_us``) of each run with their median
@@ -708,6 +729,395 @@ def bench_attn(
     }
 
 
+# --- MoE: router + shared expert + routed experts + MoE all-reduce (TP group)
+
+
+def _moe_worker(
+    rank,
+    port,
+    world,
+    rows,
+    layers,
+    replays,
+    results,
+    only=None,
+    trace=False,
+    experts_grid=256,
+    experts_prefetch=None,
+    experts_block_n=None,
+    experts_x_cache=None,
+):
+    """``--part moe`` on one rank: the stand-alone MoE launches
+    (``k2.router_kernel`` -> ``k2.shared_kernel`` -> ``k2.experts_kernel``
+    with ``JOIN`` and the in-kernel MoE all-reduce) against the regular MoE
+    block on one stream (the router GEMV + sqrt-softplus top-6, the shared
+    expert's ``mm`` -> ``silu_and_mul_quantize_fp8_group32`` -> ``mm``, the
+    precomputed-route MXFP4 MoE, ``torch.add(routed, shared)`` into the Iris
+    producer buffer and ``iris_all_reduce_symmetric``). Inputs and
+    references are the stage tests' own (``test_deepseek_v41_{route,shared,
+    experts}_gfx950.py``); rows and routes replicated over the ranks, each
+    rank its own expert shard and shared-expert weights."""
+    import test_deepseek_v41_experts_gfx950 as te
+    import test_deepseek_v41_route_gfx950 as tr
+    import test_deepseek_v41_shared_gfx950 as ts
+    import torch.distributed as dist
+    from tokenspeed_kernel.ops.communication._iris import get_or_create_context
+    from tokenspeed_kernel.ops.communication.iris import (
+        create_iris_state,
+        iris_acquire_outputs,
+        iris_all_reduce_symmetric,
+    )
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+    from tokenspeed_kernel_amd._extern import extern_compile_options
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        experts,
+        k2,
+        route,
+        shared,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+        HIDDEN,
+        ROUTED,
+        ROUTED_SCALE,
+        SWIGLU_LIMIT,
+        TOPK,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+        gluon_mxfp_precomputed_mxfp4_fused_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+        empty_swizzled_cdna4_mxfp4_scale,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{rank}")
+        heap = 256 << 20
+        state = create_iris_state(
+            dist.group.WORLD, rank, 0, rows * HIDDEN, torch.bfloat16, heap, dev
+        )
+        ctx = get_or_create_context(heap_size=heap)
+        inter = te.INTER
+        r_plan = k2.router_plan(rows)
+        s_plan = k2.shared_plan(rows, inter)
+        e_plan = k2.experts_plan(
+            rows, inter, world, grid=experts_grid, block_n=experts_block_n
+        )
+        s_const = k2.shared_constants(rows, inter)
+        e_const = k2.experts_constants(rows, inter, rank=rank, world=world)
+        if experts_prefetch is not None:
+            # Stage 1's K-loop prefetch depth (load timing only; the
+            # arithmetic and its order are unchanged, so the bits are too).
+            e_const["PREFETCH"] = experts_prefetch
+        if experts_block_n is not None:
+            # The down tile's columns: each output element's K order and
+            # MFMA are the same at any tile width, which the layer-0 check
+            # confirms against the regular kernel.
+            e_const["S2_BLOCK_N"] = experts_block_n
+        if experts_x_cache is not None:
+            # A speed probe only: not coherent with other CTAs' stores
+            # (k2.experts_kernel), so the layer-0 check can pass by luck.
+            e_const["X_CACHE"] = experts_x_cache
+        r_scratch = torch.zeros(r_plan.scratch_pairs, dtype=torch.int64, device=dev)
+        s_scratch = torch.zeros(s_plan.scratch_pairs, dtype=torch.int64, device=dev)
+        e_scratch = ctx.zeros((e_plan.scratch_pairs,), dtype=torch.int64)
+        step = torch.full((1,), 1, dtype=torch.int32, device=dev)
+        (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
+        f32 = dict(device=dev)
+        layer = []
+        for i in range(layers):
+            # The FFN input and the gate replicated (one seed a layer); the
+            # shared expert's and the experts' weights per rank.
+            x, w_r, bias, hash_table, token_ids = tr._inputs(rows, 900 + 13 * rows + i)
+            codes, scales = quantize_fp8(
+                x,
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="ue8m0",
+                enable_pdl=False,
+                override=None,
+                solution=None,
+            )
+            _, _, w_gu, w_gu_s, w_dn, w_dn_s = ts._inputs(
+                rows, 300 + 1000 * rank + i, "typical"
+            )
+            wt = te._weights(4100 + 17 * rank + 1009 * i)
+            r_out = (
+                torch.empty((route.SPLITS, rows, ROUTED), **f32),
+                torch.empty((rows, TOPK), **f32),
+                torch.empty((rows, TOPK), dtype=torch.int32, **f32),
+            )
+            r_ops = (x, w_r, r_out[0], bias, hash_table, token_ids, r_out[1], r_out[2])
+            act_codes = torch.empty((rows, inter), dtype=torch.uint8, **f32)
+            act_scales = torch.empty((rows, inter // 32), dtype=torch.uint8, **f32)
+            sh_out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, **f32)
+            s_ops = (
+                *(codes, scales, w_gu, w_gu_s),
+                torch.empty(s_const["SPLITS"], rows, 2 * inter, **f32),
+                act_codes.view(torch.float8_e4m3fn),
+                act_scales,
+                *(w_dn, w_dn_s, sh_out),
+            )
+            q = torch.empty((rows, HIDDEN // 2), dtype=torch.uint8, **f32)
+            q_scale = empty_swizzled_cdna4_mxfp4_scale(rows, HIDDEN // 32, device=dev)
+            mid = torch.empty((rows * TOPK, inter // 2), dtype=torch.uint8, **f32)
+            mid_scale = empty_swizzled_cdna4_mxfp4_scale(
+                rows * TOPK, inter // 32, device=dev
+            )
+            joined = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, **f32)
+            reduced = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, **f32)
+            strides = torch.tensor(
+                experts.stride_table(
+                    q_scale, wt.w13, wt.w13_scale, mid_scale, wt.w2, wt.w2_scale
+                ),
+                dtype=torch.int32,
+                **f32,
+            )
+            e_ops = (
+                *(x, q, q_scale, wt.w13, wt.w13_scale, r_out[2], r_out[1]),
+                *(mid, mid_scale, wt.w2, wt.w2_scale, sh_out, joined),
+            )
+            layer.append(
+                dict(
+                    x=x,
+                    w_r=w_r,
+                    bias=bias,
+                    codes=codes,
+                    scales=scales,
+                    sh=(w_gu, w_gu_s, w_dn, w_dn_s),
+                    wt=wt,
+                    r_ops=r_ops,
+                    s_ops=s_ops,
+                    e_ops=e_ops,
+                    strides=strides,
+                    r_out=r_out,
+                    sh_out=sh_out,
+                    joined=joined,
+                    reduced=reduced,
+                )
+            )
+
+        def router(i):
+            k2.router_kernel[(r_plan.grid,)](
+                r_scratch,
+                step,
+                layer[i]["r_ops"],
+                None,
+                r_plan.key,
+                True,
+                False,
+                True,
+                ROUTED_SCALE,
+                num_warps=route.NUM_WARPS,
+                **extern_compile_options(),
+            )
+
+        def shared_expert(i):
+            k2.shared_kernel[(s_plan.grid,)](
+                s_scratch,
+                step,
+                layer[i]["s_ops"],
+                None,
+                PLAN=s_plan.key,
+                **s_const,
+                num_warps=shared.NUM_WARPS,
+                **extern_compile_options(),
+            )
+
+        def routed(i, trace_buf=None):
+            d = layer[i]
+            k2.experts_kernel[(e_plan.grid,)](
+                e_scratch,
+                step,
+                d["e_ops"],
+                d["strides"],
+                state.peers.bases,
+                d["reduced"],
+                trace_buf,
+                PLAN=e_plan.key,
+                **e_const,
+                num_warps=experts.NUM_WARPS,
+                **extern_compile_options(),
+            )
+
+        def launch(i):
+            router(i)
+            shared_expert(i)
+            routed(i)
+
+        def reg_router(i):
+            d = layer[i]
+            _, weights, ids = tr._regular(d["x"], d["w_r"], d["bias"], None, None, False)
+            return weights, ids
+
+        def reg_shared(i):
+            d = layer[i]
+            w_gu, w_gu_s, w_dn, w_dn_s = d["sh"]
+            gate_up = ts._mm(d["codes"], d["scales"], w_gu, w_gu_s)
+            a_codes, a_scales = ts.silu_and_mul_quantize_fp8_group32(
+                gate_up, SWIGLU_LIMIT
+            )
+            return ts._mm(a_codes, a_scales, w_dn, w_dn_s)
+
+        def reg_routed(i, weights, ids, sh):
+            d = layer[i]
+            wt = d["wt"]
+            out = gluon_mxfp_precomputed_mxfp4_fused_moe(
+                d["x"],
+                weights,
+                ids,
+                wt.w13_weight,
+                wt.w2_weight,
+                w13_mx_scale=wt.w13_mx_scale,
+                w2_mx_scale=wt.w2_mx_scale,
+                expert_start=0,
+                global_num_experts=ROUTED,
+                do_finalize=True,
+                x_quantized=None,
+                **te.SWIGLU,
+            )
+            torch.add(out, sh, out=target)
+            (red,) = iris_all_reduce_symmetric(state, (target,))
+            return red
+
+        def regular(i):
+            weights, ids = reg_router(i)
+            sh = reg_shared(i)
+            return weights, ids, sh, reg_routed(i, weights, ids, sh)
+
+        torch.cuda.synchronize()
+        dist.barrier()
+        step.add_(1)
+        launch(0)
+        torch.cuda.synchronize()
+        dist.barrier()
+        ref = regular(0)
+        torch.cuda.synchronize()
+        d = layer[0]
+        checks = {
+            "route_weights": torch.equal(d["r_out"][1], ref[0]),
+            "route_ids": torch.equal(d["r_out"][2], ref[1]),
+            "shared": torch.equal(d["sh_out"], ref[2]),
+            "reduced": torch.equal(d["reduced"], ref[3]),
+        }
+        dist.barrier()
+        extra = {
+            "k2_router": lambda i: (step.add_(1), router(i)),
+            "k2_shared": lambda i: (step.add_(1), shared_expert(i)),
+            "k2_experts": lambda i: (step.add_(1), routed(i)),
+            "regular_router": reg_router,
+            "regular_shared": reg_shared,
+        }
+        graphs = _capture(
+            layers, step, launch, regular, sync=dist.barrier, extra=extra, only=only
+        )
+        us = {}
+        for name, g in graphs.items():
+            torch.cuda.synchronize()
+            dist.barrier()
+            us[name] = _median_us(g, replays)
+        summary = _summary(us, layers)
+        per = summary["us_per_layer"]
+        for name in ("k2_router", "k2_shared", "k2_experts"):
+            if name in per and "step" in per:
+                summary[f"{name}_minus_step_us"] = (
+                    per[name]["median"] - per["step"]["median"]
+                )
+        spans = None
+        if trace:
+            # The first traced launch compiles the traced build, at a
+            # different time on each rank; the second is the one reported.
+            for _ in range(2):
+                torch.cuda.synchronize()
+                dist.barrier()
+                step.add_(1)
+                spans = _spans(lambda buf: routed(0, buf), e_plan, experts.NUM_WARPS)
+        results[rank] = {
+            "bits_equal_layer0": all(checks.values()),
+            "checks_layer0": checks,
+            **summary,
+            "experts_trace_us": spans,
+        }
+        torch.cuda.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def bench_moe(
+    rows,
+    world,
+    layers,
+    replays,
+    only=None,
+    trace=False,
+    experts_grid=256,
+    experts_prefetch=None,
+    experts_block_n=None,
+    experts_x_cache=None,
+) -> dict:
+    import torch.multiprocessing as mp
+
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    manager = mp.Manager()
+    results = manager.dict()
+    mp.spawn(
+        _moe_worker,
+        args=(
+            port,
+            world,
+            rows,
+            layers,
+            replays,
+            results,
+            only,
+            trace,
+            experts_grid,
+            experts_prefetch,
+            experts_block_n,
+            experts_x_cache,
+        ),
+        nprocs=world,
+        join=True,
+    )
+    ranks = [results[r] for r in range(world)]
+    r0 = ranks[0]
+    return {
+        "part": "moe",
+        "rows": rows,
+        "world": world,
+        "layers": layers,
+        "replays": replays,
+        "experts_grid": experts_grid,
+        "experts_prefetch": experts_prefetch,
+        "experts_block_n": experts_block_n,
+        "experts_x_cache": experts_x_cache,
+        "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
+        "checks_layer0_rank0": r0["checks_layer0"],
+        "us_per_layer": r0["us_per_layer"],
+        "k2_minus_step_us": r0["k2_minus_step_us"],
+        "k2_router_minus_step_us": r0.get("k2_router_minus_step_us"),
+        "k2_shared_minus_step_us": r0.get("k2_shared_minus_step_us"),
+        "k2_experts_minus_step_us": r0.get("k2_experts_minus_step_us"),
+        "regular_us": r0["regular_us"],
+        "regular_router_us": r0.get("regular_router_us"),
+        "regular_shared_us": r0.get("regular_shared_us"),
+        "saving_us": r0["saving_us"],
+        "ranks_k2_minus_step_us": [r["k2_minus_step_us"] for r in ranks],
+        "ranks_regular_us": [r["regular_us"] for r in ranks],
+        "experts_trace_us": r0["experts_trace_us"],
+    }
+
+
 def main() -> None:
     if "--summarize" in sys.argv[1:]:
         summary = argparse.ArgumentParser(description="summarize k2_bench JSON lines")
@@ -716,11 +1126,11 @@ def main() -> None:
             print(json.dumps(row), flush=True)
         return
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--part", choices=("shared", "attn"), required=True)
+    parser.add_argument("--part", choices=("shared", "attn", "moe"), required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=[6, 48])
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--replays", type=int, default=50)
-    parser.add_argument("--world", type=int, default=4, help="attn: TP ranks")
+    parser.add_argument("--world", type=int, default=4, help="attn / moe: TP ranks")
     parser.add_argument(
         "--context", type=int, default=70000, help="attn: the test's context length"
     )
@@ -745,6 +1155,35 @@ def main() -> None:
     parser.add_argument(
         "--att-launches", type=int, default=3, help="eager launches for --att-dispatch"
     )
+    parser.add_argument(
+        "--experts-grid",
+        type=int,
+        choices=(256, 512),
+        default=256,
+        help="moe: resident CTAs of the experts launch (512: two a CU, a probe)",
+    )
+    parser.add_argument(
+        "--experts-prefetch",
+        type=int,
+        default=None,
+        help="moe: override stage 1's K-loop prefetch depth (the regular "
+        "dispatch's choice by default; a probe)",
+    )
+    parser.add_argument(
+        "--experts-block-n",
+        type=int,
+        choices=(16, 32, 64, 128),
+        default=None,
+        help="moe: override the down stage's column tile (the regular "
+        "dispatch's by default; a probe, checked bit for bit)",
+    )
+    parser.add_argument(
+        "--experts-x-cache",
+        choices=(".cv", ".cg"),
+        default=None,
+        help="moe: the experts stages' modifier for rows other CTAs wrote "
+        "(.cv by default; .cg is a speed probe only, not coherent)",
+    )
     args = parser.parse_args()
     only = "k2" if args.only_k2 else "regular" if args.only_regular else None
     if args.att_dispatch is not None and args.part != "attn":
@@ -752,6 +1191,19 @@ def main() -> None:
     for rows in args.rows:
         if args.part == "shared":
             result = bench_shared(rows, args.layers or 16, args.replays, args.trace)
+        elif args.part == "moe":
+            result = bench_moe(
+                rows,
+                args.world,
+                args.layers or 4,
+                args.replays,
+                only,
+                args.trace,
+                args.experts_grid,
+                args.experts_prefetch,
+                args.experts_block_n,
+                args.experts_x_cache,
+            )
         else:
             result = bench_attn(
                 rows,

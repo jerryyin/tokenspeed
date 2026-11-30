@@ -408,6 +408,7 @@ def ug_stage(
     LIMIT: gl.constexpr,
     BETA: gl.constexpr,
     STAGE: gl.constexpr,
+    X_CACHE: gl.constexpr = ".cv",
 ):
     """Stage 1's program ``task`` (route ``task // slices``, gate/up slice
     ``task % slices``) after its row's ``ex_q`` flag."""
@@ -458,7 +459,7 @@ def ug_stage(
         LIMIT,
         BETA,
         PREFETCH,
-        ".cv",
+        X_CACHE,
         ".wt",
     )
     mb.raise_flag("ex_ug", task)
@@ -477,6 +478,7 @@ def down_stage(
     SLOT_PARALLEL: gl.constexpr,
     JOIN: gl.constexpr,
     STAGE: gl.constexpr,
+    X_CACHE: gl.constexpr = ".cv",
 ):
     """Stage 2's program ``task`` (row ``task // tiles``) after every
     ``ex_ug`` flag of its row; with ``JOIN`` the shared partial is added."""
@@ -530,7 +532,7 @@ def down_stage(
         False,
         SLOT_PARALLEL,
         ops.shared,
-        ".cv",
+        X_CACHE,
         ".wt",
         JOIN,
     )
@@ -594,12 +596,16 @@ def expert_stages(
     RANK: gl.constexpr = 0,
     WORLD: gl.constexpr = 1,
     TWO_SHOT: gl.constexpr = False,
+    X_CACHE: gl.constexpr = ".cv",
 ):
     """The quantize rows, then the stage-1 tasks in rounds, then the
     stage-2 tasks in rounds, then (``WORLD`` > 1) the row pushes and the
     MoE all-reduce into ``reduced`` in the regular Iris order
     (``wo.attn_reduce_stage`` on the MoE regions; ``TWO_SHOT`` as
-    ``wo.attn_reduce_two_shot``). A CTA's stages poll only earlier ones."""
+    ``wo.attn_reduce_two_shot``). A CTA's stages poll only earlier ones.
+    ``X_CACHE``: the cache modifier of the stage programs' loads of rows
+    other CTAs wrote (``".cv"``; another value is a speed probe only, see
+    ``k2.experts_kernel``)."""
     task, active = schedule.stage_task(PLAN, "ex_quant")
     if active:
         quant_stage(mb, task, ops, st, "ex_quant")
@@ -617,6 +623,7 @@ def expert_stages(
             LIMIT,
             BETA,
             "expert_ug",
+            X_CACHE,
         )
     first, rounds = schedule.stage_rounds(PLAN, "expert_down")
     for i in range(rounds):
@@ -631,6 +638,7 @@ def expert_stages(
             SLOT_PARALLEL,
             JOIN,
             "expert_down",
+            X_CACHE,
         )
     if WORLD > 1:
         task, active = schedule.stage_task(PLAN, "moe_push")
