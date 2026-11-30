@@ -572,3 +572,124 @@ def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch, tp) -> None:
             rows, 64, 128, 512, d.groups, d.o_rows, 1, tp, True, **mk._moe_args(tp)
         )
         assert c["MOE"] and c["INTER"] == width and c["WORLD"] == tp
+
+
+# --- K2i (TOKENSPEED_DSV41_MONOKERNEL_K2I=1, build step 6) -------------------
+
+
+def test_k2i_is_off_by_default() -> None:
+    """Without the switch the index sources keep the regular index_topk."""
+    if os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_K2I", "0") == "1":
+        pytest.skip("the switch is on in this environment")
+    assert not mk.K2I
+
+
+def _selection_layer(layer_id: int, indexer: bool):
+    """A layer as ``_selection`` reads it: an index source (or a layer
+    without an indexer) whose regular code is recorded, not run."""
+    rows = 6
+    calls = {}
+
+    def select_global(*args, **kwargs):
+        calls["select_global"] = (args, kwargs)
+        return "slots", "lens"
+
+    state = SimpleNamespace(
+        buffers=SimpleNamespace(view=lambda name, *shape: torch.zeros(*shape)),
+        k2i_scratch=torch.zeros(4, dtype=torch.int64),
+        tags=torch.arange(80, dtype=torch.int32),
+    )
+    state.tag = lambda layer, launch: state.tags[2 * layer + launch :][:1]
+    attn = SimpleNamespace(
+        is_kv_source=False,
+        compress_ratio=2,
+        indexer=(
+            SimpleNamespace(wq_b=SimpleNamespace(quant_method=None))
+            if indexer
+            else None
+        ),
+        rotary_emb=None,
+    )
+    if indexer:
+        attn.indexer = _Indexer(attn.indexer.wq_b)
+    layer = SimpleNamespace(attn=attn, layer_id=layer_id, monokernel_state=state)
+    backend = SimpleNamespace(
+        indexer_needs_scores=lambda *a: True, select_global=select_global
+    )
+    ctx = _ctx(ForwardMode.DECODE, rows)
+    positions = torch.arange(rows)
+    out = mk.DeepseekV41MonokernelLayer._selection(
+        layer, rows, positions, positions, ctx, backend
+    )
+    assert out == ("slots", "lens")
+    return calls["select_global"], state
+
+
+class _Indexer:
+    def __init__(self, wq_b):
+        self.wq_b = wq_b
+
+    def __call__(self, x, q_input, q_scale, positions, rope):
+        return torch.zeros(x.shape[0], 32, 128), torch.zeros(x.shape[0], 32)
+
+
+def test_k2i_binds_the_index_sources_selection(monkeypatch) -> None:
+    """With the switch an index source's select_global gets K2i's
+    index_topk on the state's K2i scratch, tagged with the layer's K1 tag;
+    a layer without an indexer (Reuse) and the switch off get none."""
+    monkeypatch.setattr(mk, "K2I", True)
+    (args, kwargs), state = _selection_layer(8, indexer=True)
+    op = kwargs["index_topk"]
+    assert op.func is mk.k2i_index_topk
+    assert op.args[0] is state.k2i_scratch
+    assert int(op.args[1]) == int(state.tag(8, 0)) == 16
+    assert op.args[1].data_ptr() == state.tags[16:].data_ptr()
+    (_, kwargs), _ = _selection_layer(9, indexer=False)
+    assert "index_topk" not in kwargs
+    monkeypatch.setattr(mk, "K2I", False)
+    (_, kwargs), _ = _selection_layer(8, indexer=True)
+    assert "index_topk" not in kwargs
+
+
+def test_k2i_index_topk_keeps_the_regular_op_for_unserved_inputs(
+    monkeypatch,
+) -> None:
+    """A head process group, a solution restriction, more rows than a K2i
+    launch takes, another top-k or a non-MXFP4 index plane run
+    dsv41.index_topk with the same arguments and slots."""
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    calls = []
+
+    def regular(*args, slots=None):
+        calls.append((args, slots))
+        return "regular"
+
+    monkeypatch.setattr(dsv41, "index_topk", regular)
+
+    def args(rows=6, topk=512, row_bytes=68):
+        return (
+            torch.zeros(rows, 32, 128, dtype=torch.bfloat16),
+            torch.zeros(rows, 32),
+            torch.zeros(4, 64, row_bytes, dtype=torch.uint8),
+            torch.zeros(rows, 3, dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+            None,
+            topk,
+            0,
+            8,
+            rows,
+            256,
+        )
+
+    scratch, step = torch.zeros(4, dtype=torch.int64), torch.zeros(1)
+    cases = [
+        (*args(), object(), None, None),
+        (*args(), None, None, "triton"),
+        (*args(rows=49), None, None, None),
+        (*args(topk=256), None, None, None),
+        (*args(row_bytes=132), None, None, None),
+    ]
+    for case in cases:
+        assert mk.k2i_index_topk(scratch, step, *case, None, slots="s") == "regular"
+        assert calls.pop() == (case + (None,), "s")

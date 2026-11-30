@@ -1521,6 +1521,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         *,
         projected_partition: InterleavedQueryPlan | None = None,
         query_shard: QueryShardPlan | None,
+        index_topk=None,
     ):
         """Select/reuse request-local global rows; return (physical slots, lengths).
 
@@ -1543,8 +1544,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         owner-local history retains per-request windows. Canonical replicated-cache
         prefill batches request windows into one index_topk call within the
         index_logit_rows budget. TP gathers Q/weight once per call.
+        index_topk: None for dsv41.index_topk, or a callable with its
+        signature and contract that scores and selects instead (the decode
+        monokernel's K2i launch); Reuse, local-index and KVP windows ignore it.
         """
         from tokenspeed_kernel.ops.attention import dsv41
+
+        topk_op = dsv41.index_topk if index_topk is None else index_topk
 
         if (
             positions.numel() > self.spec.max_query_tokens
@@ -1935,9 +1941,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 geometry.kernel_metadata,
             )
             if slot_request is None:
-                dsv41.index_topk(*topk_args)
+                topk_op(*topk_args)
             else:
-                dsv41.index_topk(*topk_args, slots=slot_request)
+                topk_op(*topk_args, slots=slot_request)
                 selected_slots = slot_request.out
             del scoring_cache
         if partition is not None:

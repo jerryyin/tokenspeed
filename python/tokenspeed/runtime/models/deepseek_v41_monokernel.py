@@ -42,8 +42,11 @@ A served step of one layer runs:
    write on the KV owners (``DeepseekV41Attention._write_global_kv``), the
    indexer chain on the index sources (``DeepseekV41Indexer`` +
    ``backend.select_global``), and the backend's global selection on the
-   other compressed layers. K2i (the in-kernel score + top-k) replaces the
-   indexer part later.
+   other compressed layers. With ``TOKENSPEED_DSV41_MONOKERNEL_K2I=1``
+   (default off; TP4 and TP2) the index sources' score and selection run as
+   one K2i launch (``k2i.k2i_kernel``, build step 6) in place of the regular
+   scorer and select launches (:func:`k2i_index_topk`); the compressor, the
+   index query and the query pack keep the regular kernels.
 3. **K2** (``k2.attn_wo_kernel`` with ``world`` the attention TP, 4 or 2,
    and ``ffn_seam=True``): the
    selected attention over the SWA window and the selection, inverse RoPE,
@@ -78,6 +81,7 @@ symmetric heap (K2's peers write it), reserved at packing and allocated in
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from collections.abc import Mapping as MappingABC
@@ -142,6 +146,14 @@ FUSED_ATTN = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN", "0") == "1
 # test_attn_wo_moe_equals_regular{,_tp2}).
 CHAINED_MOE = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_MOE", "0") == "1"
 CHAINED_MOE_TP = (4, 2)
+# K2i (k2i.k2i_kernel, build step 6): the index sources' score and selection
+# (layers 2, 8, 14, 20 Full, 20's candidate blocks, 24-36 Reindex) as one
+# persistent launch instead of the regular scorer and select launches: off
+# unless TOKENSPEED_DSV41_MONOKERNEL_K2I=1. The index heads are replicated
+# on every rank, so the one build serves TP4 and TP2. Held to the regular
+# path's logits bits and selections
+# (test_deepseek_v41_k2i_gfx950.py test_k2i_equals_regular_*).
+K2I = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_K2I", "0") == "1"
 
 
 def _config_dict(config) -> dict:
@@ -193,6 +205,108 @@ def layer_tp(heads: int) -> int | None:
     if heads < 1 or TOTAL_HEADS % heads or TOTAL_HEADS // heads not in SERVED_TP:
         return None
     return TOTAL_HEADS // heads
+
+
+def k2i_index_topk(
+    scratch,
+    step,
+    index_q,
+    weights,
+    index_cache,
+    page_table,
+    visible_lens,
+    candidate_blocks,
+    topk,
+    candidate_topk,
+    candidate_block_size,
+    query_chunk_size,
+    score_chunk_size,
+    process_group,
+    out,
+    solution,
+    index_metadata=None,
+    slots=None,
+):
+    """``dsv41.index_topk`` (same arguments and contract after ``scratch``
+    and ``step``) with the gfx950 path's scorer and select launches replaced
+    by one K2i launch (``run_dsv41_csa2_index_topk_k2i``) on K2i's mailbox
+    ``scratch``, tagged by the device word ``step`` (the layer's K1 tag:
+    one K2i launch a layer and step). Inputs K2i does not serve
+    (``k2i_serves``, a head process group, a solution restriction) take
+    ``dsv41.index_topk`` unchanged. Like the regular gfx950 kernel, K2i takes
+    post-RoPE queries, so an ``IndexQueryInput`` is rotated first as the
+    dispatch does, and the slots are resolved after selecting."""
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+        k2i_serves,
+        run_dsv41_csa2_index_topk_k2i,
+    )
+
+    args = (
+        index_q,
+        weights,
+        index_cache,
+        page_table,
+        visible_lens,
+        candidate_blocks,
+        topk,
+        candidate_topk,
+        candidate_block_size,
+        query_chunk_size,
+        score_chunk_size,
+        process_group,
+        out,
+        solution,
+        index_metadata,
+    )
+    values = index_q.values if isinstance(index_q, dsv41.IndexQueryInput) else index_q
+    if (
+        solution is not None
+        or process_group is not None
+        or values.shape[1] > 32
+        or not k2i_serves(values, index_cache, page_table, candidate_blocks, topk, out)
+    ):
+        return dsv41.index_topk(*args, slots=slots)
+    if index_metadata is not None:
+        index_metadata.validate(page_table, visible_lens)
+    if isinstance(index_q, dsv41.IndexQueryInput):
+        index_q, weights = dsv41.index_query_rope_weights(
+            values.clone(),
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+        )
+    result = run_dsv41_csa2_index_topk_k2i(
+        index_q,
+        weights,
+        index_cache,
+        page_table,
+        visible_lens,
+        candidate_blocks,
+        topk,
+        candidate_topk,
+        candidate_block_size,
+        query_chunk_size,
+        score_chunk_size,
+        process_group,
+        out,
+        index_metadata,
+        scratch,
+        step,
+    )
+    if slots is not None:
+        slots.out.copy_(
+            dsv41.global_slots(
+                result[0],
+                slots.positions,
+                slots.requests,
+                slots.table,
+                slots.ratio,
+                slots.pages,
+            )
+        )
+    return result
 
 
 def _fp8_projection(proj, rows: int, cols: int, name: str, out: list[str]):
@@ -584,6 +698,10 @@ class DeepseekV41MonokernelState(MonokernelState):
         # The step's decode window (SWA write slots, read slots and lengths),
         # made by the first launching layer; start_step resets it.
         self.window: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # K2i's mailbox scratch (K2I): local (K2i makes no peer traffic),
+        # shared by the index sources, whose launches carry their layer's
+        # K1 tag; nothing clears it.
+        self.k2i_scratch = k2i_scratch(device) if K2I else None
 
     def start_step(self) -> None:
         super().start_step()
@@ -697,6 +815,13 @@ class DeepseekV41MonokernelState(MonokernelState):
             write, read, lens = window
             self.window = (write.to(torch.int64), read, lens)
         return self.window
+
+
+def k2i_scratch(device) -> torch.Tensor:
+    """K2i's mailbox scratch for every launch of up to ``MAX_ROWS`` rows."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import k2i
+
+    return torch.zeros(k2i.scratch_pairs(MAX_ROWS), dtype=torch.int64, device=device)
 
 
 def _moe_flat(device, tp: int, make) -> dict:
@@ -1030,6 +1155,12 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             index_q, index_weights = attn.indexer(
                 x, q_input, q_scale, positions, attn.rotary_emb
             )
+        extra = {}
+        if K2I and index_q is not None:
+            state = self.monokernel_state
+            extra["index_topk"] = functools.partial(
+                k2i_index_topk, state.k2i_scratch, state.tag(self.layer_id, 0)
+            )
         return backend.select_global(
             self.layer_id,
             index_q,
@@ -1040,6 +1171,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             None,
             projected_partition=None,
             query_shard=None,
+            **extra,
         )
 
     def _k2(self, rows, positions, swa_cache, read_slots, read_lens, selection, glob):
@@ -1251,10 +1383,14 @@ def enable_decode_monokernels(model) -> None:
     logger.info(
         f"Decode monokernel: all {len(layers)} {type(model).__name__} layers "
         + (
-            "(K1 + K2 a layer, the MoE chained into K2; the indexer keeps the "
-            "regular kernels)"
+            "(K1 + K2 a layer, the MoE chained into K2; "
             if CHAINED_MOE
-            else "(K1 + K2 a layer; the indexer and the MoE keep the regular kernels)"
+            else "(K1 + K2 a layer, the MoE on the regular kernels; "
+        )
+        + (
+            "K2i scores and selects on the index sources)"
+            if K2I
+            else "the indexer keeps the regular kernels)"
         )
     )
 
@@ -1279,6 +1415,7 @@ def prepare_monokernel_state(model, group, rank: int) -> None:
 
 __all__ = [
     "CHAINED_MOE",
+    "K2I",
     "MAX_ROWS",
     "SERVED_MAX_ROWS",
     "DeepseekV41MonokernelLayer",
@@ -1289,6 +1426,8 @@ __all__ = [
     "bind_moe",
     "enable_decode_monokernels",
     "forward_chain",
+    "k2i_index_topk",
+    "k2i_scratch",
     "layer_tp",
     "model_reasons",
     "prepare_monokernel_state",

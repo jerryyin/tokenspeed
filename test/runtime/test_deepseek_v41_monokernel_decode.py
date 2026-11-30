@@ -47,7 +47,10 @@ the layouts ``--decode-monokernel`` serves). The engines run on the first
 ``test_chained_moe_decode_equals_regular_decode`` (TP4 or TP2) starts the
 monokernel engine with ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1``, which chains
 the MoE into every layer's K2 launch (build step 5), against the same
-regular engine."""
+regular engine. ``test_k2i_decode_equals_regular_decode`` (TP4 or TP2) starts
+it with ``TOKENSPEED_DSV41_MONOKERNEL_K2I=1``, which scores and selects on
+every index source (layers 2, 8, 14, 20, 24-36) with one K2i launch (build
+step 6) instead of the regular indexer kernels."""
 
 from __future__ import annotations
 
@@ -167,6 +170,22 @@ def test_chained_moe_decode_equals_regular_decode(
     prompts = PROMPTS[:batch]
     regular = _generate(mode, False, prompts)
     monkeypatch.setenv("TOKENSPEED_DSV41_MONOKERNEL_MOE", "1")
+    monokernel = _generate(mode, True, prompts)
+    for i, ((ids, logprobs), (mk_ids, mk_logprobs)) in enumerate(
+        zip(regular, monokernel)
+    ):
+        assert mk_ids == ids, (mode, batch, i, ids, mk_ids)
+        assert mk_logprobs == logprobs, (mode, batch, i, logprobs, mk_logprobs)
+
+
+@pytest.mark.parametrize("mode", sorted(MODES))
+@pytest.mark.parametrize("batch", [1, 4])
+def test_k2i_decode_equals_regular_decode(mode: str, batch: int, monkeypatch) -> None:
+    """The monokernel engine with K2i on the index sources (the switch in
+    its environment) against the regular engine."""
+    prompts = PROMPTS[:batch]
+    regular = _generate(mode, False, prompts)
+    monkeypatch.setenv("TOKENSPEED_DSV41_MONOKERNEL_K2I", "1")
     monokernel = _generate(mode, True, prompts)
     for i, ((ids, logprobs), (mk_ids, mk_logprobs)) in enumerate(
         zip(regular, monokernel)
