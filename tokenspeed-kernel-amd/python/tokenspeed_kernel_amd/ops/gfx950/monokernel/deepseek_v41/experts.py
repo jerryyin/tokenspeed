@@ -673,18 +673,12 @@ def expert_stages(
     S2_BLOCK_K: gl.constexpr,
     SLOT_PARALLEL: gl.constexpr,
     JOIN: gl.constexpr,
-    reduced=None,
-    RANK: gl.constexpr = 0,
-    WORLD: gl.constexpr = 1,
-    TWO_SHOT: gl.constexpr = False,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = S1_BN,
 ):
     """The quantize rows, then the stage-1 tasks in rounds, then the
-    stage-2 tasks in rounds, then (``WORLD`` > 1) the row pushes and the
-    MoE all-reduce into ``reduced`` in the regular Iris order
-    (``wo.attn_reduce_stage`` on the MoE regions; ``TWO_SHOT`` as
-    ``wo.attn_reduce_two_shot``). A CTA's stages poll only earlier ones.
+    stage-2 tasks in rounds; at ``WORLD`` > 1 ``moe_reduce_stages``
+    follows. A CTA's stages poll only earlier ones.
     ``X_CACHE``: the cache modifier of the stage programs' loads of rows
     other CTAs wrote (``".cv"``; another value is a speed probe only, see
     ``k2.experts_kernel``)."""
@@ -724,26 +718,45 @@ def expert_stages(
             X_CACHE,
             UG_BLOCK_N,
         )
-    if WORLD > 1:
-        task, active = schedule.stage_task(PLAN, "moe_push")
-        if active:
-            push_stage(mb, task, ops, S2_BLOCK_N, RANK, WORLD, "moe_push")
-        first, rounds = schedule.stage_rounds(PLAN, "moe_reduce")
-        for i in range(rounds):
-            wo.attn_reduce_stage(
-                mb,
-                first + i * G,
-                reduced,
-                1,
-                RANK,
-                WORLD,
-                TWO_SHOT,
-                "moe_reduce",
-                "moe_red",
-                "moe_red_flag",
-                "moe_sum",
-                True,
-            )
+
+
+@gluon.jit
+def moe_reduce_stages(
+    mb,
+    ops,
+    PLAN: gl.constexpr,
+    S2_BLOCK_N: gl.constexpr,
+    reduced,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
+):
+    """The row pushes and the MoE all-reduce into ``reduced`` in the regular
+    Iris order (``wo.attn_reduce_stage`` on the MoE regions; ``TWO_SHOT`` as
+    ``wo.attn_reduce_two_shot``), after ``expert_stages`` at ``WORLD`` > 1.
+    ``mb`` carries the peers; ``expert_stages`` takes a mailbox without them
+    (``k2.experts_kernel`` loads the peers after the stage-2 rounds, so
+    they hold no registers there)."""
+    G: gl.constexpr = schedule.grid(PLAN)
+    task, active = schedule.stage_task(PLAN, "moe_push")
+    if active:
+        push_stage(mb, task, ops, S2_BLOCK_N, RANK, WORLD, "moe_push")
+    first, rounds = schedule.stage_rounds(PLAN, "moe_reduce")
+    for i in range(rounds):
+        wo.attn_reduce_stage(
+            mb,
+            first + i * G,
+            reduced,
+            1,
+            RANK,
+            WORLD,
+            TWO_SHOT,
+            "moe_reduce",
+            "moe_red",
+            "moe_red_flag",
+            "moe_sum",
+            True,
+        )
 
 
 __all__ = [
@@ -761,6 +774,7 @@ __all__ = [
     "regular_config",
     "stage_config",
     "load_strides",
+    "moe_reduce_stages",
     "peer_regions",
     "push_stage",
     "stages",

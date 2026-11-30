@@ -708,15 +708,14 @@ def experts_kernel(
     measured, it was no faster, so the volatile loads are not what makes
     the stage tasks slow."""
     table = trace.allocate(trace_buf)
-    if WORLD > 1:
-        peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
-        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table, peers)
-    else:
-        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
+    tag = mailbox.launch_tag(step, 0)
     ops = experts.ExpertOperands(*operands)
     st = experts.load_strides(strides, ALIGN_W13_STRIDE, ALIGN_W2_STRIDE)
+    # The expert stages touch no peer region: their mailbox has no peers,
+    # which are loaded only for the all-reduce, so the peer deltas hold no
+    # registers through the stage-1 and stage-2 rounds.
     experts.expert_stages(
-        mb,
+        mailbox.Mailbox(scratch, tag, PLAN, table),
         ops,
         st,
         PLAN,
@@ -729,13 +728,21 @@ def experts_kernel(
         S2_BLOCK_K,
         SLOT_PARALLEL,
         JOIN,
-        reduced,
-        RANK,
-        WORLD,
-        TWO_SHOT,
         X_CACHE,
         UG_BLOCK_N,
     )
+    if WORLD > 1:
+        peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
+        experts.moe_reduce_stages(
+            mailbox.Mailbox(scratch, tag, PLAN, table, peers),
+            ops,
+            PLAN,
+            S2_BLOCK_N,
+            reduced,
+            RANK,
+            WORLD,
+            TWO_SHOT,
+        )
     trace.flush(table, trace_buf)
 
 
