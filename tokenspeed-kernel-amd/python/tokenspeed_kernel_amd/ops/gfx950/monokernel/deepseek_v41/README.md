@@ -378,12 +378,13 @@ every placement change.
   `_mxfp4_quantize_block`'s arithmetic in Gluon (software RNE to E2M1, the
   power-of-two amax exponent - 2), scales stored in the CDNA4 swizzle;
   `expert_ug` (rows x 6 x 18 tasks at TP4, a route and 64-column gate/up
-  slice, SwiGLU limit 10 and the MXFP4 requantization fused) polls its
-  row's `ex_q`; `expert_down` (a row and down column tile; the regular
-  slot-parallel schedule on 64-column tiles where the regular kernel takes
-  16 below 12 rows and 32 from 12, and stage 1 prefetching 8 K tiles:
-  `experts.stage_config`, which changes no element's arithmetic) polls its
-  row's 108 `ex_ug` flags, sums the six routes in slot order and with
+  slice, rows x 6 x 9 of 128 columns from 8 rows, SwiGLU limit 10 and the
+  MXFP4 requantization fused, prefetching 4 K tiles) polls its row's `ex_q`;
+  `expert_down` (a row and down column tile; the regular slot-parallel
+  schedule on 128-column tiles where the regular kernel takes 16 below 12
+  rows and 32 from 12: `experts.stage_config`, which changes no element's
+  arithmetic) polls its row's `ex_ug` flags (108, or 54 from 8 rows), sums
+  the six routes in slot order and with
   `JOIN` adds the shared partial as `torch.add` does; `moe_push` (a row,
   CTAs 160..) puts the joined row as BF16 pairs to every rank's `moe_red`,
   and `moe_reduce` is `wo.attn_reduce_stage` on the MoE regions with one

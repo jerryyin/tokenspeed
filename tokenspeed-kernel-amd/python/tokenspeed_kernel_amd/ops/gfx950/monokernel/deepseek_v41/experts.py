@@ -64,8 +64,7 @@ GPU test still compares every output with ``torch.equal``. A persistent
 launch runs one task a CU at a time where the regular grid overlaps
 several programs a CU, so fewer, wider down tasks and deeper stage-1
 prefetch cut its rounds of latency-bound tasks (``k2_bench.py --part
-moe``: the experts launch at 6 rows 424 -> 200 us, at 12 rows 593 -> 379
-us, still far above the regular block's 77 / 109 us).
+moe`` times the launch against the regular MoE block).
 
 Technique (routed experts as stages of the decode megakernel, the shared
 expert joined in the down stage's epilogue): ATOM
@@ -174,13 +173,10 @@ def stage_config(rows: int, inter: int) -> dict[str, object]:
     ``UG_BLOCK_N`` stage-1 columns a task (the regular ``STAGE1_BLOCK_N``,
     ``UG_WIDE_BLOCK_N`` from ``UG_WIDE_ROWS`` rows). None changes an
     element's arithmetic (module docstring). Chosen with both weight
-    strides' alignment stated (``load_strides``), ``k2_bench.py --part moe``
-    at TP4, experts launch at 6 / 12 rows: 64-column down tasks, prefetch 8
-    and 64 stage-1 columns 72.6-73.4 / 119.6-120.6 us; 128-column down
-    tasks and prefetch 4 68.9 / 111.8; with 128 stage-1 columns too
-    71.7 / 104.0 (128 stage-1 columns alone 72.7-73.0 / 109.4-109.6). At
-    8 rows 128 stage-1 columns take 84.1-84.2 us against 64's 90.4-90.6,
-    so they start at 8 rows."""
+    strides' alignment stated (``load_strides``) by timing the experts
+    launch with ``k2_bench.py --part moe`` at TP4: 128-column down tasks
+    with prefetch 4 beat 64-column ones with prefetch 8 at 6 and 12 rows,
+    and 128 stage-1 columns are faster than 64 from 8 rows, not at 6."""
     config = dict(regular_config(rows, inter))
     if config["SLOT_PARALLEL"]:
         config["S2_BLOCK_N"] = DOWN_BLOCK_N
@@ -361,16 +357,13 @@ def load_strides(
     A stride read from memory carries no alignment, where the regular
     kernels' stride arguments are specialized (divisible by 16): the stage
     programs then load every weight tile a byte at a time
-    (``buffer_load_ubyte``, 18 for each 16-byte load; ATT of the experts
-    launch at 6 rows: buffer loads 62.5% of its latency, 1260 of its 1330
-    buffer loads byte loads). ``ALIGN_W13`` / ``ALIGN_W2`` state the
+    (``buffer_load_ubyte``, 18 for each 16-byte load), and those byte loads
+    dominate the launch's latency. ``ALIGN_W13`` / ``ALIGN_W2`` state the
     gate/up and down weights' expert strides as multiples of
-    ``W_STRIDE_ALIGN`` bytes; both are on. The gate/up one alone took the
-    launch from 202 / 382 us at 6 / 12 rows to 112 / 200 (``k2_bench.py
-    --part moe``), both to about 72 / 120, bits equal either way. The down
-    one spilled two SGPRs in the 4-rank build while the MoE all-reduce's
-    peers were loaded at the top of ``k2.experts_kernel``; they are loaded
-    after the expert stages now, and the build does not spill."""
+    ``W_STRIDE_ALIGN`` bytes; both are on, which keeps the 16-byte loads and
+    the bits equal either way. The 4-rank build stays spill-free with both
+    because ``k2.experts_kernel`` loads the MoE all-reduce's peers only after
+    the expert stages."""
     if ALIGN_W13:
         w13_e = gl.multiple_of(gl.load(strides + 2), W_STRIDE_ALIGN)
     else:

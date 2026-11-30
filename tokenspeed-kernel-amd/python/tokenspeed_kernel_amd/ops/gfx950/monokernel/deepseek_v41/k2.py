@@ -788,8 +788,8 @@ def experts_kernel(
     IDs other CTAs wrote, ``".cv"``. ``".cg"`` (not volatile) is a speed
     probe only (``k2_bench.py --experts-x-cache``): it is not coherent with
     another CTA's write-through stores, so it is never served or tested;
-    measured, it was no faster, so the volatile loads are not what makes
-    the stage tasks slow."""
+    it is no faster, so the volatile loads are not what makes the stage
+    tasks slow."""
     table = trace.allocate(trace_buf)
     tag = mailbox.launch_tag(step, 0)
     ops = experts.ExpertOperands(*operands)
@@ -873,11 +873,12 @@ def experts_plan(
 ) -> Plan:
     # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
     # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
-    # ``grid``: resident CTAs (512 = two 4-wave CTAs a CU, which a build
-    # of at most 128 VGPR pairs a lane allows: the regular tiles' 205
-    # VGPRs did, prefetch 8's 253 (``experts.stage_config``) do not, and a
-    # 512 grid then hangs until the stuck-poll fail-stop; a probe of how
-    # much the rounds of latency-bound tasks cost, not a served layout).
+    # ``grid``: resident CTAs (512 = two 4-wave CTAs a CU, which only a
+    # build of at most 128 VGPR pairs a lane allows; on a larger build, as
+    # deeper stage-1 prefetch makes (the experts compile test's
+    # ``--spill-probe`` prints a build's count), a 512 grid hangs until the
+    # stuck-poll fail-stop; a probe of how much the rounds of latency-bound
+    # tasks cost, not a served layout).
     # ``block_n``: the down tile's columns (``experts.stage_config``'s by
     # default; the launch's ``S2_BLOCK_N`` must be the same), ``ug_block_n``
     # stage 1's columns a task (likewise, ``UG_BLOCK_N``).

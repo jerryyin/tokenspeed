@@ -331,11 +331,8 @@ _DIRECT_STAGE1_PREFETCH_TILES = {
     # depth, so it keeps 0.
     (4096, 512, 256, 256, 8): 8,
     # DeepSeek V4.1 Flash MoE TP2 (I = 1152), slot-parallel direct decode at
-    # 6-12 rows. Measured on MI355X in graph replay with cold weights and router
-    # routes, while experts 364 and above still read zeros (before stage 1's
-    # W_EXPERT_IN_BASE): depth 8 against 0 took 6 rows 100.8 -> 99.5 us and
-    # 12 rows 158.7 -> 153.6 us; depths 2 and 4 fell between. With every
-    # expert read, depth 8 takes 107.9 and 163.6 us.
+    # 6-12 rows: in graph replay with cold weights and router routes depth 8
+    # was faster than 0 at 6 and 12 rows, and depths 2 and 4 fell between.
     (5120, 1152, 384, 384, 6): 8,
 }
 

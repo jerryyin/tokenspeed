@@ -280,12 +280,10 @@ _DIRECT_STAGE2_BLOCK_K = 128
 # stage 2, whose short K keeps the per-token top-k chain latency bound.
 # DeepSeek V4.1 Flash: MoE TP4 (I = 576) and MoE TP8 (I = 288, padded to 320
 # by the weight preprocess so W13's N is a multiple of 128). MoE TP2
-# (I = 1152), measured on MI355X in graph replay with cold weights and router
-# routes against the path the shape took without an entry (ragged up to 8 rows,
-# package prefill above): 6 rows 122 -> 108 us, 12 rows 180 -> 164 us; 24 rows
-# broke even and 48/96 rows were slower, so the bound is 12 (two 6-row verifies).
-# (The ragged 122 us read zeros for experts 364 and above, past 2**31 bytes of
-# W13; stage 1's W_EXPERT_IN_BASE serves them on the direct path.)
+# (I = 1152): faster than the path the shape takes without an entry (ragged up
+# to 8 rows, package prefill above) at 6 and 12 rows in graph replay, even at
+# 24 and slower from 48, so the bound is 12 (two 6-row verifies). Its W13 ends
+# past 2**31 bytes; stage 1's W_EXPERT_IN_BASE reads its last experts.
 _SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {
     (5120, 576, 384, 6): 32,
     (5120, 320, 384, 6): 32,
