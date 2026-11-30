@@ -305,8 +305,9 @@ every placement change.
   chain, `acc = mfma(a, b, acc)` one `BLOCK_K` tile at a time (256 up to 16
   rows, 512 above) over the split's K range, its split count (4, 2 at 48
   rows), the split-order sum, BF16 rounding and the `QUANT_OUT` group-32
-  quantization. TP4 only (the regular kernel has tuned configurations for 2
-  groups only).
+  quantization. TP4 (2 groups a rank) and TP2 (4 groups; the regular
+  kernel's `(4, 1024, 4096)` entries are TP4's configurations, not swept
+  yet, so its splits and `BLOCK_K` are TP4's).
 - **Chained K2** (`k2.attn_wo_kernel`): `attn_split` -> `attn_combine` ->
   `wo_a` -> `wo_a_quant` -> `wo_b` (-> `wo_b_sum`) in one launch.
   `attn_combine` writes the attention output through
@@ -425,8 +426,14 @@ Each step lands with its tests passing, TP4 first:
 8. The DSpark draft's three layers (`DRAFT_MONOKERNEL_TARGETS`), then the
    step glue.
 
-Steps 1-4 and the stand-alone launches of step 5 exist; the runtime
-([Runtime](#runtime)) launches K1 and the K2 of step 4.
+Steps 1-4 and the stand-alone launches of step 5 exist, and step 7's TP2
+for them: K1 (32 heads a rank), the K2 of step 4 (2 ranks, 4 `wo_a`
+groups, `wo_b` K 4096 split 4 ways like the regular GEMM) and the experts
+stage (1152 columns a rank, through the regular direct decode's 12 rows)
+build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
+tests have TP2 cases; the shared-expert stage is TP4 only (TP2's down K is
+refused, below). The runtime ([Runtime](#runtime)) launches K1 and the K2
+of step 4 at TP4 and TP2.
 
 ## Runtime
 
@@ -435,9 +442,9 @@ launches into TokenSpeed behind `--decode-monokernel`, as the other ports
 are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
 
 - **Admission.** `server_args.py` admits `DeepseekV41ForCausalLM` and
-  refuses, before startup, every layout but attention TP4 over MoE TP4 on
-  gfx950 (`decode_monokernel_layout_refusal`: no attention DP, EP, KV / query
-  context parallelism or PP). After loading, `enable_decode_monokernels`
+  refuses, before startup, every layout but attention TP4 over MoE TP4 or
+  attention TP2 over MoE TP2 on gfx950 (`decode_monokernel_layout_refusal`:
+  no attention DP, EP, KV / query context parallelism or PP). After loading, `enable_decode_monokernels`
   checks the same layout and the checkpoint geometry (`dims.
   config_mismatches`) and binds every layer; startup fails naming each
   layer it cannot serve and why.
