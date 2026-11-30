@@ -34,6 +34,14 @@ a step tag per launch.
   for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
   FILE...` tabulates its JSON lines without a GPU. Its docstring shows how
   to run it.
+- `k2i_bench.py`: the K2i launch (an index source's score and selection,
+  `k2i.k2i_kernel`) against the regular gfx950 index path after the query
+  projection (pack, scorer, split select, block maxima and block select) on
+  one GPU, for Full, candidate-source and Reindex layers at `--contexts`
+  (110k and 380k by default) and `--rows` (1, 6, 12), as CUDA graph replays
+  with `--layers` index layers rotating, after an exact check of layer 0's
+  selections; `--trace` adds K2i's per-stage spans. Inputs are the GPU
+  test's. Enablement numbers, not claims. Its docstring shows how to run it.
 - `decode_step_bench.py`: the served decode round at TP4 (or `--tp 2`) on
   the checkpoint,
   one headless engine with and one without `--decode-monokernel` (built with
