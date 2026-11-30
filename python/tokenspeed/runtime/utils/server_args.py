@@ -267,26 +267,27 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
 # check of a resolved Mapping (and whether the GPU is gfx950): the reasons
 # the layout cannot take --decode-monokernel, empty when it can.
 def _deepseek_v41_monokernel_layout(mapping: Mapping, is_gfx950: bool) -> list[str]:
-    # The DeepSeek V4.1 K1 / K2 launches are built for attention TP4 over
-    # MoE TP4 on gfx950 (tokenspeed_kernel_amd/ops/gfx950/monokernel/
-    # deepseek_v41/README.md): this admits only that layout (no attention DP,
-    # context or pipeline parallelism), and expert parallelism keeps the
-    # regular path.
+    # The DeepSeek V4.1 K1 / K2 launches are built for attention TP4 or TP2
+    # over MoE TP of the same ranks on gfx950 (tokenspeed_kernel_amd/ops/
+    # gfx950/monokernel/deepseek_v41/README.md; every launch compiles at both,
+    # tokenspeed-kernel/test/amd/gfx950/ops/monokernel/*_compile.py): this
+    # admits only those layouts (no attention DP, context or pipeline
+    # parallelism), and expert parallelism keeps the regular path.
     out = []
     if not is_gfx950:
         out.append("needs gfx950")
     attn, moe = mapping.attn, mapping.moe
-    if attn.tp_size != 4 or attn.head_tp_size != 4:
-        out.append(f"serves attention TP4, not TP{attn.tp_size}")
+    if attn.tp_size not in (2, 4) or attn.head_tp_size != attn.tp_size:
+        out.append(f"serves attention TP4 or TP2, not TP{attn.tp_size}")
     if attn.has_dp:
         out.append("serves attention TP, not attention DP")
     if attn.kvp_size != 1 or attn.qcp_size != 1:
         out.append("serves no KV or query context parallelism")
-    if moe.ep_size != 1 or moe.tp_size != 4:
+    if moe.ep_size != 1 or moe.tp_size != attn.tp_size:
         out.append(
-            f"serves MoE TP4, not MoE TP{moe.tp_size} x EP{moe.ep_size} "
-            "(expert parallelism keeps the regular path: serve without "
-            "--decode-monokernel)"
+            f"serves MoE TP{attn.tp_size}, not MoE TP{moe.tp_size} x "
+            f"EP{moe.ep_size} (expert parallelism keeps the regular path: serve "
+            "without --decode-monokernel)"
         )
     if mapping.pp_size != 1:
         out.append("serves no pipeline parallelism")

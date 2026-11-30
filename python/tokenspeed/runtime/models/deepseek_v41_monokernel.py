@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4.1 decode monokernel layers (gfx950, TP4).
+"""DeepSeek V4.1 decode monokernel layers (gfx950, TP4 and TP2).
 
 With ``--decode-monokernel``, ``DeepseekV41Model`` builds its decoder layers
 from :class:`DeepseekV41MonokernelLayer`: the regular
@@ -44,7 +44,8 @@ A served step of one layer runs:
    ``backend.select_global``), and the backend's global selection on the
    other compressed layers. K2i (the in-kernel score + top-k) replaces the
    indexer part later.
-3. **K2** (``k2.attn_wo_kernel`` with ``world=4, ffn_seam=True``): the
+3. **K2** (``k2.attn_wo_kernel`` with ``world`` the attention TP, 4 or 2,
+   and ``ffn_seam=True``): the
    selected attention over the SWA window and the selection, inverse RoPE,
    ``wo_a`` + its quantization, ``wo_b``, the attention all-reduce over peer
    puts on the Iris heap in the producer all-reduce's order, and the FFN mHC
@@ -103,9 +104,12 @@ MAX_ROWS = 32
 # longer pay for it. Raise it, up to MAX_ROWS, when the same benches show
 # faster kernels there. Plain decode steps take the same cap.
 SERVED_MAX_ROWS = 12
-# The layout the kernels are built for: attention TP4 (16 heads a rank, 2
-# wo_a groups), MoE TP4 over the same ranks.
-TP = 4
+# The layouts the kernels are built for: attention TP4 (16 heads a rank, 2
+# wo_a groups, wo_b K 2048) or TP2 (32 heads, 4 groups, K 4096), MoE TP over
+# the same ranks (no expert parallelism). Every kernel builds at both
+# (tokenspeed-kernel/test/amd/gfx950/ops/monokernel/*_compile.py).
+SERVED_TP = (4, 2)
+TOTAL_HEADS = 64  # num_attention_heads (dims.Q_HEADS)
 # Tokens a request a DSpark verify step carries (5 drafts + 1), dims.VERIFY_CHAIN.
 VERIFY_CHAIN = 6
 # K1 and K2 of each layer take one launch-tag slot each.
@@ -144,16 +148,18 @@ def model_reasons(config, mapping, *, is_gfx950: bool) -> list[str]:
         return [NO_KERNEL]
     out = []
     attn, moe = mapping.attn, mapping.moe
-    if attn.tp_size != TP or attn.head_tp_size != TP:
-        out.append(f"attention TP {attn.tp_size} (the kernels serve TP{TP})")
+    served = " or ".join(f"TP{tp}" for tp in SERVED_TP)
+    if attn.tp_size not in SERVED_TP or attn.head_tp_size != attn.tp_size:
+        out.append(f"attention TP {attn.tp_size} (the kernels serve {served})")
     if attn.has_dp:
         out.append("attention DP (the kernels serve attention TP)")
     if attn.kvp_size != 1 or attn.qcp_size != 1:
         out.append("KV or query context parallelism")
-    if moe.ep_size != 1 or moe.tp_size != TP:
+    if moe.ep_size != 1 or moe.tp_size != attn.tp_size:
         out.append(
-            f"MoE EP {moe.ep_size} x TP {moe.tp_size} (the kernels serve MoE TP{TP}; "
-            "expert parallelism keeps the regular path)"
+            f"MoE EP {moe.ep_size} x TP {moe.tp_size} (the kernels serve MoE TP "
+            "over the attention TP ranks; expert parallelism keeps the regular "
+            "path)"
         )
     if getattr(mapping, "pp_size", 1) != 1:
         out.append("pipeline parallelism")
@@ -161,6 +167,14 @@ def model_reasons(config, mapping, *, is_gfx950: bool) -> list[str]:
 
     out += [f"checkpoint {m}" for m in dims.config_mismatches(_config_dict(config))]
     return out
+
+
+def layer_tp(heads: int) -> int | None:
+    """The attention TP of a layer of ``heads`` query heads a rank, when the
+    kernels serve it (``SERVED_TP``), else None."""
+    if heads < 1 or TOTAL_HEADS % heads or TOTAL_HEADS // heads not in SERVED_TP:
+        return None
+    return TOTAL_HEADS // heads
 
 
 def _fp8_projection(proj, rows: int, cols: int, name: str, out: list[str]):
@@ -198,11 +212,11 @@ class V41LayerWeights:
     wqkv_scales: torch.Tensor  # UE8M0 [1792, 160]
     q_norm: torch.Tensor  # BF16 [1280]
     kv_norm: torch.Tensor  # BF16 [512]
-    wq_b: torch.Tensor  # E4M3 [16 x 512, 1280]: the rank's heads
-    wq_b_scales: torch.Tensor  # UE8M0 [8192, 40]
-    wo_a: torch.Tensor  # BF16 [2, 1024, 4096]: the rank's groups
-    wo_b: torch.Tensor  # E4M3 [5120, 2048]
-    wo_b_scales: torch.Tensor  # UE8M0 [5120, 64]
+    wq_b: torch.Tensor  # E4M3 [heads x 512, 1280]: the rank's heads
+    wq_b_scales: torch.Tensor  # UE8M0 [heads x 512, 40]
+    wo_a: torch.Tensor  # BF16 [groups, 1024, 4096]: the rank's groups
+    wo_b: torch.Tensor  # E4M3 [5120, groups x 1024]
+    wo_b_scales: torch.Tensor  # UE8M0 [5120, groups x 32]
     ffn_norm: torch.Tensor  # BF16 [5120]
     hc_ffn: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     rope: torch.Tensor  # FP32 [positions, 64]: the layer's RoPE table
@@ -210,19 +224,25 @@ class V41LayerWeights:
 
 
 def bind_layer(layer) -> V41LayerWeights:
-    """The tensors of ``layer`` (a loaded ``DeepseekV41DecoderLayer`` at TP4)
-    that the launches read.
+    """The tensors of ``layer`` (a loaded ``DeepseekV41DecoderLayer`` at
+    TP4 or TP2) that the launches read.
 
     Raises:
         NoMonokernel: A tensor is not in the layout the kernels read.
     """
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
 
-    d = dims.tp(TP)
     attn = layer.attn
+    tp = layer_tp(attn.n_local_heads)
+    if tp is None:
+        served = " or ".join(str(TOTAL_HEADS // t) for t in SERVED_TP)
+        raise NoMonokernel(f"{attn.n_local_heads} heads a rank (the kernels: {served})")
+    d = dims.tp(tp)
     out: list[str] = []
-    if attn.n_local_heads != d.heads or attn.n_kernel_heads != HEADS_PADDED:
-        out.append(f"{attn.n_local_heads} heads a rank (the kernels: {d.heads})")
+    if attn.n_kernel_heads != HEADS_PADDED:
+        out.append(
+            f"{attn.n_kernel_heads} padded query heads (the kernels: {HEADS_PADDED})"
+        )
     if attn.fused_q_weight is not None:
         out.append("the fused-decode attention weights are prepared")
     if attn.wo_a_fp8:
@@ -315,14 +335,16 @@ class _Buffers:
     and writes its own, K2 the reverse, so no launch writes what it reads.
     Each buffer is flat; :meth:`rows` views its leading rows."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, tp: int) -> None:
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+            dims,
             front,
             seam,
             wo,
         )
 
         R = MAX_ROWS
+        o_rows = dims.tp(tp).o_rows  # wo_a's columns (wo_b's K) a rank
         bf16, f32, u8 = torch.bfloat16, torch.float32, torch.uint8
 
         def make(numel, dtype):
@@ -363,9 +385,9 @@ class _Buffers:
             "attn_max": make(R * MAX_ATTN_SPLITS * HEAD_DIM, f32),
             "attn_split_flags": make(R * MAX_ATTN_SPLITS, torch.int32),
             "attn_block_flags": make(R * HEADS_PADDED, torch.int32),
-            "woa_partial": make(4 * R * 2 * wo.WOA_N, f32),
-            "woa_codes": make(R * 2 * wo.WOA_N, u8),
-            "woa_scales": make(R * 2 * wo.WOA_N // 32, u8),
+            "woa_partial": make(wo.WOA_MAX_SPLITS * R * o_rows, f32),
+            "woa_codes": make(R * o_rows, u8),
+            "woa_scales": make(R * o_rows // 32, u8),
             "wob_partial": make(wo.MAX_SPLITS * R * HIDDEN, f32),
             "wob_out": make(R * HIDDEN, bf16),
             "reduced": make(R * HIDDEN, bf16),
@@ -387,21 +409,25 @@ class DeepseekV41MonokernelState(MonokernelState):
     Args:
         layers: The packed layers (``DeepseekV41MonokernelLayer`` with
             ``weights`` bound).
-        group: The attention TP device process group (4 ranks).
+        group: The attention TP device process group (``tp`` ranks).
         rank: This process's rank in it.
+        tp: The attention TP (``SERVED_TP``), the all-reduces' ranks.
     """
 
-    def __init__(self, layers, group, rank: int) -> None:
+    def __init__(self, layers, group, rank: int, tp: int) -> None:
         from tokenspeed_kernel.ops.communication.iris import iris_symmetric_heap
 
+        if tp not in SERVED_TP:
+            raise ValueError(f"no DeepSeek V4.1 monokernel at TP{tp}")
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
         context, iris_group = iris_symmetric_heap(group, rank, device)
         # Nothing clears the scratch: the tags make old pairs stale.
-        super().__init__(context.zeros((scratch_pairs(),), dtype=torch.int64))
+        super().__init__(context.zeros((scratch_pairs(tp),), dtype=torch.int64))
         self.rank = rank
+        self.tp = tp
         self.bases = iris_group.bases.to(device)
         iris_group.finish_prepare()
-        self.buffers = _Buffers(device)
+        self.buffers = _Buffers(device, tp)
         slots = LAUNCHES_A_LAYER * len(layers)
         # A launch's tag is launch_tag(tags[slot]) = tags[slot] * LAYER_SLOTS
         # + 1: unique over the step's launches, and finish_step moves every
@@ -476,10 +502,10 @@ class DeepseekV41MonokernelState(MonokernelState):
         return self.window
 
 
-def _k2_plans(rows: int):
+def _k2_plans(rows: int, tp: int):
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims, k2
 
-    d = dims.tp(TP)
+    d = dims.tp(tp)
     plans = []
     for global_width in (0, 512):
         try:
@@ -491,7 +517,7 @@ def _k2_plans(rows: int):
                     global_width,
                     d.groups,
                     d.o_rows,
-                    world=TP,
+                    world=tp,
                     ffn_seam=True,
                     live_heads=d.heads,
                     fused_attn=FUSED_ATTN,
@@ -502,26 +528,28 @@ def _k2_plans(rows: int):
     return plans
 
 
-def scratch_pairs() -> int:
+def scratch_pairs(tp: int) -> int:
     """The int64 mailbox pairs the largest launch of up to ``MAX_ROWS`` rows
-    uses (K1 and K2 share one scratch: they never run at once)."""
+    uses at attention TP ``tp`` (K1 and K2 share one scratch: they never run
+    at once)."""
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims, k1
 
-    d = dims.tp(TP)
+    d = dims.tp(tp)
     pairs = 0
     for rows in range(1, MAX_ROWS + 1):
         pairs = max(pairs, k1.k1_plan(rows, d.heads).scratch_pairs)
         pairs = max(pairs, k1.front_plan(rows, d.heads).scratch_pairs)
-        for plan in _k2_plans(rows):
+        for plan in _k2_plans(rows, tp):
             pairs = max(pairs, plan.scratch_pairs)
     return pairs
 
 
-def heap_bytes() -> int:
-    """The Iris heap bytes the state allocates (the scratch)."""
+def heap_bytes(tp: int) -> int:
+    """The Iris heap bytes the state allocates at attention TP ``tp`` (the
+    scratch)."""
     from tokenspeed_kernel.ops.communication.iris import iris_heap_bytes
 
-    return iris_heap_bytes((scratch_pairs(),), torch.int64)
+    return iris_heap_bytes((scratch_pairs(tp),), torch.int64)
 
 
 class DeepseekV41MonokernelLayer(MonokernelLayer):
@@ -782,7 +810,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
 
     def _k2(self, rows, positions, swa_cache, read_slots, read_lens, selection, glob):
         """K2: attention, wo_a, wo_b, the attention all-reduce and the FFN
-        seam, on 4 ranks."""
+        seam, on the attention TP ranks."""
         from tokenspeed_kernel_amd._extern import extern_compile_options
         from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
             attn,
@@ -793,7 +821,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
         state = self.monokernel_state
         b = state.buffers
         w = self.weights
-        d = dims.tp(TP)
+        d = dims.tp(state.tp)
         with_global = selection is not None
         global_slots, global_lens = selection if with_global else (None, None)
         swa_width = read_slots.shape[1]
@@ -806,7 +834,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             d.groups,
             d.o_rows,
             state.rank,
-            TP,
+            state.tp,
             True,
             self.norm_eps,
             self.hc_eps,
@@ -821,7 +849,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             global_width,
             d.groups,
             d.o_rows,
-            world=TP,
+            world=state.tp,
             ffn_seam=True,
             live_heads=d.heads,
             fused_attn=FUSED_ATTN,
@@ -978,7 +1006,7 @@ def enable_decode_monokernels(model) -> None:
         raise ValueError(unserved_error(type(model).__name__, unserved))
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
 
-    reserve_iris_heap("deepseek_v41_monokernel", heap_bytes())
+    reserve_iris_heap("deepseek_v41_monokernel", heap_bytes(model.mapping.attn.tp_size))
     logger.info(
         f"Decode monokernel: all {len(layers)} {type(model).__name__} layers "
         f"(K1 + K2 a layer; the indexer and the MoE keep the regular kernels)"
@@ -988,14 +1016,16 @@ def enable_decode_monokernels(model) -> None:
 def prepare_monokernel_state(model, group, rank: int) -> None:
     """Give ``model``'s packed layers and the model one
     :class:`DeepseekV41MonokernelState` on the Iris heap of ``group`` (the
-    attention TP4 device process group, ``rank`` this process's rank in it).
+    attention TP device process group, ``rank`` this process's rank in it).
     Call once the Iris heap exists and before graph capture."""
     if model.monokernel_state is not None:
         return
     layers = [layer for layer in model.layers if isinstance(layer, MonokernelLayer)]
     if not layers:
         return
-    state = DeepseekV41MonokernelState(layers, group, rank)
+    state = DeepseekV41MonokernelState(
+        layers, group, rank, layer_tp(layers[0].attn.n_local_heads)
+    )
     for layer in layers:
         layer.monokernel_state = state
     model.monokernel_state = state
@@ -1010,6 +1040,7 @@ __all__ = [
     "bind_layer",
     "enable_decode_monokernels",
     "forward_chain",
+    "layer_tp",
     "model_reasons",
     "prepare_monokernel_state",
 ]

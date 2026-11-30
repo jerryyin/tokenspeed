@@ -86,12 +86,31 @@ def test_tp4_on_gfx950_is_admitted() -> None:
     assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=True) == []
 
 
+def test_tp2_on_gfx950_is_admitted() -> None:
+    """Attention TP2 over MoE TP2, EP 1: every K1 / K2 launch builds at TP2
+    (the monokernel compile tests' TP2 cases)."""
+    tp2 = _mapping(tp=2, head_tp=2, moe_tp=2)
+    assert decode_monokernel_layout_refusal([V41], tp2, True) is None
+    assert mk.model_reasons(_arch_config(), tp2, is_gfx950=True) == []
+    assert mk.SERVED_TP == (4, 2)
+    assert [mk.layer_tp(h) for h in (16, 32, 8, 64, 0, 24)] == [
+        4,
+        2,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+
 @pytest.mark.parametrize(
     "mapping, gfx950, words",
     [
         (_mapping(), False, "needs gfx950"),
-        (_mapping(tp=2, head_tp=2, moe_tp=2), True, "TP2"),
         (_mapping(tp=8, head_tp=8, moe_tp=8), True, "TP8"),
+        (_mapping(tp=1, head_tp=1, moe_tp=1), True, "TP1"),
+        (_mapping(tp=2, head_tp=2, moe_tp=4), True, "MoE TP4"),
+        (_mapping(tp=2, head_tp=2, moe_tp=1, ep=2), True, "EP2"),
         (_mapping(tp=1, head_tp=1, attn_dp=True), True, "attention DP"),
         (_mapping(moe_tp=1, ep=4), True, "EP4"),
         (_mapping(kvp=2), True, "context parallelism"),
@@ -196,9 +215,9 @@ def _fp8(rows, cols, prepared=None):
     )
 
 
-def _layer(**attn_changes):
-    """A TP4 layer's tensors at the checkpoint's shapes (meta-free CPU)."""
-    d = dims.tp(4)
+def _layer(tp=4, **attn_changes):
+    """A TP``tp`` layer's tensors at the checkpoint's shapes (meta-free CPU)."""
+    d = dims.tp(tp)
     norm = SimpleNamespace(weight=torch.zeros(dims.HIDDEN, dtype=torch.bfloat16))
     rotary = SimpleNamespace(
         cos_sin_cache=torch.zeros(8, 64),
@@ -250,11 +269,26 @@ def test_binding_reads_the_layer_tensors_in_place() -> None:
     assert w.inverse_rope is layer.attn.rotary_emb.inverse_cos_sin_cache
 
 
+def test_binding_reads_a_tp2_layer() -> None:
+    """TP2: 32 heads (wq_b 16384 rows), 4 wo_a groups, wo_b K 4096."""
+    layer = _layer(tp=2)
+    w = mk.bind_layer(layer)
+    assert w.wo_a.data_ptr() == layer.attn.wo_a.weight.data_ptr()
+    assert tuple(w.wo_a.shape) == (4, 1024, 4096)
+    assert tuple(w.wq_b.shape) == (16384, 1280)
+    assert tuple(w.wo_b.shape) == (5120, 4096)
+    # TP4-shaped tensors under 32 heads are refused, naming the tensors.
+    with pytest.raises(NoMonokernel) as error:
+        mk.bind_layer(_layer(n_local_heads=32))
+    assert any("wq_b is not E4M3 [16384, 1280]" in r for r in error.value.reasons)
+
+
 @pytest.mark.parametrize(
     "changes, words",
     [
         ({"wo_a_fp8": True}, "wo_a is FP8"),
-        ({"n_local_heads": 32}, "32 heads"),
+        ({"n_local_heads": 8}, "8 heads"),
+        ({"n_kernel_heads": 128}, "128 padded query heads"),
         ({"fused_q_weight": torch.zeros(1)}, "fused-decode"),
         ({"wq_b": _fp8(8192, 1280, prepared=torch.zeros(1))}, "prepared FP8"),
         ({"wq_a_wkv": _fp8(1792, 4096)}, "wq_a_wkv is not E4M3"),
@@ -264,6 +298,44 @@ def test_binding_refuses_layouts_the_kernels_do_not_read(changes, words) -> None
     with pytest.raises(NoMonokernel) as error:
         mk.bind_layer(_layer(**changes))
     assert any(words in r for r in error.value.reasons), error.value.reasons
+
+
+@pytest.mark.parametrize("tp", mk.SERVED_TP)
+def test_the_buffers_and_scratch_hold_every_served_k2(tp) -> None:
+    """The state's flat K2 buffers (sized at MAX_ROWS for the layout's
+    widths) and its mailbox scratch hold every K2 launch the layer serves at
+    TP``tp``: wo_a's and wo_b's split partials at the regular splits (wo_b
+    4 ways at TP2), wo_a's codes and the plans' scratch pairs."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import k2
+
+    d = dims.tp(tp)
+    buffers = mk._Buffers(torch.device("cpu"), tp)
+    pairs = mk.scratch_pairs(tp)
+    for rows in range(1, mk.SERVED_MAX_ROWS + 1):
+        for global_width in (0, 512):
+            c = k2.attn_wo_constants(
+                rows,
+                64,
+                128,
+                global_width,
+                d.groups,
+                d.o_rows,
+                1,
+                tp,
+                True,
+                live_heads=d.heads,
+            )
+            assert c["WORLD"] == tp and c["GROUPS"] == d.groups
+            need = {
+                "woa_partial": c["WOA_SPLITS"] * rows * d.o_rows,
+                "woa_codes": rows * d.o_rows,
+                "woa_scales": rows * d.o_rows // 32,
+                "wob_partial": c["WO_SPLITS"] * rows * dims.HIDDEN,
+            }
+            for name, numel in need.items():
+                assert numel <= buffers.flat[name].numel(), (tp, rows, name)
+        for plan in mk._k2_plans(rows, tp):
+            assert plan.world == tp and plan.scratch_pairs <= pairs
 
 
 def test_binding_refuses_an_ep_owning_moe() -> None:
