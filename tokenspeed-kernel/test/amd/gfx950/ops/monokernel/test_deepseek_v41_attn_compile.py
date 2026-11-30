@@ -469,6 +469,12 @@ def test_attn_kernel_compiles(rows, swa_width, global_width):
     compile_attn(rows, swa_width, global_width)
 
 
+def test_fused_merge_block_is_the_live_groups():
+    """The fused merge works in the live groups' blocks (the regular
+    reduce's 64 dims), whose element order it keeps."""
+    assert attn.FUSED_DB == attn.LIVE_DB == 64
+
+
 def test_attn_grid_follows_the_regular_launcher():
     # selected.py's launcher: min(16, max tiles, 256 // (rows * head blocks)).
     assert [attn.grid(r, HEADS, 128, 512)[2] for r in (1, 6, 8, 25, 26, 48)] == [

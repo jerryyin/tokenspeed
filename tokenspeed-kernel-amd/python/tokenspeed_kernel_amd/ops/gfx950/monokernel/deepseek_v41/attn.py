@@ -511,13 +511,13 @@ def _arrive(mb, token):
     return (new & 0xFFFFFFFF).to(gl.int32)
 
 
-# The fused merge's dim block: eight 64-dim blocks a 16-head group (the
-# regular reduce's DIM_BLOCK). The merge issues every split's loads of a
-# block at once, so its registers grow with the block's width times the
-# splits: a block wider than the regular reduce's spills at the most splits
-# (10: up to 25 rows with a global segment), which
+# The fused merge's dim block: the live groups' (LIVE_DB, the regular
+# reduce's DIM_BLOCK: eight blocks a 16-head group). The merge issues every
+# split's loads of a block at once, so its registers grow with the block's
+# width times the splits: a block wider than the regular reduce's spills at
+# the most splits (10: up to 25 rows with a global segment), which
 # test_deepseek_v41_attn_compile.py's test_fused_attn_*_compiles refuse.
-FUSED_DB = gl.constexpr(64)
+FUSED_DB = LIVE_DB
 
 
 @gluon.jit
