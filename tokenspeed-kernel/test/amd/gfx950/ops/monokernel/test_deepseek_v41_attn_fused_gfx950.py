@@ -265,7 +265,7 @@ def test_fused_plan_grid():
             SWA_WIDTH,
             GLOBAL_WIDTH,
             2,
-            1024,
+            2048,
             live_heads=16,
             fused_attn=True,
         )
@@ -274,7 +274,7 @@ def test_fused_plan_grid():
         assert plan.stage("attn_split").tasks == tasks
         assert plan.stage("wo_a").base == tasks
         default = k2.attn_wo_plan(
-            rows, HEADS, SWA_WIDTH, GLOBAL_WIDTH, 2, 1024, live_heads=16
+            rows, HEADS, SWA_WIDTH, GLOBAL_WIDTH, 2, 2048, live_heads=16
         )
         assert "attn_combine" in [s.name for s in default.stages]
         assert "attn_count" not in dict(default.regions)
