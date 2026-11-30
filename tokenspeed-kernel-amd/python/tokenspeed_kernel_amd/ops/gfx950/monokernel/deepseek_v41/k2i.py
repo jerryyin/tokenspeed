@@ -96,7 +96,6 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     _SELECT_RADIX_BITS,
-    _csa2_page_rows,
     index_topk_select_program,
     split_select_slices_gfx950,
 )
@@ -556,106 +555,111 @@ def _full_tile(
 
 
 @gluon.jit
-def _tile_keys(
-    ops,
-    row,
-    table_row,
+def _cand_blocks(
+    cand_row,
     tile_start,
     end,
-    vis,
-    page_stride,
-    num_pages,
-    table_width,
-    CANDIDATES: gl.constexpr,
     mfma: gl.constexpr,
     dot_b: gl.constexpr,
     b_scale: gl.constexpr,
 ):
-    """One row's 64-column key tile, its scales and its live columns
-    (``_token_tile_keys`` at 64 columns)."""
-    out_columns = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
-    if CANDIDATES < 0:
-        key, key_scales, live = _full_tile(
-            ops,
-            _page_of(table_row, tile_start, end, table_width, mfma, dot_b, b_scale),
-            tile_start,
-            end,
-            vis,
-            page_stride,
-            num_pages,
-            mfma,
-            dot_b,
-            b_scale,
+    """A Reindex tile's candidate block ids, a column at a time in the three
+    layouts that use them (keys, scales, live columns); ``-1`` past ``end``
+    (``_csa2_page_rows``' first load)."""
+    key_cols = (
+        tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+    )
+    scale_cols = (
+        tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
+    )
+    out_cols = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    blocks = ()
+    for cols in gl.static_range(3):
+        if cols == 0:
+            c = key_cols
+        elif cols == 1:
+            c = scale_cols
+        else:
+            c = out_cols
+        blocks += (
+            gl.amd.cdna4.buffer_load(
+                ptr=cand_row,
+                offsets=(c // 8).to(gl.int32),
+                mask=c < end,
+                other=-1,
+            ).to(gl.int64),
         )
-    else:
-        dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
-        columns = (
-            tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
-        )
-        pages, page_rows, valid = _csa2_page_rows(
-            columns,
-            columns < end,
-            table_row,
-            ops.candidates,
-            row,
-            0,
-            CANDIDATES,
-            num_pages,
-            vis,
-            64,
-            table_width,
-            CANDIDATES,
-        )
-        key = gl.load(
-            ops.cache + (pages * page_stride + page_rows.to(gl.int64) * PACKED) + dims,
+    return blocks
+
+
+@gluon.jit
+def _cand_pages(
+    table_row,
+    blocks,
+    tile_start,
+    end,
+    vis,
+    num_pages,
+    table_width,
+    mfma: gl.constexpr,
+    dot_b: gl.constexpr,
+    b_scale: gl.constexpr,
+):
+    """A Reindex tile's physical pages, rows within them and validity from
+    its block ids (``_csa2_page_rows``' arithmetic and second load), in the
+    keys', scales' and live columns' layouts."""
+    key_cols = (
+        tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+    )
+    scale_cols = (
+        tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
+    )
+    out_cols = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    out = ()
+    for cols in gl.static_range(3):
+        if cols == 0:
+            c = key_cols
+        elif cols == 1:
+            c = scale_cols
+        else:
+            c = out_cols
+        block = blocks[cols]
+        logical = gl.where(block >= 0, block * 8 + c % 8, -1)
+        valid = (c < end) & (logical >= 0) & (logical < vis)
+        page = gl.minimum(gl.maximum(logical // PAGE, 0), table_width - 1)
+        physical = gl.amd.cdna4.buffer_load(
+            ptr=table_row,
+            offsets=page.to(gl.int32),
             mask=valid,
-            other=0,
-        )
-        scale_columns = (
-            tile_start
-            + gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
-        )
-        groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, b_scale))[None, :]
-        scale_pages, scale_rows, scale_valid = _csa2_page_rows(
-            scale_columns,
-            scale_columns < end,
-            table_row,
-            ops.candidates,
-            row,
-            0,
-            CANDIDATES,
-            num_pages,
-            vis,
-            64,
-            table_width,
-            CANDIDATES,
-        )
-        key_scales = gl.load(
-            ops.cache
-            + (
-                scale_pages * page_stride
-                + PAGE * PACKED
-                + scale_rows.to(gl.int64) * SCALES
-            )
-            + groups,
-            mask=scale_valid,
-            other=127,
-        )
-        _, _, live = _csa2_page_rows(
-            out_columns,
-            out_columns < end,
-            table_row,
-            ops.candidates,
-            row,
-            0,
-            CANDIDATES,
-            num_pages,
-            vis,
-            64,
-            table_width,
-            CANDIDATES,
-        )
-    return key, key_scales, live
+            other=-1,
+        ).to(gl.int64)
+        valid = valid & (physical >= 0) & (physical < num_pages)
+        out += ((gl.where(valid, physical, 0), logical % PAGE, valid),)
+    return out
+
+
+@gluon.jit
+def _cand_keys(ops, pages, page_stride, dot_b: gl.constexpr, b_scale: gl.constexpr):
+    """A Reindex tile's keys, scales and live columns from its pages
+    (``_token_tile_keys``' candidate loads: zero codes and scale 127 where
+    no row is valid). The loads are unmasked, invalid columns reading row 0
+    of page 0 and the value replaced after: a masked load is a branch, and
+    the wait at its join drains every load in flight."""
+    key_pages, key_rows, key_valid = pages[0]
+    scale_pages, scale_rows, scale_valid = pages[1]
+    dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
+    groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, b_scale))[None, :]
+    key_rows = gl.where(key_valid, key_rows, 0).to(gl.int64)
+    scale_rows = gl.where(scale_valid, scale_rows, 0).to(gl.int64)
+    key = gl.load(ops.cache + (key_pages * page_stride + key_rows * PACKED) + dims)
+    key_scales = gl.load(
+        ops.cache
+        + (scale_pages * page_stride + PAGE * PACKED + scale_rows * SCALES)
+        + groups
+    )
+    key = gl.where(key_valid, key, 0)
+    key_scales = gl.where(scale_valid, key_scales, 127)
+    return key, key_scales, pages[2][2]
 
 
 @gluon.jit
@@ -996,46 +1000,61 @@ def score_stage(
             p3 = p7
             p4 = p8
     else:
-        # A Reindex row (G = 1): a candidate tile's keys wait on its
-        # candidate and page lookups; the next tile's are issued before this
-        # tile's MFMAs.
+        # A Reindex row (G = 1). A candidate tile's keys wait on its page
+        # ids, which wait on its candidate block ids: the block ids go three
+        # tiles ahead of the MFMAs, the page ids two and the keys one, two
+        # tiles an iteration so no carried load is copied in flight.
         q0, qs0, w0, q1, qs1, w1 = queries[0]
         out_row = logits + r0 * cap
         vis = viss[0]
-        key, key_scales, live = _tile_keys(
-            ops,
-            r0,
+        cand_row = ops.candidates + r0 * CANDIDATES
+        c0 = _cand_blocks(cand_row, first, end, mfma, dot_b, b_scale)
+        c1 = _cand_blocks(cand_row, first + STEP, end, mfma, dot_b, b_scale)
+        p0 = _cand_pages(
             table_row,
+            c0,
             first,
             end,
             vis,
-            page_stride,
             num_pages,
             table_width,
-            CANDIDATES,
             mfma,
             dot_b,
             b_scale,
         )
-        for tile_start in range(first, end, STEP):
-            next_key, next_scales, next_live = _tile_keys(
-                ops,
-                r0,
+        c0 = _cand_blocks(cand_row, first + 2 * STEP, end, mfma, dot_b, b_scale)
+        p1 = _cand_pages(
+            table_row,
+            c1,
+            first + STEP,
+            end,
+            vis,
+            num_pages,
+            table_width,
+            mfma,
+            dot_b,
+            b_scale,
+        )
+        k0 = _cand_keys(ops, p0, page_stride, dot_b, b_scale)
+        for t in range(first, end, 2 * STEP):
+            # entry: keys of t, pages of t + 1, block ids of t + 2 in flight
+            c1 = _cand_blocks(cand_row, t + 3 * STEP, end, mfma, dot_b, b_scale)
+            p0 = _cand_pages(
                 table_row,
-                tile_start + STEP,
+                c0,
+                t + 2 * STEP,
                 end,
                 vis,
-                page_stride,
                 num_pages,
                 table_width,
-                CANDIDATES,
                 mfma,
                 dot_b,
                 b_scale,
             )
+            k1 = _cand_keys(ops, p1, page_stride, dot_b, b_scale)
             _score_store(
                 out_row,
-                tile_start,
+                t,
                 end,
                 q0,
                 qs0,
@@ -1043,14 +1062,40 @@ def score_stage(
                 q1,
                 qs1,
                 w1,
-                key,
-                key_scales,
-                live,
+                k0[0],
+                k0[1],
+                k0[2],
                 mfma,
             )
-            key = next_key
-            key_scales = next_scales
-            live = next_live
+            c0 = _cand_blocks(cand_row, t + 4 * STEP, end, mfma, dot_b, b_scale)
+            p1 = _cand_pages(
+                table_row,
+                c1,
+                t + 3 * STEP,
+                end,
+                vis,
+                num_pages,
+                table_width,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            k0 = _cand_keys(ops, p0, page_stride, dot_b, b_scale)
+            _score_store(
+                out_row,
+                t + STEP,
+                end,
+                q0,
+                qs0,
+                w0,
+                q1,
+                qs1,
+                w1,
+                k1[0],
+                k1[1],
+                k1[2],
+                mfma,
+            )
     mb.stamp(STAGE, trace.COMPUTED)
     mb.row(r0).raise_flag("k2i_score", k)
     mb.stamp(STAGE, trace.END)
