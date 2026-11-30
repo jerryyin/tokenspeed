@@ -25,7 +25,14 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
-from tokenspeed_kernel.ops.residual import mhc_apply_pre, mhc_mixes, mhc_post
+from tokenspeed_kernel.ops.residual import (
+    MHC_POST_APPLY_PRE_MAX_TOKENS,
+    mhc_apply_pre,
+    mhc_apply_pre_quantize_fp8,
+    mhc_mixes,
+    mhc_post,
+    try_mhc_post_apply_pre,
+)
 from tokenspeed_kernel.ops.residual.triton import (
     triton_mhc_apply_pre,
     triton_mhc_mixes,
@@ -191,4 +198,86 @@ def test_gluon_mhc_streams_no_recompile_across_batches() -> None:
         mhc.gluon_mhc_post_gfx950, mhc.gluon_mhc_apply_pre_gfx950
     ):
         for tokens in (2, 6, 16, 48, 129, 192, 300, 2048, 2050, 4100):
+            run(tokens)
+
+
+def _seam_args(tokens: int, hidden: int, seed: int) -> tuple:
+    hidden_states, residual, post, comb = _post_args(tokens, hidden, seed)
+    generator = torch.Generator(device=DEVICE).manual_seed(seed + 1)
+    pre = torch.rand(tokens, 4, device=DEVICE, generator=generator) + HC_EPS
+    weight = torch.rand(
+        hidden, device=DEVICE, dtype=torch.bfloat16, generator=generator
+    )
+    return hidden_states, residual, post.squeeze(-1), comb, pre, weight
+
+
+def _split_seam(hidden_states, residual, post, comb, pre, weight, quantize):
+    updated = mhc_post(hidden_states, residual, post.unsqueeze(-1), comb)
+    if quantize:
+        return (updated, *mhc_apply_pre_quantize_fp8(updated, pre, weight, 1e-6))
+    return updated, mhc_apply_pre(updated, pre, norm_weight=weight, norm_eps=1e-6)
+
+
+@pytest.mark.parametrize("quantize", [False, True])
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 6, 12, 24, 96, 192, 256])
+def test_mhc_post_apply_pre_matches_split_kernels_bitwise(
+    tokens: int, hidden: int, quantize: bool
+) -> None:
+    # The fused decode seam equals the split post and apply-pre kernels it
+    # replaces, bit for bit, including the RMSNorm reduction and FP8 codes.
+    args = _seam_args(tokens, hidden, seed=tokens + hidden)
+    actual = try_mhc_post_apply_pre(*args, 1e-6, quantize_fp8=quantize)
+    expected = _split_seam(*args, quantize)
+    assert actual is not None
+    assert len(actual) == len(expected)
+    for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+        assert actual_tensor.dtype == expected_tensor.dtype
+        assert actual_tensor.shape == expected_tensor.shape
+        assert torch.equal(
+            actual_tensor.view(torch.uint8), expected_tensor.view(torch.uint8)
+        )
+
+
+def test_mhc_post_apply_pre_gated_to_decode_rows() -> None:
+    args = _seam_args(MHC_POST_APPLY_PRE_MAX_TOKENS + 1, 5120, seed=11)
+    assert try_mhc_post_apply_pre(*args, 1e-6, quantize_fp8=False) is None
+    assert try_mhc_post_apply_pre(*args, 1e-6, quantize_fp8=True) is None
+    small = tuple(t[:MHC_POST_APPLY_PRE_MAX_TOKENS] for t in args[:5]) + (args[5],)
+    assert try_mhc_post_apply_pre(*small, 1e-6, quantize_fp8=False) is not None
+
+
+def test_mhc_post_apply_pre_graph_replay_matches_eager() -> None:
+    hidden_states, residual, post, comb, pre, weight = _seam_args(12, 5120, seed=5)
+    expected = _split_seam(hidden_states, residual, post, comb, pre, weight, True)
+    try_mhc_post_apply_pre(
+        hidden_states, residual, post, comb, pre, weight, 1e-6, quantize_fp8=True
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = try_mhc_post_apply_pre(
+            hidden_states, residual, post, comb, pre, weight, 1e-6, quantize_fp8=True
+        )
+    for tensor in captured:
+        tensor.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    for actual_tensor, expected_tensor in zip(captured, expected, strict=True):
+        assert torch.equal(
+            actual_tensor.view(torch.uint8), expected_tensor.view(torch.uint8)
+        )
+
+
+def test_mhc_post_apply_pre_no_recompile_across_batches() -> None:
+    args = _seam_args(MHC_POST_APPLY_PRE_MAX_TOKENS, 5120, seed=2)
+
+    def run(tokens: int) -> None:
+        sliced = tuple(t[:tokens] for t in args[:5]) + (args[5],)
+        for quantize in (False, True):
+            mhc.launch_gluon_mhc_post_apply_pre_gfx950(*sliced, 1e-6, quantize)
+
+    run(1)
+    with assert_no_triton_compile(mhc.gluon_mhc_post_apply_pre_gfx950):
+        for tokens in (2, 6, 12, 24, 48, 96, 192, 256):
             run(tokens)

@@ -920,6 +920,73 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     )
 
 
+# Rows up to which ``try_mhc_post_apply_pre`` admits a fused kernel: decode
+# batches (one token per CTA); prefill keeps the split post and apply-pre.
+MHC_POST_APPLY_PRE_MAX_TOKENS = 256
+
+
+def try_mhc_post_apply_pre(
+    hidden_states: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    pre: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+    *,
+    quantize_fp8: bool,
+) -> tuple[_torch.Tensor, ...] | None:
+    """Fuse ``mhc_post`` with the next sublayer's ``mhc_apply_pre`` and RMSNorm.
+
+    Bit-identical to ``mhc_post`` followed by ``mhc_apply_pre`` (or
+    ``mhc_apply_pre_quantize_fp8`` when ``quantize_fp8``) on the registered
+    kernels, at decode row counts only.
+
+    Args:
+        hidden_states: BF16 sublayer output ``[..., H]``.
+        residual: BF16 residual streams before that sublayer ``[..., hc, H]``.
+        post: FP32 post mix ``[..., hc]``.
+        comb: FP32 combine mix ``[..., hc, hc]`` indexed [input, output].
+        pre: FP32 pre coefficients ``[..., hc]`` collapsing the new streams.
+        norm_weight: RMSNorm weight ``[H]``.
+        norm_eps: RMSNorm epsilon.
+        quantize_fp8: Also return group-32 E4M3 codes and UE8M0 scales.
+
+    Returns:
+        ``(residual, input)`` or ``(residual, input, codes, scales)``, or
+        None when no fused kernel serves these shapes.
+    """
+    hc_mult = int(residual.shape[-2])
+    hidden_size = int(residual.shape[-1])
+    num_tokens = int(residual.numel() // (hc_mult * hidden_size))
+    if pre.shape != residual.shape[:-1]:
+        return None
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_post_apply_pre",
+            format_signature(
+                hidden_states=dense_tensor_format(hidden_states.dtype),
+                residual=dense_tensor_format(residual.dtype),
+                post=dense_tensor_format(post.dtype),
+                comb=dense_tensor_format(comb.dtype),
+                pre=dense_tensor_format(pre.dtype),
+            ),
+            traits={
+                "buffer_offsets_fit_int32": residual.numel() < 2**31,
+                "hc_mult": hc_mult,
+                "decode_rows": 0 < num_tokens <= MHC_POST_APPLY_PRE_MAX_TOKENS,
+            },
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(
+        hidden_states, residual, post, comb, pre, norm_weight, norm_eps, quantize_fp8
+    )
+
+
 def mhc_apply_pre(
     residual: _torch.Tensor,
     pre: _torch.Tensor,
@@ -1255,6 +1322,7 @@ __all__ = [
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
     "residual_gate_coefficients",
+    "try_mhc_post_apply_pre",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]

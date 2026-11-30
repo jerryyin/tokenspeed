@@ -48,6 +48,7 @@ __all__ = [
     "prepare_mhc_apply_pre",
     "prepare_mhc_mixes",
     "prepare_mhc_post",
+    "prepare_mhc_post_apply_pre",
     "prepare_mhc_pre",
     "prepare_post_norm_residual_pre_norm",
 ]
@@ -686,6 +687,103 @@ def prepare_mhc_post(
             output_count=1,
             input_count=4,
         ),
+    )
+
+
+def prepare_mhc_post_apply_pre(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare one decode mHC seam: post-mapping, then the next normalized input.
+
+    ``fused`` times ``try_mhc_post_apply_pre`` (one launch); otherwise the
+    seam's split pair, ``mhc_post`` followed by ``mhc_apply_pre`` with RMSNorm
+    (``mhc_apply_pre_quantize_fp8`` when ``quantize_fp8``), as DeepSeek V4.1's
+    local decode path ran it before the fusion. Attention inputs quantize,
+    FFN inputs do not.
+    """
+
+    model_profile, tokens, hc_mult, hidden_size = _mhc_common(
+        request, "mhc_post_apply_pre"
+    )
+    parameters = request.parameters
+    fused = parameters["fused"]
+    quantize_fp8 = parameters["quantize_fp8"]
+    if not isinstance(fused, bool) or not isinstance(quantize_fp8, bool):
+        raise _invalid("mhc_post_apply_pre fused and quantize_fp8 must be booleans")
+    rms_eps = float(parameters["rms_eps"])
+    from tokenspeed_kernel.ops import residual as residual_ops
+
+    load_builtin_kernels()
+    hidden_states, residual, norm_weight = _random_tensors(
+        request.seed,
+        (tokens, hidden_size),
+        (tokens, hc_mult, hidden_size),
+        (hidden_size,),
+    )
+    generator = torch.Generator(device="cuda").manual_seed(request.seed + 1)
+    post = 2.0 * torch.rand(
+        (tokens, hc_mult), device="cuda", dtype=torch.float32, generator=generator
+    )
+    comb = torch.rand(
+        (tokens, hc_mult, hc_mult),
+        device="cuda",
+        dtype=torch.float32,
+        generator=generator,
+    )
+    comb = comb / comb.sum(-1, keepdim=True)
+    pre = torch.rand(
+        (tokens, hc_mult), device="cuda", dtype=torch.float32, generator=generator
+    )
+    args = (hidden_states, residual, post, comb, pre, norm_weight, rms_eps)
+    if fused:
+        if (
+            residual_ops.try_mhc_post_apply_pre(*args, quantize_fp8=quantize_fp8)
+            is None
+        ):
+            raise BenchmarkCaseError(
+                BenchmarkStatus.NOT_APPLICABLE,
+                "no fused mHC post/apply-pre kernel serves these shapes",
+            )
+        name = "gluon_mhc_post_apply_pre_gfx950"
+
+        def invoke() -> object:
+            return residual_ops.try_mhc_post_apply_pre(*args, quantize_fp8=quantize_fp8)
+
+    else:
+        name = "gluon_mhc_post_gfx950"
+
+        def invoke() -> object:
+            updated = residual_ops.mhc_post(
+                hidden_states,
+                residual,
+                post.unsqueeze(-1),
+                comb,
+                override=None,
+                solution=None,
+            )
+            if quantize_fp8:
+                return residual_ops.mhc_apply_pre_quantize_fp8(
+                    updated, pre, norm_weight, rms_eps
+                )
+            return residual_ops.mhc_apply_pre(
+                updated, pre, norm_weight=norm_weight, norm_eps=rms_eps
+            )
+
+    return PreparedBenchmark(
+        registration=_registered_spec(name),
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            "model_profile": model_profile,
+            "tokens": tokens,
+            "hc_mult": hc_mult,
+            "hidden_size": hidden_size,
+            "fused": fused,
+            "quantize_fp8": quantize_fp8,
+            "rms_eps": rms_eps,
+            "dtype": "bfloat16",
+        },
+        validation=None,
     )
 
 

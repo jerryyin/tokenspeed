@@ -1102,6 +1102,193 @@ def launch_gluon_mhc_apply_pre_gfx950(
     return (out, codes, scales) if quantize else out
 
 
+# The post-mapping and the next sublayer's normalized input in one launch, one
+# token per CTA in apply-pre's layout. tokenspeed_kernel's
+# try_mhc_post_apply_pre admits it at decode row counts only
+# (MHC_POST_APPLY_PRE_MAX_TOKENS); larger batches keep the split kernels.
+
+
+def _mhc_post_apply_pre_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Read the layer output and four streams, write four streams and the
+        # normalized input (plus codes and scales).
+        "bytes": tokens * hidden * (2 + 8 + 8 + 2 + (1 if args["QUANT"] else 0))
+        + tokens * 24 * 4
+        + hidden * 2,
+        "flops32": tokens * hidden * (4 * 9 + 12),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_mhc_post_apply_pre_metadata, do_not_specialize=("num_tokens",)
+)
+def gluon_mhc_post_apply_pre_gfx950(
+    hidden_states,
+    residual,
+    post,
+    comb,
+    residual_out,
+    pre_mix,
+    norm_weight,
+    out,
+    codes,
+    scales,
+    num_tokens,
+    HIDDEN_SIZE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    EPS: gl.constexpr,
+    QUANT: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    # gluon_mhc_post_gfx950 followed by gluon_mhc_apply_pre_gfx950 (NORM) for
+    # one token per CTA, in apply-pre's layout so the RMSNorm reduction keeps
+    # its order. Every value goes through the same operations as in the two
+    # kernels: the post-mapping's products and FMAs, rounding of the updated
+    # streams to BF16, and apply-pre's weighted sum of those BF16 values.
+    token = gl.program_id(0)
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    hidden = gl.arange(0, BLOCK_H, layout=layout)
+    mask = hidden < HIDDEN_SIZE
+    x = cdna4.buffer_load(hidden_states, token * HIDDEN_SIZE + hidden, mask=mask).to(
+        gl.float32
+    )
+    base = token * (4 * HIDDEN_SIZE) + hidden
+    r0 = cdna4.buffer_load(residual, base, mask=mask).to(gl.float32)
+    r1 = cdna4.buffer_load(residual, base + HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r2 = cdna4.buffer_load(residual, base + 2 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r3 = cdna4.buffer_load(residual, base + 3 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    acc = gl.zeros([BLOCK_H], gl.float32, layout=layout)
+    for stream in gl.static_range(4):
+        # comb is indexed [input stream, output stream].
+        updated = gl.load(post + token * 4 + stream) * x
+        updated = gl.fma(gl.load(comb + token * 16 + stream), r0, updated)
+        updated = gl.fma(gl.load(comb + token * 16 + 4 + stream), r1, updated)
+        updated = gl.fma(gl.load(comb + token * 16 + 8 + stream), r2, updated)
+        updated = gl.fma(gl.load(comb + token * 16 + 12 + stream), r3, updated)
+        updated = updated.to(gl.bfloat16)
+        cdna4.buffer_store(
+            updated, residual_out, base + stream * HIDDEN_SIZE, mask=mask
+        )
+        coefficient = gl.load(pre_mix + token * 4 + stream)
+        acc += coefficient * updated.to(gl.float32)
+    normed = acc.to(gl.bfloat16).to(gl.float32)
+    variance = gl.sum(normed * normed, axis=0) / HIDDEN_SIZE
+    scale = gl.rsqrt(variance + EPS)
+    weight = cdna4.buffer_load(norm_weight, hidden, mask=mask).to(gl.float32)
+    values = (normed * scale * weight).to(gl.bfloat16)
+    cdna4.buffer_store(values, out, token * HIDDEN_SIZE + hidden, mask=mask)
+    if QUANT:
+        # As gluon_mhc_apply_pre_gfx950's QUANT epilogue.
+        groups = gl.reshape(values.to(gl.float32), [BLOCK_H // 32, 32])
+        amax = gl.maximum(gl.max(gl.abs(groups), 1), 1.0e-4)
+        bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+        quantized = (groups * inverse[:, None]).to(gl.float8e4nv)
+        quantized = gl.convert_layout(gl.reshape(quantized, [BLOCK_H]), layout)
+        cdna4.buffer_store(quantized, codes, token * HIDDEN_SIZE + hidden, mask=mask)
+        group = gl.arange(
+            0, BLOCK_H // 32, layout=gl.SliceLayout(1, groups.type.layout)
+        )
+        cdna4.buffer_store(
+            exponent.to(gl.uint8),
+            scales,
+            token * (HIDDEN_SIZE // 32) + group,
+            mask=group < HIDDEN_SIZE // 32,
+        )
+
+
+def launch_gluon_mhc_post_apply_pre_gfx950(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    quantize: bool,
+) -> (
+    tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fuse the hc=4 post-mapping with the next sublayer's normalized input.
+
+    Bit-identical to ``launch_gluon_mhc_post_gfx950`` followed by
+    ``launch_gluon_mhc_apply_pre_gfx950`` with RMSNorm on its output.
+
+    Args:
+        hidden_states: BF16 sublayer output ``[..., hidden_size]``.
+        residual: BF16 residual streams before that sublayer
+            ``[..., 4, hidden_size]``.
+        post: FP32 post coefficients ``[..., 4]`` (or ``[..., 4, 1]``).
+        comb: FP32 combination ``[..., 4, 4]`` indexed [input, output].
+        pre_mix: FP32 pre coefficients ``[..., 4]`` collapsing the new streams.
+        norm_weight: BF16 or FP32 RMSNorm weight ``[hidden_size]``.
+        norm_eps: RMSNorm epsilon.
+        quantize: Also return group-32 E4M3 codes ``[tokens, hidden_size]``
+            and uint8 UE8M0 scales ``[tokens, hidden_size // 32]``.
+
+    Returns:
+        Updated BF16 residual streams shaped like ``residual`` and the BF16
+        layer input ``[..., hidden_size]``, plus codes and scales when
+        ``quantize`` is set.
+    """
+    hidden_size = residual.shape[-1]
+    if residual.shape[-2] != 4 or pre_mix.shape[-1] != 4:
+        raise ValueError("GFX950 mHC post/apply-pre requires four residual streams")
+    if norm_weight.shape != (hidden_size,):
+        raise ValueError("GFX950 mHC post/apply-pre norm weight shape mismatch")
+    tensors = (hidden_states, residual, post, comb, pre_mix, norm_weight)
+    if not all(tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("GFX950 mHC post/apply-pre tensors must be contiguous")
+    if residual.numel() >= 2**31:
+        raise ValueError("GFX950 mHC post/apply-pre exceeds 32-bit buffer offsets")
+    if quantize and hidden_size % 32:
+        raise ValueError(
+            "GFX950 mHC post/apply-pre quantization needs hidden_size % 32 == 0"
+        )
+    residual_out = torch.empty_like(residual)
+    out = residual.new_empty((*residual.shape[:-2], hidden_size))
+    num_tokens = residual.numel() // (4 * hidden_size)
+    codes = scales = out
+    if quantize:
+        codes = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=out.device
+        )
+        scales = torch.empty(
+            (num_tokens, hidden_size // 32), dtype=torch.uint8, device=out.device
+        )
+    if num_tokens:
+        gluon_mhc_post_apply_pre_gfx950[(num_tokens,)](
+            hidden_states,
+            residual,
+            post,
+            comb,
+            residual_out,
+            pre_mix,
+            norm_weight,
+            out,
+            codes,
+            scales,
+            num_tokens,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=triton.next_power_of_2(hidden_size),
+            EPS=norm_eps,
+            QUANT=quantize,
+            NUM_WARPS=4,
+            num_warps=4,
+            # The normalized apply-pre contracts to FMA, as here; the
+            # post-mapping's FMAs are explicit.
+            enable_fp_fusion=True,
+        )
+    if quantize:
+        return residual_out, out, codes, scales
+    return residual_out, out
+
+
 # ===-----------------------------------------------------------------------===#
 # DeepSeek V4.1 hc=4 mixes: one pass over the residual producing split-K
 # projection partials and squared sums, then a per-token reduction that forms

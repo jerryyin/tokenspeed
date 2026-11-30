@@ -112,6 +112,7 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    try_mhc_post_apply_pre,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -1979,6 +1980,7 @@ def _v41_hc_post_pre(
     sinkhorn_iters: int,
     prefer_overlap: bool,
     quantize_fp8: bool,
+    fused_input_fp8: bool | None = None,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
@@ -1987,6 +1989,10 @@ def _v41_hc_post_pre(
     ``quantize_fp8`` asks for them and MegaMHC served the join (else None).
     Missing outputs are computed in the consumer's stream fork, preserving
     input/coefficient overlap on the local path.
+
+    ``fused_input_fp8`` (None: off) lets the local decode path finish the post
+    and produce the consumer's normalized input, quantized when True, in one
+    launch at decode row counts. Its coefficients stay in the stream fork.
     """
     if pending is None:
         return residual, None, None, None
@@ -2026,6 +2032,21 @@ def _v41_hc_post_pre(
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
             return residual, x, (pre, post, comb), tuple(quantized) or None
+    if prefer_overlap and fused_input_fp8 is not None and residual.is_cuda:
+        # Bit-identical to finish() followed by the consumer's apply-pre.
+        fused = try_mhc_post_apply_pre(
+            pending.x,
+            residual,
+            pending.post,
+            pending.comb,
+            pre_mix,
+            norm.weight,
+            norm.variance_epsilon,
+            quantize_fp8=fused_input_fp8,
+        )
+        if fused is not None:
+            residual, x, *quantized = fused
+            return residual, x, None, tuple(quantized) or None
     return pending.finish(residual), None, None, None
 
 
@@ -2193,6 +2214,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
             quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
             and attn_method.projection_weight_scales is not None,
+            # The same input the unfused path forms below.
+            fused_input_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            and (current_platform().is_cdna4 or current_platform().is_cdna5),
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
@@ -2276,6 +2300,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=decode_hc and can_overlap,
             quantize_fp8=False,
+            fused_input_fp8=False,
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)

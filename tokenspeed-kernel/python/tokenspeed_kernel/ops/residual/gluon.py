@@ -315,6 +315,7 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         launch_gluon_mhc_apply_pre_gfx950,
         launch_gluon_mhc_mixes_gfx950,
+        launch_gluon_mhc_post_apply_pre_gfx950,
         launch_gluon_mhc_post_gfx950,
     )
 
@@ -436,6 +437,40 @@ if current_platform().is_amd:
         """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_post_apply_pre",
+        name="gluon_mhc_post_apply_pre_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    residual=dense_tensor_format(torch.bfloat16),
+                    post=dense_tensor_format(torch.float32),
+                    comb=dense_tensor_format(torch.float32),
+                    pre=dense_tensor_format(torch.float32),
+                )
+            }
+        ),
+        traits={
+            "buffer_offsets_fit_int32": frozenset({True}),
+            "hc_mult": frozenset({4}),
+            # One token per CTA: decode row counts only; prefill keeps the
+            # split post and apply-pre kernels.
+            "decode_rows": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_post_apply_pre_gfx950(
+        hidden_states, residual, post, comb, pre, norm_weight, norm_eps, quantize
+    ):
+        """Run the hc=4 post-mapping and the next normalized input in one launch."""
+        return launch_gluon_mhc_post_apply_pre_gfx950(
+            hidden_states, residual, post, comb, pre, norm_weight, norm_eps, quantize
         )
 
     @register_kernel(

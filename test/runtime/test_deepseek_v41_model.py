@@ -1768,6 +1768,153 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                     torch.testing.assert_close(got, ref, atol=0.03, rtol=0.02)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="requires an AMD CDNA4 GPU",
+)
+@pytest.mark.parametrize("tokens", [6, 12, 24, 96, 300])
+@pytest.mark.parametrize("quantized_attention", [False, True])
+def test_decode_hc_post_apply_pre_fusion_matches_split_kernels(
+    monkeypatch, tokens, quantized_attention
+):
+    """Decode joins each HC post with the next input in one launch, bit for bit."""
+    torch.manual_seed(43)
+    hidden = 5120
+    mapping = _mapping(0, 1, 1)
+    positions = torch.arange(tokens, device="cuda")
+    backend = _Backend(positions, torch.zeros_like(positions))
+    ctx = _ctx(backend, tokens, ForwardMode.DECODE)
+    method = None
+    if quantized_attention:
+        method = object.__new__(v41._ReferenceFp8LinearMethod)
+        method.projection_weight_scales = None
+    inputs = []
+
+    class Attention:
+        def __init__(self):
+            self.mapping = mapping
+            self.wq_a_wkv = SimpleNamespace(quant_method=method)
+
+        def __call__(
+            self,
+            positions,
+            x,
+            ctx,
+            reduce_output,
+            hidden_codes=None,
+            hidden_scales=None,
+        ):
+            assert reduce_output
+            assert (hidden_codes is not None) == quantized_attention
+            inputs.append((x, hidden_codes, hidden_scales))
+            return x.sin()
+
+    class FFN:
+        # Expert-owned communication calls the FFN on its rows directly.
+        use_mega_moe = False
+        owns_ep_communication = True
+        use_gluon_petit = False
+
+        def __call__(self, x, *args, **kwargs):
+            inputs.append((x,))
+            return x.tanh()
+
+    def norm():
+        return SimpleNamespace(
+            weight=torch.rand(hidden, device="cuda", dtype=torch.bfloat16),
+            variance_epsilon=1e-6,
+        )
+
+    def weight():
+        return torch.randn(24, 4 * hidden, device="cuda") * 0.03
+
+    class Layer(SimpleNamespace):
+        _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
+        _forward_ffn_rows = DeepseekV41DecoderLayer._forward_ffn_rows
+        _ffn_context = DeepseekV41DecoderLayer._ffn_context
+
+    layer = Layer(
+        layer_id=0,
+        ced_decoder_start=20,
+        norm_eps=1e-6,
+        hc_eps=1e-6,
+        hc_sinkhorn_iters=20,
+        hc_stream_fork=v41.StreamFork(torch.cuda.Stream()),
+        attn=Attention(),
+        ffn=FFN(),
+        attn_norm=norm(),
+        ffn_norm=norm(),
+        hc_attn_fn=weight(),
+        hc_attn_scale=torch.ones(3, device="cuda"),
+        hc_attn_base=torch.zeros(24, device="cuda"),
+        hc_ffn_fn=weight(),
+        hc_ffn_scale=torch.ones(3, device="cuda"),
+        hc_ffn_base=torch.zeros(24, device="cuda"),
+        comm_manager=SimpleNamespace(
+            mapping=mapping,
+            moe_tp_ep_group_scattered_num_tokens=lambda ctx: [tokens],
+            pre_mlp_comm=lambda x, ctx: x,
+            get_num_tokens=lambda ctx: (tokens, tokens),
+            moe_output_all_reduced=lambda ctx: False,
+            post_mlp_comm=lambda x, r, ctx: (x, r),
+        ),
+    )
+    residual = torch.randn(tokens, 4, hidden, device="cuda", dtype=torch.bfloat16)
+    pre = torch.rand(tokens, 4, device="cuda")
+    # The previous FFN's pending post: its output and coefficients.
+    pending = v41.V41HCPost(
+        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16),
+        torch.rand(tokens, 4, device="cuda") * 2,
+        torch.rand(tokens, 4, 4, device="cuda"),
+        None,
+    )
+
+    def run():
+        inputs.clear()
+        out = DeepseekV41DecoderLayer.forward(
+            layer,
+            residual,
+            pre,
+            positions,
+            None,
+            ctx,
+            pending_post=pending,
+            allow_ffn_reduce_fusion=False,
+            capture_input=False,
+        )
+        torch.cuda.synchronize()
+        return out, list(inputs)
+
+    native = v41.try_mhc_post_apply_pre
+    calls = Mock(side_effect=native)
+    monkeypatch.setattr(v41, "try_mhc_post_apply_pre", calls)
+    (fused_residual, fused_pre, fused_post, _), fused_inputs = run()
+    assert calls.call_count == 2
+    assert [call.kwargs["quantize_fp8"] for call in calls.call_args_list] == [
+        quantized_attention,
+        False,
+    ]
+    monkeypatch.setattr(v41, "try_mhc_post_apply_pre", lambda *a, **k: None)
+    (split_residual, split_pre, split_post, _), split_inputs = run()
+
+    def same(a, b):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    same(fused_residual, split_residual)
+    same(fused_pre, split_pre)
+    same(fused_post.x, split_post.x)
+    same(fused_post.post, split_post.post)
+    same(fused_post.comb, split_post.comb)
+    assert len(fused_inputs) == len(split_inputs) == 2
+    for fused_call, split_call in zip(fused_inputs, split_inputs, strict=True):
+        for a, b in zip(fused_call, split_call, strict=True):
+            if a is None or b is None:
+                assert a is b is None
+            else:
+                same(a, b)
+
+
 def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     config = _config()

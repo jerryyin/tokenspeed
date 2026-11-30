@@ -62,6 +62,86 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 2.0
       }
+    },
+    {
+      "id": "dsv41_flash.residual.mhc_post_apply_pre/hc4-split-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_post_apply_pre",
+        "parameters": {
+          "tokens": [6, 12, 24, 96, 192],
+          "fused": false,
+          "quantize_fp8": [false, true],
+          "rms_eps": 1e-06
+        },
+        "cold_cache": true,
+        "seed": 5404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.residual.mhc_post_apply_pre/hc4-fused-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_post_apply_pre",
+        "parameters": {
+          "tokens": [6, 12, 24, 96, 192],
+          "fused": true,
+          "quantize_fp8": [false, true],
+          "rms_eps": 1e-06
+        },
+        "cold_cache": true,
+        "seed": 5404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.residual.mhc_post_apply_pre/hc4-split-warm-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_post_apply_pre",
+        "parameters": {
+          "tokens": [6, 12, 24, 96, 192],
+          "fused": false,
+          "quantize_fp8": [false, true],
+          "rms_eps": 1e-06
+        },
+        "cold_cache": false,
+        "seed": 5404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.residual.mhc_post_apply_pre/hc4-fused-warm-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_post_apply_pre",
+        "parameters": {
+          "tokens": [6, 12, 24, 96, 192],
+          "fused": true,
+          "quantize_fp8": [false, true],
+          "rms_eps": 1e-06
+        },
+        "cold_cache": false,
+        "seed": 5404
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
     }
   ]
 }
