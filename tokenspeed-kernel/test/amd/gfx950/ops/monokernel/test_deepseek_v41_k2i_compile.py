@@ -25,7 +25,8 @@ counts the GPU test runs, and check its plans and that it does not spill.
 The indexer's heads are replicated on every rank (32 at TP2 and TP4 alike),
 so the launch has no tensor-parallel dimension: TP2 and TP4 run the same
 build. ``--registers`` prints the register table (VGPR, SGPR, spills,
-scratch, LDS) a build; ``--isa DIR`` writes the regular
+scratch, LDS) a build; ``--asm DIR`` writes each build's AMDGCN and prints
+its score stage's ``s_waitcnt vmcnt`` counts; ``--isa DIR`` writes the regular
 ``gluon_dsv41_index_topk_select_gfx950``'s AMDGCN for each launch variant
 its launchers use (to show that moving its body into
 ``index_topk_select_program`` left its instructions unchanged; compare two
@@ -110,14 +111,21 @@ def build_config(
 
 
 def compile_k2i(
-    rows: int, kind: str, width: int | None = None, chain: int | None = None
+    rows: int,
+    kind: str,
+    width: int | None = None,
+    chain: int | None = None,
+    only: tuple[str, ...] | None = None,
+    listing: list | None = None,
 ) -> dict[str, int]:
     """k2i_kernel for ``kind`` at ``rows``: no VGPR spill, no scratch, LDS
     within the CU's 160 KB. Scalar registers spill to VGPR lanes (no
     memory) in the selection stages, as they do in the regular select kernel
     whose body those stages run (``test_regular_select_compiles`` prints
-    its counts: 22 to 31 SGPRs spilled at 16 waves)."""
+    its counts: 22 to 31 SGPRs spilled at 16 waves). ``only``: build those
+    stages alone (``Plan.only``); ``listing``: append the AMDGCN to it."""
     cfg = build_config(rows, kind, width, chain)
+    plan = cfg["plan"] if only is None else cfg["plan"].only(only)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -126,7 +134,7 @@ def compile_k2i(
     }
     constants = {
         "trace_buf": None,
-        "PLAN": cfg["plan"].key,
+        "PLAN": plan.key,
         **{k: cfg[k] for k in ("NS", "G", "T", "CANDIDATES", "BLOCKS", "TOPK_B")},
         **{k: cfg[k] for k in ("VEC", "BVEC", "MVEC", "HEADS_IN")},
     }
@@ -135,7 +143,10 @@ def compile_k2i(
         "enable_fp_fusion": False,
         **extern_compile_options(),
     }
-    counts = _isa_counts(_build(k2i.k2i_kernel, signature, constants, options))
+    asm = _build(k2i.k2i_kernel, signature, constants, options)
+    if listing is not None:
+        listing.append(asm)
+    counts = _isa_counts(asm)
     counts["lds_bytes"] = LAST_LDS[0]
     assert counts["vgpr_spill_count"] == 0, counts
     assert counts["scratch_bytes"] == 0, counts
@@ -279,7 +290,31 @@ def registers() -> None:
             )
 
 
+def asm(out: Path) -> None:
+    """``--asm DIR``: each K2i build's AMDGCN (``<kind>-r<rows>.s``) and its
+    score stage alone (``<kind>-r<rows>-score.s``), with the score stage's
+    ``s_waitcnt vmcnt`` counts (how many loads stay in flight at each wait;
+    ``vmcnt(0)`` drains them all)."""
+    import re
+
+    out.mkdir(parents=True, exist_ok=True)
+    for kind in KINDS:
+        for rows in ROWS:
+            for suffix, only in (("", None), ("-score", ("score",))):
+                listing = []
+                compile_k2i(rows, kind, only=only, listing=listing)
+                path = out / f"{kind}-r{rows}{suffix}.s"
+                path.write_text(listing[0])
+                waits = sorted(
+                    int(n) for n in re.findall(r"s_waitcnt vmcnt\((\d+)\)", listing[0])
+                )
+                print(f"{path} vmcnt waits {waits}" if suffix else f"{path}")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--asm":
+        asm(Path(sys.argv[2]))
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--isa":
         out = Path(sys.argv[2])
         out.mkdir(parents=True, exist_ok=True)
