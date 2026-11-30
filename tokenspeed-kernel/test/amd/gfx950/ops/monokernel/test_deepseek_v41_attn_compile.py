@@ -801,13 +801,6 @@ def test_attn_wo_moe_plan():
         assert not k2.attn_wo_constants(rows, HEADS, 128, 512, 2, 2048)["MOE"]
     with pytest.raises(ValueError):  # the MoE reads the FFN seam's input
         k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=4, moe=True, inter=576)
-    # TP2: the shared expert's down GEMV refuses K 1152 (36 scale groups,
-    # not whole GEMV chunks; shared.down_tail), so the chained MoE does not
-    # build there yet.
-    with pytest.raises(ValueError):
-        k2.attn_wo_plan(
-            6, HEADS, 128, 512, 4, 4096, world=2, ffn_seam=True, moe=True, inter=1152
-        )
 
 
 def moe_registers() -> None:

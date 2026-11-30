@@ -355,8 +355,12 @@ every placement change.
   K 576 is 2 x 256 + 64, the regular kernel's K-tail tile adds `+0` past K
   as the zero-filled chunk does), BF16 partial written through under
   `sh_out`. `shared_stages(WAIT=True)` makes `sh_gate_up` poll `seam_in`.
-  TP4 only: TP8's gate/up split (8 over 160 groups) and TP2's down K (36
-  groups, no regular tail) are not whole GEMV chunks.
+  TP2 (intermediate 1152): the same 5-way gate/up split, and a down K of 36
+  groups (4 GEMV chunks and 4 groups) whose regular GEMM's `BLOCK_K` 128
+  divides K, so it runs no K-tail tile: `sh_down` takes
+  `front.EXACT_TAIL` (`shared.down_tail`), the last chunk's groups past K
+  adding nothing. TP8's gate/up split (8 over 160 groups) is not whole
+  GEMV chunks.
 - **The MoE chained into K2** (`k2.attn_wo_plan(world=4, ffn_seam=True,
   moe=True)`, default off; build step 5, TP4): after the FFN seam the
   same launch runs `router` -> `route`, `ex_quant`, `sh_gate_up` ->
@@ -457,9 +461,9 @@ for them: K1 (32 heads a rank), the K2 of step 4 (2 ranks, 4 `wo_a`
 groups, `wo_b` K 4096 split 4 ways like the regular GEMM) and the experts
 stage (1152 columns a rank, through the regular direct decode's 12 rows)
 build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
-tests have TP2 cases; the shared-expert stage is TP4 only (TP2's down K is
-refused, below). Step 5's chain into K2 exists at TP4 (the chained MoE,
-above; GPU proof pending), not at TP2 (the shared expert's down K). The
+tests have TP2 cases; so does the shared-expert stage (TP2's down K takes
+`front.EXACT_TAIL`, above). Step 5's chain into K2 exists at TP4 (the
+chained MoE, above; GPU proof pending), not yet at TP2. The
 runtime ([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and
 TP2, and the K2 with the MoE chained at TP4 with
 `TOKENSPEED_DSV41_MONOKERNEL_MOE=1`.

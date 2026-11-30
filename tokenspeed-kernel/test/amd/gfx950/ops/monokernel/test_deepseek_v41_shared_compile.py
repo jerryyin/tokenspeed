@@ -86,12 +86,34 @@ def test_shared_plan_follows_the_regular_gemms():
         {"sh_gate_up": 0, "sh_act": 160, "sh_down": 0}, 6, INTER, wait=True
     )
     assert stages[0].reads == ("seam_in",)
-    # TP8's gate/up split (8 over 160 groups) is not whole GEMV chunks, and
-    # TP2's down (36 groups, no regular K tail) is not either: refused.
+    # TP8's gate/up split (8 over 160 groups) is not whole GEMV chunks:
+    # refused.
     with pytest.raises(ValueError):
         shared.gate_up_splits(6, inter(8))
-    with pytest.raises(ValueError):
-        shared.down_tail(6, inter(2))
+
+
+TP2_ROWS = [1, 6, 12]
+
+
+def test_shared_plan_at_tp2_takes_the_exact_tail():
+    """At TP2 (intermediate 1152 a rank) the regular gate/up GEMM splits K
+    5 ways (whole GEMV chunks) and the down GEMM's BLOCK_K 128 divides K
+    1152 (36 groups: 4 GEMV chunks and 4 groups), so it runs no K-tail tile:
+    sh_down's GEMV takes the exact tail (front.EXACT_TAIL: the groups past K
+    add nothing)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front
+
+    for rows in TP2_ROWS:
+        assert shared.gate_up_splits(rows, inter(2)) == 5
+        down = _choose_config(rows, 5120, inter(2))
+        assert down[6] == 1 and inter(2) % down[2] == 0
+        assert shared.down_tail(rows, inter(2)) == int(front.EXACT_TAIL) == 2
+        assert shared.down_tail(rows, INTER) is True
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_shared_kernel_compiles_tp2(rows):
+    compile_shared(rows, inter(2))
 
 
 if __name__ == "__main__":
@@ -99,3 +121,7 @@ if __name__ == "__main__":
     print("shared plan ok")
     for rows in ROWS:
         print(f"shared_kernel rows={rows} compiled {compile_shared(rows)}")
+    test_shared_plan_at_tp2_takes_the_exact_tail()
+    for rows in TP2_ROWS:
+        counts = compile_shared(rows, inter(2))
+        print(f"shared_kernel TP2 rows={rows} compiled {counts}")

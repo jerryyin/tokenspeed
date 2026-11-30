@@ -56,7 +56,9 @@ Three stages run it, equal bit for bit:
 * ``sh_down``, one task a column tile (the regular down GEMM never splits K
   at decode): issues its weights, polls every row's ``sh_act_row`` flag,
   runs ``front._gemv_chain`` over the ``INTER / 32`` groups (with ``TAIL``: the
-  regular GEMM's K-tail tile, 576 = 2 x 256 + 64 at TP4) and stores the BF16
+  regular GEMM's K-tail tile, 576 = 2 x 256 + 64 at TP4; at TP2, 1152 =
+  9 x 128 has no regular K tail and the GEMV takes ``front.EXACT_TAIL``)
+  and stores the BF16
   partial written through, raising flag ``t`` of ``sh_out`` for the stage
   that joins it with the routed experts' output.
 
@@ -109,17 +111,21 @@ def gate_up_splits(rows: int, inter: int) -> int:
     return splits
 
 
-def down_tail(rows: int, inter: int) -> bool:
-    """Whether the down GEMV runs a K tail (``front._gemv_chain`` ``TAIL``):
-    exactly when its groups do not fill whole chunks, which must then be a
-    regular K-tail tile too (``K % BLOCK_K != 0``); the regular down GEMM
-    must not split K."""
+def down_tail(rows: int, inter: int) -> bool | int:
+    """The down GEMV's K tail (``front._gemv_chain`` ``TAIL``): none (False)
+    when its groups fill whole chunks; else the regular GEMM's: True where
+    it runs a K-tail tile too (``K % BLOCK_K != 0``: TP4's K 576 =
+    2 x 256 + 64, ``+0`` past K), ``front.EXACT_TAIL`` where its
+    ``BLOCK_K`` divides K (TP2's K 1152 = 9 x 128: nothing past K). The
+    regular down GEMM must not split K."""
     config = _choose_config(rows, HIDDEN, inter)
     block_k, splits = config[2], config[6]
     groups = inter // 32
     tail = groups % int(front.GEMV_CHUNK) != 0
-    if splits != 1 or (tail and inter % block_k == 0) or inter % 32:
+    if splits != 1 or inter % 32:
         raise ValueError(f"unsupported down GEMM at {rows} rows, K {inter}")
+    if tail and inter % block_k == 0:
+        return int(front.EXACT_TAIL)
     return tail
 
 

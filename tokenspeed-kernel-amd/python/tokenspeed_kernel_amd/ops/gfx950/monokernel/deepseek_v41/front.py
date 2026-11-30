@@ -128,6 +128,8 @@ MAX_SPLITS = 5
 QKVN = gl.constexpr(QKV_N)  # the same, for the stages
 GROUP = gl.constexpr(32)  # one UE8M0 scale group = one 16x16x32 BF16 MFMA
 GEMV_CHUNK = gl.constexpr(8)  # groups a GEMV loads and stages at once
+# ``_gemv_chain``'s ``TAIL`` value for a K tail that adds nothing past K.
+EXACT_TAIL = gl.constexpr(2)
 H = gl.constexpr(HIDDEN)
 QR = gl.constexpr(Q_RANK)
 D = gl.constexpr(HEAD_DIM)
@@ -318,7 +320,7 @@ def gemv_weights(
     The weights do not depend on anything the launch computes, so a stage
     issues them before it polls its inputs (or a round ahead), and the
     weight stream overlaps the wait rather than following it."""
-    gl.static_assert(TAIL or GROUPS % GEMV_CHUNK == 0)
+    gl.static_assert(TAIL != 0 or GROUPS % GEMV_CHUNK == 0)
     NW: gl.constexpr = gl.num_warps()
     raw: gl.constexpr = _gemv_raw_layouts(NW)[0]
     raw_s: gl.constexpr = _gemv_raw_layouts(NW)[1]
@@ -380,8 +382,11 @@ def _gemv_chain(
     codes and the scales past ``K`` load as zero, so each such group adds
     ``+0 * 0``, as the regular tail group adds ``+0 * (finite scale)``: the
     same bits (both turn an exact ``-0`` sum into ``+0``). Use it only where
-    the regular GEMM has a K tail (``K % BLOCK_K != 0``)."""
-    gl.static_assert(TAIL or GROUPS % GEMV_CHUNK == 0)
+    the regular GEMM has a K tail (``K % BLOCK_K != 0``). ``TAIL == 2``
+    (``EXACT_TAIL``): the same loads, but the groups past ``K`` add nothing,
+    for a regular GEMM whose ``BLOCK_K`` divides ``K`` (no tail tile, so no
+    ``+0`` adds either)."""
+    gl.static_assert(TAIL != 0 or GROUPS % GEMV_CHUNK == 0)
     CHUNKS: gl.constexpr = (GROUPS + GEMV_CHUNK - 1) // GEMV_CHUNK
     CK: gl.constexpr = GEMV_CHUNK * GROUP
     KG: gl.constexpr = K // GROUP
@@ -450,12 +455,13 @@ def _gemv_chain(
             sb = sb_smem.slice(j * CT, CT).load(gl.SliceLayout(0, mfma))
             # E4M3 values are exact in BF16: the MFMA's products are exact
             # and only its FP32 sum rounds, as in the regular kernel.
-            part = cdna4.mfma(
-                a.to(gl.bfloat16),
-                b.to(gl.bfloat16),
-                gl.zeros([RT, CT], gl.float32, mfma),
-            )
-            acc += part * (_scale(sa)[:, None] * _scale(sb)[None, :])
+            if TAIL != EXACT_TAIL or c * GEMV_CHUNK + j < GROUPS:
+                part = cdna4.mfma(
+                    a.to(gl.bfloat16),
+                    b.to(gl.bfloat16),
+                    gl.zeros([RT, CT], gl.float32, mfma),
+                )
+                acc += part * (_scale(sa)[:, None] * _scale(sb)[None, :])
     return acc
 
 

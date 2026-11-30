@@ -29,7 +29,9 @@ gate/up ``[1152, 5120]`` split 5 ways, down ``[5120, 576]`` with a K
 tail), 1/6/8/16/32/48 rows, typical weights and weights large enough that
 most activations hit the clamp, and 6/48-row launches alternating on one
 scratch. Outputs start as NaN / 0x7F / 0xFF and one scratch serves three
-launches (a new tag each)."""
+launches (a new tag each). The ``_tp2`` cases run TP2's shard
+(intermediate 1152: down ``[5120, 1152]``, whose regular GEMM has no K
+tail, so the GEMV takes ``front.EXACT_TAIL``) at 1/6/12 rows."""
 
 from __future__ import annotations
 
@@ -63,7 +65,7 @@ INTER = inter(4)  # TP4
 WEIGHT_SCALES = {"typical": (110, 118), "clamped": (119, 125)}
 
 
-def _inputs(rows: int, seed: int, regime: str):
+def _inputs(rows: int, seed: int, regime: str, width: int = INTER):
     """The FFN input's codes and scales (``v41_quantize_fp8`` of BF16 rows)
     and the rank's gate/up and down FP8 weights with UE8M0 group-32 scales."""
     g = torch.Generator().manual_seed(seed)
@@ -78,10 +80,10 @@ def _inputs(rows: int, seed: int, regime: str):
         solution=None,
     )
     lo, hi = WEIGHT_SCALES[regime]
-    w_gu = _fp8((2 * INTER, HIDDEN), 32.0, g)
-    w_gu_scales = torch.randint(lo, hi, (2 * INTER, HIDDEN // 32), generator=g)
-    w_down = _fp8((HIDDEN, INTER), 32.0, g)
-    w_down_scales = torch.randint(110, 118, (HIDDEN, INTER // 32), generator=g)
+    w_gu = _fp8((2 * width, HIDDEN), 32.0, g)
+    w_gu_scales = torch.randint(lo, hi, (2 * width, HIDDEN // 32), generator=g)
+    w_down = _fp8((HIDDEN, width), 32.0, g)
+    w_down_scales = torch.randint(110, 118, (HIDDEN, width // 32), generator=g)
     return (
         codes,
         scales,
@@ -118,17 +120,17 @@ def _regular(inputs):
     return gate_up, act_codes.view(torch.uint8), act_scales, out
 
 
-def _launch(plan, scratch, step, inputs):
+def _launch(plan, scratch, step, inputs, width=INTER):
     codes, scales, w_gu, w_gu_scales, w_down, w_down_scales = inputs
     rows = codes.shape[0]
-    constants = k2.shared_constants(rows, INTER)
+    constants = k2.shared_constants(rows, width)
     dev = dict(device="cuda")
-    act_codes = torch.full((rows, INTER), 0x7F, dtype=torch.uint8, **dev)
-    act_scales = torch.full((rows, INTER // 32), 0xFF, dtype=torch.uint8, **dev)
+    act_codes = torch.full((rows, width), 0x7F, dtype=torch.uint8, **dev)
+    act_scales = torch.full((rows, width // 32), 0xFF, dtype=torch.uint8, **dev)
     out = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
     operands = (
         *(codes, scales, w_gu, w_gu_scales),
-        torch.empty(constants["SPLITS"], rows, 2 * INTER, **dev),
+        torch.empty(constants["SPLITS"], rows, 2 * width, **dev),
         act_codes.view(torch.float8_e4m3fn),
         act_scales,
         *(w_down, w_down_scales, out),
@@ -147,16 +149,18 @@ def _launch(plan, scratch, step, inputs):
     return act_codes, act_scales, out
 
 
-def _check(rows, regime, seed, plan=None, scratch=None):
+def _check(rows, regime, seed, plan=None, scratch=None, width=INTER):
     if plan is None:
-        plan = k2.shared_plan(rows, INTER)
+        plan = k2.shared_plan(rows, width)
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-    inputs = _inputs(rows, seed, regime)
+    inputs = _inputs(rows, seed, regime, width)
     gate_up, ref_codes, ref_scales, ref_out = _regular(inputs)
     if regime == "clamped":  # the clamp branches are taken
         assert (gate_up.float().abs() > SWIGLU_LIMIT).float().mean() > 0.5
     for step in range(1, 4):  # the same scratch serves every launch (new tag)
-        act_codes, act_scales, out = _launch(plan, scratch, seed * 8 + step, inputs)
+        act_codes, act_scales, out = _launch(
+            plan, scratch, seed * 8 + step, inputs, width
+        )
         assert torch.equal(act_codes, ref_codes), (
             step,
             (act_codes != ref_codes).sum().item(),
@@ -169,6 +173,15 @@ def _check(rows, regime, seed, plan=None, scratch=None):
 @pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
 def test_shared_equals_regular_chain(rows, regime):
     _check(rows, regime, 300 + rows + (1000 if regime == "clamped" else 0))
+
+
+@pytest.mark.parametrize("regime", sorted(WEIGHT_SCALES))
+@pytest.mark.parametrize("rows", [1, 6, 12])
+def test_shared_equals_regular_chain_tp2(rows, regime):
+    """TP2's shard: the down GEMV's exact K tail (36 groups, the regular
+    BLOCK_K 128 dividing K 1152) against the regular down GEMM."""
+    seed = 400 + rows + (1000 if regime == "clamped" else 0)
+    _check(rows, regime, seed, width=inter(2))
 
 
 def test_shared_alternating_rows_share_scratch():
