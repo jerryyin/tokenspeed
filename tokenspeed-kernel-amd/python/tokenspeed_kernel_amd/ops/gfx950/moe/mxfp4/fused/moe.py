@@ -283,7 +283,17 @@ _DIRECT_STAGE2_BLOCK_K = 128
 # Key: hidden width, intermediate width, global experts, top-k. Finalized
 # decode up to this many rows takes the direct path with the slot-parallel
 # stage 2, whose short K keeps the per-token top-k chain latency bound.
-_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {(5120, 576, 384, 6): 32}
+# DeepSeek V4.1 Flash: MoE TP4 (I = 576). MoE TP2
+# (I = 1152), measured on MI355X in graph replay with cold weights and router
+# routes against the path the shape took without an entry (ragged up to 8 rows,
+# package prefill above): 6 rows 122 -> 108 us, 12 rows 180 -> 164 us; 24 rows
+# broke even and 48/96 rows were slower, so the bound is 12 (two 6-row verifies).
+# (The ragged 122 us read zeros for experts 364 and above, past 2**31 bytes of
+# W13; stage 1's W_EXPERT_IN_BASE serves them on the direct path.)
+_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {
+    (5120, 576, 384, 6): 32,
+    (5120, 1152, 384, 6): 12,
+}
 
 
 def _select_direct_stage2_tiles(
