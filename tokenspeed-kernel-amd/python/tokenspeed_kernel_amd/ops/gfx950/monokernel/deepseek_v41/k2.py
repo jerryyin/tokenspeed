@@ -693,7 +693,7 @@ def experts_kernel(
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = 64,
     ALIGN_W13_STRIDE: gl.constexpr = True,
-    ALIGN_W2_STRIDE: gl.constexpr = False,
+    ALIGN_W2_STRIDE: gl.constexpr = True,
 ):
     """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
     ``strides`` the int32 ``experts.stride_table``) of a rank, joined with its shared partial
@@ -763,9 +763,8 @@ def experts_constants(
     the post-MoE producer all-reduce has the attention one's size); the
     stage programs' loads of rows other CTAs wrote (``X_CACHE``) and stage
     1's columns a task (``UG_BLOCK_N``, the regular 64; 128 measured slower
-    at 6 rows, ``k2_bench.py --experts-ug-block-n``); the gate/up weight
-    stride's alignment stated, the down weight's not
-    (``experts.load_strides``)."""
+    at 6 rows, ``k2_bench.py --experts-ug-block-n``); both weight strides'
+    alignment stated (``experts.load_strides``)."""
     return {
         "RANK": rank,
         "WORLD": world,
@@ -779,7 +778,7 @@ def experts_constants(
         "X_CACHE": ".cv",
         "UG_BLOCK_N": experts.STAGE1_BLOCK_N,
         "ALIGN_W13_STRIDE": True,
-        "ALIGN_W2_STRIDE": False,
+        "ALIGN_W2_STRIDE": True,
     }
 
 

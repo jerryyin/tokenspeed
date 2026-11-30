@@ -342,7 +342,7 @@ class ExpertStrides:
 
 @gluon.jit
 def load_strides(
-    strides, ALIGN_W13: gl.constexpr = True, ALIGN_W2: gl.constexpr = False
+    strides, ALIGN_W13: gl.constexpr = True, ALIGN_W2: gl.constexpr = True
 ):
     """``ExpertStrides`` from the launch's int32 ``[12]`` stride table (in
     the field order; ``stride_table`` builds it), so a unit stride is not
@@ -355,12 +355,12 @@ def load_strides(
     launch at 6 rows: buffer loads 62.5% of its latency, 1260 of its 1330
     buffer loads byte loads). ``ALIGN_W13`` / ``ALIGN_W2`` state the
     gate/up and down weights' expert strides as multiples of
-    ``W_STRIDE_ALIGN`` bytes. The gate/up one is on: the launch takes
-    112 / 200 us at 6 / 12 rows instead of 202 / 382 (``k2_bench.py --part
-    moe``). Both take 72 / 120 us (``--experts-align-strides``), bits equal
-    either way, but with the down one the 4-rank build spills two SGPRs,
-    which ``test_deepseek_v41_experts_compile.py`` refuses, so it is off
-    until the strides are launch constants or the spill is gone."""
+    ``W_STRIDE_ALIGN`` bytes; both are on. The gate/up one alone took the
+    launch from 202 / 382 us at 6 / 12 rows to 112 / 200 (``k2_bench.py
+    --part moe``), both to about 72 / 120, bits equal either way. The down
+    one spilled two SGPRs in the 4-rank build while the MoE all-reduce's
+    peers were loaded at the top of ``k2.experts_kernel``; they are loaded
+    after the expert stages now, and the build does not spill."""
     if ALIGN_W13:
         w13_e = gl.multiple_of(gl.load(strides + 2), W_STRIDE_ALIGN)
     else:
