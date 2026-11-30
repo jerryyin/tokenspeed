@@ -280,11 +280,15 @@ def test_front_alternating_rows_share_scratch():
         _front_launch(plans[rows], scratch, rows, 16, step, 1e-20, 9000 + step)
 
 
-@pytest.mark.parametrize("rows", [1, 6, 8, 48])
-def test_k1_equals_regular_chain(rows):
+# K1 at TP4 (16 heads a rank) and TP2 (32 heads: wq_b 16384 x 1280).
+K1_CASES = [(r, 16) for r in (1, 6, 8, 48)] + [(r, 32) for r in (1, 6, 12, 24, 48)]
+
+
+@pytest.mark.parametrize(("rows", "heads"), K1_CASES)
+def test_k1_equals_regular_chain(rows, heads):
     """The seam and the front in one launch (the K1 of an SWA layer)
     against the regular seam kernels and the regular front."""
-    heads, eps = 16, 1e-20
+    eps = 1e-20
     plan = k1.k1_plan(rows, heads)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     for step in range(1, 5):
@@ -355,11 +359,12 @@ def test_mm_selects_the_decode_gemm(rows):
     the kernel a TP4 decode trace shows for ``wq_a_wkv`` and ``wq_b``. This
     checks that ``mm(quant="mxfp8")``, the entry the model's FP8 linear
     takes, gives the same bits at these row counts (so the reference is the
-    regular path's), for both shapes of the front at TP4. A failure here
-    means the regular path runs another kernel at that row count, not that
-    a stage is wrong."""
+    regular path's), for the front's shapes at TP4 and TP2 (wq_b of 16 and
+    32 heads). A failure here means the regular path runs another kernel at
+    that row count, not that a stage is wrong."""
     g = torch.Generator().manual_seed(77 + rows)
-    for n, k in ((front.QKV_N, HIDDEN), (16 * HEAD_DIM, Q_RANK)):
+    shapes = ((front.QKV_N, HIDDEN), (16 * HEAD_DIM, Q_RANK), (32 * HEAD_DIM, Q_RANK))
+    for n, k in shapes:
         a = _fp8((rows, k), 64.0, g).cuda()
         a_scales = torch.randint(118, 126, (rows, k // 32), generator=g)
         w = _fp8((n, k), 32.0, g).cuda()

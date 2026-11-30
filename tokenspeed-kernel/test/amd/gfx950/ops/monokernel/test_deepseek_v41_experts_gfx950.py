@@ -35,7 +35,11 @@ process a GPU, symmetric scratch on the Iris heap, replicated rows and
 routes, each rank its own expert shard and shared partial): every rank's
 joined partial must equal the regular path's and the in-launch MoE
 all-reduce must equal ``iris_all_reduce_symmetric`` of the regular
-partials (one-shot below 16 rows, two-shot from 16) bit for bit."""
+partials (one-shot below 16 rows, two-shot from 16) bit for bit.
+
+The ``_tp2`` cases run the same at TP2's shard (intermediate 1152 a rank,
+1/6/12 rows: the regular slot-parallel direct decode's bound at that width),
+the all-reduce on 2 ranks (one-shot)."""
 
 from __future__ import annotations
 
@@ -85,6 +89,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # no
 
 INTER = inter(4)  # TP4: 576
 ROWS = [1, 2, 6, 8, 16, 32]
+TP2_INTER = inter(2)  # 1152
+TP2_ROWS = [1, 6, 12]
 PATTERNS = ["shared", "disjoint", "random"]
 SWIGLU = dict(swiglu_alpha=1.0, swiglu_limit=SWIGLU_LIMIT, swiglu_beta=0.0)
 
@@ -97,9 +103,15 @@ def weights():
     return _weights(4100)
 
 
-def _weights(seed: int):
-    """Random MXFP4 experts at the TP4 shard's shape, prepared by the regular
-    gfx950 weight preprocessing (gdot128 shuffle, CDNA4-swizzled scales)."""
+@pytest.fixture(scope="module")
+def weights_tp2():
+    return _weights(4200, TP2_INTER)
+
+
+def _weights(seed: int, width: int = INTER):
+    """Random MXFP4 experts at a shard of ``width`` intermediate columns (TP4's
+    by default), prepared by the regular gfx950 weight preprocessing (gdot128
+    shuffle, CDNA4-swizzled scales)."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     module = torch.nn.Module()
     module.w13_input_layout = "interleaved"
@@ -116,22 +128,22 @@ def _weights(seed: int):
         )
 
     module.w13_weight = torch.nn.Parameter(
-        payload(ROUTED, 2 * INTER, HIDDEN // 2), requires_grad=False
+        payload(ROUTED, 2 * width, HIDDEN // 2), requires_grad=False
     )
     module.w13_weight_scale = torch.nn.Parameter(
-        scales(ROUTED, 2 * INTER, HIDDEN // 32), requires_grad=False
+        scales(ROUTED, 2 * width, HIDDEN // 32), requires_grad=False
     )
     module.w2_weight = torch.nn.Parameter(
-        payload(ROUTED, HIDDEN, INTER // 2), requires_grad=False
+        payload(ROUTED, HIDDEN, width // 2), requires_grad=False
     )
     module.w2_weight_scale = torch.nn.Parameter(
-        scales(ROUTED, HIDDEN, INTER // 32), requires_grad=False
+        scales(ROUTED, HIDDEN, width // 32), requires_grad=False
     )
     preprocess_gluon_mxfp4_gfx950_moe_weights({}, module)
     w13 = _extract_gluon_raw_w(module.w13_weight_triton_tensor)
     w2 = _extract_gluon_raw_w(module.w2_weight_triton_tensor)
     # The launch's compile-time widths are the unpadded ones.
-    assert w13.shape[2] == 2 * INTER and w2.shape[2] == HIDDEN
+    assert w13.shape[2] == 2 * width and w2.shape[2] == HIDDEN
     return SimpleNamespace(
         w13_weight=module.w13_weight_triton_tensor,
         w2_weight=module.w2_weight_triton_tensor,
@@ -169,7 +181,7 @@ def _logical_scales(scales, rows, cols):
     return flat[swizzled * scales.stride(0) + (m // 32) * scales.stride(1)]
 
 
-def _regular(wt, hidden, ids, topk_weights, shared):
+def _regular(wt, hidden, ids, topk_weights, shared, width=INTER):
     """The regular decode's routed output joined with the shared partial, its
     activation codes / scales and the direct stage 1's intermediate."""
     rows = hidden.shape[0]
@@ -188,9 +200,9 @@ def _regular(wt, hidden, ids, topk_weights, shared):
         **SWIGLU,
     )
     q, q_scale = _quantize_mxfp4_activation(hidden)
-    inter = torch.empty(rows * TOPK, INTER // 2, dtype=torch.uint8, device="cuda")
+    inter = torch.empty(rows * TOPK, width // 2, dtype=torch.uint8, device="cuda")
     inter_scale = empty_swizzled_cdna4_mxfp4_scale(
-        rows * TOPK, INTER // 32, device="cuda"
+        rows * TOPK, width // 32, device="cuda"
     )
     invoke_stage1_mxfp4_mfma_decode_gluon(
         q,
@@ -202,7 +214,7 @@ def _regular(wt, hidden, ids, topk_weights, shared):
         TOPK,
         0,
         inter_scale,
-        prefetch_tiles=experts.regular_config(rows, INTER)["PREFETCH"],
+        prefetch_tiles=experts.regular_config(rows, width)["PREFETCH"],
         BLOCK_N=64,
         **SWIGLU,
     )
@@ -211,7 +223,7 @@ def _regular(wt, hidden, ids, topk_weights, shared):
         q,
         _logical_scales(q_scale, rows, HIDDEN // 32),
         inter,
-        _logical_scales(inter_scale, rows * TOPK, INTER // 32),
+        _logical_scales(inter_scale, rows * TOPK, width // 32),
     )
 
 
@@ -227,6 +239,7 @@ def _launch(
     rank=0,
     world=1,
     bases=None,
+    width=INTER,
 ):
     rows = hidden.shape[0]
     dev = dict(device="cuda")
@@ -235,8 +248,8 @@ def _launch(
         reduced = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
     q = torch.full((rows, HIDDEN // 2), 0x77, dtype=torch.uint8, **dev)
     q_scale = empty_swizzled_cdna4_mxfp4_scale(rows, HIDDEN // 32, **dev).fill_(0xFF)
-    inter = torch.full((rows * TOPK, INTER // 2), 0x77, dtype=torch.uint8, **dev)
-    inter_scale = empty_swizzled_cdna4_mxfp4_scale(rows * TOPK, INTER // 32, **dev)
+    inter = torch.full((rows * TOPK, width // 2), 0x77, dtype=torch.uint8, **dev)
+    inter_scale = empty_swizzled_cdna4_mxfp4_scale(rows * TOPK, width // 32, **dev)
     inter_scale.fill_(0xFF)
     out = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
     table = experts.stride_table(
@@ -255,7 +268,7 @@ def _launch(
         reduced,
         None,
         PLAN=plan.key,
-        **k2.experts_constants(rows, INTER, rank=rank, world=world),
+        **k2.experts_constants(rows, width, rank=rank, world=world),
         num_warps=experts.NUM_WARPS,
         **extern_compile_options(),
     )
@@ -265,24 +278,32 @@ def _launch(
         q,
         _logical_scales(q_scale, rows, HIDDEN // 32),
         inter,
-        _logical_scales(inter_scale, rows * TOPK, INTER // 32),
+        _logical_scales(inter_scale, rows * TOPK, width // 32),
     )
     return got + (reduced,) if world > 1 else got
 
 
-def _check(wt, rows, pattern, seed, plan=None, scratch=None):
+def _check(wt, rows, pattern, seed, plan=None, scratch=None, width=INTER):
     if plan is None:
-        plan = k2.experts_plan(rows, INTER)
+        plan = k2.experts_plan(rows, width)
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     g = torch.Generator().manual_seed(seed)
     hidden = torch.randn(rows, HIDDEN, generator=g).bfloat16().cuda()
     shared = torch.randn(rows, HIDDEN, generator=g).bfloat16().cuda()
     ids, topk_weights = _routes(rows, pattern, seed)
-    ref = _regular(wt, hidden, ids, topk_weights, shared)
+    ref = _regular(wt, hidden, ids, topk_weights, shared, width)
     names = ("out", "codes", "scales", "intermediate", "intermediate scales")
     for step in range(1, 3):  # the same scratch serves every launch (new tag)
         got = _launch(
-            plan, scratch, seed * 8 + step, wt, hidden, ids, topk_weights, shared
+            plan,
+            scratch,
+            seed * 8 + step,
+            wt,
+            hidden,
+            ids,
+            topk_weights,
+            shared,
+            width=width,
         )
         for name, a, b in zip(names, got, ref):
             assert torch.equal(a, b), (step, name, (a != b).sum().item())
@@ -310,9 +331,23 @@ def test_experts_alternating_rows_share_scratch(weights):
 def test_experts_refuse_rows_past_the_direct_family():
     with pytest.raises(ValueError):
         k2.experts_plan(48, INTER)
+    for rows in (24, 48):  # TP2: the regular direct decode stops at 12 rows
+        with pytest.raises(ValueError):
+            k2.experts_plan(rows, TP2_INTER)
 
 
-def _reduce_worker(rank: int, port: int, rows: int) -> None:
+@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_experts_equal_regular_decode_tp2(weights_tp2, rows, pattern):
+    if pattern == "disjoint" and rows * TOPK > ROUTED:
+        pytest.skip("more routes than experts")
+    seed = 800 + rows + 50 * PATTERNS.index(pattern)
+    _check(weights_tp2, rows, pattern, seed, width=TP2_INTER)
+
+
+def _reduce_worker(rank: int, port: int, rows: int, world: int = WORLD) -> None:
+    """One rank of a ``world``-rank MoE TP group at that TP's shard."""
+    width = inter(world)
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
     from tokenspeed_kernel.ops.communication.iris import (
         _use_two_stage_producer_direct,
@@ -326,22 +361,22 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
         "gloo",
         init_method=f"tcp://localhost:{port}",
         rank=rank,
-        world_size=WORLD,
+        world_size=world,
         timeout=timedelta(seconds=900),
     )
     try:
         dev = torch.device(f"cuda:{rank}")
-        assert wo.attn_reduce_two_shot(rows, WORLD) == _use_two_stage_producer_direct(
-            WORLD, rows * HIDDEN, torch.bfloat16
+        assert wo.attn_reduce_two_shot(rows, world) == _use_two_stage_producer_direct(
+            world, rows * HIDDEN, torch.bfloat16
         )
         heap = 256 << 20
         state = create_iris_state(
             dist.group.WORLD, rank, 0, rows * HIDDEN, torch.bfloat16, heap, dev
         )
         ctx = get_or_create_context(heap_size=heap)
-        plan = k2.experts_plan(rows, INTER, WORLD)
+        plan = k2.experts_plan(rows, width, world)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
-        wt = _weights(4100 + 17 * rank)  # each rank its own expert shard
+        wt = _weights(4100 + 17 * rank, width)  # each rank its own expert shard
         # MoE TP: rows and routes replicated, the shared partial per rank.
         g = torch.Generator().manual_seed(500 + rows)
         hidden = torch.randn(rows, HIDDEN, generator=g).bfloat16().cuda()
@@ -351,7 +386,7 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
             .bfloat16()
             .cuda()
         )
-        ref = _regular(wt, hidden, ids, topk_weights, shared)
+        ref = _regular(wt, hidden, ids, topk_weights, shared, width)
         (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
         target.copy_(ref[0])
         (expected,) = iris_all_reduce_symmetric(state, (target,))
@@ -370,8 +405,9 @@ def _reduce_worker(rank: int, port: int, rows: int) -> None:
                 topk_weights,
                 shared,
                 rank,
-                WORLD,
+                world,
                 state.peers.bases,
+                width,
             )
             assert torch.equal(got[0], ref[0]), (rank, step, "MoE partial")
             assert torch.equal(got[5], expected), (
@@ -394,3 +430,15 @@ def test_experts_all_reduce_equals_iris(rows):
         sock.bind(("localhost", 0))
         port = sock.getsockname()[1]
     mp.spawn(_reduce_worker, args=(port, rows), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_experts_all_reduce_equals_iris_tp2(rows):
+    """2 ranks at TP2's shard: the one-shot order (Iris takes no two-shot at
+    2 ranks)."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("2 GPUs are required")
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_reduce_worker, args=(port, rows, 2), nprocs=2, join=True)
