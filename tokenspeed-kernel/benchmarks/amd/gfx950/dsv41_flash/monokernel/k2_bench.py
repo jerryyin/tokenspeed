@@ -129,7 +129,10 @@ sys.path[:0] = [
 
 def summarize(paths: list) -> list:
     """``--summarize``: one row a (file, row count) of the runs in ``paths``
-    (``k2_bench --part attn`` JSON lines), as dicts."""
+    (``k2_bench --part attn`` or ``--part moe`` JSON lines), as dicts. For
+    ``--part moe`` each launch alone is summarized too (``k2_<launch>``: the
+    router, shared and experts launches; ``regular_<part>``: the regular
+    router and shared expert), median, min and max over the runs."""
     out = []
     for path in paths:
         runs: dict = {}
@@ -170,6 +173,19 @@ def summarize(paths: list) -> list:
                     "bits_equal_layer0": all(r["bits_equal_layer0"] for r in rs),
                 }
             )
+            if rs[0].get("part") == "moe":
+                for key in (
+                    "k2_router_minus_step_us",
+                    "k2_shared_minus_step_us",
+                    "k2_experts_minus_step_us",
+                    "regular_router_us",
+                    "regular_shared_us",
+                ):
+                    xs = [r[key] for r in rs]
+                    name = key.replace("_minus_step_us", "").replace("_us", "")
+                    out[-1][f"{name}_median"] = round(statistics.median(xs), 2)
+                    out[-1][f"{name}_min"] = round(min(xs), 2)
+                    out[-1][f"{name}_max"] = round(max(xs), 2)
     return out
 
 
