@@ -758,13 +758,12 @@ def experts_constants(
 ) -> dict[str, object]:
     """``experts_kernel``'s constants: the launch's tiles at ``rows``
     (``experts.stage_config``: the regular dispatch's schedule on wider down
-    tiles and a deeper stage-1 prefetch), the SwiGLU of the checkpoint and
-    the MoE all-reduce's rank, world and order (``wo.attn_reduce_two_shot``:
-    the post-MoE producer all-reduce has the attention one's size); the
-    stage programs' loads of rows other CTAs wrote (``X_CACHE``) and stage
-    1's columns a task (``UG_BLOCK_N``, the regular 64; 128 measured slower
-    at 6 rows, ``k2_bench.py --experts-ug-block-n``); both weight strides'
-    alignment stated (``experts.load_strides``)."""
+    tiles, a stage-1 prefetch and stage 1's columns a task, ``UG_BLOCK_N``),
+    the SwiGLU of the checkpoint and the MoE all-reduce's rank, world and
+    order (``wo.attn_reduce_two_shot``: the post-MoE producer all-reduce has
+    the attention one's size); the stage programs' loads of rows other CTAs
+    wrote (``X_CACHE``); both weight strides' alignment stated
+    (``experts.load_strides``)."""
     return {
         "RANK": rank,
         "WORLD": world,
@@ -776,7 +775,6 @@ def experts_constants(
         "BETA": float(beta),
         "JOIN": join,
         "X_CACHE": ".cv",
-        "UG_BLOCK_N": experts.STAGE1_BLOCK_N,
         "ALIGN_W13_STRIDE": True,
         "ALIGN_W2_STRIDE": True,
     }
@@ -788,7 +786,7 @@ def experts_plan(
     world: int = 1,
     grid: int = GRID,
     block_n: int | None = None,
-    ug_block_n: int = experts.STAGE1_BLOCK_N,
+    ug_block_n: int | None = None,
 ) -> Plan:
     # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
     # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
@@ -798,9 +796,12 @@ def experts_plan(
     # 512 grid then hangs until the stuck-poll fail-stop; a probe of how
     # much the rounds of latency-bound tasks cost, not a served layout).
     # ``block_n``: the down tile's columns (``experts.stage_config``'s by
-    # default; the launch's ``S2_BLOCK_N`` must be the same).
+    # default; the launch's ``S2_BLOCK_N`` must be the same), ``ug_block_n``
+    # stage 1's columns a task (likewise, ``UG_BLOCK_N``).
     if block_n is None:
         block_n = experts.stage_config(rows, inter)["S2_BLOCK_N"]
+    if ug_block_n is None:
+        ug_block_n = experts.stage_config(rows, inter)["UG_BLOCK_N"]
     return Plan(
         grid=grid,
         stages=experts.stages(

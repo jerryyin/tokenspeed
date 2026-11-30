@@ -159,23 +159,31 @@ def regular_config(rows: int, inter: int) -> dict[str, object]:
 
 
 # The launch's own choices (``stage_config``): the down stage's columns a
-# task in the slot-parallel schedule and stage 1's K-loop prefetch depth.
-DOWN_BLOCK_N = 64
-UG_PREFETCH = 8
+# task in the slot-parallel schedule, stage 1's K-loop prefetch depth, and
+# stage 1's gate/up columns a task from ``UG_WIDE_ROWS`` rows on.
+DOWN_BLOCK_N = 128
+UG_PREFETCH = 4
+UG_WIDE_ROWS = 12
+UG_WIDE_BLOCK_N = 128
 
 
 def stage_config(rows: int, inter: int) -> dict[str, object]:
     """The launch's tiles at ``rows``: ``regular_config``'s slot-parallel
     choice and down ``BLOCK_K``, with ``DOWN_BLOCK_N`` columns a down task
-    (slot-parallel only) and ``UG_PREFETCH`` stage-1 prefetch tiles. Both
-    leave every element's arithmetic as the regular kernels' (module
-    docstring); measured with ``k2_bench.py --part moe --experts-block-n
-    16|32|64|128 --experts-prefetch 0|4|8`` (64 and 128 equal at 6 rows,
-    prefetch 4 and 8 equal)."""
+    (slot-parallel only), ``UG_PREFETCH`` stage-1 prefetch tiles and
+    ``UG_BLOCK_N`` stage-1 columns a task (the regular ``STAGE1_BLOCK_N``,
+    ``UG_WIDE_BLOCK_N`` from ``UG_WIDE_ROWS`` rows). None changes an
+    element's arithmetic (module docstring). Chosen with both weight
+    strides' alignment stated (``load_strides``), ``k2_bench.py --part moe``
+    at TP4, experts launch at 6 / 12 rows: 64-column down tasks, prefetch 8
+    and 64 stage-1 columns 72.6-73.4 / 119.6-120.6 us; 128-column down
+    tasks and prefetch 4 68.9 / 111.8; with 128 stage-1 columns too
+    71.7 / 104.0 (128 stage-1 columns alone 72.7-73.0 / 109.4-109.6)."""
     config = dict(regular_config(rows, inter))
     if config["SLOT_PARALLEL"]:
         config["S2_BLOCK_N"] = DOWN_BLOCK_N
     config["PREFETCH"] = UG_PREFETCH
+    config["UG_BLOCK_N"] = UG_WIDE_BLOCK_N if rows >= UG_WIDE_ROWS else STAGE1_BLOCK_N
     return config
 
 

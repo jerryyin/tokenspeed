@@ -164,11 +164,12 @@ def test_regular_stages_compile(rows):
 
 
 def test_experts_plan_follows_the_regular_dispatch():
-    """Stage 1: a task a route and 64-column slice (18 at TP4); stage 2: the
-    regular slot-parallel schedule through 32 rows (the regular tiles: 16
-    columns below 12 rows, 32 from 12), which the launch runs on 64-column
-    down tasks with stage 1 prefetching 8 tiles (``experts.stage_config``).
-    At 48 rows the regular dispatch leaves the direct family: refused."""
+    """Stage 1: a task a route and 64-column slice (18 at TP4), 128 columns
+    (9) from 12 rows; stage 2: the regular slot-parallel schedule through 32
+    rows (the regular tiles: 16 columns below 12 rows, 32 from 12), which
+    the launch runs on 128-column down tasks with stage 1 prefetching 4
+    tiles (``experts.stage_config``). At 48 rows the regular dispatch leaves
+    the direct family: refused."""
     expected = {1: 16, 2: 16, 6: 16, 8: 16, 16: 32, 32: 32}
     for rows in ROWS:
         config = experts.regular_config(rows, INTER)
@@ -176,7 +177,8 @@ def test_experts_plan_follows_the_regular_dispatch():
         assert config["S2_BLOCK_N"] == expected[rows]
         assert config["S2_BLOCK_K"] == 128 and config["PREFETCH"] == 0
         launch = experts.stage_config(rows, INTER)
-        assert launch == {**config, "S2_BLOCK_N": 64, "PREFETCH": 8}
+        ug = 128 if rows >= 12 else 64
+        assert launch == {**config, "S2_BLOCK_N": 128, "PREFETCH": 4, "UG_BLOCK_N": ug}
         assert {
             k: v
             for k, v in k2.experts_constants(rows, INTER).items()
@@ -185,8 +187,8 @@ def test_experts_plan_follows_the_regular_dispatch():
         plan = k2.experts_plan(rows, INTER)
         assert [(s.name, s.tasks, s.reads, s.writes) for s in plan.stages] == [
             ("ex_quant", rows, (), ("ex_q",)),
-            ("expert_ug", rows * 6 * 18, ("ex_q",), ("ex_ug",)),
-            ("expert_down", rows * 5120 // 64, ("ex_ug",), ("ex_out",)),
+            ("expert_ug", rows * 6 * (2 * INTER // ug), ("ex_q",), ("ex_ug",)),
+            ("expert_down", rows * 5120 // 128, ("ex_ug",), ("ex_out",)),
         ]
     for rows in (33, 48):
         with pytest.raises(ValueError):
