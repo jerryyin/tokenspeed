@@ -512,10 +512,11 @@ def _arrive(mb, token):
 
 
 # The fused merge's dim block: eight 64-dim blocks a 16-head group (the
-# regular reduce's DIM_BLOCK). With every split's loads of a block issued at
-# once, 256- and 128-dim blocks spilled 238-270 / 34-50 VGPRs at 10 splits
-# (rows <= 25 with a global segment; test_deepseek_v41_attn_compile.py
-# test_fused_attn_*_compiles); 64-dim blocks do not spill.
+# regular reduce's DIM_BLOCK). The merge issues every split's loads of a
+# block at once, so its registers grow with the block's width times the
+# splits: a block wider than the regular reduce's spills at the most splits
+# (10: up to 25 rows with a global segment), which
+# test_deepseek_v41_attn_compile.py's test_fused_attn_*_compiles refuse.
 FUSED_DB = gl.constexpr(64)
 
 
