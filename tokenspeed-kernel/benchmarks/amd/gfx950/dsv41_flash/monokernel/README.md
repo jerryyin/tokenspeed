@@ -12,8 +12,8 @@ a step tag per launch.
   `--trace` adds each stage's span from one traced launch; `--world 2` takes
   a TP2 rank's 32 heads. Enablement numbers for iteration, not claims. Its
   docstring shows how to run it.
-- `k2_bench.py`: the K2 launches at TP4 (`--part attn`: and TP2,
-  `--world 2`) against the regular kernels they
+- `k2_bench.py`: the K2 launches at TP4 (`--part attn` and `--part
+  moe-chained` also at TP2, `--world 2`) against the regular kernels they
   replace, as CUDA graph replays with layer inputs rotating, after a
   bit-for-bit check of one layer: `--part attn` runs the chained
   attention -> `wo_a` -> `wo_b` -> in-kernel all-reduce -> FFN mHC seam launch
@@ -26,7 +26,7 @@ a step tag per launch.
   spans of the experts launch and its tile / prefetch probes;
   `--part moe-chained` the served K2 with the MoE chained
   (`attn_wo_plan(moe=True)`) against the step-4 K2 followed by the regular
-  MoE block on 4 GPUs (`chained_saving_us` per layer, layer 0 bit for bit
+  MoE block on `--world` GPUs (`chained_saving_us` per layer, layer 0 bit for bit
   first, `--trace` spans of the chained launch). Inputs and
   references are the GPU tests' own. Enablement numbers, not claims.
   `--att-dispatch` prints the dispatch ordinals of the launches to trace

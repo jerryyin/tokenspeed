@@ -307,8 +307,8 @@ every placement change.
   rows, 512 above) over the split's K range, its split count (4, 2 at 48
   rows), the split-order sum, BF16 rounding and the `QUANT_OUT` group-32
   quantization. TP4 (2 groups a rank) and TP2 (4 groups; the regular
-  kernel's `(4, 1024, 4096)` entries are TP4's configurations, not swept
-  yet, so its splits and `BLOCK_K` are TP4's).
+  kernel's `(4, 1024, 4096)` entries repeat TP4's configurations, so its
+  splits and `BLOCK_K` are TP4's).
 - **Chained K2** (`k2.attn_wo_kernel`): `attn_split` -> `attn_combine` ->
   `wo_a` -> `wo_a_quant` -> `wo_b` (-> `wo_b_sum`) in one launch.
   `attn_combine` writes the attention output through
@@ -381,15 +381,16 @@ every placement change.
   from CTA 160, `sh_gate_up` on the 90 CTAs before the router's, `sh_down`
   on the last 80, `expert_ug` / `expert_down` / `moe_reduce` from CTA 0.
   The down stage takes 64 columns a task here (`k2.MOE_DOWN_BLOCK_N`; 128
-  stand-alone): the attention and seam hold about 450 VGPRs a lane (a
-  one-wave occupancy target), and a 128-column down task then spills 18
-  VGPRs at 6 rows. At TP2 (down K 1152: 9 K tiles of 128) the down task
-  sums the six routes one after another (the regular program's other
+  stand-alone): the attention and seam already hold most of a lane's
+  VGPRs (a one-wave occupancy target), and a 128-column down task then
+  spills VGPRs at 6 rows. At TP2 (down K 1152: 9 K tiles of 128) the down
+  task sums the six routes one after another (the regular program's other
   schedule, `SLOT_PARALLEL` off: the same per-route MFMA chain and the same
   slot-order sum, so the same bits): issuing the six routes' 54 K tiles
-  together spills about 835 VGPRs (`k2.MOE_SLOT_PARALLEL_INTER`). TP4
-  builds without VGPR spill or scratch at 1-32 rows and TP2 at 1-12
-  (`test_deepseek_v41_attn_compile.py --moe-registers`).
+  together spills VGPRs (`k2.MOE_SLOT_PARALLEL_INTER`).
+  `test_deepseek_v41_attn_compile.py` holds the TP4 and TP2 builds at 1,
+  6 and 12 rows to no VGPR spill and no scratch; its `--moe-registers`
+  prints their register table (and TP4's at 8, 16 and 32 rows).
 - **Join with the routed experts**: the regular decode adds the shared
   partial to the finalized routed output with `torch.add(routed, shared)`
   (`deepseek_v41_moe.py` `forward_normal`), i.e. `bf16(f32(bf16 routed) +
@@ -510,9 +511,11 @@ stage (1152 columns a rank, through the regular direct decode's 12 rows)
 build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
 tests have TP2 cases; so does the shared-expert stage (TP2's down K takes
 `front.EXACT_TAIL`, above). Step 5's chain into
-K2 exists at TP4 and TP2 (the chained MoE, above; GPU proof pending). Of
-step 6, K2i exists for every index source (Full 2, 8, 14; the candidate
-source 20 with its blocks; Reindex 24-36; GPU proof pending); it has no
+K2 exists at TP4 and TP2 (the chained MoE, above; GPU tests
+`test_deepseek_v41_k2_gfx950.py` `test_attn_wo_moe_equals_regular{,_tp2}`).
+Of step 6, K2i exists for every index source (Full 2, 8, 14; the candidate
+source 20 with its blocks; Reindex 24-36; GPU tests
+`test_deepseek_v41_k2i_gfx950.py`); it has no
 tensor-parallel dimension (the 32 index heads are replicated), so the one
 build serves TP4 and TP2. The query pack (the last part of 1i) runs as
 K2i's `pack` stage; `compress` and the rest of `index_q` (K1 1h, and 1i's
@@ -657,7 +660,11 @@ of the table below (no code is taken):
 - Compile tests (no GPU needed; also runnable as `python3 <file>`):
   `test_deepseek_v41_{attn,experts,front,route,shared,k2i}_compile.py`, with
   the `--isa` / `--mono-isa` / `--compare` options above
-  (`test_deepseek_v41_k2i_compile.py --registers`: K2i's register table).
+  (`test_deepseek_v41_k2i_compile.py --registers`: K2i's register table;
+  `--asm DIR`: each K2i build's AMDGCN and its score stage's
+  `s_waitcnt vmcnt` counts; `test_deepseek_v41_attn_compile.py
+  --moe-registers` / `--moe-plan`: the chained MoE's register table and
+  its stages and scratch).
 - Runtime: `test/runtime/test_deepseek_v41_monokernel_seam.py` and
   `test/runtime/test_deepseek_v41_monokernel_decode.py` (see
   [Runtime](#runtime)).
