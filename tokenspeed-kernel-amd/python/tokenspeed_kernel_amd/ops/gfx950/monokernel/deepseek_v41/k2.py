@@ -748,7 +748,9 @@ def experts_constants(
     """``experts_kernel``'s constants: the regular dispatch's tiles at
     ``rows`` (``experts.regular_config``), the SwiGLU of the checkpoint and
     the MoE all-reduce's rank, world and order (``wo.attn_reduce_two_shot``:
-    the post-MoE producer all-reduce has the attention one's size)."""
+    the post-MoE producer all-reduce has the attention one's size) and the
+    stage programs' loads of rows other CTAs wrote (``X_CACHE``: every
+    constexpr is given, as the compile test's ahead-of-time build needs)."""
     return {
         "RANK": rank,
         "WORLD": world,
@@ -759,6 +761,7 @@ def experts_constants(
         "LIMIT": float(limit),
         "BETA": float(beta),
         "JOIN": join,
+        "X_CACHE": ".cv",
     }
 
 
