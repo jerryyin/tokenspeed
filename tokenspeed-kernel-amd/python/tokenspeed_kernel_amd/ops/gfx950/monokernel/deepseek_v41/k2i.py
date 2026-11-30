@@ -30,10 +30,15 @@ every candidate row (Reindex: 24-36) into FP32 logits
 (``launch_gluon_dsv41_index_topk_select_split_gfx950``: column slices, then
 their survivors) and, on the candidate source (20), the best 2048 8-row
 blocks (``launch_gluon_dsv41_index_block_select_gfx950``: block maxima, then
-a select). K2i runs everything after the pack in one launch, as stages that
-hand over through the mailbox (``mailbox.py``) instead of kernel
-boundaries:
+a select). K2i runs all of it in one launch, as stages that hand over
+through the mailbox (``mailbox.py``) instead of kernel boundaries:
 
+* ``pack``, ``R`` tasks: row ``r``'s post-RoPE BF16 index query and head
+  weights as the scorer reads them, with the regular pack's arithmetic
+  (``_pack_index_queries_padded``: group-32 amax times the rounded
+  reciprocal of six, UE8M0 ceil-log2 scale, correctly rounded division,
+  E2M1 nearest with ties to the even code; FP32 weights), into the work
+  buffer, then its ``k2i_pack`` flag (every score task of the row polls it).
 * ``score``, ``R x NS x SUB`` tasks: task ``(r, s, j)`` scores row ``r``'s
   64-column tiles ``j, j + SUB, ..`` of column slice ``s`` with the regular
   scorer's arithmetic (one ``mfma_scaled`` e2m1 16 x 64 x 128 tile a head
@@ -65,7 +70,8 @@ regular tie rule (equal logits: the lowest columns), so the selection, its
 order and its count equal the regular path's, and so do the logits. The
 score sub-slices (``SUB``) only spread a slice's tiles over more CTAs.
 
-Placement: ``score`` from CTA 0 (at most 256 tasks), ``select_part`` from
+Placement: ``pack`` on the last ``R`` CTAs, ``score`` from CTA 0 (at most
+256 tasks), ``select_part`` from
 CTA 0 (its task ``(r, s)`` polls score tasks on CTAs at or after its own),
 ``block_max`` and ``block_part`` from CTA ``R x NS``, the merges after them;
 every stage polls only earlier stages, so any placement is deadlock-free
@@ -89,7 +95,6 @@ from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     _SELECT_RADIX_BITS,
     _csa2_page_rows,
-    _load_query_group,
     index_topk_select_program,
     split_select_slices_gfx950,
 )
@@ -128,7 +133,7 @@ ROW_REGION_C = gl.constexpr(ROW_REGION)
 BLOCK_REGION_C = gl.constexpr(BLOCK_REGION)
 SEGMENT_C = gl.constexpr(SEGMENT)
 
-REGIONS = ("k2i_score", "k2i_part", "k2i_bmax", "k2i_bpart")
+REGIONS = ("k2i_pack", "k2i_score", "k2i_part", "k2i_bmax", "k2i_bpart")
 
 assert INDEX_HEADS == 32 and INDEX_DIM == 128 and PAGE_ROWS % TILE == 0
 
@@ -152,8 +157,8 @@ def config(rows: int, width: int, candidates: bool) -> dict[str, int]:
 
 
 def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
-    """The K2i launch of ``rows`` query rows: ``score`` (``rows x slices x
-    sub``), ``select_part`` (``rows x slices``), ``select_merge`` (``rows``)
+    """The K2i launch of ``rows`` query rows: ``pack`` (``rows``), ``score``
+    (``rows x slices x sub``), ``select_part`` (``rows x slices``), ``select_merge`` (``rows``)
     and, with ``blocks`` (the candidate source), ``block_max``, ``block_part``
     and ``block_merge``."""
     if rows * slices * sub > GRID:
@@ -161,7 +166,8 @@ def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
     parts = rows * slices
     second = parts % GRID
     stages = [
-        Stage("score", parts * sub, 0, writes=("k2i_score",)),
+        Stage("pack", rows, (GRID - rows) % GRID, writes=("k2i_pack",)),
+        Stage("score", parts * sub, 0, reads=("k2i_pack",), writes=("k2i_score",)),
         Stage("select_part", parts, 0, reads=("k2i_score",), writes=("k2i_part",)),
     ]
     if blocks:
@@ -190,6 +196,7 @@ def k2i_plan(rows: int, slices: int, sub: int, blocks: bool) -> Plan:
         grid=GRID,
         stages=tuple(stages),
         regions=(
+            ("k2i_pack", 1),
             ("k2i_score", slices * sub),
             ("k2i_part", slices),
             ("k2i_bmax", slices),
@@ -213,9 +220,8 @@ def scratch_pairs(rows: int = MAX_ROWS) -> int:
 class K2iOperands:
     """The tensors of one K2i launch (``R`` rows; ``NS`` slices)."""
 
-    q_values: gl.tensor  # u8 [R, 32, 64]: the packed E2M1 index query
-    q_scales: gl.tensor  # u8 [R, 32, 4]: its UE8M0 scales
-    q_weights: gl.tensor  # fp32 [R, 32]: the folded head weights
+    q: gl.tensor  # BF16 [R, H, 128] post-RoPE index queries (unit inner stride)
+    w: gl.tensor  # BF16 / FP32 [R, H]: their scaled head weights
     cache: gl.tensor  # u8 [pages, 64 * 68]: the owner's index plane
     table: gl.tensor  # int [R, table_stride]: index pages of each row
     visible: gl.tensor  # int [R]: visible index rows of each row
@@ -235,12 +241,23 @@ def work_words(rows: int, slices: int, cap: int, block_topk: int) -> int:
     """FP32 words of a launch's work buffer (``_parts``' layout): the logits
     ``[R, cap]``, the row parts (values, columns ``[R NS, 512]``, counts),
     then on the candidate source the block maxima ``[R, cap / 8]``, the
-    block counts and the block parts (``[R NS, block_topk]``), each from a
-    16-word boundary."""
+    block counts and the block parts (``[R NS, block_topk]``), and the
+    packed queries (E2M1 ``[R, 32, 64]`` bytes, UE8M0 words ``[R, 32]``,
+    FP32 weights ``[R, 32]``), each from a 16-word boundary."""
     parts = rows * slices
     n = rows * cap + 2 * parts * INDEX_TOPK + _pad16(parts)
     n += _pad16(rows * (cap // 8)) + _pad16(rows)
-    return n + 2 * _pad16(parts * block_topk) + _pad16(parts)
+    n += 2 * _pad16(parts * block_topk) + _pad16(parts)
+    return n + rows * (INDEX_HEADS * INDEX_DIM // 8 + 2 * INDEX_HEADS)
+
+
+def packed_offset(rows: int, slices: int, cap: int, block_topk: int) -> int:
+    """The FP32 word where a work buffer's packed queries start (its last
+    ``rows x 576`` words: E2M1 bytes ``[R, 32, 64]``, UE8M0 words ``[R, 32]``,
+    FP32 weights ``[R, 32]``)."""
+    return work_words(rows, slices, cap, block_topk) - rows * (
+        INDEX_HEADS * INDEX_DIM // 8 + 2 * INDEX_HEADS
+    )
 
 
 @gluon.jit
@@ -274,6 +291,153 @@ def _parts(ops, cap, block_topk, R: gl.constexpr, NS: gl.constexpr):
         gl.multiple_of(words + bpart_cols, 16),
         gl.multiple_of(words + bpart_lens, 16),
     )
+
+
+@gluon.jit
+def _packed(ops, cap, block_topk, R: gl.constexpr, NS: gl.constexpr):
+    """The work buffer's packed queries (``work_words``): E2M1 bytes
+    ``[R, 32, 64]``, UE8M0 words ``[R, 32]`` (bytes ``[R, 32, 4]``) and FP32
+    head weights ``[R, 32]``, after the part and block arrays."""
+    P: gl.constexpr = R * NS
+    base = R * cap + 2 * P * TOPK_C + _pad(P) + _pad(R * (cap // 8)) + _pad(R)
+    base = base + 2 * _pad(P * block_topk) + _pad(P)
+    VW: gl.constexpr = R * HEADS * PACKED // 4  # words of the E2M1 bytes
+    return (
+        gl.multiple_of(ops.work + base, 16).to(gl.pointer_type(gl.uint8), bitcast=True),
+        gl.multiple_of(ops.work + base + VW, 16).to(
+            gl.pointer_type(gl.int32), bitcast=True
+        ),
+        gl.multiple_of(ops.work + base + VW + R * HEADS, 16),
+    )
+
+
+@gluon.jit
+def _e2m1_encode(x):
+    """``_triton_mxfp4._e2m1_encode``: nearest E2M1 code, ties to the even
+    code, the sign from the FP32 sign bit."""
+    a = gl.minimum(gl.abs(x), 6.0)
+    code = (
+        (a > 0.25).to(gl.int32)
+        + (a >= 0.75).to(gl.int32)
+        + (a > 1.25).to(gl.int32)
+        + (a >= 1.75).to(gl.int32)
+        + (a > 2.5).to(gl.int32)
+        + (a >= 3.5).to(gl.int32)
+        + (a > 5.0).to(gl.int32)
+    )
+    return code | ((x.to(gl.int32, bitcast=True) >> 28) & 8)
+
+
+@gluon.jit
+def pack_stage(
+    mb,
+    row,
+    ops,
+    cap,
+    block_topk,
+    q_stride_t,
+    q_stride_h,
+    w_stride_t,
+    w_stride_h,
+    NS: gl.constexpr,
+    HEADS_IN: gl.constexpr,
+    BLOCKS: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Row ``row``'s index query as the scorer reads it: the regular
+    ``_pack_index_queries_padded`` (``_gluon/indexer.py``) arithmetic, its
+    ``HEADS_IN`` heads padded to 32 with zero codes, scales and weights:
+    a 32-wide group's amax (at least ``6 * 2**-126``) times the rounded
+    reciprocal of six, the UE8M0 exponent of its ceil(log2), each value
+    divided by the scale (correctly rounded) and encoded to E2M1 (nearest,
+    ties to the even code), even elements in the low nibble; the weights
+    as FP32. Written through, then flag ``k2i_pack``; without ``BLOCKS``
+    also the row's zero block count (the regular pack's ``Z``)."""
+    mb.stamp(STAGE, trace.START)
+    values, scales, weights = _packed(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    NW: gl.constexpr = gl.num_warps()
+    L4: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 8, 2], [8, 4, 2, 1], [NW, 1, 1, 1], [3, 2, 1, 0]
+    )
+    L3: gl.constexpr = gl.SliceLayout(3, L4)
+    LH: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, L3))
+    LG: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, L3))
+    LP: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, L3))
+    LE: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, L4)))
+    h = gl.arange(0, HEADS, layout=LH)
+    g = gl.arange(0, SCALES, layout=LG)
+    pr = gl.arange(0, 16, layout=LP)
+    e = gl.arange(0, 2, layout=LE)
+    h4 = h[:, None, None, None]
+    dims = g[None, :, None, None] * 32 + pr[None, None, :, None] * 2
+    dims = dims + e[None, None, None, :]
+    mb.stamp(STAGE, trace.READY)
+    x = gl.load(
+        ops.q + row * q_stride_t + h4 * q_stride_h + dims,
+        mask=(h4 < HEADS_IN) & (dims >= 0),
+        other=0.0,
+    ).to(gl.float32)
+    amax = gl.max(gl.max(gl.abs(x), axis=3), axis=2)
+    raw = gl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
+    bits = raw.to(gl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    scale = (exponent << 23).to(gl.float32, bitcast=True)
+    codes = _e2m1_encode(gl.div_rn(x, scale[:, :, None, None]))
+    packed = gl.sum(codes << (e[None, None, None, :] * 4), axis=3)
+    h3 = h[:, None, None]
+    live3 = h3 < HEADS_IN
+    gl.store(
+        values
+        + row * (HEADS * PACKED)
+        + h3 * PACKED
+        + g[None, :, None] * 16
+        + pr[None, None, :],
+        gl.where(live3, packed, 0).to(gl.uint8),
+        cache_modifier=".wt",
+    )
+    word = gl.sum(exponent.to(gl.uint32) << (g[None, :] * 8), axis=1).to(gl.int32)
+    live = h < HEADS_IN
+    gl.store(scales + row * HEADS + h, gl.where(live, word, 0), cache_modifier=".wt")
+    weight = gl.load(ops.w + row * w_stride_t + h * w_stride_h, mask=live, other=0.0)
+    gl.store(weights + row * HEADS + h, weight.to(gl.float32), cache_modifier=".wt")
+    if not BLOCKS:
+        gl.store(ops.block_lens + row, 0)
+    mb.stamp(STAGE, trace.COMPUTED)
+    mb.row(row).raise_flag("k2i_pack", 0)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _queries(
+    values, scales, weights, row, head_base: gl.constexpr, mfma, dot_a, a_scale
+):
+    """``_load_query_group`` on the packed query of the work buffer, loaded
+    past the caches (``pack`` wrote it in this launch)."""
+    heads = gl.arange(0, 16, layout=gl.SliceLayout(1, dot_a))[:, None]
+    dims = gl.arange(0, PACKED, layout=gl.SliceLayout(0, dot_a))[None, :]
+    q = gl.amd.cdna4.buffer_load(
+        ptr=values,
+        offsets=(row * (HEADS * PACKED) + (head_base + heads) * PACKED + dims).to(
+            gl.int32
+        ),
+        cache=".cv",
+    )
+    scale_heads = gl.arange(0, 16, layout=gl.SliceLayout(1, a_scale))[:, None]
+    groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, a_scale))[None, :]
+    q_scales = gl.amd.cdna4.buffer_load(
+        ptr=scales.to(gl.pointer_type(gl.uint8), bitcast=True),
+        offsets=(
+            row * (HEADS * SCALES) + (head_base + scale_heads) * SCALES + groups
+        ).to(gl.int32),
+        cache=".cv",
+    )
+    weight_heads = gl.arange(0, 16, layout=gl.SliceLayout(1, mfma))
+    head_weights = gl.amd.cdna4.buffer_load(
+        ptr=weights,
+        offsets=(row * HEADS + head_base + weight_heads).to(gl.int32),
+        cache=".cv",
+    )
+    return q, q_scales, head_weights
 
 
 @gluon.constexpr_function
@@ -599,38 +763,12 @@ def score_stage(
     vis = _row_visible(ops, r, table_width)
     col0, cols, end = _slice_bounds(vis, s, cap, host_cols, NS, CANDIDATES)
     end = gl.minimum(end, col0 + cols)
-    q0, qs0, w0 = _load_query_group(
-        ops.q_values,
-        ops.q_scales,
-        ops.q_weights,
-        r,
-        0,
-        HEADS * PACKED,
-        PACKED,
-        HEADS * SCALES,
-        SCALES,
-        HEADS,
-        1,
-        mfma,
-        dot_a,
-        a_scale,
-    )
-    q1, qs1, w1 = _load_query_group(
-        ops.q_values,
-        ops.q_scales,
-        ops.q_weights,
-        r,
-        16,
-        HEADS * PACKED,
-        PACKED,
-        HEADS * SCALES,
-        SCALES,
-        HEADS,
-        1,
-        mfma,
-        dot_a,
-        a_scale,
-    )
+    lanes = _flag_lanes(64 * gl.num_warps())
+    mb.row(r).poll_flags("k2i_pack", lanes * 0)
+    gl.barrier()
+    values, scales, weights = _packed(ops, cap, block_topk, schedule.rows(mb.plan), NS)
+    q0, qs0, w0 = _queries(values, scales, weights, r, 0, mfma, dot_a, a_scale)
+    q1, qs1, w1 = _queries(values, scales, weights, r, 16, mfma, dot_a, a_scale)
     mb.stamp(STAGE, trace.READY)
     table_row = ops.table + r * table_stride
     out_row = logits + r * cap
@@ -1181,6 +1319,10 @@ def k2i_kernel(
     take,
     block_topk,
     block_take,
+    q_stride_t,
+    q_stride_h,
+    w_stride_t,
+    w_stride_h,
     trace_buf,
     PLAN: gl.constexpr,
     NS: gl.constexpr,
@@ -1191,6 +1333,7 @@ def k2i_kernel(
     VEC: gl.constexpr,
     BVEC: gl.constexpr,
     MVEC: gl.constexpr,
+    HEADS_IN: gl.constexpr,
 ):
     """K2i of ``R`` rows (``K2iOperands``): score, select and, with
     ``BLOCKS`` (the candidate source), the candidate blocks. ``CANDIDATES``
@@ -1199,6 +1342,24 @@ def k2i_kernel(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = K2iOperands(*operands)
     # Each stage runs when the plan has it (``Plan.only`` builds a subset).
+    if schedule.has_stage(PLAN, "pack"):
+        task, active = schedule.stage_task(PLAN, "pack")
+        if active:
+            pack_stage(
+                mb,
+                task,
+                ops,
+                cap,
+                block_topk,
+                q_stride_t,
+                q_stride_h,
+                w_stride_t,
+                w_stride_h,
+                NS,
+                HEADS_IN,
+                BLOCKS,
+                "pack",
+            )
     if schedule.has_stage(PLAN, "score"):
         task, active = schedule.stage_task(PLAN, "score")
         if active:
@@ -1289,8 +1450,7 @@ def block_topk_capacity(block_topk: int) -> int:
 def launch_k2i(
     scratch,
     step,
-    values,
-    scales,
+    q,
     weights,
     cache_2d,
     table,
@@ -1303,22 +1463,24 @@ def launch_k2i(
     block_take,
     trace_buf=None,
 ):
-    """Score and select ``R`` packed index queries in one K2i launch.
+    """Pack, score and select ``R`` index queries in one K2i launch.
 
     Args:
         scratch: int64 mailbox scratch of ``scratch_pairs()`` pairs at least
             (zeros once; any launch tags after that).
         step: int32 [1] device step counter: the launch tag is
             ``step * 64 + 1``; a new value every launch on this scratch.
-        values, scales, weights: ``_pack_index_q``'s planes, ``[R, 32, 64]``
-            u8, ``[R, 32]`` int32 (UE8M0 words) and ``[R, 32]`` FP32.
+        q, weights: post-RoPE BF16 ``[R, H, 128]`` index queries (unit inner
+            stride, H <= 32) and their scaled BF16 / FP32 ``[R, H]`` head
+            weights, as ``run_dsv41_csa2_index_topk`` packs them.
         cache_2d: ``[pages, 64 * 68]`` u8 index plane (unit inner stride).
         table: int ``[R, pages]`` (rows may repeat) index page ids.
         visible: int ``[R]`` visible index rows.
         candidates: None (Full) or int32 ``[R, 2048]`` candidate blocks.
         row_out, row_lens: int32 ``[R, 512]`` and ``[R]`` destinations.
         block_out, block_lens: int32 ``[R, n]`` and ``[R]``: the candidate
-            blocks when ``block_take`` > 0 (the candidate source).
+            blocks when ``block_take`` > 0 (the candidate source); otherwise
+            ``block_lens`` is zeroed, as the regular pack does.
         block_take: the regular block select's ``k`` (0: no blocks).
 
     Returns:
@@ -1327,7 +1489,9 @@ def launch_k2i(
     """
     import torch
 
-    rows = values.shape[0]
+    rows, heads = q.shape[0], q.shape[1]
+    if not 1 <= heads <= INDEX_HEADS or q.shape[2] != INDEX_DIM or q.stride(2) != 1:
+        raise ValueError("K2i takes [R, <= 32, 128] queries of unit inner stride")
     width = (
         int(candidates.shape[1]) * CANDIDATE_BLOCK_ROWS
         if candidates is not None
@@ -1344,13 +1508,12 @@ def launch_k2i(
     work = torch.empty(
         work_words(rows, ns, width, block_topk),
         dtype=torch.float32,
-        device=values.device,
+        device=q.device,
     )
     if table.stride(1) != 1:
         raise ValueError("K2i needs a unit inner page-table stride")
     operands = (
-        values,
-        scales.view(torch.uint8).reshape(rows, INDEX_HEADS, INDEX_DIM // 32),
+        q,
         weights,
         cache_2d,
         table,
@@ -1360,7 +1523,7 @@ def launch_k2i(
         row_out,
         row_lens,
         block_out if blocks else row_out,
-        block_lens if blocks else row_lens,
+        block_lens,
     )
     k2i_kernel[(plan.grid,)](
         scratch,
@@ -1375,6 +1538,10 @@ def launch_k2i(
         min(INDEX_TOPK, width),
         block_topk,
         int(block_take),
+        q.stride(0),
+        q.stride(1),
+        weights.stride(0),
+        weights.stride(1),
         trace_buf,
         plan.key,
         ns,
@@ -1385,6 +1552,7 @@ def launch_k2i(
         width % 4 == 0,
         (width // 8) % 4 == 0,
         (ns * block_topk) % 4 == 0,
+        heads,
         num_warps=NUM_WARPS,
         enable_fp_fusion=False,
         **_compile_options(),
@@ -1408,6 +1576,7 @@ __all__ = [
     "k2i_kernel",
     "k2i_plan",
     "launch_k2i",
+    "packed_offset",
     "scratch_pairs",
     "work_words",
 ]

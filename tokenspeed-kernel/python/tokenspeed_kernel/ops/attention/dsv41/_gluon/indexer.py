@@ -369,10 +369,11 @@ def run_dsv41_csa2_index_topk_k2i(
     scratch,
     step,
 ):
-    """``run_dsv41_csa2_index_topk`` with the gfx950 kernels after the query
-    pack (scorer, split row select, block maxima and block select) replaced
-    by one K2i launch (``monokernel/deepseek_v41/k2i.py``): the same logits
-    bit for bit, the same row and block ids, order and counts.
+    """``run_dsv41_csa2_index_topk`` with its gfx950 kernels (the query pack,
+    scorer, split row select, block maxima and block select) replaced by one
+    K2i launch (``monokernel/deepseek_v41/k2i.py``): the same packed query,
+    the same logits bit for bit, the same row and block ids, order and
+    counts.
 
     ``scratch`` is K2i's int64 mailbox scratch (``k2i.scratch_pairs()``
     pairs, zeroed once) and ``step`` an int32 device word whose value gives
@@ -407,7 +408,8 @@ def run_dsv41_csa2_index_topk_k2i(
     cache_2d = index_cache.flatten(1)
     make_blocks = bool(candidate_topk)
     q, w, _shards = _index_gather_heads(index_q, weights, process_group)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    if q.stride(2) != 1:
+        q = q.contiguous()
     table = page_table.contiguous() if page_table.stride(0) else page_table
     width = int(table.shape[1]) * _PAGE_SIZE
     take = min(int(candidate_topk), width // 8) if make_blocks else 0
@@ -417,9 +419,8 @@ def run_dsv41_csa2_index_topk_k2i(
     launch_k2i(
         scratch,
         step,
-        values,
-        scales,
-        folded,
+        q,
+        w,
         cache_2d,
         table,
         visible_lens.contiguous(),

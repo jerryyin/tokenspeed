@@ -23,7 +23,7 @@ for gfx950 without a GPU, a `_gfx950` test runs on the GPU):
 | `shared.py` | K2 `sh_gate_up`, `sh_act`, `sh_down` | `test_deepseek_v41_shared_gfx950.py`, `test_deepseek_v41_shared_compile.py` |
 | `experts.py` | K2 `ex_quant`, `expert_ug`, `expert_down`, `moe_push`, `moe_reduce` | `test_deepseek_v41_experts_gfx950.py`, `test_deepseek_v41_experts_compile.py` |
 | `k2.py` | K2 launches: each stage group alone, and attention -> `wo_a` -> `wo_b` -> all-reduce -> FFN seam (-> MoE, `moe=True`) chained | `test_deepseek_v41_k2_gfx950.py`, `test_deepseek_v41_attn_compile.py` |
-| `k2i.py` | K2i: `score`, `select_part`, `select_merge` (+ `block_max`, `block_part`, `block_merge` on the candidate source) | `test_deepseek_v41_k2i_gfx950.py`, `test_deepseek_v41_k2i_compile.py` |
+| `k2i.py` | K2i: `pack`, `score`, `select_part`, `select_merge` (+ `block_max`, `block_part`, `block_merge` on the candidate source) | `test_deepseek_v41_k2i_gfx950.py`, `test_deepseek_v41_k2i_compile.py` |
 
 Not built yet: `compress`, `index_q`, `tap` (K1); see
 [Build order](#build-order).
@@ -433,13 +433,18 @@ every placement change.
   is its own row stage.
 
 - **K2i** (`k2i.py`, `k2i.k2i_kernel`; build step 6, the score and the
-  selection; default off). The regular gfx950 index path after the query
-  pack (`run_dsv41_csa2_index_topk`: `dsv41_index_logits_gfx950`, the
-  two-launch split select, and on the candidate source the block maxima
-  and the block select) runs as one launch, from the same packed queries
-  (`_pack_index_q` stays a regular launch). `score`, `R x NS x SUB` tasks
+  selection; default off). The regular gfx950 index path from the
+  post-RoPE index query (`run_dsv41_csa2_index_topk`: `_pack_index_q`,
+  `dsv41_index_logits_gfx950`, the two-launch split select, and on the
+  candidate source the block maxima and the block select) runs as one
+  launch. `pack`, one task a row on the last CTAs, is the regular pack's
+  arithmetic (group-32 amax times the rounded reciprocal of six, UE8M0
+  ceil-log2 scale, correctly rounded division, E2M1 nearest with ties to
+  the even code, FP32 weights; heads past H zero) into the work buffer,
+  flagged per row. `score`, `R x NS x SUB` tasks
   (at most 256): task `(r, s, j)` scores row `r`'s 64-column tiles `j,
-  j + SUB, ..` of select slice `s`, each wave the regular scorer's
+  j + SUB, ..` of select slice `s` once its row's pack flag is up, each
+  wave the regular scorer's
   16 x 16 x 128 `mfma_scaled` e2m1 tile a head group, `max(., 0)`, weight
   and 16-head sum (`_qtile_score` at 4 waves x 16 columns; the launch is
   compiled with `enable_fp_fusion=False` as the scorer is), so the logits
@@ -504,9 +509,11 @@ K2 exists at TP4 and TP2 (the chained MoE, above; GPU proof pending). Of
 step 6, K2i exists for every index source (Full 2, 8, 14; the candidate
 source 20 with its blocks; Reindex 24-36; GPU proof pending); it has no
 tensor-parallel dimension (the 32 index heads are replicated), so the one
-build serves TP4 and TP2. `compress` and `index_q` (K1 1h, 1i) are not
-built: the compressor write, the index query projection and the query pack
-keep the regular kernels between K1 and K2i. The runtime
+build serves TP4 and TP2. The query pack (the last part of 1i) runs as
+K2i's `pack` stage; `compress` and the rest of `index_q` (K1 1h, and 1i's
+indexer `wq_b`, RoPE and `weights_proj`) are not built: the compressor
+write and the index query projection keep the regular kernels between K1
+and K2i. The runtime
 ([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and TP2, the
 K2 with the MoE chained at both with `TOKENSPEED_DSV41_MONOKERNEL_MOE=1`,
 and K2i on the index sources at both with

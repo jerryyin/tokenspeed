@@ -27,8 +27,8 @@ Both sides start from the same post-RoPE index queries and run what
 ``dsv41.index_topk`` runs after them on gfx950: the regular side
 ``run_dsv41_csa2_index_topk`` with the gfx950 kernels (query pack, scorer,
 two-launch split select, and on the candidate source the block maxima and
-the block select), the K2i side ``run_dsv41_csa2_index_topk_k2i`` (the same
-query pack, then one K2i launch). The index heads are replicated on every
+the block select), the K2i side ``run_dsv41_csa2_index_topk_k2i`` (one K2i
+launch, the query pack its first stage). The index heads are replicated on every
 rank, so the numbers hold at TP4 and TP2 alike.
 
 Kinds (``--kinds``): ``full`` (layers 2, 8, 14: ratio 2, so a context of C
@@ -94,7 +94,6 @@ def _layer(kind: str, rows: int, context: int, seed: int) -> dict:
 def bench(kind, rows, context, layers, replays, trace=False) -> dict:
     from k2_bench import _capture, _median_us, _spans, _summary
     from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
-        _pack_index_q,
         launch_gfx950_logits,
         run_dsv41_csa2_index_topk,
         run_dsv41_csa2_index_topk_k2i,
@@ -150,7 +149,6 @@ def bench(kind, rows, context, layers, replays, trace=False) -> dict:
     result["k2i_minus_step_us"] = result.pop("k2_minus_step_us")
     if trace:
         q, w, cache, table, visible, candidates = ls[0]["inputs"]
-        packed = _pack_index_q(q, w)
         out = ls[0]["k2i_out"]
         cfg = k2i.config(
             rows,
@@ -169,7 +167,8 @@ def bench(kind, rows, context, layers, replays, trace=False) -> dict:
             k2i.launch_k2i(
                 scratch,
                 step,
-                *packed,
+                q,
+                w,
                 cache.flatten(1),
                 table,
                 visible,

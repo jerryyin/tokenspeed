@@ -24,9 +24,10 @@ regular gfx950 index path, the one ``gluon_dsv41_index_topk_gfx950`` runs
 ``select_rows_gfx950`` and ``select_blocks_gfx950``) on the same packed
 queries and MXFP4 index pages:
 
-* the logits bit for bit (every column the regular scorer writes: the
-  visible rows up to the last 8-row block on a Full row, every candidate
-  column on a Reindex row);
+* the packed query (the ``pack`` stage's E2M1 bytes, UE8M0 words and FP32
+  weights against ``_pack_index_q``'s) and the logits bit for bit (every
+  column the regular scorer writes: the visible rows up to the last 8-row
+  block on a Full row, every candidate column on a Reindex row);
 * the selected rows as sets, and then exactly (ids ascending, ``-1``
   padding) with their counts;
 * on the candidate source (layer 20) the 2048 candidate blocks likewise.
@@ -162,21 +163,13 @@ def _regular(q, w, cache, table, visible, candidates, blocks):
 
 
 def _regular_logits(q, w, cache, table, visible, candidates):
-    values, scales, folded = _pack_index_q(q, w)
+    packed = _pack_index_q(q, w)
     width = candidates.shape[1] * 8 if candidates is not None else table.shape[1] * PAGE
     logits = torch.full((q.shape[0], width), float("nan"), device="cuda")
     launch_gfx950_logits(
-        values,
-        scales,
-        folded,
-        cache.flatten(1),
-        table,
-        visible,
-        candidates,
-        logits,
-        256,
+        *packed, cache.flatten(1), table, visible, candidates, logits, 256
     )
-    return logits, (values, scales, folded)
+    return logits, packed
 
 
 class _Launcher:
@@ -212,29 +205,37 @@ class _Launcher:
         torch.cuda.synchronize()
         return out
 
-    def logits(self, packed, cache, table, visible, candidates):
+    def logits(self, q, w, cache, table, visible, candidates):
+        """One K2i launch without blocks: its logits ``[R, width]`` and its
+        packed query (the work buffer's E2M1 bytes, UE8M0 words, weights)."""
         self.step.add_(1)
-        rows = packed[0].shape[0]
+        rows = q.shape[0]
         out = _outputs(rows, 0)
         work = k2i.launch_k2i(
             self.scratch,
             self.step,
-            *packed,
+            q,
+            w,
             cache.flatten(1),
             table,
             visible,
             candidates,
-            out[0],
-            out[1],
-            out[2],
-            out[3],
+            *out,
             0,
         )
         torch.cuda.synchronize()
         width = (
             candidates.shape[1] * 8 if candidates is not None else table.shape[1] * PAGE
         )
-        return work[: rows * width].view(rows, width)
+        slices = k2i.config(rows, width, candidates is not None)["NS"]
+        tail = work[k2i.packed_offset(rows, slices, width, 0) :]
+        n = rows * 32 * 64 // 4
+        packed = (
+            tail[:n].view(torch.uint8).view(rows, 32, 64),
+            tail[n : n + rows * 32].view(torch.int32).view(rows, 32),
+            tail[n + rows * 32 : n + rows * 64].view(rows, 32),
+        )
+        return work[: rows * width].view(rows, width), packed
 
 
 def _written(visible, width, candidates):
@@ -247,8 +248,11 @@ def _written(visible, width, candidates):
 
 
 def _check_logits(launcher, q, w, cache, table, visible, candidates):
-    ref, packed = _regular_logits(q, w, cache, table, visible, candidates)
-    got = launcher.logits(packed, cache, table, visible, candidates)
+    ref, ref_packed = _regular_logits(q, w, cache, table, visible, candidates)
+    got, packed = launcher.logits(q, w, cache, table, visible, candidates)
+    # K2i's pack stage writes the regular pack's bytes, words and weights.
+    for name, a, b in zip(("values", "scales", "weights"), packed, ref_packed):
+        assert torch.equal(a, b), (name, int((a != b).sum()))
     mask = _written(visible, ref.shape[1], candidates)
     a, b = got[mask], ref[mask]
     same = (a == b) | (torch.isinf(a) & torch.isinf(b) & (a.sign() == b.sign()))

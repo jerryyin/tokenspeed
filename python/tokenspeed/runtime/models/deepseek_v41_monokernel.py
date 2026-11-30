@@ -45,8 +45,8 @@ A served step of one layer runs:
    other compressed layers. With ``TOKENSPEED_DSV41_MONOKERNEL_K2I=1``
    (default off; TP4 and TP2) the index sources' score and selection run as
    one K2i launch (``k2i.k2i_kernel``, build step 6) in place of the regular
-   scorer and select launches (:func:`k2i_index_topk`); the compressor, the
-   index query and the query pack keep the regular kernels.
+   query pack, scorer and select launches (:func:`k2i_index_topk`); the
+   compressor and the index query projection keep the regular kernels.
 3. **K2** (``k2.attn_wo_kernel`` with ``world`` the attention TP, 4 or 2,
    and ``ffn_seam=True``): the
    selected attention over the SWA window and the selection, inverse RoPE,
@@ -148,7 +148,8 @@ CHAINED_MOE = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_MOE", "0") == "1"
 CHAINED_MOE_TP = (4, 2)
 # K2i (k2i.k2i_kernel, build step 6): the index sources' score and selection
 # (layers 2, 8, 14, 20 Full, 20's candidate blocks, 24-36 Reindex) as one
-# persistent launch instead of the regular scorer and select launches: off
+# persistent launch instead of the regular query pack, scorer and select
+# launches: off
 # unless TOKENSPEED_DSV41_MONOKERNEL_K2I=1. The index heads are replicated
 # on every rank, so the one build serves TP4 and TP2. Held to the regular
 # path's logits bits and selections

@@ -50,7 +50,7 @@ else:
 
 # K2iOperands' field types, in order (int32 tables, lengths and candidates).
 K2I_TYPES = (
-    *("*u8", "*u8", "*fp32", "*u8", "*i32", "*i32", "*i32", "*fp32"),
+    *("*bf16", "*bf16", "*u8", "*i32", "*i32", "*i32", "*fp32"),
     *("*i32", "*i32", "*i32", "*i32"),
 )
 SCALARS = {
@@ -63,6 +63,10 @@ SCALARS = {
     "take": "i32",
     "block_topk": "i32",
     "block_take": "i32",
+    "q_stride_t": "i32",
+    "q_stride_h": "i32",
+    "w_stride_t": "i32",
+    "w_stride_h": "i32",
 }
 KINDS = ("full", "source", "reindex")
 ROWS = [1, 6, 12]
@@ -91,6 +95,7 @@ def build_config(rows: int, kind: str, width: int | None = None) -> dict:
         "VEC": width % 4 == 0,
         "BVEC": (width // 8) % 4 == 0,
         "MVEC": (cfg["NS"] * block_topk) % 4 == 0,
+        "HEADS_IN": 32,
     }
 
 
@@ -111,7 +116,7 @@ def compile_k2i(rows: int, kind: str, width: int | None = None) -> dict[str, int
         "trace_buf": None,
         "PLAN": cfg["plan"].key,
         **{k: cfg[k] for k in ("NS", "SUB", "CANDIDATES", "BLOCKS", "TOPK_B")},
-        **{k: cfg[k] for k in ("VEC", "BVEC", "MVEC")},
+        **{k: cfg[k] for k in ("VEC", "BVEC", "MVEC", "HEADS_IN")},
     }
     options = {
         "num_warps": k2i.NUM_WARPS,
@@ -188,10 +193,10 @@ def test_k2i_plans():
             cfg = build_config(rows, kind)
             plan = cfg["plan"]
             names = [s.name for s in plan.stages]
-            expect = ["score", "select_part", "select_merge"]
+            expect = ["pack", "score", "select_part", "select_merge"]
             if kind == "source":
-                expect = ["score", "select_part", "block_max", "select_merge"]
-                expect += ["block_part", "block_merge"]
+                expect = ["pack", "score", "select_part", "block_max"]
+                expect += ["select_merge", "block_part", "block_merge"]
             assert names == expect, names
             score = plan.stage("score")
             assert score.tasks == rows * cfg["NS"] * cfg["SUB"] <= plan.grid
