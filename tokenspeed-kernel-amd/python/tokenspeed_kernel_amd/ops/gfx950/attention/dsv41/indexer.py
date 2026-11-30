@@ -1053,6 +1053,7 @@ def _select_radix_pass(
     BINS: gl.constexpr,
     L: gl.constexpr,
     LBIN: gl.constexpr,
+    LOAD_CACHE: gl.constexpr = "",
 ):
     """Histogram one key digit of the live keys matching ``prefix``."""
     # Earlier readers of the histogram finish before it is cleared, and the
@@ -1062,7 +1063,12 @@ def _select_radix_pass(
     gl.barrier()
     for c0 in range(0, width, BLOCK):
         col = c0 + gl.arange(0, BLOCK, layout=L)
-        values = gl.load(row + col, mask=col < width, other=-float("inf"))
+        values = gl.load(
+            row + col,
+            mask=col < width,
+            other=-float("inf"),
+            cache_modifier=LOAD_CACHE,
+        )
         key = _select_order_key(values)
         live = values > -float("inf")
         if not FIRST:
@@ -1099,6 +1105,7 @@ def _select_top_digit_pass(
     L: gl.constexpr,
     LBIN: gl.constexpr,
     VEC: gl.constexpr,
+    LOAD_CACHE: gl.constexpr = "",
 ):
     """Histogram the top key digit of the live columns; return the pivot digit."""
     hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
@@ -1109,7 +1116,12 @@ def _select_top_digit_pass(
         # Masking whole 4-column groups keeps the load vectorized when the row
         # capacity is a multiple of four; the tail is masked by value.
         group = (c0 + (lane // 4) * 4) if VEC else col
-        values = gl.load(row + col, mask=group < width, other=-float("inf"))
+        values = gl.load(
+            row + col,
+            mask=group < width,
+            other=-float("inf"),
+            cache_modifier=LOAD_CACHE,
+        )
         values = gl.where(col < width, values, -float("inf"))
         key = _select_order_key(values)
         hist_smem.atomic_scatter_add(
@@ -1160,6 +1172,466 @@ def _select_lds_digit(
         above + higher,
         remaining - higher,
     )
+
+
+@gluon.jit
+def _select_slices(slices):
+    """A SPLIT program's slice count: ``slices``, or the grid's (None)."""
+    if slices is None:
+        return gl.num_programs(1)
+    else:
+        return slices
+
+
+@gluon.jit
+def index_topk_select_program(
+    q,  # the query row (int64)
+    s,  # SPLIT: the column slice of the row (None: program_id(1))
+    slices,  # SPLIT: the row's column slices (None: num_programs(1))
+    logits,  # [Q, width] fp32, -inf = unscored
+    candidates,  # [Q, blocks] int32/int64 block ids, or logits when unused
+    row_limits,  # [Q] live widths, or logits when unused
+    row_out,  # [Q, TOPK] int32
+    row_lens,  # [Q] int32
+    logits_stride,
+    cand_stride,
+    out_stride,
+    row_limits_stride,
+    width,
+    topk,  # row_out width
+    take,  # min(topk, width)
+    val_out,  # SPLIT: [Q, slices * topk] fp32 picked logits, or logits
+    col_map,  # COL_MAP: [Q, width] int32 logits column of each entry
+    map_stride,
+    slice_cols,  # SPLIT without limits: columns per slice, a multiple of 256
+    TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
+    HAS_CANDIDATES: gl.constexpr,
+    HAS_LIMITS: gl.constexpr,
+    SPLIT: gl.constexpr,  # program_id(1) selects one column slice of the row
+    COL_MAP: gl.constexpr,  # entries are an earlier SPLIT launch's survivors
+    RADIX_BITS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
+    SEGMENT: gl.constexpr,  # columns per warp per step
+    VEC: gl.constexpr,  # the row capacity is a multiple of four columns
+    LOAD_CACHE: gl.constexpr,  # logits / col_map loads ("" or ".cv")
+    STORE_CACHE: gl.constexpr,  # row_out / val_out / row_lens stores ("" or ".wt")
+):
+    """The body of ``gluon_dsv41_index_topk_select_gfx950`` for query row
+    ``q`` (and, with ``SPLIT``, column slice ``s`` of ``slices``). The
+    regular kernel calls it with its program ids and ``""`` caches; the K2i
+    launch's selection stages (``monokernel/deepseek_v41/k2i.py``) call it
+    with a task's row and slice, loading what other CTAs of the launch wrote
+    past the caches (``".cv"``) and storing what they read through
+    (``".wt"``). The algorithm and the tie rule are the kernel's (below).
+    """
+    BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
+    BINS: gl.constexpr = 1 << RADIX_BITS
+    L: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
+    LBIN: gl.constexpr = gl.BlockedLayout(
+        [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    TOP: gl.constexpr = 32 - RADIX_BITS
+    LOW_BITS: gl.constexpr = 32 - 2 * RADIX_BITS
+    # Free picked-id slots hold the int64 maximum, so they rank after all ids.
+    EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
+
+    row = logits + q * logits_stride
+    if HAS_LIMITS:
+        # Columns at or past the row's live width are -inf: skip them.
+        width = gl.minimum(
+            width,
+            gl.maximum(
+                gl.load(
+                    row_limits + q * row_limits_stride, cache_modifier=LOAD_CACHE
+                ).to(gl.int64),
+                0,
+            ),
+        ).to(gl.int32)
+    if SPLIT:
+        # Slice s holds columns [s * slice_cols, (s + 1) * slice_cols); its
+        # columns are numbered from 0 below and offset by col0 when stored.
+        if s is None:
+            s = gl.program_id(1)
+        if HAS_LIMITS:
+            # Decode rows are page-table-capacity wide and live for a prefix
+            # only: cut the row's live width, not the capacity, into the
+            # launch's slices (a multiple of 256 columns each, which keeps
+            # the four-column vector loads aligned). They still partition
+            # the live columns in column order.
+            if slices is None:
+                slices = gl.num_programs(1)
+            slice_cols = (((width + slices - 1) // slices) + 255) // 256 * 256
+        col0 = s * slice_cols
+        row = row + col0
+        width = gl.minimum(gl.maximum(width - col0, 0), slice_cols)
+    hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
+    ones = gl.full([BLOCK], 1, gl.int32, layout=L)
+    d = gl.arange(0, BINS, layout=LBIN)
+    pivot, above, remaining, pivot_size = _select_top_digit_pass(
+        row,
+        width,
+        take,
+        hist_smem,
+        ones,
+        d,
+        TOP,
+        BLOCK,
+        BINS,
+        L,
+        LBIN,
+        VEC,
+        LOAD_CACHE,
+    )
+    count = above + remaining
+    FLAT: gl.constexpr = NUM_WARPS * REGION
+    FLAT_CAPACITY: gl.constexpr = FLAT - NUM_WARPS * SEGMENT
+    # Collect the keys whose bits from ``shift`` up are >= ``prefix``. When the
+    # pivot digit is too large to collect, refine it with the next digit.
+    prefix = pivot
+    shift = TOP
+    bin_size = pivot_size
+    above_bin = above
+    keep = remaining
+    if above + pivot_size > FLAT_CAPACITY:
+        prefix, above_bin, keep = _select_radix_pass(
+            row,
+            width,
+            take,
+            pivot,
+            above,
+            remaining,
+            hist_smem,
+            ones,
+            d,
+            LOW_BITS,
+            RADIX_BITS,
+            False,
+            BLOCK,
+            BINS,
+            L,
+            LBIN,
+            LOAD_CACHE,
+        )
+        hist = hist_smem.load(LBIN)
+        bin_size = gl.sum(gl.where(d == (prefix & (BINS - 1)).to(gl.int32), hist, 0), 0)
+        shift = LOW_BITS
+
+    # Collect: warp w scans columns [w * seg, (w + 1) * seg) in column order.
+    # Lanes without a hit write the region's last SEGMENT slots.
+    L2: gl.constexpr = gl.BlockedLayout(
+        [1, SEGMENT // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
+    )
+    LI: gl.constexpr = gl.BlockedLayout(
+        [1, REGION // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
+    )
+    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    CAPACITY: gl.constexpr = REGION - SEGMENT
+    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
+    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
+    col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
+    gl.barrier()
+    seg = gl.cdiv(width, NUM_WARPS * SEGMENT) * SEGMENT
+    warp = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L2))[:, None]
+    lane = gl.arange(0, SEGMENT, layout=gl.SliceLayout(0, L2))[None, :]
+    start = warp * seg
+    end = gl.minimum(start + seg, width)
+    found = gl.zeros([NUM_WARPS], gl.int32, layout=gl.SliceLayout(1, L2))
+    for c0 in range(0, seg, SEGMENT):
+        col = start + c0 + lane
+        group = (start + c0 + (lane // 4) * 4) if VEC else col
+        values = gl.load(
+            row + col,
+            mask=group < end,
+            other=-float("inf"),
+            cache_modifier=LOAD_CACHE,
+        )
+        values = gl.where(col < end, values, -float("inf"))
+        key = _select_order_key(values)
+        hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+        h = hit.to(gl.int32)
+        slot = found[:, None] + gl.cumsum(h, 1) - h
+        hit = hit & (slot < CAPACITY)
+        slot = gl.where(hit, slot, CAPACITY + lane)
+        key_smem.scatter(key, slot, axis=1)
+        col_smem.scatter(gl.where(hit, col, -1), slot, axis=1)
+        found += gl.sum(h, 1)
+    total = gl.sum(found, 0)
+    overflow = gl.max(found, 0) > CAPACITY
+    # A warp whose region overflowed: rewrite all collected keys contiguously
+    # at exact column-ordered offsets, unless they do not fit.
+    exact = overflow & (total <= FLAT_CAPACITY)
+    key_flat = key_smem.reshape([FLAT])
+    col_flat = col_smem.reshape([FLAT])
+    if exact:
+        written = gl.cumsum(found[:, None], 0) - found[:, None]
+        dump = FLAT - NUM_WARPS * SEGMENT + warp * SEGMENT + lane
+        gl.barrier()
+        for c0 in range(0, seg, SEGMENT):
+            col = start + c0 + lane
+            group = (start + c0 + (lane // 4) * 4) if VEC else col
+            values = gl.load(
+                row + col,
+                mask=group < end,
+                other=-float("inf"),
+                cache_modifier=LOAD_CACHE,
+            )
+            values = gl.where(col < end, values, -float("inf"))
+            key = _select_order_key(values)
+            hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+            h = hit.to(gl.int32)
+            slot = gl.reshape(
+                gl.where(hit, written + gl.cumsum(h, 1) - h, dump),
+                [NUM_WARPS * SEGMENT],
+            )
+            key_flat.scatter(gl.reshape(key, [NUM_WARPS * SEGMENT]), slot, axis=0)
+            col_flat.scatter(gl.reshape(col, [NUM_WARPS * SEGMENT]), slot, axis=0)
+            written += gl.sum(h, 1)[:, None]
+    gl.barrier()
+
+    picked_smem = gl.allocate_shared_memory(gl.int64, [2 * TOPK], SL)
+    LP: gl.constexpr = gl.BlockedLayout(
+        [2 * TOPK // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    out = row_out + q * out_stride
+    if SPLIT:
+        out = row_out + (q * _select_slices(slices) + s) * out_stride
+        vout = val_out + (q * _select_slices(slices) + s) * out_stride
+    in_lds = (overflow == 0) | exact
+    if in_lds:
+        LF: gl.constexpr = gl.BlockedLayout([REGION // 64], [64], [NUM_WARPS], [0])
+        key = key_flat.load(LF)
+        col = col_flat.load(LF)
+        # Regions mark free slots with column -1; the exact rewrite is dense.
+        live = gl.where(exact, gl.arange(0, FLAT, layout=LF) < total, col >= 0)
+        threshold = prefix << shift
+        if keep < bin_size:
+            # Resolve the K-th key inside the collected boundary bin.
+            ones_f = gl.full([NUM_WARPS * REGION], 1, gl.int32, layout=LF)
+            middle = prefix
+            if shift == TOP:
+                middle, _, keep = _select_lds_digit(
+                    key,
+                    live,
+                    prefix,
+                    0,
+                    keep,
+                    hist_smem,
+                    ones_f,
+                    d,
+                    LOW_BITS,
+                    RADIX_BITS,
+                    BINS,
+                    LBIN,
+                )
+            threshold, _, keep = _select_lds_digit(
+                key,
+                live,
+                middle,
+                0,
+                keep,
+                hist_smem,
+                ones_f,
+                d,
+                0,
+                LOW_BITS,
+                BINS,
+                LBIN,
+            )
+            is_above = live & (key > threshold)
+            is_tie = live & (key == threshold)
+        else:
+            # The whole boundary bin is picked.
+            is_above = live
+            is_tie = col < -1
+        tie = is_tie.to(gl.int32)
+        pick = is_above | (is_tie & ((gl.cumsum(tie, 0) - tie) < keep))
+        picked = pick.to(gl.int32)
+        rank = gl.cumsum(picked, 0) - picked
+        if COL_MAP:
+            col = gl.load(
+                col_map + q * map_stride + col,
+                mask=pick,
+                other=-1,
+                cache_modifier=LOAD_CACHE,
+            )
+        if HAS_CANDIDATES:
+            block = gl.load(
+                candidates + q * cand_stride + col // 8, mask=pick, other=-1
+            ).to(gl.int64)
+            logical = block * 8 + (col % 8).to(gl.int64)
+            picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
+            gl.barrier()
+            picked_smem.scatter(
+                logical,
+                gl.where(
+                    pick,
+                    rank,
+                    TOPK + gl.arange(0, NUM_WARPS * REGION, layout=LF) % TOPK,
+                ),
+                axis=0,
+            )
+        else:
+            if SPLIT:
+                gl.store(
+                    vout + rank,
+                    gl.load(row + col, mask=pick, cache_modifier=LOAD_CACHE),
+                    mask=pick,
+                    cache_modifier=STORE_CACHE,
+                )
+                col = col + col0
+            gl.store(out + rank, col, mask=pick, cache_modifier=STORE_CACHE)
+    else:
+        # Fallback: three-pass MSD radix select over the row. After each pass,
+        # ``prefix`` holds the fixed high bits of the K-th key, ``remaining``
+        # its rank among keys sharing them and ``above`` the count of larger keys.
+        prefix = pivot
+        prefix, above, remaining = _select_radix_pass(
+            row,
+            width,
+            take,
+            prefix,
+            above,
+            remaining,
+            hist_smem,
+            ones,
+            d,
+            LOW_BITS,
+            RADIX_BITS,
+            False,
+            BLOCK,
+            BINS,
+            L,
+            LBIN,
+            LOAD_CACHE,
+        )
+        prefix, above, remaining = _select_radix_pass(
+            row,
+            width,
+            take,
+            prefix,
+            above,
+            remaining,
+            hist_smem,
+            ones,
+            d,
+            0,
+            LOW_BITS,
+            False,
+            BLOCK,
+            BINS,
+            L,
+            LBIN,
+            LOAD_CACHE,
+        )
+        threshold = prefix
+        # Column-order compaction: keys above the threshold plus the first
+        # ``remaining`` ties (equal-score ties may pick any equivalent subset).
+        picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
+        gl.barrier()
+        # One packed scan per chunk counts both: low 16 bits the keys above the
+        # threshold, high 16 bits the ties (a chunk holds fewer than 2**16).
+        n_above = 0
+        n_ties = 0
+        for c0 in range(0, width, BLOCK):
+            col = c0 + gl.arange(0, BLOCK, layout=L)
+            values = gl.load(
+                row + col,
+                mask=col < width,
+                other=-float("inf"),
+                cache_modifier=LOAD_CACHE,
+            )
+            key = _select_order_key(values)
+            live = values > -float("inf")
+            is_above = live & (key > threshold)
+            is_tie = live & (key == threshold)
+            packed = is_above.to(gl.int32) | (is_tie.to(gl.int32) << 16)
+            before = gl.cumsum(packed, 0) - packed
+            ties_before = n_ties + (before >> 16)
+            take_it = is_above | (is_tie & (ties_before < remaining))
+            slot = n_above + (before & 0xFFFF) + gl.minimum(ties_before, remaining)
+            # Unpicked lanes' scratch slot, from the entry position: the
+            # column map gives them -1, which would land on picked slot
+            # TOPK - 1.
+            spare = TOPK + col % TOPK
+            if COL_MAP:
+                col = gl.load(
+                    col_map + q * map_stride + col,
+                    mask=take_it,
+                    other=-1,
+                    cache_modifier=LOAD_CACHE,
+                )
+            if HAS_CANDIDATES:
+                block = gl.load(
+                    candidates + q * cand_stride + col // 8, mask=take_it, other=-1
+                ).to(gl.int64)
+                logical = block * 8 + (col % 8).to(gl.int64)
+            else:
+                logical = col.to(gl.int64)
+            # Unpicked lanes write the scratch half [TOPK, 2*TOPK).
+            picked_smem.scatter(logical, gl.where(take_it, slot, spare), axis=0)
+            total = gl.sum(packed, 0)
+            n_above += total & 0xFFFF
+            n_ties += total >> 16
+
+    LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
+    LR: gl.constexpr = gl.SliceLayout(1, LT)
+    LC: gl.constexpr = gl.SliceLayout(0, LT)
+    i = gl.arange(0, TOPK, layout=LR)
+    if HAS_CANDIDATES or not in_lds:
+        # Rank sort of the picked ids: ids are unique, unpicked slots hold the
+        # int64 max and rank after them.
+        gl.barrier()
+        mine = picked_smem.slice(0, TOPK).load(LR)
+        rank = i
+        # Column order already is position order without candidates, and with
+        # candidate blocks listed in ascending order; sort only otherwise.
+        previous = gl.gather(mine, gl.maximum(i - 1, 0), axis=0)
+        descents = gl.sum(((i > 0) & (i < count) & (mine < previous)).to(gl.int32), 0)
+        if descents > 0:
+            rank = gl.zeros([TOPK], gl.int32, layout=LR)
+            # Slots past ``count`` hold EMPTY_ID and rank no picked id, so skip
+            # them.
+            chunks = picked_smem.reinterpret(shape=[2 * TOPK // 64, 64], layout=SL)
+            for j in range(0, gl.cdiv(count, 64)):
+                other = chunks.index(j).load(LC)
+                rank += gl.sum(
+                    (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
+                    axis=1,
+                )
+        mine = mine.to(gl.int32)
+        if SPLIT:
+            # Fallback picks are slice columns in column order (rank == i).
+            gl.store(
+                vout + rank,
+                gl.load(row + mine, mask=i < count, cache_modifier=LOAD_CACHE),
+                mask=i < count,
+                cache_modifier=STORE_CACHE,
+            )
+            mine = mine + col0
+        gl.store(out + rank, mine, mask=i < count, cache_modifier=STORE_CACHE)
+    pad = (i >= count) & (i < topk)
+    gl.store(
+        out + i,
+        gl.full([TOPK], -1, gl.int32, layout=LR),
+        mask=pad,
+        cache_modifier=STORE_CACHE,
+    )
+    if SPLIT:
+        gl.store(
+            vout + i,
+            gl.full([TOPK], -float("inf"), gl.float32, layout=LR),
+            mask=pad,
+            cache_modifier=STORE_CACHE,
+        )
+        gl.store(
+            row_lens + q * _select_slices(slices) + s,
+            count,
+            cache_modifier=STORE_CACHE,
+        )
+    else:
+        gl.store(row_lens + q, count, cache_modifier=STORE_CACHE)
 
 
 @gluon.jit(
@@ -1221,345 +1693,39 @@ def gluon_dsv41_index_topk_select_gfx950(
     the row stands for logits column ``col_map[q, e]``. Survivors are column
     ordered, so the lowest-entry tie rule is the lowest-column tie rule.
     """
-    BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
-    BINS: gl.constexpr = 1 << RADIX_BITS
-    L: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
-    LBIN: gl.constexpr = gl.BlockedLayout(
-        [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    index_topk_select_program(
+        gl.program_id(0).to(gl.int64),
+        None,
+        None,
+        logits,
+        candidates,
+        row_limits,
+        row_out,
+        row_lens,
+        logits_stride,
+        cand_stride,
+        out_stride,
+        row_limits_stride,
+        width,
+        topk,
+        take,
+        val_out,
+        col_map,
+        map_stride,
+        slice_cols,
+        TOPK,
+        HAS_CANDIDATES,
+        HAS_LIMITS,
+        SPLIT,
+        COL_MAP,
+        RADIX_BITS,
+        NUM_WARPS,
+        REGION,
+        SEGMENT,
+        VEC,
+        "",
+        "",
     )
-    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    TOP: gl.constexpr = 32 - RADIX_BITS
-    LOW_BITS: gl.constexpr = 32 - 2 * RADIX_BITS
-    # Free picked-id slots hold the int64 maximum, so they rank after all ids.
-    EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
-
-    q = gl.program_id(0).to(gl.int64)
-    row = logits + q * logits_stride
-    if HAS_LIMITS:
-        # Columns at or past the row's live width are -inf: skip them.
-        width = gl.minimum(
-            width,
-            gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
-        ).to(gl.int32)
-    if SPLIT:
-        # Slice s holds columns [s * slice_cols, (s + 1) * slice_cols); its
-        # columns are numbered from 0 below and offset by col0 when stored.
-        s = gl.program_id(1)
-        if HAS_LIMITS:
-            # Decode rows are page-table-capacity wide and live for a prefix
-            # only: cut the row's live width, not the capacity, into the
-            # launch's slices (a multiple of 256 columns each, which keeps
-            # the four-column vector loads aligned). They still partition
-            # the live columns in column order.
-            slices = gl.num_programs(1)
-            slice_cols = (((width + slices - 1) // slices) + 255) // 256 * 256
-        col0 = s * slice_cols
-        row = row + col0
-        width = gl.minimum(gl.maximum(width - col0, 0), slice_cols)
-    hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
-    ones = gl.full([BLOCK], 1, gl.int32, layout=L)
-    d = gl.arange(0, BINS, layout=LBIN)
-    pivot, above, remaining, pivot_size = _select_top_digit_pass(
-        row, width, take, hist_smem, ones, d, TOP, BLOCK, BINS, L, LBIN, VEC
-    )
-    count = above + remaining
-    FLAT: gl.constexpr = NUM_WARPS * REGION
-    FLAT_CAPACITY: gl.constexpr = FLAT - NUM_WARPS * SEGMENT
-    # Collect the keys whose bits from ``shift`` up are >= ``prefix``. When the
-    # pivot digit is too large to collect, refine it with the next digit.
-    prefix = pivot
-    shift = TOP
-    bin_size = pivot_size
-    above_bin = above
-    keep = remaining
-    if above + pivot_size > FLAT_CAPACITY:
-        prefix, above_bin, keep = _select_radix_pass(
-            row,
-            width,
-            take,
-            pivot,
-            above,
-            remaining,
-            hist_smem,
-            ones,
-            d,
-            LOW_BITS,
-            RADIX_BITS,
-            False,
-            BLOCK,
-            BINS,
-            L,
-            LBIN,
-        )
-        hist = hist_smem.load(LBIN)
-        bin_size = gl.sum(gl.where(d == (prefix & (BINS - 1)).to(gl.int32), hist, 0), 0)
-        shift = LOW_BITS
-
-    # Collect: warp w scans columns [w * seg, (w + 1) * seg) in column order.
-    # Lanes without a hit write the region's last SEGMENT slots.
-    L2: gl.constexpr = gl.BlockedLayout(
-        [1, SEGMENT // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
-    )
-    LI: gl.constexpr = gl.BlockedLayout(
-        [1, REGION // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
-    )
-    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    CAPACITY: gl.constexpr = REGION - SEGMENT
-    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
-    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
-    col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
-    gl.barrier()
-    seg = gl.cdiv(width, NUM_WARPS * SEGMENT) * SEGMENT
-    warp = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L2))[:, None]
-    lane = gl.arange(0, SEGMENT, layout=gl.SliceLayout(0, L2))[None, :]
-    start = warp * seg
-    end = gl.minimum(start + seg, width)
-    found = gl.zeros([NUM_WARPS], gl.int32, layout=gl.SliceLayout(1, L2))
-    for c0 in range(0, seg, SEGMENT):
-        col = start + c0 + lane
-        group = (start + c0 + (lane // 4) * 4) if VEC else col
-        values = gl.load(row + col, mask=group < end, other=-float("inf"))
-        values = gl.where(col < end, values, -float("inf"))
-        key = _select_order_key(values)
-        hit = (values > -float("inf")) & ((key >> shift) >= prefix)
-        h = hit.to(gl.int32)
-        slot = found[:, None] + gl.cumsum(h, 1) - h
-        hit = hit & (slot < CAPACITY)
-        slot = gl.where(hit, slot, CAPACITY + lane)
-        key_smem.scatter(key, slot, axis=1)
-        col_smem.scatter(gl.where(hit, col, -1), slot, axis=1)
-        found += gl.sum(h, 1)
-    total = gl.sum(found, 0)
-    overflow = gl.max(found, 0) > CAPACITY
-    # A warp whose region overflowed: rewrite all collected keys contiguously
-    # at exact column-ordered offsets, unless they do not fit.
-    exact = overflow & (total <= FLAT_CAPACITY)
-    key_flat = key_smem.reshape([FLAT])
-    col_flat = col_smem.reshape([FLAT])
-    if exact:
-        written = gl.cumsum(found[:, None], 0) - found[:, None]
-        dump = FLAT - NUM_WARPS * SEGMENT + warp * SEGMENT + lane
-        gl.barrier()
-        for c0 in range(0, seg, SEGMENT):
-            col = start + c0 + lane
-            group = (start + c0 + (lane // 4) * 4) if VEC else col
-            values = gl.load(row + col, mask=group < end, other=-float("inf"))
-            values = gl.where(col < end, values, -float("inf"))
-            key = _select_order_key(values)
-            hit = (values > -float("inf")) & ((key >> shift) >= prefix)
-            h = hit.to(gl.int32)
-            slot = gl.reshape(
-                gl.where(hit, written + gl.cumsum(h, 1) - h, dump),
-                [NUM_WARPS * SEGMENT],
-            )
-            key_flat.scatter(gl.reshape(key, [NUM_WARPS * SEGMENT]), slot, axis=0)
-            col_flat.scatter(gl.reshape(col, [NUM_WARPS * SEGMENT]), slot, axis=0)
-            written += gl.sum(h, 1)[:, None]
-    gl.barrier()
-
-    picked_smem = gl.allocate_shared_memory(gl.int64, [2 * TOPK], SL)
-    LP: gl.constexpr = gl.BlockedLayout(
-        [2 * TOPK // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
-    )
-    out = row_out + q * out_stride
-    if SPLIT:
-        out = row_out + (q * gl.num_programs(1) + s) * out_stride
-        vout = val_out + (q * gl.num_programs(1) + s) * out_stride
-    in_lds = (overflow == 0) | exact
-    if in_lds:
-        LF: gl.constexpr = gl.BlockedLayout([REGION // 64], [64], [NUM_WARPS], [0])
-        key = key_flat.load(LF)
-        col = col_flat.load(LF)
-        # Regions mark free slots with column -1; the exact rewrite is dense.
-        live = gl.where(exact, gl.arange(0, FLAT, layout=LF) < total, col >= 0)
-        threshold = prefix << shift
-        if keep < bin_size:
-            # Resolve the K-th key inside the collected boundary bin.
-            ones_f = gl.full([NUM_WARPS * REGION], 1, gl.int32, layout=LF)
-            middle = prefix
-            if shift == TOP:
-                middle, _, keep = _select_lds_digit(
-                    key,
-                    live,
-                    prefix,
-                    0,
-                    keep,
-                    hist_smem,
-                    ones_f,
-                    d,
-                    LOW_BITS,
-                    RADIX_BITS,
-                    BINS,
-                    LBIN,
-                )
-            threshold, _, keep = _select_lds_digit(
-                key,
-                live,
-                middle,
-                0,
-                keep,
-                hist_smem,
-                ones_f,
-                d,
-                0,
-                LOW_BITS,
-                BINS,
-                LBIN,
-            )
-            is_above = live & (key > threshold)
-            is_tie = live & (key == threshold)
-        else:
-            # The whole boundary bin is picked.
-            is_above = live
-            is_tie = col < -1
-        tie = is_tie.to(gl.int32)
-        pick = is_above | (is_tie & ((gl.cumsum(tie, 0) - tie) < keep))
-        picked = pick.to(gl.int32)
-        rank = gl.cumsum(picked, 0) - picked
-        if COL_MAP:
-            col = gl.load(col_map + q * map_stride + col, mask=pick, other=-1)
-        if HAS_CANDIDATES:
-            block = gl.load(
-                candidates + q * cand_stride + col // 8, mask=pick, other=-1
-            ).to(gl.int64)
-            logical = block * 8 + (col % 8).to(gl.int64)
-            picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
-            gl.barrier()
-            picked_smem.scatter(
-                logical,
-                gl.where(
-                    pick,
-                    rank,
-                    TOPK + gl.arange(0, NUM_WARPS * REGION, layout=LF) % TOPK,
-                ),
-                axis=0,
-            )
-        else:
-            if SPLIT:
-                gl.store(vout + rank, gl.load(row + col, mask=pick), mask=pick)
-                col = col + col0
-            gl.store(out + rank, col, mask=pick)
-    else:
-        # Fallback: three-pass MSD radix select over the row. After each pass,
-        # ``prefix`` holds the fixed high bits of the K-th key, ``remaining``
-        # its rank among keys sharing them and ``above`` the count of larger keys.
-        prefix = pivot
-        prefix, above, remaining = _select_radix_pass(
-            row,
-            width,
-            take,
-            prefix,
-            above,
-            remaining,
-            hist_smem,
-            ones,
-            d,
-            LOW_BITS,
-            RADIX_BITS,
-            False,
-            BLOCK,
-            BINS,
-            L,
-            LBIN,
-        )
-        prefix, above, remaining = _select_radix_pass(
-            row,
-            width,
-            take,
-            prefix,
-            above,
-            remaining,
-            hist_smem,
-            ones,
-            d,
-            0,
-            LOW_BITS,
-            False,
-            BLOCK,
-            BINS,
-            L,
-            LBIN,
-        )
-        threshold = prefix
-        # Column-order compaction: keys above the threshold plus the first
-        # ``remaining`` ties (equal-score ties may pick any equivalent subset).
-        picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
-        gl.barrier()
-        # One packed scan per chunk counts both: low 16 bits the keys above the
-        # threshold, high 16 bits the ties (a chunk holds fewer than 2**16).
-        n_above = 0
-        n_ties = 0
-        for c0 in range(0, width, BLOCK):
-            col = c0 + gl.arange(0, BLOCK, layout=L)
-            values = gl.load(row + col, mask=col < width, other=-float("inf"))
-            key = _select_order_key(values)
-            live = values > -float("inf")
-            is_above = live & (key > threshold)
-            is_tie = live & (key == threshold)
-            packed = is_above.to(gl.int32) | (is_tie.to(gl.int32) << 16)
-            before = gl.cumsum(packed, 0) - packed
-            ties_before = n_ties + (before >> 16)
-            take_it = is_above | (is_tie & (ties_before < remaining))
-            slot = n_above + (before & 0xFFFF) + gl.minimum(ties_before, remaining)
-            # Unpicked lanes' scratch slot, from the entry position: the
-            # column map gives them -1, which would land on picked slot
-            # TOPK - 1.
-            spare = TOPK + col % TOPK
-            if COL_MAP:
-                col = gl.load(col_map + q * map_stride + col, mask=take_it, other=-1)
-            if HAS_CANDIDATES:
-                block = gl.load(
-                    candidates + q * cand_stride + col // 8, mask=take_it, other=-1
-                ).to(gl.int64)
-                logical = block * 8 + (col % 8).to(gl.int64)
-            else:
-                logical = col.to(gl.int64)
-            # Unpicked lanes write the scratch half [TOPK, 2*TOPK).
-            picked_smem.scatter(logical, gl.where(take_it, slot, spare), axis=0)
-            total = gl.sum(packed, 0)
-            n_above += total & 0xFFFF
-            n_ties += total >> 16
-
-    LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
-    LR: gl.constexpr = gl.SliceLayout(1, LT)
-    LC: gl.constexpr = gl.SliceLayout(0, LT)
-    i = gl.arange(0, TOPK, layout=LR)
-    if HAS_CANDIDATES or not in_lds:
-        # Rank sort of the picked ids: ids are unique, unpicked slots hold the
-        # int64 max and rank after them.
-        gl.barrier()
-        mine = picked_smem.slice(0, TOPK).load(LR)
-        rank = i
-        # Column order already is position order without candidates, and with
-        # candidate blocks listed in ascending order; sort only otherwise.
-        previous = gl.gather(mine, gl.maximum(i - 1, 0), axis=0)
-        descents = gl.sum(((i > 0) & (i < count) & (mine < previous)).to(gl.int32), 0)
-        if descents > 0:
-            rank = gl.zeros([TOPK], gl.int32, layout=LR)
-            # Slots past ``count`` hold EMPTY_ID and rank no picked id, so skip
-            # them.
-            chunks = picked_smem.reinterpret(shape=[2 * TOPK // 64, 64], layout=SL)
-            for j in range(0, gl.cdiv(count, 64)):
-                other = chunks.index(j).load(LC)
-                rank += gl.sum(
-                    (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
-                    axis=1,
-                )
-        mine = mine.to(gl.int32)
-        if SPLIT:
-            # Fallback picks are slice columns in column order (rank == i).
-            gl.store(vout + rank, gl.load(row + mine, mask=i < count), mask=i < count)
-            mine = mine + col0
-        gl.store(out + rank, mine, mask=i < count)
-    pad = (i >= count) & (i < topk)
-    gl.store(out + i, gl.full([TOPK], -1, gl.int32, layout=LR), mask=pad)
-    if SPLIT:
-        gl.store(
-            vout + i, gl.full([TOPK], -float("inf"), gl.float32, layout=LR), mask=pad
-        )
-        gl.store(row_lens + q * gl.num_programs(1) + s, count)
-    else:
-        gl.store(row_lens + q, count)
 
 
 def _check_select_args(logits, candidates, live_widths, topk, row_out, row_lens, take):
