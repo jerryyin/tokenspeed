@@ -94,6 +94,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     wo,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+    ROUTED_SCALE,
     SINKHORN_ITERS,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
@@ -372,6 +373,20 @@ def attn_wo_kernel(
     EPS: gl.constexpr,
     HC_EPS: gl.constexpr,
     SINKHORN_ITERS: gl.constexpr,
+    MOE: gl.constexpr,
+    INTER: gl.constexpr,
+    SH_SPLITS: gl.constexpr,
+    SH_TAIL: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    ALPHA: gl.constexpr,
+    LIMIT: gl.constexpr,
+    BETA: gl.constexpr,
+    S2_BLOCK_N: gl.constexpr,
+    S2_BLOCK_K: gl.constexpr,
+    SLOT_PARALLEL: gl.constexpr,
+    UG_BLOCK_N: gl.constexpr,
+    ROUTE_SCALE: gl.constexpr,
+    moe_table=None,
 ):
     """Attention, ``wo_a`` and ``wo_b`` of one layer in one launch:
     ``attn_kernel``'s scalars, ``wo_a_kernel``'s and ``wo_b_kernel``'s
@@ -386,10 +401,16 @@ def attn_wo_kernel(
     (``seam.operand_table``, ``x`` = ``reduced``; a table rather than 19
     more pointer arguments, which spilled scalar registers to scratch at 8
     rows; ``EPS`` the ``ffn_norm`` / mixes RMS epsilon, ``HC_EPS`` and
-    ``SINKHORN_ITERS`` the checkpoint's), else ``seam_table`` is None. Launch with
+    ``SINKHORN_ITERS`` the checkpoint's), else ``seam_table`` is None.
+    ``MOE`` (``attn_wo_plan(moe=True)``, with ``FFN_SEAM``): the FFN's MoE
+    follows in the same launch (``moe_stages``) on the operands whose
+    addresses ``moe_table`` holds (``moe_operand_table``), with
+    ``INTER`` .. ``ROUTE_SCALE`` from ``attn_wo_constants(moe=True)``;
+    else ``moe_table`` is None and those constants are unused. Launch with
     ``num_warps=attn.NUM_WARPS`` (= ``wo``'s = ``seam.NUM_WARPS``)."""
     gl.static_assert(SPLITS > 1, "the chained K2 needs attn_combine")
     gl.static_assert(not FFN_SEAM or WORLD > 1, "the FFN seam sums the ranks' partials")
+    gl.static_assert(not MOE or FFN_SEAM, "the MoE reads the FFN seam's input")
     table = trace.allocate(trace_buf)
     if WORLD > 1:
         peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
@@ -516,7 +537,279 @@ def attn_wo_kernel(
         task, active = schedule.stage_task(PLAN, "gate")
         if active:
             seam.gate_stage(mb, task, s_ops, EPS, HC_EPS, SINKHORN_ITERS, "gate")
+    if MOE:
+        moe_stages(
+            scratch,
+            mb.tag,
+            table,
+            step,
+            bases,
+            moe_table,
+            PLAN,
+            RANK,
+            WORLD,
+            TWO_SHOT,
+            INTER,
+            SH_SPLITS,
+            SH_TAIL,
+            PREFETCH,
+            ALPHA,
+            LIMIT,
+            BETA,
+            S2_BLOCK_N,
+            S2_BLOCK_K,
+            SLOT_PARALLEL,
+            UG_BLOCK_N,
+            ROUTE_SCALE,
+        )
     trace.flush(table, trace_buf)
+
+
+# The chained MoE's operands (``moe_operand_table``), in table order: the
+# fields of route.RouterOperands, shared.SharedOperands and
+# experts.ExpertOperands that are not the same tensor, then the experts'
+# stride table and the all-reduced MoE output.
+MOE_OPERANDS = (
+    "x",  # BF16 [R, 5120]: the FFN input (the seam's ``out``)
+    "codes",  # E4M3 [R, 5120]: its group-32 codes (the seam's)
+    "scales",  # UE8M0 [R, 160]
+    "gate",  # BF16 [384, 5120]: the router's gate weight
+    "router_partial",  # FP32 [10, R, 384] (launch scratch)
+    "bias",  # FP32 [384]: the correction bias
+    "topk_weights",  # FP32 [R, 6]
+    "topk_ids",  # int32 [R, 6]
+    "w_gu",  # E4M3 [2 INTER, 5120]: the shared expert's gate rows, up rows
+    "w_gu_scales",  # UE8M0 [2 INTER, 160]
+    "gu_partial",  # FP32 [splits, R, 2 INTER] (launch scratch)
+    "act_codes",  # E4M3 [R, INTER]
+    "act_scales",  # UE8M0 [R, INTER / 32]
+    "w_down",  # E4M3 [5120, INTER]
+    "w_down_scales",  # UE8M0 [5120, INTER / 32]
+    "shared",  # BF16 [R, 5120]: the shared-expert partial
+    "q_hidden",  # uint8 [R, 2560] (launch scratch)
+    "q_hidden_scale",  # uint8 CDNA4-swizzled (launch scratch)
+    "w13",  # uint8 [384, 2560, 2 INTER] (the regular prepared layout)
+    "w13_scale",  # uint8 CDNA4-swizzled
+    "q_inter",  # uint8 [R * 6, INTER / 2] (launch scratch)
+    "q_inter_scale",  # uint8 CDNA4-swizzled (launch scratch)
+    "w2",  # uint8 [384, INTER / 2, 5120]
+    "w2_scale",  # uint8 CDNA4-swizzled
+    "moe_out",  # BF16 [R, 5120]: routed + shared, the rank's MoE partial
+    "strides",  # int32 [12]: experts.stride_table
+    "moe_reduced",  # BF16 [R, 5120]: the all-reduced MoE output
+)
+
+
+def moe_operand_table(tensors) -> "torch.Tensor":  # noqa: F821
+    """The ``int64 [len(MOE_OPERANDS)]`` device table of the chained MoE's
+    base addresses (``MOE_OPERANDS`` order; ``load_moe_operands``), so the
+    K2 launch takes one pointer for them, as it takes ``seam.operand_table``
+    for the seam's. Under graph capture the tensors, hence the table, stay
+    fixed."""
+    import torch
+
+    if len(tensors) != len(MOE_OPERANDS):
+        raise ValueError(
+            f"expected {len(MOE_OPERANDS)} MoE operands, got {len(tensors)}"
+        )
+    return torch.tensor(
+        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
+    )
+
+
+@gluon.jit
+def _moe_pointer(table, i: gl.constexpr, dtype: gl.constexpr):
+    return gl.load(table + i).to(gl.pointer_type(dtype))
+
+
+@gluon.jit
+def load_moe_operands(table):
+    """``(RouterOperands, SharedOperands, ExpertOperands)`` from
+    ``moe_operand_table``'s addresses, loaded where the MoE runs. V4.1 has
+    no hash routing, so the router's hash table and token ids (read only
+    with ``HASH_ROUTING``) are the ids buffer."""
+    bf16: gl.constexpr = gl.bfloat16
+    f32: gl.constexpr = gl.float32
+    u8: gl.constexpr = gl.uint8
+    fp8: gl.constexpr = gl.float8e4nv
+    x = _moe_pointer(table, 0, bf16)
+    ids = _moe_pointer(table, 7, gl.int32)
+    weights = _moe_pointer(table, 6, f32)
+    shared_out = _moe_pointer(table, 15, bf16)
+    r_ops = route.RouterOperands(
+        x,
+        _moe_pointer(table, 3, bf16),
+        _moe_pointer(table, 4, f32),
+        _moe_pointer(table, 5, f32),
+        ids,
+        ids,
+        weights,
+        ids,
+    )
+    s_ops = shared.SharedOperands(
+        _moe_pointer(table, 1, fp8),
+        _moe_pointer(table, 2, u8),
+        _moe_pointer(table, 8, fp8),
+        _moe_pointer(table, 9, u8),
+        _moe_pointer(table, 10, f32),
+        _moe_pointer(table, 11, fp8),
+        _moe_pointer(table, 12, u8),
+        _moe_pointer(table, 13, fp8),
+        _moe_pointer(table, 14, u8),
+        shared_out,
+    )
+    e_ops = experts.ExpertOperands(
+        x,
+        _moe_pointer(table, 16, u8),
+        _moe_pointer(table, 17, u8),
+        _moe_pointer(table, 18, u8),
+        _moe_pointer(table, 19, u8),
+        ids,
+        weights,
+        _moe_pointer(table, 20, u8),
+        _moe_pointer(table, 21, u8),
+        _moe_pointer(table, 22, u8),
+        _moe_pointer(table, 23, u8),
+        shared_out,
+        _moe_pointer(table, 24, bf16),
+    )
+    return r_ops, s_ops, e_ops
+
+
+@gluon.jit
+def moe_stages(
+    scratch,
+    tag,
+    table,
+    step,
+    bases,
+    moe_table,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    WORLD: gl.constexpr,
+    TWO_SHOT: gl.constexpr,
+    INTER: gl.constexpr,
+    SH_SPLITS: gl.constexpr,
+    SH_TAIL: gl.constexpr,
+    PREFETCH: gl.constexpr,
+    ALPHA: gl.constexpr,
+    LIMIT: gl.constexpr,
+    BETA: gl.constexpr,
+    S2_BLOCK_N: gl.constexpr,
+    S2_BLOCK_K: gl.constexpr,
+    SLOT_PARALLEL: gl.constexpr,
+    UG_BLOCK_N: gl.constexpr,
+    ROUTE_SCALE: gl.constexpr,
+):
+    """The chained K2's MoE after its FFN seam: ``router`` -> ``route``,
+    ``ex_quant``, the shared expert (``sh_gate_up`` -> ``sh_act`` ->
+    ``sh_down``), ``expert_ug`` -> ``expert_down`` (the shared partial
+    joined as ``torch.add`` does) -> ``moe_push`` -> ``moe_reduce`` into
+    ``moe_reduced``, each stage the stand-alone launches' own
+    (``router_kernel``, ``shared_kernel``, ``experts_kernel``) polling the
+    flags of the stages before it (``attn_wo_plan(moe=True)``). As in
+    ``experts_kernel``, the stages before the all-reduce take a mailbox
+    without peers and the peers are loaded again for it, so the peer
+    deltas hold no registers through the expert rounds."""
+    mb = mailbox.Mailbox(scratch, tag, PLAN, table)
+    G: gl.constexpr = schedule.grid(PLAN)
+    # Each stage loads the addresses it reads where it runs (the unused
+    # ones are dead), so none is live in a scalar register through the
+    # stages before it.
+    first, rounds = schedule.stage_rounds(PLAN, "router")
+    if rounds > 0:
+        r_ops = load_moe_operands(moe_table)[0]
+        for i in range(rounds):
+            route.router_stage(mb, first + i * G, r_ops, "router", True)
+    task, active = schedule.stage_task(PLAN, "route")
+    if active:
+        route.route_stage(
+            mb,
+            task,
+            load_moe_operands(moe_table)[0],
+            True,
+            False,
+            True,
+            ROUTE_SCALE,
+            "route",
+            True,
+        )
+    task, active = schedule.stage_task(PLAN, "ex_quant")
+    if active:
+        experts.quant_stage(
+            mb,
+            task,
+            load_moe_operands(moe_table)[2],
+            _moe_strides(moe_table),
+            "ex_quant",
+            True,
+        )
+    shared.shared_stages(
+        mb,
+        load_moe_operands(moe_table)[1],
+        PLAN,
+        INTER,
+        SH_SPLITS,
+        SH_TAIL,
+        LIMIT,
+        True,
+    )
+    first, rounds = schedule.stage_rounds(PLAN, "expert_ug")
+    if rounds > 0:
+        e_ops = load_moe_operands(moe_table)[2]
+        st = _moe_strides(moe_table)
+        for i in range(rounds):
+            experts.ug_stage(
+                mb,
+                first + i * G,
+                e_ops,
+                st,
+                INTER,
+                PREFETCH,
+                ALPHA,
+                LIMIT,
+                BETA,
+                "expert_ug",
+                ".cv",
+                UG_BLOCK_N,
+                True,
+            )
+    first, rounds = schedule.stage_rounds(PLAN, "expert_down")
+    if rounds > 0:
+        e_ops = load_moe_operands(moe_table)[2]
+        st = _moe_strides(moe_table)
+        for i in range(rounds):
+            experts.down_stage(
+                mb,
+                first + i * G,
+                e_ops,
+                st,
+                INTER,
+                S2_BLOCK_N,
+                S2_BLOCK_K,
+                SLOT_PARALLEL,
+                True,
+                "expert_down",
+                ".cv",
+                UG_BLOCK_N,
+                True,
+            )
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, WORLD)
+    experts.moe_reduce_stages(
+        mailbox.Mailbox(scratch, tag, PLAN, table, peers),
+        load_moe_operands(moe_table)[2],
+        PLAN,
+        S2_BLOCK_N,
+        _moe_pointer(moe_table, 26, gl.bfloat16),
+        RANK,
+        WORLD,
+        TWO_SHOT,
+    )
+
+
+@gluon.jit
+def _moe_strides(moe_table):
+    return experts.load_strides(_moe_pointer(moe_table, 25, gl.int32), True)
 
 
 def attn_wo_constants(
@@ -533,6 +826,8 @@ def attn_wo_constants(
     hc_eps: float = 1e-6,
     live_heads: int | None = None,
     fused_attn: bool = False,
+    moe: bool = False,
+    inter: int = 0,
 ) -> dict[str, int]:
     """``attn_wo_kernel``'s compile-time constants: the attention's
     (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
@@ -540,8 +835,40 @@ def attn_wo_constants(
     all-reduce's rank, world and order (``wo.attn_reduce_two_shot``) and
     whether the FFN seam follows (``FFN_SEAM``, with the ``ffn_norm`` /
     mixes RMS ``eps`` and ``hc_eps``, both 1e-6 in the checkpoint, and the
-    checkpoint's ``SINKHORN_ITERS``)."""
+    checkpoint's ``SINKHORN_ITERS``) and, with ``moe`` (the rank's expert
+    intermediate width ``inter``), the chained MoE's: the shared expert's
+    (``shared_constants``), the routed experts' (``experts_constants``,
+    joined, the attention all-reduce's order) and the routing scale. Without
+    ``moe`` those constants are placeholders the launch does not read."""
     block_k, woa_splits = wo.wo_a_config(rows, groups)
+    if moe:
+        sh = shared_constants(rows, inter)
+        ex = {**experts_constants(rows, inter, rank=rank, world=world)}
+        ex.update(moe_config(rows, inter))
+        moe_constants = {
+            "MOE": True,
+            "INTER": inter,
+            "SH_SPLITS": sh["SPLITS"],
+            "SH_TAIL": sh["TAIL"],
+            "PREFETCH": ex["PREFETCH"],
+            "ALPHA": ex["ALPHA"],
+            "LIMIT": ex["LIMIT"],
+            "BETA": ex["BETA"],
+            "S2_BLOCK_N": ex["S2_BLOCK_N"],
+            "S2_BLOCK_K": ex["S2_BLOCK_K"],
+            "SLOT_PARALLEL": ex["SLOT_PARALLEL"],
+            "UG_BLOCK_N": ex["UG_BLOCK_N"],
+            "ROUTE_SCALE": ROUTED_SCALE,
+        }
+    else:
+        moe_constants = {
+            "MOE": False,
+            **dict.fromkeys(
+                ("INTER", "SH_SPLITS", "SH_TAIL", "PREFETCH", "S2_BLOCK_N"), 0
+            ),
+            **dict.fromkeys(("S2_BLOCK_K", "SLOT_PARALLEL", "UG_BLOCK_N"), 0),
+            **dict.fromkeys(("ALPHA", "LIMIT", "BETA", "ROUTE_SCALE"), 0.0),
+        }
     return {
         **attn_constants(rows, heads, swa_width, global_width, live_heads, fused_attn),
         "GROUPS": groups,
@@ -557,7 +884,100 @@ def attn_wo_constants(
         "EPS": eps,
         "HC_EPS": hc_eps,
         "SINKHORN_ITERS": SINKHORN_ITERS,
+        **moe_constants,
     }
+
+
+# expert_down's columns a task in the chained K2. The stand-alone experts
+# launch takes 128 (experts.DOWN_BLOCK_N); in the K2 launch, whose attention
+# and seam already hold about 450 VGPRs a lane (a one-wave occupancy
+# target, so the scheduler keeps more of a stage's loads in flight), a
+# 128-column down task spills VGPRs to scratch at 6 rows and a 64-column one
+# does not (test_deepseek_v41_attn_compile.py's MoE cases). The tile changes
+# which elements a task holds, not any element's arithmetic
+# (experts.stage_config).
+MOE_DOWN_BLOCK_N = 64
+
+
+def moe_config(rows: int, inter: int) -> dict[str, object]:
+    """The routed experts' tiles in the chained K2: ``experts.stage_config``
+    with ``MOE_DOWN_BLOCK_N`` down columns a task."""
+    config = dict(experts.stage_config(rows, inter))
+    config["S2_BLOCK_N"] = MOE_DOWN_BLOCK_N
+    return config
+
+
+def moe_bases(rows: int, inter: int) -> dict[str, int]:
+    """The chained MoE's placement (``attn_wo_plan(moe=True)``), every
+    stage's first CTA. ``router`` on the last 60 CTAs, which run no stage
+    before it through 7 rows (the step-4 K2's row stages fill CTAs 160 ..
+    160 + 6 rows - 1, and attn_combine stays below them): its gate weights
+    are issued at launch start and wait there for ``seam_in``; at 12 rows
+    attn_combine (240 tasks from CTA 0) and wo_b_sum reach them first. The row stages ``route``, ``ex_quant`` and
+    ``sh_act`` follow the seam's ``norm`` / ``gate`` rows from CTA 160;
+    ``sh_gate_up`` on the CTAs before the router's, ``sh_down`` on the last
+    CTAs (which hold one round fewer of ``expert_ug`` at 6 and 12 rows);
+    ``expert_ug``, ``expert_down`` and ``moe_reduce`` from CTA 0, and
+    ``moe_push`` a row from CTA 160. The trace (``trace.py``) decides every
+    change."""
+    router0 = GRID - route.TASKS
+    rows0 = int(seam.SLICES)  # the seam's first row-stage CTA
+    return {
+        "router": router0,
+        "route": (rows0 + 2 * rows) % GRID,
+        "ex_quant": (rows0 + 3 * rows) % GRID,
+        "sh_gate_up": (router0 - shared.gate_up_tasks(rows, inter)) % GRID,
+        "sh_act": (rows0 + 4 * rows) % GRID,
+        "sh_down": GRID - shared.down_tasks(rows),
+        "expert_ug": 0,
+        "expert_down": 0,
+        "moe_push": rows0,
+        "moe_reduce": 0,
+    }
+
+
+def moe_plan_stages(rows: int, inter: int, world: int) -> tuple:
+    """The chained MoE's stages (``moe_bases``) in program order: each polls
+    only stages before it, the FFN seam's ``seam_in`` first."""
+    bases = moe_bases(rows, inter)
+    block_n = moe_config(rows, inter)["S2_BLOCK_N"]
+    ug_block_n = moe_config(rows, inter)["UG_BLOCK_N"]
+    pick = lambda names: {n: bases[n] for n in names}  # noqa: E731
+    return (
+        route.stages(pick(("router", "route")), rows, chained=True)
+        + experts.stages(
+            pick(("ex_quant", "expert_ug", "expert_down", "moe_push", "moe_reduce")),
+            rows,
+            inter,
+            block_n,
+            world,
+            ug_block_n,
+            chained=True,
+        )[:1]
+        + shared.stages(
+            pick(("sh_gate_up", "sh_act", "sh_down")), rows, inter, wait=True
+        )
+        + experts.stages(
+            pick(("ex_quant", "expert_ug", "expert_down", "moe_push", "moe_reduce")),
+            rows,
+            inter,
+            block_n,
+            world,
+            ug_block_n,
+            chained=True,
+        )[1:]
+    )
+
+
+def moe_regions(world: int) -> tuple:
+    """The chained MoE's mailbox regions."""
+    return (
+        route.REGIONS
+        + route.CHAIN_REGIONS
+        + shared.REGIONS
+        + experts.REGIONS
+        + experts.peer_regions(world)
+    )
 
 
 def attn_wo_plan(
@@ -571,6 +991,8 @@ def attn_wo_plan(
     ffn_seam: bool = False,
     live_heads: int | None = None,
     fused_attn: bool = False,
+    moe: bool = False,
+    inter: int = 0,
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
@@ -586,9 +1008,19 @@ def attn_wo_plan(
     ``wo_b_sum``. ``live_heads``: ``attn.combine_tasks``. ``fused_attn``
     (default off): the decode-shaped attention variant (``attn.fused_stages``,
     ``attn_split`` alone, its last task a row merges it), with ``wo_a`` on the
-    CTAs past the split's when they fit."""
+    CTAs past the split's when they fit. ``moe`` (default off; with
+    ``ffn_seam``, the rank's expert intermediate width ``inter``): the FFN's
+    MoE follows the seam in the same launch (``moe_plan_stages``, placed by
+    ``moe_bases``), with its all-reduce's peer regions beside the
+    attention's."""
     if ffn_seam and world < 2:
         raise ValueError("the FFN seam follows the attention all-reduce")
+    if moe and not ffn_seam:
+        raise ValueError("the chained MoE reads the FFN seam's input")
+    moe_stage_defs = moe_plan_stages(rows, inter, world) if moe else ()
+    moe_region_defs = moe_regions(world) if moe else ()
+    moe_peers = experts.PEERS if moe else ()
+    moe_flags = experts.FLAGS if moe else ()
     slices = int(seam.SLICES)
     seam_stages = (
         seam.stages(
@@ -617,16 +1049,18 @@ def attn_wo_plan(
                 {"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world
             )
             + ((wo.reduce_stage_def(0, rows, k),) if world > 1 and not ffn_seam else ())
-            + seam_stages,
+            + seam_stages
+            + moe_stage_defs,
             regions=attn.FUSED_REGIONS
             + wo.REGIONS
             + (wo.peer_regions(world) if world > 1 else ())
-            + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
+            + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ())
+            + moe_region_defs,
             rows=rows,
             chain=1,
             world=world,
-            peers=wo.PEERS if world > 1 else (),
-            flags=wo.FLAGS if world > 1 else (),
+            peers=(wo.PEERS if world > 1 else ()) + moe_peers,
+            flags=(wo.FLAGS if world > 1 else ()) + moe_flags,
         )
     # attn_combine on the CTAs past the split's when both fit in one round
     # (its live tasks first, so they poll at launch start instead of
@@ -656,16 +1090,18 @@ def attn_wo_plan(
         )
         + wo.stages({"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world)
         + ((wo.reduce_stage_def(0, rows, k),) if world > 1 and not ffn_seam else ())
-        + seam_stages,
+        + seam_stages
+        + moe_stage_defs,
         regions=attn.REGIONS
         + wo.REGIONS
         + (wo.peer_regions(world) if world > 1 else ())
-        + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
+        + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ())
+        + moe_region_defs,
         rows=rows,
         chain=1,
         world=world,
-        peers=wo.PEERS if world > 1 else (),
-        flags=wo.FLAGS if world > 1 else (),
+        peers=(wo.PEERS if world > 1 else ()) + moe_peers,
+        flags=(wo.FLAGS if world > 1 else ()) + moe_flags,
     )
 
 
@@ -920,6 +1356,12 @@ __all__ = [
     "experts_constants",
     "experts_kernel",
     "experts_plan",
+    "load_moe_operands",
+    "moe_bases",
+    "moe_operand_table",
+    "moe_plan_stages",
+    "moe_regions",
+    "moe_stages",
     "router_kernel",
     "router_plan",
     "shared_constants",

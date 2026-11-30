@@ -30,7 +30,9 @@ instructions unchanged); ``--mono-isa DIR`` writes those of the monokernel
 launches a change to shared stages may reach (``mono_isa``), and with
 ``MONO_ISA_EXPERTS_ALL=1`` ``experts_kernel`` at every row count of
 ``test_deepseek_v41_experts_compile.py`` at 1 and 4 ranks instead of its
-default experts builds; ``--compare BASE NEW`` compares two such directories."""
+default experts builds; ``--compare BASE NEW`` compares two such directories;
+``--moe-registers`` prints the register table of the chained K2 with the MoE
+(``attn_wo_plan(moe=True)``) beside the step-4 K2's."""
 
 from __future__ import annotations
 
@@ -196,15 +198,43 @@ def compile_attn_wo(
     ffn_seam: bool = False,
     fused_attn: bool = False,
     tp: int = 4,
+    moe: bool = False,
 ) -> dict[str, int]:
     """attn_wo_kernel (attention -> wo_a -> wo_b in one launch, and with
     ``world`` > 1 the attention all-reduce, with ``ffn_seam`` the FFN's mHC
-    seam after it; with ``fused_attn`` the decode-shaped attention variant)
+    seam after it, with ``moe`` the FFN's MoE after that; with
+    ``fused_attn`` the decode-shaped attention variant)
     at ``rows`` and attention TP ``tp`` (TP4: 16 heads and 2 wo_a groups a
     rank; TP2: 32 and 4), wo_b K ``k``: no VGPR spill, no scratch (SGPR
     spills to VGPR lanes are allowed, as for attn_kernel)."""
+    counts = attn_wo_counts(
+        rows, global_width, k, world, rank, ffn_seam, fused_attn, tp, moe
+    )
+    assert counts["vgpr_spill_count"] == 0, counts
+    assert counts["scratch_bytes"] == 0, counts
+    return counts
+
+
+def attn_wo_counts(
+    rows: int,
+    global_width: int,
+    k: int = 2048,
+    world: int = 1,
+    rank: int = 0,
+    ffn_seam: bool = False,
+    fused_attn: bool = False,
+    tp: int = 4,
+    moe: bool = False,
+) -> dict[str, int]:
+    """attn_wo_kernel's register, spill and scratch counts (``compile_attn_wo``'s
+    build, without its asserts)."""
     groups, live_heads = 8 // tp, HEADS // tp
-    optional = _given(ffn_seam=ffn_seam, fused_attn=fused_attn)
+    if moe:  # the chained MoE at the TP's expert width
+        from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+            inter as expert_inter,
+        )
+    inter = expert_inter(tp) if moe else None
+    optional = _given(ffn_seam=ffn_seam, fused_attn=fused_attn, moe=moe, inter=inter)
     # The served launch: attn_combine spreads the rank's real heads.
     plan = k2.attn_wo_plan(
         rows,
@@ -250,11 +280,12 @@ def compile_attn_wo(
         signature["seam_table"] = "*i64"
     elif "seam_table" in k2.attn_wo_kernel.arg_names:
         constants["seam_table"] = None
+    if moe:
+        signature["moe_table"] = "*i64"
+    elif "moe_table" in k2.attn_wo_kernel.arg_names:
+        constants["moe_table"] = None
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
-    counts = _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
-    assert counts["vgpr_spill_count"] == 0, counts
-    assert counts["scratch_bytes"] == 0, counts
-    return counts
+    return _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
 
 
 def regular_isa(module, rows: int, global_width: int) -> tuple[str, str]:
@@ -681,6 +712,123 @@ def test_attn_wo_plan_chains_the_stages():
     assert k2.wo_b_plan(6, 2048).stages[0].reads == ()
 
 
+# The chained MoE (attn_wo_plan(moe=True), build step 5): the served K2 at
+# TP4 with the router, route, shared expert, routed experts and the MoE
+# all-reduce after its FFN seam, at the served decode / verify row counts.
+MOE_ROWS = [1, 6, 12]
+
+
+@pytest.mark.parametrize("rows", MOE_ROWS)
+def test_attn_wo_moe_kernel_compiles(rows):
+    """The chained K2 with the MoE does not spill VGPRs and has no scratch
+    (its register table: ``python3 <this file> --moe-registers``)."""
+    compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, moe=True)
+
+
+def test_fused_attn_wo_moe_kernel_compiles():
+    """With the decode-shaped attention variant too (both switches on)."""
+    compile_attn_wo(6, 512, world=4, rank=1, ffn_seam=True, fused_attn=True, moe=True)
+
+
+def test_attn_wo_moe_plan():
+    """The MoE follows the FFN seam in program order, each stage polling
+    only earlier ones: the router and ex_quant / sh_gate_up poll the seam's
+    seam_in, route raises route_row for expert_ug, expert_down joins the
+    shared expert's sh_out, moe_push / moe_reduce all-reduce into the MoE
+    output; the router sits on the CTAs no step-4 stage uses through 7 rows;
+    the MoE's peer regions sit beside the attention's. Without moe the plan
+    is the step-4 K2's."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        experts,
+        route,
+        shared,
+    )
+
+    for rows in MOE_ROWS:
+        base = k2.attn_wo_plan(
+            rows, HEADS, 128, 512, 2, 2048, world=4, ffn_seam=True, live_heads=16
+        )
+        plan = k2.attn_wo_plan(
+            rows,
+            HEADS,
+            128,
+            512,
+            2,
+            2048,
+            world=4,
+            ffn_seam=True,
+            live_heads=16,
+            moe=True,
+            inter=576,
+        )
+        assert plan.stages[: len(base.stages)] == base.stages
+        moe = [(s.name, s.reads, s.writes) for s in plan.stages[len(base.stages) :]]
+        assert moe == [
+            ("router", ("seam_in",), ("router_part",)),
+            ("route", ("router_part",), ("route_row",)),
+            ("ex_quant", ("seam_in",), ("ex_q",)),
+            ("sh_gate_up", ("seam_in",), ("sh_gu_part",)),
+            ("sh_act", ("sh_gu_part",), ("sh_act_row",)),
+            ("sh_down", ("sh_act_row",), ("sh_out",)),
+            ("expert_ug", ("ex_q", "route_row"), ("ex_ug",)),
+            ("expert_down", ("ex_ug", "sh_out"), ("ex_out",)),
+            ("moe_push", ("ex_out",), ("moe_red", "moe_red_flag")),
+            ("moe_reduce", ("moe_red", "moe_red_flag"), ("moe_sum",)),
+        ], moe
+        stages = {s.name: s for s in plan.stages}
+        assert stages["router"].base == k2.GRID - route.TASKS
+        busy = [
+            (s.base + t) % k2.GRID
+            for s in base.stages
+            for t in range(min(s.tasks, k2.GRID))
+        ]
+        if rows <= 7:
+            assert not set(busy) & set(range(stages["router"].base, k2.GRID))
+        config = k2.moe_config(rows, 576)
+        assert config["S2_BLOCK_N"] == k2.MOE_DOWN_BLOCK_N
+        assert stages["expert_down"].tasks == experts.down_tasks(rows, 64)
+        assert stages["expert_ug"].tasks == experts.ug_tasks(
+            rows, 576, config["UG_BLOCK_N"]
+        )
+        assert stages["sh_gate_up"].tasks == shared.gate_up_tasks(rows, 576)
+        assert plan.peers == ("attn_red", "attn_red_flag", "moe_red", "moe_red_flag")
+        assert plan.flags == ("attn_red_flag", "moe_red_flag")
+        constants = k2.attn_wo_constants(
+            rows, HEADS, 128, 512, 2, 2048, 1, 4, True, moe=True, inter=576
+        )
+        assert constants["MOE"] and constants["S2_BLOCK_N"] == 64
+        assert constants["SLOT_PARALLEL"] and constants["INTER"] == 576
+        assert not k2.attn_wo_constants(rows, HEADS, 128, 512, 2, 2048)["MOE"]
+    with pytest.raises(ValueError):  # the MoE reads the FFN seam's input
+        k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=4, moe=True, inter=576)
+    # TP2: the shared expert's down GEMV refuses K 1152 (36 scale groups,
+    # not whole GEMV chunks; shared.down_tail), so the chained MoE does not
+    # build there yet.
+    with pytest.raises(ValueError):
+        k2.attn_wo_plan(
+            6, HEADS, 128, 512, 4, 4096, world=2, ffn_seam=True, moe=True, inter=1152
+        )
+
+
+def moe_registers() -> None:
+    """``--moe-registers``: the register table of the chained K2 with the
+    MoE (TP4, rows 1 / 6 / 12, rank 1), beside the step-4 K2 it extends."""
+    print("| launch | rows | VGPR | SGPR | VGPR spill | SGPR spill | scratch B |")
+    print("|---|---|---|---|---|---|---|")
+    for rows in MOE_ROWS:
+        for name, moe in (
+            ("step-4 K2 (attn_wo4seam)", False),
+            ("chained K2 + MoE", True),
+        ):
+            c = attn_wo_counts(rows, 512, world=4, rank=1, ffn_seam=True, moe=moe)
+            print(
+                f"| {name} | {rows} | {c['vgpr_count']} | {c['sgpr_count']} | "
+                f"{c['vgpr_spill_count']} | {c['sgpr_spill_count']} | "
+                f"{c['scratch_bytes']} |",
+                flush=True,
+            )
+
+
 @pytest.mark.parametrize("global_width", [512, 0])
 def test_regular_kernels_compile(global_width):
     for asm in regular_isa(selected, 6, global_width):
@@ -703,6 +851,9 @@ if __name__ == "__main__":
         sys.exit(0 if compare(Path(sys.argv[2]), Path(sys.argv[3])) else 1)
     if len(sys.argv) == 3 and sys.argv[1] == "--mono-isa":
         mono_isa(Path(sys.argv[2]))
+        sys.exit(0)
+    if len(sys.argv) == 2 and sys.argv[1] == "--moe-registers":
+        moe_registers()
         sys.exit(0)
     test_attn_grid_follows_the_regular_launcher()
     print("attn grid ok")

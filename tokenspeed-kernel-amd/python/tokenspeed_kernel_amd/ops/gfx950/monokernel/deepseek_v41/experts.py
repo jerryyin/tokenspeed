@@ -257,10 +257,14 @@ def stages(
     block_n: int,
     world: int = 1,
     ug_block_n: int = STAGE1_BLOCK_N,
+    chained: bool = False,
 ) -> tuple[Stage, ...]:
     """``ex_quant``, ``expert_ug`` and ``expert_down`` at ``bases``; at
     ``world`` > 1 also ``moe_push`` and ``moe_reduce`` (the MoE all-reduce;
-    their ``bases`` entries are read only then)."""
+    their ``bases`` entries are read only then). ``chained`` (the chained
+    K2, ``expert_stages(CHAIN=True)``): ``ex_quant`` polls the FFN seam's
+    ``seam_in``, ``expert_ug`` also the route's ``route_row`` and
+    ``expert_down`` also the shared expert's ``sh_out``."""
     if ug_block_n not in (64, 128):
         raise ValueError(f"stage 1 tiles of 64 or 128 columns, not {ug_block_n}")
     if 2 * inter % ug_block_n or HIDDEN % block_n:
@@ -288,19 +292,25 @@ def stages(
             ),
         )
     return (
-        Stage("ex_quant", rows, first_q, writes=("ex_q",)),
+        Stage(
+            "ex_quant",
+            rows,
+            first_q,
+            reads=("seam_in",) if chained else (),
+            writes=("ex_q",),
+        ),
         Stage(
             "expert_ug",
             ug_tasks(rows, inter, ug_block_n),
             first_ug,
-            reads=("ex_q",),
+            reads=("ex_q", "route_row") if chained else ("ex_q",),
             writes=("ex_ug",),
         ),
         Stage(
             "expert_down",
             down_tasks(rows, block_n),
             first_down,
-            reads=("ex_ug",),
+            reads=("ex_ug", "sh_out") if chained else ("ex_ug",),
             writes=("ex_out",),
         ),
     ) + reduce
@@ -423,12 +433,17 @@ def _mxfp4_quantize_groups(x):
 
 
 @gluon.jit
-def quant_stage(mb, row, ops, st, STAGE: gl.constexpr):
+def quant_stage(mb, row, ops, st, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
     """Row ``row``'s E2M1 codes and swizzled E8M0 scales, as the regular
-    activation quantizer (``M_SWIZZLE`` 32, ``K_SWIZZLE`` 8) writes them."""
+    activation quantizer (``M_SWIZZLE`` 32, ``K_SWIZZLE`` 8) writes them.
+    ``WAIT`` (the chained K2): after the row's ``seam_in`` flag."""
     mb.stamp(STAGE, trace.START)
-    mb.stamp(STAGE, trace.READY)
     NW: gl.constexpr = gl.num_warps()
+    if WAIT:
+        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [NW], [0]))
+        mb.poll_flags("seam_in", row + lanes * 0)
+        gl.barrier()
+    mb.stamp(STAGE, trace.READY)
     # [160 groups, 32 values]: a group's values in one thread's row of 32.
     layout: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [NW, 1], [1, 0])
     GP: gl.constexpr = 256
@@ -487,15 +502,18 @@ def ug_stage(
     STAGE: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = S1_BN,
+    CHAIN: gl.constexpr = False,
 ):
     """Stage 1's program ``task`` (route ``task // slices``, gate/up slice
     ``task % slices`` of ``UG_BLOCK_N`` columns) after its row's ``ex_q``
-    flag."""
+    flag (``CHAIN``: and its row's ``route_row`` flag first)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     SLICES: gl.constexpr = 2 * INTER // UG_BLOCK_N
     NW: gl.constexpr = gl.num_warps()
     lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [NW], [0]))
+    if CHAIN:
+        mb.poll_flags("route_row", task // (SLICES * K6) + lanes * 0)
     mb.poll_flags("ex_q", task // (SLICES * K6) + lanes * 0)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
@@ -559,9 +577,12 @@ def down_stage(
     STAGE: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = S1_BN,
+    CHAIN: gl.constexpr = False,
 ):
     """Stage 2's program ``task`` (row ``task // tiles``) after every
-    ``ex_ug`` flag of its row; with ``JOIN`` the shared partial is added."""
+    ``ex_ug`` flag of its row; with ``JOIN`` the shared partial is added
+    (``CHAIN``: after the ``sh_out`` flags of the shared-expert down tiles
+    its columns cover, ``front.gemv_tile(R)`` columns a flag)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     SLICES: gl.constexpr = 2 * INTER // UG_BLOCK_N
@@ -570,6 +591,11 @@ def down_stage(
     NW: gl.constexpr = gl.num_warps()
     row = task // (H // BLOCK_N)
     lanes = gl.arange(0, 256, gl.BlockedLayout([1], [64], [NW], [0]))
+    if CHAIN:
+        CT: gl.constexpr = front._ct(R)
+        SH_TILES: gl.constexpr = (BLOCK_N + CT - 1) // CT
+        sh0 = (task % (H // BLOCK_N)) * BLOCK_N // CT
+        mb.poll_flags("sh_out", sh0 + gl.minimum(lanes, SH_TILES - 1))
     mb.poll_flags("ex_ug", row * PER_ROW + gl.minimum(lanes, PER_ROW - 1))
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
@@ -674,16 +700,19 @@ def expert_stages(
     JOIN: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = S1_BN,
+    CHAIN: gl.constexpr = False,
 ):
     """The quantize rows, then the stage-1 tasks in rounds, then the
     stage-2 tasks in rounds; at ``WORLD`` > 1 ``moe_reduce_stages``
     follows. A CTA's stages poll only earlier ones.
     ``X_CACHE``: the cache modifier of the stage programs' loads of rows
     other CTAs wrote (``".cv"``; another value is a speed probe only, see
-    ``k2.experts_kernel``)."""
+    ``k2.experts_kernel``). ``CHAIN`` (the chained K2, ``stages(chained=
+    True)``): the stages also poll the FFN seam's, the route's and the
+    shared expert's flags."""
     task, active = schedule.stage_task(PLAN, "ex_quant")
     if active:
-        quant_stage(mb, task, ops, st, "ex_quant")
+        quant_stage(mb, task, ops, st, "ex_quant", CHAIN)
     first, rounds = schedule.stage_rounds(PLAN, "expert_ug")
     G: gl.constexpr = schedule.grid(PLAN)
     for i in range(rounds):
@@ -700,6 +729,7 @@ def expert_stages(
             "expert_ug",
             X_CACHE,
             UG_BLOCK_N,
+            CHAIN,
         )
     first, rounds = schedule.stage_rounds(PLAN, "expert_down")
     for i in range(rounds):
@@ -716,6 +746,7 @@ def expert_stages(
             "expert_down",
             X_CACHE,
             UG_BLOCK_N,
+            CHAIN,
         )
 
 

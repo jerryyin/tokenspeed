@@ -84,18 +84,37 @@ TOPK_C = gl.constexpr(TOPK)
 TKP = gl.constexpr(8)  # the regular launcher's padded top-k
 NTASKS = gl.constexpr(TASKS)
 REGIONS = (("router_part", TASKS),)
+# One flag a row of the route's weights and ids, raised by ``route`` in the
+# chained K2 (``stages(chained=True)``) for the expert stages that read them.
+CHAIN_REGIONS = (("route_row", MAX_ROWS),)
 
 assert HIDDEN % BLOCK_K == 0 and ROUTED % TILE_N == 0
 
 
-def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
-    """``router`` and ``route`` at ``bases``."""
+def stages(
+    bases: dict[str, int], rows: int, chained: bool = False
+) -> tuple[Stage, ...]:
+    """``router`` and ``route`` at ``bases``; ``chained`` (the chained K2):
+    ``router`` polls the FFN seam's ``seam_in`` and ``route`` raises
+    ``route_row`` (``CHAIN_REGIONS``)."""
     if rows > MAX_ROWS:
         raise ValueError(f"unsupported router rows {rows}")
     first, first_route = placement(bases, ("router", "route"))
     return (
-        Stage("router", TASKS, first, writes=("router_part",)),
-        Stage("route", rows, first_route, reads=("router_part",)),
+        Stage(
+            "router",
+            TASKS,
+            first,
+            reads=("seam_in",) if chained else (),
+            writes=("router_part",),
+        ),
+        Stage(
+            "route",
+            rows,
+            first_route,
+            reads=("router_part",),
+            writes=("route_row",) if chained else (),
+        ),
     )
 
 
@@ -114,8 +133,10 @@ class RouterOperands:
 
 
 @gluon.jit
-def router_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Experts ``64 (task % 6) ..`` of K split ``task // 6`` for every row."""
+def router_stage(mb, task, ops, STAGE: gl.constexpr, WAIT: gl.constexpr = False):
+    """Experts ``64 (task % 6) ..`` of K split ``task // 6`` for every row.
+    ``WAIT`` (the chained K2): the gate weights are issued first, then every
+    row's ``seam_in`` flag is polled before ``x`` is read."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     M_TILES: gl.constexpr = (R + 15) // 16
@@ -133,6 +154,11 @@ def router_stage(mb, task, ops, STAGE: gl.constexpr):
     bk = gl.arange(0, BK, layout=gl.SliceLayout(1, dot_b))[:, None]
     bn = n0 + gl.arange(0, TN, layout=gl.SliceLayout(0, dot_b))[None, :]
     b = gl.amd.cdna4.buffer_load(ops.w, (bn * K + k0 + bk).to(gl.int32))
+    if WAIT:
+        NW: gl.constexpr = gl.num_warps()
+        lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [NW], [0]))
+        mb.poll_flags("seam_in", gl.minimum(lanes, R - 1))
+        gl.barrier()
     am = gl.arange(0, 16, layout=gl.SliceLayout(1, dot_a))[:, None]
     ak = gl.arange(0, BK, layout=gl.SliceLayout(0, dot_a))[None, :]
     cm = gl.arange(0, 16, layout=gl.SliceLayout(1, mfma))[:, None]
@@ -171,9 +197,12 @@ def route_stage(
     RENORMALIZE: gl.constexpr,
     SCALE: gl.constexpr,
     STAGE: gl.constexpr,
+    PUBLISH: gl.constexpr = False,
 ):
     """Row ``row``'s top-6 experts and weights: the regular top-k kernel's
-    body on the summed partials (split order)."""
+    body on the summed partials (split order). ``PUBLISH`` (the chained
+    K2): flag ``row`` of ``route_row`` follows the written-through
+    weights and ids."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -215,6 +244,8 @@ def route_stage(
         ".cv",
         ".wt",
     )
+    if PUBLISH:
+        mb.raise_flag("route_row", row)
     mb.stamp(STAGE, trace.END)
 
 
@@ -241,6 +272,7 @@ def router_stages(
 assert TASKS <= 64  # the route poll covers 64 flags
 
 __all__ = [
+    "CHAIN_REGIONS",
     "NUM_WARPS",
     "REGIONS",
     "RouterOperands",
