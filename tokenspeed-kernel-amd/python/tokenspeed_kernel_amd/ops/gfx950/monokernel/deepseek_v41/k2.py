@@ -691,6 +691,7 @@ def experts_kernel(
     WORLD: gl.constexpr,
     TWO_SHOT: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
+    UG_BLOCK_N: gl.constexpr = 64,
 ):
     """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
     ``strides`` the int32 ``experts.stride_table``) of a rank, joined with its shared partial
@@ -731,6 +732,7 @@ def experts_kernel(
         WORLD,
         TWO_SHOT,
         X_CACHE,
+        UG_BLOCK_N,
     )
     trace.flush(table, trace_buf)
 
@@ -749,9 +751,10 @@ def experts_constants(
     (``experts.stage_config``: the regular dispatch's schedule on wider down
     tiles and a deeper stage-1 prefetch), the SwiGLU of the checkpoint and
     the MoE all-reduce's rank, world and order (``wo.attn_reduce_two_shot``:
-    the post-MoE producer all-reduce has the attention one's size) and the
-    stage programs' loads of rows other CTAs wrote (``X_CACHE``: every
-    constexpr is given, as the compile test's ahead-of-time build needs)."""
+    the post-MoE producer all-reduce has the attention one's size); the
+    stage programs' loads of rows other CTAs wrote (``X_CACHE``) and stage
+    1's columns a task (``UG_BLOCK_N``, the regular 64; 128 measured slower
+    at 6 rows, ``k2_bench.py --experts-ug-block-n``)."""
     return {
         "RANK": rank,
         "WORLD": world,
@@ -763,6 +766,7 @@ def experts_constants(
         "BETA": float(beta),
         "JOIN": join,
         "X_CACHE": ".cv",
+        "UG_BLOCK_N": experts.STAGE1_BLOCK_N,
     }
 
 
@@ -772,6 +776,7 @@ def experts_plan(
     world: int = 1,
     grid: int = GRID,
     block_n: int | None = None,
+    ug_block_n: int = experts.STAGE1_BLOCK_N,
 ) -> Plan:
     # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
     # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
@@ -798,6 +803,7 @@ def experts_plan(
             inter,
             block_n,
             world,
+            ug_block_n,
         ),
         regions=experts.REGIONS + (experts.peer_regions(world) if world > 1 else ()),
         rows=rows,

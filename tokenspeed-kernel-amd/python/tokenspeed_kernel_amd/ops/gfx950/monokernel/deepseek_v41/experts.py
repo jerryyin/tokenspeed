@@ -179,9 +179,10 @@ def stage_config(rows: int, inter: int) -> dict[str, object]:
     return config
 
 
-def ug_tasks(rows: int, inter: int) -> int:
-    """Stage 1's grid: a task a route and 64-column gate/up slice."""
-    return rows * TOPK * (2 * inter // STAGE1_BLOCK_N)
+def ug_tasks(rows: int, inter: int, ug_block_n: int = STAGE1_BLOCK_N) -> int:
+    """Stage 1's grid: a task a route and ``ug_block_n``-column gate/up
+    slice (the regular 64 by default)."""
+    return rows * TOPK * (2 * inter // ug_block_n)
 
 
 def down_tasks(rows: int, block_n: int) -> int:
@@ -229,12 +230,19 @@ def stride_table(q_hidden_scale, w13, w13_scale, q_inter_scale, w2, w2_scale):
 
 
 def stages(
-    bases: dict[str, int], rows: int, inter: int, block_n: int, world: int = 1
+    bases: dict[str, int],
+    rows: int,
+    inter: int,
+    block_n: int,
+    world: int = 1,
+    ug_block_n: int = STAGE1_BLOCK_N,
 ) -> tuple[Stage, ...]:
     """``ex_quant``, ``expert_ug`` and ``expert_down`` at ``bases``; at
     ``world`` > 1 also ``moe_push`` and ``moe_reduce`` (the MoE all-reduce;
     their ``bases`` entries are read only then)."""
-    if 2 * inter % STAGE1_BLOCK_N or HIDDEN % block_n:
+    if ug_block_n not in (64, 128):
+        raise ValueError(f"stage 1 tiles of 64 or 128 columns, not {ug_block_n}")
+    if 2 * inter % ug_block_n or HIDDEN % block_n:
         raise ValueError(f"unsupported expert tiles at intermediate {inter}")
     core = ("ex_quant", "expert_ug", "expert_down")
     first_q, first_ug, first_down = placement({k: bases[k] for k in core}, core)
@@ -262,7 +270,7 @@ def stages(
         Stage("ex_quant", rows, first_q, writes=("ex_q",)),
         Stage(
             "expert_ug",
-            ug_tasks(rows, inter),
+            ug_tasks(rows, inter, ug_block_n),
             first_ug,
             reads=("ex_q",),
             writes=("ex_ug",),
@@ -440,12 +448,14 @@ def ug_stage(
     BETA: gl.constexpr,
     STAGE: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
+    UG_BLOCK_N: gl.constexpr = S1_BN,
 ):
     """Stage 1's program ``task`` (route ``task // slices``, gate/up slice
-    ``task % slices``) after its row's ``ex_q`` flag."""
+    ``task % slices`` of ``UG_BLOCK_N`` columns) after its row's ``ex_q``
+    flag."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
-    SLICES: gl.constexpr = 2 * INTER // S1_BN
+    SLICES: gl.constexpr = 2 * INTER // UG_BLOCK_N
     NW: gl.constexpr = gl.num_warps()
     lanes = gl.arange(0, 64, gl.BlockedLayout([1], [64], [NW], [0]))
     mb.poll_flags("ex_q", task // (SLICES * K6) + lanes * 0)
@@ -483,7 +493,7 @@ def ug_stage(
         H // 2,
         K6,
         S1_BK,
-        S1_BN,
+        UG_BLOCK_N,
         MD,
         True,
         ALPHA,
@@ -510,12 +520,13 @@ def down_stage(
     JOIN: gl.constexpr,
     STAGE: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
+    UG_BLOCK_N: gl.constexpr = S1_BN,
 ):
     """Stage 2's program ``task`` (row ``task // tiles``) after every
     ``ex_ug`` flag of its row; with ``JOIN`` the shared partial is added."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
-    SLICES: gl.constexpr = 2 * INTER // S1_BN
+    SLICES: gl.constexpr = 2 * INTER // UG_BLOCK_N
     PER_ROW: gl.constexpr = SLICES * K6
     gl.static_assert(PER_ROW <= 256)
     NW: gl.constexpr = gl.num_warps()
@@ -628,6 +639,7 @@ def expert_stages(
     WORLD: gl.constexpr = 1,
     TWO_SHOT: gl.constexpr = False,
     X_CACHE: gl.constexpr = ".cv",
+    UG_BLOCK_N: gl.constexpr = S1_BN,
 ):
     """The quantize rows, then the stage-1 tasks in rounds, then the
     stage-2 tasks in rounds, then (``WORLD`` > 1) the row pushes and the
@@ -655,6 +667,7 @@ def expert_stages(
             BETA,
             "expert_ug",
             X_CACHE,
+            UG_BLOCK_N,
         )
     first, rounds = schedule.stage_rounds(PLAN, "expert_down")
     for i in range(rounds):
@@ -670,6 +683,7 @@ def expert_stages(
             JOIN,
             "expert_down",
             X_CACHE,
+            UG_BLOCK_N,
         )
     if WORLD > 1:
         task, active = schedule.stage_task(PLAN, "moe_push")

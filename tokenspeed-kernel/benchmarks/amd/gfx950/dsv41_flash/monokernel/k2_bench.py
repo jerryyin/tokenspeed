@@ -88,7 +88,9 @@ prefetch depth), ``--experts-block-n`` (the down tile; the bits are
 checked), ``--experts-grid 512`` (two CTAs a CU: the launch hangs until the
 stuck-poll fail-stop when its build allows one CTA a CU only) and
 ``--experts-x-cache .cg`` (non-volatile loads of rows other CTAs wrote:
-a speed probe, not coherent). Serving runs the shared expert on an aux stream,
+a speed probe, not coherent). ``--att-dispatch k2`` (``--part moe``) runs
+the ATT hook on the experts launch alone (``experts_kernel`` dispatch
+ordinals, as for ``--part attn``). Serving runs the shared expert on an aux stream,
 so the regular chain is the serialized cost, the ceiling of chaining these
 stages into the K2 launch. Inputs are the stage tests' own
 (``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
@@ -746,6 +748,9 @@ def _moe_worker(
     experts_prefetch=None,
     experts_block_n=None,
     experts_x_cache=None,
+    experts_ug_block_n=None,
+    att_dispatch=None,
+    att_launches=3,
 ):
     """``--part moe`` on one rank: the stand-alone MoE launches
     (``k2.router_kernel`` -> ``k2.shared_kernel`` -> ``k2.experts_kernel``
@@ -808,7 +813,12 @@ def _moe_worker(
         r_plan = k2.router_plan(rows)
         s_plan = k2.shared_plan(rows, inter)
         e_plan = k2.experts_plan(
-            rows, inter, world, grid=experts_grid, block_n=experts_block_n
+            rows,
+            inter,
+            world,
+            grid=experts_grid,
+            block_n=experts_block_n,
+            **({"ug_block_n": experts_ug_block_n} if experts_ug_block_n else {}),
         )
         s_const = k2.shared_constants(rows, inter)
         e_const = k2.experts_constants(rows, inter, rank=rank, world=world)
@@ -825,6 +835,8 @@ def _moe_worker(
             # A speed probe only: not coherent with other CTAs' stores
             # (k2.experts_kernel), so the layer-0 check can pass by luck.
             e_const["X_CACHE"] = experts_x_cache
+        if experts_ug_block_n is not None:
+            e_const["UG_BLOCK_N"] = experts_ug_block_n
         r_scratch = torch.zeros(r_plan.scratch_pairs, dtype=torch.int64, device=dev)
         s_scratch = torch.zeros(s_plan.scratch_pairs, dtype=torch.int64, device=dev)
         e_scratch = ctx.zeros((e_plan.scratch_pairs,), dtype=torch.int64)
@@ -1008,6 +1020,40 @@ def _moe_worker(
             "reduced": torch.equal(d["reduced"], ref[3]),
         }
         dist.barrier()
+        if att_dispatch is not None:
+            # The ATT hook (as --part attn's): the experts launch alone,
+            # ``layers`` warm launches, then eager launches after a sync and
+            # TP barrier each; ordinals count experts_kernel's dispatches in
+            # this process (the layer-0 check is the first).
+            for i in range(layers):
+                step.add_(1)
+                routed(i)
+            torch.cuda.synchronize()
+            ordinals = []
+            for n in range(att_launches):
+                torch.cuda.synchronize()
+                dist.barrier()
+                step.add_(1)
+                routed(0)
+                torch.cuda.synchronize()
+                ordinal = 1 + layers + n + 1
+                if rank == 0:
+                    print(
+                        json.dumps(
+                            {
+                                "att_launch": n,
+                                "kernel": "experts_kernel",
+                                "dispatch_ordinal": ordinal,
+                                "ATT_KERNEL_ITERATION_RANGE": f"[{ordinal}-{ordinal}]",
+                            }
+                        ),
+                        flush=True,
+                    )
+                ordinals.append(ordinal)
+            results[rank] = {"att_ordinals": ordinals}
+            torch.cuda.synchronize()
+            dist.barrier()
+            return
         extra = {
             "k2_router": lambda i: (step.add_(1), router(i)),
             "k2_shared": lambda i: (step.add_(1), shared_expert(i)),
@@ -1062,6 +1108,9 @@ def bench_moe(
     experts_prefetch=None,
     experts_block_n=None,
     experts_x_cache=None,
+    experts_ug_block_n=None,
+    att_dispatch=None,
+    att_launches=3,
 ) -> dict:
     import torch.multiprocessing as mp
 
@@ -1085,12 +1134,23 @@ def bench_moe(
             experts_prefetch,
             experts_block_n,
             experts_x_cache,
+            experts_ug_block_n,
+            att_dispatch,
+            att_launches,
         ),
         nprocs=world,
         join=True,
     )
     ranks = [results[r] for r in range(world)]
     r0 = ranks[0]
+    if att_dispatch is not None:
+        return {
+            "part": "moe",
+            "rows": rows,
+            "world": world,
+            "att_dispatch": att_dispatch,
+            "att_ordinals_rank0": r0["att_ordinals"],
+        }
     return {
         "part": "moe",
         "rows": rows,
@@ -1101,6 +1161,7 @@ def bench_moe(
         "experts_prefetch": experts_prefetch,
         "experts_block_n": experts_block_n,
         "experts_x_cache": experts_x_cache,
+        "experts_ug_block_n": experts_ug_block_n,
         "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
         "checks_layer0_rank0": r0["checks_layer0"],
         "us_per_layer": r0["us_per_layer"],
@@ -1185,10 +1246,20 @@ def main() -> None:
         help="moe: the experts stages' modifier for rows other CTAs wrote "
         "(.cv by default; .cg is a speed probe only, not coherent)",
     )
+    parser.add_argument(
+        "--experts-ug-block-n",
+        type=int,
+        choices=(64, 128),
+        default=None,
+        help="moe: override stage 1's gate/up columns a task (the launch's "
+        "by default; 64 is the regular kernel's; a probe, checked bit for bit)",
+    )
     args = parser.parse_args()
     only = "k2" if args.only_k2 else "regular" if args.only_regular else None
-    if args.att_dispatch is not None and args.part != "attn":
-        parser.error("--att-dispatch needs --part attn")
+    if args.att_dispatch is not None and args.part == "shared":
+        parser.error("--att-dispatch needs --part attn or moe")
+    if args.part == "moe" and args.att_dispatch == "regular":
+        parser.error("--part moe --att-dispatch takes k2 (the experts launch)")
     for rows in args.rows:
         if args.part == "shared":
             result = bench_shared(rows, args.layers or 16, args.replays, args.trace)
@@ -1204,6 +1275,9 @@ def main() -> None:
                 args.experts_prefetch,
                 args.experts_block_n,
                 args.experts_x_cache,
+                args.experts_ug_block_n,
+                args.att_dispatch,
+                args.att_launches,
             )
         else:
             result = bench_attn(

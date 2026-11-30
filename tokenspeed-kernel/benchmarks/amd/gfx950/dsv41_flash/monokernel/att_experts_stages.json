@@ -1,0 +1,14 @@
+{
+  "stages": [
+    {"stage": "ex_quant", "frames": ["experts\\.py:quant_stage:"]},
+    {"stage": "expert_ug", "frames": ["experts\\.py:ug_stage:"]},
+    {"stage": "expert_down", "frames": ["experts\\.py:down_stage:"]},
+    {"stage": "moe_push", "frames": ["experts\\.py:push_stage:"]},
+    {"stage": "moe_reduce", "frames": ["wo\\.py:attn_reduce_stage:"]},
+    {"stage": "launch", "frames": ["k2\\.py:experts_kernel:"]}
+  ],
+  "sync": [
+    {"frames": ["mailbox\\.py:_poll"]},
+    {"frames": ["mailbox\\.py:poll_flags:"]}
+  ]
+}
