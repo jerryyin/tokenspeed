@@ -76,7 +76,7 @@ the stages call ``selected.py``'s programs.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd import _extern
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _BLOCK_H,
     _HEAD_DIM,
@@ -84,6 +84,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _REDUCE_DIM_BLOCK,
     _TARGET_CTAS,
     _TILE_K,
+    _inverse_rope,
     selected_attention_grid,
     selected_reduce_program,
     selected_split_program,
@@ -434,8 +435,9 @@ def attn_combine_stage(
 #   least 2);
 # * merges a row in the split task that arrives last (a tagged arrival
 #   count a row, ``attn_count``): no polling stage, no CTAs held for it.
-#   That task runs ``selected_reduce_program`` over the row's live groups in
-#   128-dim blocks (the regular reduce's merge, split order, sink once) and
+#   That task merges the row's live groups in 256-dim blocks
+#   (``_fused_merge``: ``selected_reduce_program``'s merge order, split
+#   order, sink once, with every load of a block issued at once) and
 #   raises the ``attn_out`` flags ``wo_a`` polls (``(g R + r) 8 + b`` for the
 #   64-dim blocks ``b`` of live group ``g``).
 #
@@ -504,6 +506,139 @@ def _arrive(mb, token):
         new = gl.where((cur >> 32) == tag, cur + 1, (tag << 32) | 1)
         prev = gl.atomic_cas(ptr, cur, new, sem="acq_rel", scope="gpu")
     return (new & 0xFFFFFFFF).to(gl.int32)
+
+
+# The fused merge's dim block: two 256-dim blocks a 16-head group.
+FUSED_DB = gl.constexpr(256)
+
+
+@gluon.jit
+def _fused_merge(
+    token,
+    group,
+    dim_block,
+    ops,
+    shp,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    DB: gl.constexpr,
+):
+    """``selected_reduce_program``'s merge of row ``token``, 16-head group
+    ``group`` (``HEAD_GROUPS`` 1), dims ``[dim_block DB, (dim_block + 1)
+    DB)``, in its order (frame over every split and the sink, splits summed
+    four at a time in split order, sink once), so the same bits; branch-free:
+    the live and zero-query states are both loaded and selected, so every
+    load of the block issues at once instead of behind the ``part_active``
+    load (the regular program's ``if active``)."""
+    CHUNK: gl.constexpr = 4
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 4], [1, 64 // (DB // 4), DB // 4], [1, 4, 1], [2, 1, 0]
+    )
+    stat_layout: gl.constexpr = gl.SliceLayout(2, layout)
+    out_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    num_heads = shp.num_heads
+    dim_base = dim_block * DB
+    heads = group * BLOCK_H + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
+    )
+    valid_head = heads < num_heads
+    active_bits = gl.load(
+        ops.part_active + token * HEAD_BLOCKS + group, cache_modifier=".cv"
+    )
+    active = (active_bits & 1) != 0
+    sink = gl.load(ops.attn_sink + heads, mask=valid_head, other=0.0).to(gl.float32)
+    splits = gl.arange(0, SPLITS_CAP, layout=gl.SliceLayout(1, stat_layout))
+    rows_all = token * SPLITS + splits
+    mask_all = (splits < SPLITS)[:, None] & valid_head[None, :]
+    stats_all = (
+        ops.part_stats
+        + (rows_all[:, None].to(tl.int64) * num_heads + heads[None, :]) * 2
+    )
+    live_max = gl.load(
+        stats_all, mask=mask_all, other=-float("inf"), cache_modifier=".cv"
+    )
+    count_all = gl.load(
+        ops.part_count + rows_all[:, None] + heads[None, :] * 0,
+        mask=mask_all,
+        other=0,
+        cache_modifier=".cv",
+    )
+    split_max = gl.where(active, live_max, gl.where(count_all > 0, 0.0, -float("inf")))
+    frame = gl.maximum(gl.max(split_max, axis=0), sink)
+    frame = gl.where(frame > -float("inf"), frame, 0.0)
+    total = gl.exp(sink - frame)
+    merged = gl.zeros([BLOCK_H, DB], dtype=gl.float32, layout=out_layout)
+    out_heads = group * BLOCK_H + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
+    )
+    dims = dim_base + gl.arange(0, DB, layout=gl.SliceLayout(0, out_layout))
+    chunk = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, stat_layout))
+    chunk_dims = dim_base + gl.arange(
+        0, DB, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
+    )
+    for start in gl.static_range(0, SPLITS_CAP, CHUNK):
+        if start < SPLITS:
+            split = start + chunk
+            valid = (split < SPLITS)[:, None] & valid_head[None, :]
+            rows = token * SPLITS + split
+            stats = (
+                ops.part_stats
+                + (rows[:, None].to(tl.int64) * num_heads + heads[None, :]) * 2
+            )
+            s_max = gl.load(
+                stats, mask=valid, other=-float("inf"), cache_modifier=".cv"
+            )
+            s_sum = gl.load(stats + 1, mask=valid, other=0.0, cache_modifier=".cv")
+            count = gl.load(
+                ops.part_count + rows[:, None] + heads[None, :] * 0,
+                mask=valid,
+                other=0,
+                cache_modifier=".cv",
+            )
+            chunk_max = gl.where(active, s_max, gl.where(count > 0, 0.0, -float("inf")))
+            chunk_sum = gl.where(active, s_sum, count.to(gl.float32))
+            acc = gl.load(
+                ops.part_acc
+                + (rows[:, None, None].to(tl.int64) * num_heads + heads[None, :, None])
+                * D
+                + chunk_dims[None, None, :],
+                mask=valid[:, :, None],
+                other=0.0,
+                cache_modifier=".cv",
+            )
+            row_sum = gl.load(
+                ops.part_row_sum
+                + rows[:, None, None].to(tl.int64) * D
+                + chunk_dims[None, None, :]
+                + heads[None, :, None] * 0,
+                mask=valid[:, :, None],
+                other=0.0,
+                cache_modifier=".cv",
+            )
+            weight = gl.exp(chunk_max - frame[None, :])
+            total += gl.sum(chunk_sum * weight, axis=0)
+            values = gl.where(active, acc, row_sum)
+            merged += gl.sum(values * weight[:, :, None], axis=0)
+    scale = gl.convert_layout(
+        gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
+    )
+    result = (merged * scale[:, None]).to(gl.bfloat16)
+    if dim_block * DB + DB > D - ROPE:
+        rope_row = (
+            ops.rope_cos_sin
+            + gl.maximum(gl.load(ops.rope_positions + token), 0).to(tl.int64)
+            * shp.stride_rope
+        )
+        result = _inverse_rope(result, dims, out_heads, rope_row, dim_base, ROPE)
+    gl.store(
+        ops.out
+        + token.to(tl.int64) * shp.stride_o_t
+        + out_heads[:, None].to(tl.int64) * shp.stride_o_h
+        + dims[None, :],
+        result,
+        mask=(out_heads < num_heads)[:, None],
+        cache_modifier=".wt",
+    )
 
 
 @gluon.jit
@@ -580,10 +715,8 @@ def attn_split_fused_stage(
     if arrived == SPLITS * HEAD_BLOCKS:
         gl.barrier()
         for g in gl.static_range(HEAD_BLOCKS):
-            for b in gl.static_range(PAD_B):
-                _combine_program(
-                    mb, token, g, b, ops, shp, SPLITS, HEAD_BLOCKS, 1, PAD_DB
-                )
+            for b in gl.static_range(D // FUSED_DB):
+                _fused_merge(token, g, b, ops, shp, SPLITS, HEAD_BLOCKS, FUSED_DB)
         _extern.release_wait_vmem()
         gl.barrier()
         NW: gl.constexpr = gl.num_warps()
