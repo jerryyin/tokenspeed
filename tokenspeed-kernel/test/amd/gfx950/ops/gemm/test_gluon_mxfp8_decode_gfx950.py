@@ -89,6 +89,22 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         (96, 5120, 576),
         (192, 8192, 1280),
         (256, 1536, 5120),
+        # DeepSeek V4.1 TP2 decode projections: every tuned entry (wo_b,
+        # shared gate/up and wq_b at M buckets 16, 32, 64, 128), then the
+        # shared down, which keeps the fallback.
+        (6, 5120, 4096),
+        (24, 5120, 4096),
+        (48, 5120, 4096),
+        (128, 5120, 4096),
+        (12, 2304, 5120),
+        (32, 2304, 5120),
+        (64, 2304, 5120),
+        (96, 2304, 5120),
+        (1, 16384, 1280),
+        (17, 16384, 1280),
+        (48, 16384, 1280),
+        (100, 16384, 1280),
+        (96, 5120, 1152),
         # Ragged N and a K that is not a multiple of the K tile.
         (37, 1000, 800),
     ],

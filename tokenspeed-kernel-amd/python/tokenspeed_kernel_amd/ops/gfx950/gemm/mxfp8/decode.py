@@ -747,6 +747,36 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         32: (32, 32, 128, 1, 1, 3, 4, 8),
         64: (64, 32, 128, 2, 2, 3, 5, 8),
     },
+    # DeepSeek V4.1 TP2 decode shapes (benchmarks/amd/gfx950/dsv41_flash/
+    # decode_gemm_sweep.py, measured at M = 6 and 12, 24, 48, 96). The
+    # fallback below gave these 144-512 programs and an 8-deep ring of
+    # 128-wide K tiles, so most CUs held one program streaming its whole K
+    # serially. These fill the CUs with narrower N tiles and 4-5 way split-K
+    # (deterministic split-order reduction); bucket 256 keeps the fallback.
+    # The shared down (5120, 1152) keeps the fallback: standalone a 320-program
+    # config was 0.5 us faster, but in serving it overlaps the routed experts
+    # on the side stream and ran 9-27 us against the fallback's 7-10 us.
+    # wo_b
+    (5120, 4096): {
+        16: (16, 16, 256, 1, 1, 2, 4, 8),
+        32: (32, 32, 256, 1, 2, 2, 4, 8),
+        64: (16, 64, 128, 1, 2, 2, 4, 8),
+        128: (32, 64, 256, 1, 4, 2, 2, 8),
+    },
+    # Shared expert gate/up
+    (2304, 5120): {
+        16: (16, 16, 256, 1, 1, 2, 5, 8),
+        32: (32, 16, 256, 1, 1, 2, 5, 8),
+        64: (16, 64, 256, 1, 4, 2, 4, 8),
+        128: (32, 32, 256, 1, 2, 2, 4, 8),
+    },
+    # wq_b
+    (16384, 1280): {
+        16: (16, 64, 256, 1, 4, 4, 1, 8),
+        32: (32, 16, 256, 1, 1, 2, 1, 8),
+        64: (16, 64, 256, 1, 4, 2, 1, 8),
+        128: (32, 64, 256, 1, 4, 2, 1, 8),
+    },
 }
 
 # Untuned fallback per M bucket: (BLOCK_M, BLOCK_N, WARPS_M, WARPS_N,
