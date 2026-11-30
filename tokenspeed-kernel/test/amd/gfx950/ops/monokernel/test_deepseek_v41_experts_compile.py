@@ -23,11 +23,15 @@
 check its plan against the regular dispatch and that it does not spill.
 ``--isa DIR`` writes the regular stage-1 / stage-2 kernels' instructions as
 TokenSpeed's dispatch specializes them at TP4 (compare a base and a new
-revision with ``test_deepseek_v41_attn_compile.py --compare``). Imports only
+revision with ``test_deepseek_v41_attn_compile.py --compare``).
+``--spill-probe '<JSON>' <world> <rows>...`` prints experts_kernel's
+register, spill and scratch counts with ``k2.experts_constants`` entries
+replaced (a probe of a tile or hint before it is adopted). Imports only
 ``tokenspeed_kernel_amd``, so it also runs as a plain script."""
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -54,10 +58,21 @@ ROWS = [1, 2, 6, 8, 16, 32]
 INTER = 576  # TP4: dims.inter(4)
 
 
-def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, int]:
-    """experts_kernel at ``rows`` (``world`` > 1: with the MoE all-reduce,
-    rank 1): no spill of any kind, no scratch."""
-    plan = k2.experts_plan(rows, INTER, world)
+def experts_counts(
+    rows: int, join: bool = True, world: int = 1, overrides: dict | None = None
+) -> dict[str, int]:
+    """experts_kernel's register, spill and scratch counts at ``rows``
+    (``world`` > 1: with the MoE all-reduce, rank 1), ``overrides``
+    replacing ``k2.experts_constants`` entries (``S2_BLOCK_N`` /
+    ``UG_BLOCK_N`` also set the plan's tiles)."""
+    overrides = overrides or {}
+    plan = k2.experts_plan(
+        rows,
+        INTER,
+        world,
+        block_n=overrides.get("S2_BLOCK_N"),
+        ug_block_n=overrides.get("UG_BLOCK_N"),
+    )
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -72,13 +87,20 @@ def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, i
         **k2.experts_constants(
             rows, INTER, join=join, rank=1 if world > 1 else 0, world=world
         ),
+        **overrides,
     }
     if world == 1:
         signature.pop("bases")
         signature.pop("reduced")
         constants.update(bases=None, reduced=None)
     options = {"num_warps": experts.NUM_WARPS, **extern_compile_options()}
-    counts = _isa_counts(_build(k2.experts_kernel, signature, constants, options))
+    return _isa_counts(_build(k2.experts_kernel, signature, constants, options))
+
+
+def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, int]:
+    """experts_kernel at ``rows`` (``world`` > 1: with the MoE all-reduce,
+    rank 1): no spill of any kind, no scratch."""
+    counts = experts_counts(rows, join, world)
     assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
     assert counts["scratch_bytes"] == 0, counts
     return counts
@@ -205,6 +227,33 @@ def test_experts_plan_follows_the_regular_dispatch():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 5 and sys.argv[1] == "--spill-probe":
+        # --spill-probe '<JSON overrides>' <world> <rows>...: a compile-only
+        # probe of experts_kernel's counts with experts_constants entries
+        # replaced (e.g. '{"ALIGN_W2_STRIDE": false, "PREFETCH": 8}'), one
+        # JSON line a row count; "spill_free" as compile_experts requires.
+        overrides, world = json.loads(sys.argv[2]), int(sys.argv[3])
+        for rows in map(int, sys.argv[4:]):
+            counts = experts_counts(rows, world=world, overrides=overrides)
+            spill_free = (
+                counts["vgpr_spill_count"]
+                == counts["sgpr_spill_count"]
+                == counts["scratch_bytes"]
+                == 0
+            )
+            print(
+                json.dumps(
+                    {
+                        "overrides": overrides,
+                        "world": world,
+                        "rows": rows,
+                        "spill_free": spill_free,
+                        **counts,
+                    }
+                ),
+                flush=True,
+            )
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--isa":
         out = Path(sys.argv[2])
         out.mkdir(parents=True, exist_ok=True)
