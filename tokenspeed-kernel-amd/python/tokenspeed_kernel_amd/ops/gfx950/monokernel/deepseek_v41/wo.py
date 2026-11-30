@@ -63,7 +63,8 @@ Two stages run it, equal to that kernel bit for bit:
   one BF16 16x16x32 MFMA on the exactly upcast E4M3 values, then ``acc +=
   partial * (row scale * column scale)`` in group order from zero over the
   split's K range) with the regular kernel's split count at the launch's
-  row count (``wo_b_splits``: 1 up to 32 rows, 2 at 48 at TP4). Unsplit,
+  row count (``wo_b_splits``: 1 up to 32 rows, 2 at 48 at TP4; 4 at every
+  row count at TP2, K 4096). Unsplit,
   the task rounds to BF16 and stores the output; split, it stores its FP32
   partial (written through) and raises flag ``t`` of ``wo_b_part``.
 * ``wo_b_sum`` (split launches, and every launch at ``WORLD`` > 1:
@@ -128,7 +129,10 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 NUM_WARPS = front.NUM_WARPS
-MAX_SPLITS = 2
+# wo_b's most K splits: the regular decode GEMM's at TP2 (K 4096: 4 at every
+# decode bucket up to 64 rows); TP4 (K 2048) splits at most 2. The launch's
+# ``wo_b_part`` scratch is ``[splits, R, 5120]`` FP32 of its own split count.
+MAX_SPLITS = 4
 N = gl.constexpr(HIDDEN)
 GROUP = front.GROUP
 SUM_BLOCK = gl.constexpr(1024)  # columns a wo_b_sum step covers
@@ -153,9 +157,11 @@ MAX_WORLD = 8
 # attn_reduce_two_shot against _use_two_stage_producer_direct.
 _TWO_SHOT_MIN_BYTES = {4: 160 << 10, 8: 96 << 10}
 _PACKED_WORD_BYTES = 8
-# One flag a split task (the most tasks: 16-column tiles).
+# One flag a split task: wo_b's most tasks are its narrowest GEMV tiles
+# (``front.gemv_tile``: 32 columns above 16 rows) times MAX_SPLITS.
+WOB_TASKS_MAX = HIDDEN // 32 * MAX_SPLITS
 REGIONS = (
-    ("wo_b_part", HIDDEN // 16 * MAX_SPLITS),
+    ("wo_b_part", WOB_TASKS_MAX),
     ("wo_a_part", WOA_MAX_GROUPS * WOA_N // 16 * WOA_MAX_SPLITS),
     ("wo_a_row", MAX_ROWS),  # one flag a row: wo_a_quant -> wo_b
     ("attn_sum", RED_TASKS),  # one flag an attn_reduce task
@@ -217,6 +223,7 @@ def wo_b_splits(rows: int, k: int) -> int:
         tiles % splits
         or (k // splits) % (32 * int(front.GEMV_CHUNK))
         or splits > MAX_SPLITS
+        or HIDDEN // front.gemv_tile(rows)[1] * splits > WOB_TASKS_MAX
     ):
         raise ValueError(f"unsupported wo_b split {splits} at {rows} rows, K {k}")
     return splits

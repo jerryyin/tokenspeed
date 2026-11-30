@@ -115,7 +115,9 @@ def test_wo_b_alternating_rows():
 def test_wo_b_splits_follow_the_regular_gemm():
     assert [wo.wo_b_splits(r, 2048) for r in (1, 6, 8, 16, 32)] == [1] * 5
     assert wo.wo_b_splits(48, 2048) == 2
-    assert all(wo.wo_b_splits(r, 4096) == 1 for r in (1, 6, 8, 32, 48))
+    # TP2 (K 4096): the regular GEMM's tuned entries split 4 at buckets
+    # 16 / 32 / 64.
+    assert all(wo.wo_b_splits(r, 4096) == 4 for r in (1, 6, 8, 32, 48))
 
 
 @pytest.mark.parametrize("rows", [1, 6, 8, 32, 48])

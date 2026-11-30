@@ -298,7 +298,8 @@ every placement change.
   and is not built.
 - **`wo_b`** (`wo.py`): the rank's 5120 x K FP8 GEMV on `front._gemv_chain`
   with the regular `gluon_mm_mxfp8_decode_gfx950` split count (1 up to 32
-  rows, 2 at 48 rows and K 2048, then a `wo_b_sum` stage of one task a
+  rows, 2 at 48 rows and K 2048; 4 at every row count and K 4096, TP2;
+  `wo.MAX_SPLITS` 4), then a `wo_b_sum` stage of one task a
   row and 1024-column block summing the partials in split order), BF16 out.
 - **`wo_a` + `wo_a_quant`** (`wo.py`): the regular grouped decode GEMM's
   chain, `acc = mfma(a, b, acc)` one `BLOCK_K` tile at a time (256 up to 16

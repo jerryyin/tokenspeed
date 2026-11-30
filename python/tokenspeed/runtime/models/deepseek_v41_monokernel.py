@@ -366,7 +366,7 @@ class _Buffers:
             "woa_partial": make(4 * R * 2 * wo.WOA_N, f32),
             "woa_codes": make(R * 2 * wo.WOA_N, u8),
             "woa_scales": make(R * 2 * wo.WOA_N // 32, u8),
-            "wob_partial": make(2 * R * HIDDEN, f32),
+            "wob_partial": make(wo.MAX_SPLITS * R * HIDDEN, f32),
             "wob_out": make(R * HIDDEN, bf16),
             "reduced": make(R * HIDDEN, bf16),
         }
