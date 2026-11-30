@@ -161,16 +161,16 @@ def compile_wo_b(rows: int, k: int) -> dict[str, int]:
 WOA_TYPES = ("*bf16", "*bf16", "*fp32", "*fp8e4nv", "*u8")
 
 
-def compile_wo_a(rows: int) -> dict[str, int]:
-    """wo_a_kernel at ``rows`` (TP4: 2 groups, the padded attention output's
-    row stride): no spill of any kind, no scratch."""
-    plan = k2.wo_a_plan(rows, 2)
-    block_k, splits = wo.wo_a_config(rows, 2)
+def compile_wo_a(rows: int, groups: int = 2) -> dict[str, int]:
+    """wo_a_kernel at ``rows`` (``groups`` 2 at TP4, 4 at TP2; the padded
+    attention output's row stride): no spill of any kind, no scratch."""
+    plan = k2.wo_a_plan(rows, groups)
+    block_k, splits = wo.wo_a_config(rows, groups)
     signature = {"scratch": "*i64", "step": "*i32", "operands": WOA_TYPES}
     constants = {
         "trace_buf": None,
         "PLAN": plan.key,
-        "GROUPS": 2,
+        "GROUPS": groups,
         "X_ROW": HEADS * 512,
         "BLOCK_K": block_k,
         "SPLITS": splits,
@@ -190,20 +190,31 @@ def compile_attn_wo(
     rank: int = 0,
     ffn_seam: bool = False,
     fused_attn: bool = False,
+    tp: int = 4,
 ) -> dict[str, int]:
     """attn_wo_kernel (attention -> wo_a -> wo_b in one launch, and with
     ``world`` > 1 the attention all-reduce, with ``ffn_seam`` the FFN's mHC
     seam after it; with ``fused_attn`` the decode-shaped attention variant)
-    at ``rows``, TP4 (2 wo_a groups, wo_b K ``k``): no VGPR spill, no
-    scratch (SGPR spills to VGPR lanes are allowed, as for attn_kernel)."""
+    at ``rows`` and attention TP ``tp`` (TP4: 16 heads and 2 wo_a groups a
+    rank; TP2: 32 and 4), wo_b K ``k``: no VGPR spill, no scratch (SGPR
+    spills to VGPR lanes are allowed, as for attn_kernel)."""
+    groups, live_heads = 8 // tp, HEADS // tp
     # The FFN seam's and the variant's arguments only when asked for, so
     # that --mono-isa also builds revisions from before them.
     seam = {"ffn_seam": True} if ffn_seam else {}
     if fused_attn:
         seam["fused_attn"] = True
-    # The served launch: attn_combine spreads the rank's 16 real heads.
+    # The served launch: attn_combine spreads the rank's real heads.
     plan = k2.attn_wo_plan(
-        rows, HEADS, 128, global_width, 2, k, world=world, live_heads=16, **seam
+        rows,
+        HEADS,
+        128,
+        global_width,
+        groups,
+        k,
+        world=world,
+        live_heads=live_heads,
+        **seam,
     )
     signature = {
         "scratch": "*i64",
@@ -218,7 +229,16 @@ def compile_attn_wo(
         "trace_buf": None,
         "PLAN": plan.key,
         **k2.attn_wo_constants(
-            rows, HEADS, 128, global_width, 2, k, rank, world, live_heads=16, **seam
+            rows,
+            HEADS,
+            128,
+            global_width,
+            groups,
+            k,
+            rank,
+            world,
+            live_heads=live_heads,
+            **seam,
         ),
     }
     if world > 1:
@@ -479,6 +499,17 @@ def test_wo_a_kernel_compiles(rows):
     compile_wo_a(rows)
 
 
+# TP2: 32 heads, 4 wo_a groups and wo_b K 4096 a rank, the all-reduce at 2
+# ranks (always one-shot), rank 1.
+TP2_ROWS = [1, 6, 12, 24, 48]
+TP2_K = 4096
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_wo_a_kernel_compiles_tp2(rows):
+    compile_wo_a(rows, 4)
+
+
 ATTN_WO_SHAPES = [(r, 512) for r in (1, 6, 8, 16, 32, 48)] + [(6, 0), (48, 0)]
 # The all-reduce at TP4: one-shot below 16 rows, two-shot from 16; rank 1
 # (one-shot sums its own partial first).
@@ -535,6 +566,43 @@ ATTN_WO_SEAM_ROWS = [1, 6, 8, 16, 32, 48]
 @pytest.mark.parametrize("rows", ATTN_WO_SEAM_ROWS)
 def test_attn_wo_ffn_seam_kernel_compiles(rows):
     compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True)
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_attn_wo_reduce_kernel_compiles_tp2(rows):
+    compile_attn_wo(rows, 512, TP2_K, world=2, rank=1, tp=2)
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_attn_wo_ffn_seam_kernel_compiles_tp2(rows):
+    """The served K2 at TP2."""
+    compile_attn_wo(rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, tp=2)
+
+
+def test_attn_wo_plan_tp2():
+    """At TP2 attn_combine merges two live 16-head groups (the rank's 32
+    heads) in 64-dim tasks; wo_a is 4 groups x 1024 columns in GEMV tiles x
+    the regular split; wo_b splits K 4096 four ways like the
+    regular GEMM, so wo_b_sum produces the partial every rank sums; the
+    reduce is one-shot; with the seam, slice folds it in. (wo_a: 4 splits
+    through 32 rows, 2 at 48, the regular grouped GEMM's.)"""
+    for rows in TP2_ROWS:
+        plan = k2.attn_wo_plan(
+            rows, HEADS, 128, 512, 4, TP2_K, world=2, live_heads=32, ffn_seam=True
+        )
+        stages = {s.name: s for s in plan.stages}
+        assert stages["attn_combine"].tasks == rows * (2 * 8 + 2 * 4)
+        assert wo.wo_a_config(rows, 4)[1] == (4 if rows <= 32 else 2)
+        woa_splits = wo.wo_a_config(rows, 4)[1]
+        assert (
+            stages["wo_a"].tasks == 4 * 1024 // (64 if rows <= 16 else 32) * woa_splits
+        )
+        assert wo.wo_b_splits(rows, TP2_K) == 4
+        assert stages["wo_b"].tasks == 5120 // (64 if rows <= 16 else 32) * 4
+        assert stages["wo_b"].tasks <= wo.WOB_TASKS_MAX
+        assert stages["wo_b_sum"].writes == ("attn_red", "attn_red_flag")
+        assert "attn_reduce" not in stages and plan.world == 2
+        assert not wo.attn_reduce_two_shot(rows, 2)
 
 
 @pytest.mark.parametrize(("rows", "swa_width", "global_width"), SHAPES)
@@ -650,3 +718,9 @@ if __name__ == "__main__":
     for rows in ATTN_WO_SEAM_ROWS:
         counts = compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True)
         print(f"attn_wo_kernel world=4 rank=1 ffn_seam rows={rows} compiled {counts}")
+    test_attn_wo_plan_tp2()
+    print("attn_wo TP2 plan ok")
+    for rows in TP2_ROWS:
+        print(f"wo_a_kernel TP2 rows={rows} compiled {compile_wo_a(rows, 4)}")
+        counts = compile_attn_wo(rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, tp=2)
+        print(f"attn_wo_kernel world=2 rank=1 ffn_seam rows={rows} compiled {counts}")

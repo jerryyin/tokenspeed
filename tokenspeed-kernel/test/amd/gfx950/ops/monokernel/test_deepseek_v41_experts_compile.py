@@ -59,16 +59,21 @@ INTER = 576  # TP4: dims.inter(4)
 
 
 def experts_counts(
-    rows: int, join: bool = True, world: int = 1, overrides: dict | None = None
+    rows: int,
+    join: bool = True,
+    world: int = 1,
+    overrides: dict | None = None,
+    inter: int = INTER,
 ) -> dict[str, int]:
     """experts_kernel's register, spill and scratch counts at ``rows``
-    (``world`` > 1: with the MoE all-reduce, rank 1), ``overrides``
+    (``world`` > 1: with the MoE all-reduce, rank 1) and a rank's expert
+    intermediate width ``inter`` (TP4's by default), ``overrides``
     replacing ``k2.experts_constants`` entries (``S2_BLOCK_N`` /
     ``UG_BLOCK_N`` also set the plan's tiles)."""
     overrides = overrides or {}
     plan = k2.experts_plan(
         rows,
-        INTER,
+        inter,
         world,
         block_n=overrides.get("S2_BLOCK_N"),
         ug_block_n=overrides.get("UG_BLOCK_N"),
@@ -85,7 +90,7 @@ def experts_counts(
         "trace_buf": None,
         "PLAN": plan.key,
         **k2.experts_constants(
-            rows, INTER, join=join, rank=1 if world > 1 else 0, world=world
+            rows, inter, join=join, rank=1 if world > 1 else 0, world=world
         ),
         **overrides,
     }
@@ -97,10 +102,13 @@ def experts_counts(
     return _isa_counts(_build(k2.experts_kernel, signature, constants, options))
 
 
-def compile_experts(rows: int, join: bool = True, world: int = 1) -> dict[str, int]:
+def compile_experts(
+    rows: int, join: bool = True, world: int = 1, inter: int = INTER
+) -> dict[str, int]:
     """experts_kernel at ``rows`` (``world`` > 1: with the MoE all-reduce,
-    rank 1): no spill of any kind, no scratch."""
-    counts = experts_counts(rows, join, world)
+    rank 1) and intermediate width ``inter``: no spill of any kind, no
+    scratch."""
+    counts = experts_counts(rows, join, world, inter=inter)
     assert counts["vgpr_spill_count"] == counts["sgpr_spill_count"] == 0, counts
     assert counts["scratch_bytes"] == 0, counts
     return counts
@@ -174,6 +182,36 @@ def test_experts_all_reduce_compiles(rows):
     compile_experts(rows, world=4)
 
 
+# TP2: MoE TP2 (1152 intermediate columns a rank), the MoE all-reduce at 2
+# ranks (always one-shot). The regular slot-parallel direct decode serves
+# this shape through 12 rows only (fused/moe.py
+# _SLOT_PARALLEL_DIRECT_DECODE_MAX_M), so the stages refuse 24 and 48.
+TP2_INTER = 1152  # TP2: dims.inter(2)
+TP2_ROWS = [1, 6, 12]
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_experts_all_reduce_compiles_tp2(rows):
+    compile_experts(rows, world=2, inter=TP2_INTER)
+
+
+def test_experts_tp2_follows_the_regular_dispatch():
+    for rows in TP2_ROWS:
+        assert experts.regular_config(rows, TP2_INTER)["SLOT_PARALLEL"]
+    for rows in (13, 24, 48):
+        with pytest.raises(ValueError):
+            experts.regular_config(rows, TP2_INTER)
+    plan = k2.experts_plan(6, TP2_INTER, 2)
+    assert [(s.name, s.tasks, s.base) for s in plan.stages[3:]] == [
+        ("moe_push", 6, 160),
+        ("moe_reduce", 160, 0),
+    ]
+    assert plan.world == 2
+    assert not any(
+        k2.experts_constants(r, TP2_INTER, world=2)["TWO_SHOT"] for r in TP2_ROWS
+    )
+
+
 def test_experts_kernel_compiles_without_join():
     compile_experts(6, join=False)
 
@@ -202,9 +240,7 @@ def test_experts_plan_follows_the_regular_dispatch():
         ug = 128 if rows >= 8 else 64
         assert launch == {**config, "S2_BLOCK_N": 128, "PREFETCH": 4, "UG_BLOCK_N": ug}
         assert {
-            k: v
-            for k, v in k2.experts_constants(rows, INTER).items()
-            if k in launch
+            k: v for k, v in k2.experts_constants(rows, INTER).items() if k in launch
         } == launch
         plan = k2.experts_plan(rows, INTER)
         assert [(s.name, s.tasks, s.reads, s.writes) for s in plan.stages] == [

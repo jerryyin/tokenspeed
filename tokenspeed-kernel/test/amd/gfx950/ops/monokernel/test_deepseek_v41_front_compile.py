@@ -119,8 +119,10 @@ def compile_seam(rows: int) -> dict[str, int]:
     return _compile(k1.seam_kernel, signature, constants)
 
 
-def compile_k1(rows: int) -> dict[str, int]:
-    plan = k1.k1_plan(rows, 16)
+def compile_k1(rows: int, heads: int = 16) -> dict[str, int]:
+    """k1_kernel at ``rows`` for a rank of ``heads`` query heads (16 at TP4,
+    32 at TP2)."""
+    plan = k1.k1_plan(rows, heads)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -157,6 +159,15 @@ def test_k1_kernel_compiles(rows):
     compile_k1(rows)
 
 
+# TP2: 32 heads a rank (wq_b 256 tasks up to 16 rows, 512 above).
+TP2_ROWS = [1, 6, 12, 24, 48]
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_k1_kernel_compiles_tp2(rows):
+    compile_k1(rows, 32)
+
+
 def test_qkv_splits_follow_the_regular_gemm():
     # gemm/mxfp8/decode.py's tuned (1792, 5120) table: 5 splits up to 32
     # rows, 4 at 33-64; wq_b (8192 or 16384 x 1280) never splits.
@@ -175,3 +186,5 @@ if __name__ == "__main__":
             print(f"front_kernel rows={rows} heads={heads} compiled {counts}")
         counts = compile_k1(rows)
         print(f"k1_kernel rows={rows} compiled {counts}")
+    for rows in TP2_ROWS:
+        print(f"k1_kernel TP2 rows={rows} compiled {compile_k1(rows, 32)}")
