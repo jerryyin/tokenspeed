@@ -44,7 +44,7 @@ engines' tensor-parallel size, 4 by default or 2: attention TP over MoE TP,
 the layouts ``--decode-monokernel`` serves). The engines run on the first
 ``DSV41_MONOKERNEL_TP`` visible GPUs.
 
-``test_chained_moe_decode_equals_regular_decode`` (TP4) starts the
+``test_chained_moe_decode_equals_regular_decode`` (TP4 or TP2) starts the
 monokernel engine with ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1``, which chains
 the MoE into every layer's K2 launch (build step 5), against the same
 regular engine."""
@@ -164,8 +164,6 @@ def test_chained_moe_decode_equals_regular_decode(
 ) -> None:
     """The monokernel engine with the MoE chained into K2 (the switch in
     its environment) against the regular engine."""
-    if TP != 4:
-        pytest.skip("the chained MoE builds at TP4 only")
     prompts = PROMPTS[:batch]
     regular = _generate(mode, False, prompts)
     monkeypatch.setenv("TOKENSPEED_DSV41_MONOKERNEL_MOE", "1")

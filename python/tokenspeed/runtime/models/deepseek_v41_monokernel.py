@@ -53,7 +53,7 @@ A served step of one layer runs:
    expert's E4M3 codes, the FFN seam's pre / post / comb).
 4. The MoE: the regular ``DeepseekV41DecoderLayer._forward_ffn`` (router,
    shared expert, routed MXFP4 experts, the MoE all-reduce) on K2's FFN input.
-   With ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1`` (default off; TP4 only) K2
+   With ``TOKENSPEED_DSV41_MONOKERNEL_MOE=1`` (default off; TP4 and TP2) K2
    runs the MoE itself instead (``k2.attn_wo_plan(moe=True)``, build step
    5): the router and route, the shared expert, the routed MXFP4 experts
    with the shared join and the MoE all-reduce over peer puts, after the
@@ -136,11 +136,12 @@ MAX_ATTN_SPLITS = 16
 # tolerance, not to the regular attention's bits.
 FUSED_ATTN = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN", "0") == "1"
 # The MoE chained into K2 (k2.attn_wo_plan(moe=True), build step 5): off
-# unless TOKENSPEED_DSV41_MONOKERNEL_MOE=1. TP4 only: the shared expert's
-# down GEMV refuses TP2's K (shared.down_tail). Held to the regular MoE
-# block's bits (test_deepseek_v41_k2_gfx950.py test_attn_wo_moe_equals_regular).
+# unless TOKENSPEED_DSV41_MONOKERNEL_MOE=1, at TP4 and TP2 (every chained K2
+# builds at both: test_deepseek_v41_attn_compile.py). Held to the regular
+# MoE block's bits (test_deepseek_v41_k2_gfx950.py
+# test_attn_wo_moe_equals_regular{,_tp2}).
 CHAINED_MOE = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_MOE", "0") == "1"
-CHAINED_MOE_TP = (4,)
+CHAINED_MOE_TP = (4, 2)
 
 
 def _config_dict(config) -> dict:
@@ -178,7 +179,7 @@ def model_reasons(config, mapping, *, is_gfx950: bool) -> list[str]:
     if CHAINED_MOE and attn.tp_size not in CHAINED_MOE_TP:
         out.append(
             f"TOKENSPEED_DSV41_MONOKERNEL_MOE=1 at attention TP {attn.tp_size} "
-            "(the chained MoE builds at TP4 only)"
+            "(the chained MoE builds at TP4 and TP2)"
         )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
 

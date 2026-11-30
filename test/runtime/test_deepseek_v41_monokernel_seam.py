@@ -520,19 +520,27 @@ def test_the_chained_moe_refuses_moe_layouts_it_does_not_read(
     assert any(words in r for r in out), out
 
 
-def test_the_chained_moe_is_refused_at_tp2(monkeypatch) -> None:
-    """The switch at TP2 fails startup naming it (the shared expert's down
-    GEMV refuses TP2's K); TP4 stays admitted."""
+def test_the_chained_moe_serves_tp4_and_tp2(monkeypatch, raw_experts) -> None:
+    """The switch admits both served layouts and binds a TP2 MoE (1152
+    columns a rank); a layout outside CHAINED_MOE_TP fails startup naming
+    the switch."""
     monkeypatch.setattr(mk, "CHAINED_MOE", True)
     tp2 = _mapping(tp=2, head_tp=2, moe_tp=2)
+    assert mk.model_reasons(_arch_config(), tp2, is_gfx950=True) == []
+    assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=True) == []
+    out: list[str] = []
+    assert mk.bind_moe(_moe_ffn(tp=2), 2, out) is not None and out == []
+    assert mk.bind_moe(_moe_ffn(tp=4), 2, out) is None
+    assert any("shared gate_up is not E4M3 [2304, 5120]" in r for r in out), out
+    monkeypatch.setattr(mk, "CHAINED_MOE_TP", (4,))
     reasons = mk.model_reasons(_arch_config(), tp2, is_gfx950=True)
     assert any("TOKENSPEED_DSV41_MONOKERNEL_MOE" in r for r in reasons), reasons
-    assert mk.model_reasons(_arch_config(), _mapping(), is_gfx950=True) == []
 
 
-def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch) -> None:
+@pytest.mark.parametrize("tp", mk.CHAINED_MOE_TP)
+def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch, tp) -> None:
     """With the switch the state's MoE buffers and its mailbox scratch hold
-    every served K2 with the MoE at TP4: the router's and the shared
+    every served K2 with the MoE at TP``tp``: the router's and the shared
     expert's split partials, the routed experts' scratch and the plans'
     scratch pairs (the MoE regions and peers beside the attention's)."""
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
@@ -542,9 +550,10 @@ def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch) -> None:
     )
 
     monkeypatch.setattr(mk, "CHAINED_MOE", True)
-    width = dims.inter(4)
-    buffers = mk._Buffers(torch.device("cpu"), 4)
-    pairs = mk.scratch_pairs(4)
+    d = dims.tp(tp)
+    width = dims.inter(tp)
+    buffers = mk._Buffers(torch.device("cpu"), tp)
+    pairs = mk.scratch_pairs(tp)
     for rows in range(1, mk.SERVED_MAX_ROWS + 1):
         need = {
             "router_partial": route.SPLITS * rows * dims.ROUTED,
@@ -554,12 +563,12 @@ def test_the_buffers_and_scratch_hold_every_chained_k2(monkeypatch) -> None:
         }
         for name, numel in need.items():
             assert numel <= buffers.flat[name].numel(), (rows, name)
-        plans = mk._k2_plans(rows, 4)
+        plans = mk._k2_plans(rows, tp)
         assert plans
         for plan in plans:
             assert [s.name for s in plan.stages][-1] == "moe_reduce"
             assert "moe_red" in plan.peers and plan.scratch_pairs <= pairs
         c = k2.attn_wo_constants(
-            rows, 64, 128, 512, 2, 2048, 1, 4, True, **mk._moe_args(4)
+            rows, 64, 128, 512, d.groups, d.o_rows, 1, tp, True, **mk._moe_args(tp)
         )
-        assert c["MOE"] and c["INTER"] == width
+        assert c["MOE"] and c["INTER"] == width and c["WORLD"] == tp

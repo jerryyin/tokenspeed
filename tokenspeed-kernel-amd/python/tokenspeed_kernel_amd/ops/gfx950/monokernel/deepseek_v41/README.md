@@ -503,8 +503,8 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
   `backend.select_global` on compressed layers (K2i later) -> K2
   (`attn_wo_kernel(world=4, ffn_seam=True)`) -> the regular MoE
   (`_forward_ffn`, its own all-reduce) on K2's FFN input. With
-  `TOKENSPEED_DSV41_MONOKERNEL_MOE=1` (default off; startup refuses it at
-  TP2) K2 is `attn_wo_plan(moe=True)` and the layer skips `_forward_ffn`:
+  `TOKENSPEED_DSV41_MONOKERNEL_MOE=1` (default off; TP4 and TP2) K2 is
+  `attn_wo_plan(moe=True)` and the layer skips `_forward_ffn`:
   `bind_moe` binds the BF16 gate and its bias, the shared expert's FP8
   weights and the prepared MXFP4 experts in place (refusing MegaMoE,
   Petit, a deferred finalize or other shapes), the state holds the MoE
