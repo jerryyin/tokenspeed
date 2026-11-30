@@ -118,7 +118,13 @@ def _stage1_mxfp4_direct_mfma_gluon(
     SWIGLU_LIMIT: gl.constexpr,
     SWIGLU_BETA: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
+    W_EXPERT_IN_BASE: gl.constexpr = False,
 ):
+    # W_EXPERT_IN_BASE moves the expert's W13 offset from the int32 buffer
+    # offsets into the buffer base pointer, for a W13 whose last expert ends
+    # past 2**31 bytes (DeepSeek V4.1 Flash at MoE TP2: 384 x 2304 x 2560
+    # bytes, experts 364 and above), where the int32 offsets wrapped and the
+    # loads read zeros. Smaller W13s keep the offsets as they were.
     BLOCK_K_PACKED: gl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: gl.constexpr = BLOCK_K // 32
     OUT_BLOCK_N: gl.constexpr = BLOCK_N // 2
@@ -166,6 +172,9 @@ def _stage1_mxfp4_direct_mfma_gluon(
     x_row_off = token.to(gl.int64) * stride_xm
     w_expert_off = expert.to(gl.int64) * stride_we
     s_expert_off = expert.to(gl.int64) * stride_se
+    if W_EXPERT_IN_BASE:
+        w1_ptr = w1_ptr + w_expert_off
+        w_expert_off = 0
     # The K loop's trip count is compile-time (K_PACKED). With runtime ``D``
     # Gluon emitted one load/wait/MFMA group per K tile; the constexpr bound
     # lets the backend overlap adjacent groups.
@@ -367,6 +376,7 @@ def invoke_stage1_mxfp4_mfma_decode_gluon(
         SWIGLU_LIMIT=float(swiglu_limit),
         SWIGLU_BETA=float(swiglu_beta),
         PREFETCH_TILES=prefetch_tiles,
+        W_EXPERT_IN_BASE=num_local_experts * w1.stride(0) > 2**31,
         num_warps=4 if BLOCK_N == 64 else 1,
     )
     return out

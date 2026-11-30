@@ -315,35 +315,24 @@ def test_dynamic_mxfp4_activation_moe(
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize(
-    ("intermediate_size", "table_key", "num_tokens", "takes_slot_parallel"),
-    (
-        # MoE TP2: I = 1152, slot-parallel through 12 rows (two verifies).
-        (1152, (5120, 1152, 384, 6), 6, True),
-        (1152, (5120, 1152, 384, 6), 12, True),
-        (1152, (5120, 1152, 384, 6), 24, False),
-    ),
-)
-def test_dynamic_mxfp4_dsv41_decode_takes_slot_parallel(
-    monkeypatch: pytest.MonkeyPatch,
-    intermediate_size: int,
-    table_key: tuple[int, int, int, int],
-    num_tokens: int,
-    takes_slot_parallel: bool,
+@pytest.mark.parametrize("num_tokens", [6, 12, 24])
+def test_dynamic_mxfp4_dsv41_tp2_decode_takes_slot_parallel(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
 ) -> None:
-    """DeepSeek V4.1 Flash MoE at TP2: DSpark decode rows (6 per
-    request) up to the shape's table bound take the slot-parallel direct
-    decode and match the path the shape took without its table entry (ragged
-    through 8 rows, package prefill above); rows past the bound keep that
-    path."""
+    """DeepSeek V4.1 Flash MoE at TP2 (I = 1152): DSpark decode rows through
+    two verifies (12) take the slot-parallel direct decode; 24 rows keep
+    package prefill. Every row routes to an expert at or above 364, whose W13
+    offset (expert x 2304 x 2560 bytes) passes 2**31: the direct decode read
+    zeros there while its expert offset was part of the int32 buffer offsets.
+    The reference is package prefill, which uses no such offsets, on the rows
+    repeated three times (past the slot-parallel bound)."""
     if not is_cdna4():
         pytest.skip("Dynamic MXFP4 activation is unavailable on this GPU")
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import decode_stage2
-    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
 
-    seed = 20261125 + num_tokens + 1000
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    num_experts, hidden_size, top_k = 384, 5120, 6
+    generator = torch.Generator(device="cuda").manual_seed(20261130 + num_tokens)
+    num_experts, hidden_size, intermediate_size, top_k = 384, 5120, 1152, 6
+    high_expert = 364
     raw = make_mxfp4_moe_weights(
         num_experts=num_experts,
         hidden_size=hidden_size,
@@ -351,6 +340,7 @@ def test_dynamic_mxfp4_dsv41_decode_takes_slot_parallel(
         generator=generator,
     )
     module = _make_dynamic_mxfp4_moe_module(raw)
+    assert raw["w13_weight"].numel() > 2**31
     hidden_states = torch.randn(
         (num_tokens, hidden_size),
         dtype=torch.bfloat16,
@@ -359,19 +349,29 @@ def test_dynamic_mxfp4_dsv41_decode_takes_slot_parallel(
     )
     topk_ids = torch.stack(
         [
-            torch.randperm(num_experts, device="cuda", generator=generator)[:top_k]
-            for _ in range(num_tokens)
+            torch.cat(
+                [
+                    torch.tensor(
+                        [high_expert + row % (num_experts - high_expert)],
+                        device="cuda",
+                    ),
+                    torch.randperm(high_expert, device="cuda", generator=generator)[
+                        : top_k - 1
+                    ],
+                ]
+            )
+            for row in range(num_tokens)
         ]
     ).to(torch.int32)
     topk_weights = torch.softmax(
         torch.randn((num_tokens, top_k), device="cuda", generator=generator), dim=-1
     )
 
-    def run() -> torch.Tensor:
+    def run(hidden, weights, ids) -> torch.Tensor:
         return gluon_mxfp_precomputed_mxfp4_fused_moe(
-            hidden_states,
-            topk_weights,
-            topk_ids,
+            hidden,
+            weights,
+            ids,
             module.w13_weight_triton_tensor,
             module.w2_weight_triton_tensor,
             w13_mx_scale=module.w13_precision_config.b_mx_scale,
@@ -397,24 +397,19 @@ def test_dynamic_mxfp4_dsv41_decode_takes_slot_parallel(
     monkeypatch.setattr(
         decode_stage2, "invoke_stage2_mxfp4_mfma_decode_gluon", record_stage2
     )
-    actual = run()
+    actual = run(hidden_states, topk_weights, topk_ids)
     torch.cuda.synchronize()
+    takes_slot_parallel = num_tokens <= 12
     assert slot_parallel == ([True] if takes_slot_parallel else [])
-    table = dict(moe._SLOT_PARALLEL_DIRECT_DECODE_MAX_M)
-    del table[table_key]
-    monkeypatch.setattr(moe, "_SLOT_PARALLEL_DIRECT_DECODE_MAX_M", table)
-    expected = run()
+    expected = run(
+        hidden_states.repeat(3, 1), topk_weights.repeat(3, 1), topk_ids.repeat(3, 1)
+    )[:num_tokens]
     torch.cuda.synchronize()
-    # Without the entry the shape takes the ragged path or package prefill,
-    # neither of which calls the decode stage 2: the record still holds only
-    # the first run.
+    # 3 x num_tokens >= 18 rows, past the bound: package prefill, which does not
+    # call the decode stage 2.
     assert slot_parallel == ([True] if takes_slot_parallel else [])
-    if takes_slot_parallel:
-        torch.testing.assert_close(
-            actual.float(), expected.float(), atol=2e-2, rtol=2e-2
-        )
-    else:
-        assert torch.equal(actual, expected)
+    assert expected.abs().amax(dim=1).min() > 0
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize(
