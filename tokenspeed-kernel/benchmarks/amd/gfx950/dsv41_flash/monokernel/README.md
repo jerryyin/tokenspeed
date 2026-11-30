@@ -23,7 +23,11 @@ a step tag per launch.
   the shared join and the in-kernel MoE all-reduce) on `--world` GPUs
   against the regular MoE block (router, shared expert, routed MXFP4 MoE,
   `torch.add`, Iris all-reduce), with each part timed alone, `--trace`
-  spans of the experts launch and its tile / prefetch probes. Inputs and
+  spans of the experts launch and its tile / prefetch probes;
+  `--part moe-chained` the served K2 with the MoE chained
+  (`attn_wo_plan(moe=True)`) against the step-4 K2 followed by the regular
+  MoE block on 4 GPUs (`chained_saving_us` per layer, layer 0 bit for bit
+  first, `--trace` spans of the chained launch). Inputs and
   references are the GPU tests' own. Enablement numbers, not claims.
   `--att-dispatch` prints the dispatch ordinals of the launches to trace
   with ATT; `att_experts_stages.json` is the experts launch's stage rules

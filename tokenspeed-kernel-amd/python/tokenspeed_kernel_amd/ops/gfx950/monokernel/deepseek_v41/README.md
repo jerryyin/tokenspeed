@@ -22,7 +22,7 @@ for gfx950 without a GPU, a `_gfx950` test runs on the GPU):
 | `route.py` | K2 `router`, `route` | `test_deepseek_v41_route_gfx950.py`, `test_deepseek_v41_route_compile.py` |
 | `shared.py` | K2 `sh_gate_up`, `sh_act`, `sh_down` | `test_deepseek_v41_shared_gfx950.py`, `test_deepseek_v41_shared_compile.py` |
 | `experts.py` | K2 `ex_quant`, `expert_ug`, `expert_down`, `moe_push`, `moe_reduce` | `test_deepseek_v41_experts_gfx950.py`, `test_deepseek_v41_experts_compile.py` |
-| `k2.py` | K2 launches: each stage group alone, and attention -> `wo_a` -> `wo_b` -> all-reduce -> FFN seam chained | `test_deepseek_v41_k2_gfx950.py`, `test_deepseek_v41_attn_compile.py` |
+| `k2.py` | K2 launches: each stage group alone, and attention -> `wo_a` -> `wo_b` -> all-reduce -> FFN seam (-> MoE, `moe=True`) chained | `test_deepseek_v41_k2_gfx950.py`, `test_deepseek_v41_attn_compile.py` |
 
 Not built yet: `compress`, `index_q`, `tap` (K1) and K2i; see
 [Build order](#build-order).
@@ -357,6 +357,32 @@ every placement change.
   `sh_out`. `shared_stages(WAIT=True)` makes `sh_gate_up` poll `seam_in`.
   TP4 only: TP8's gate/up split (8 over 160 groups) and TP2's down K (36
   groups, no regular tail) are not whole GEMV chunks.
+- **The MoE chained into K2** (`k2.attn_wo_plan(world=4, ffn_seam=True,
+  moe=True)`, default off; build step 5, TP4): after the FFN seam the
+  same launch runs `router` -> `route`, `ex_quant`, `sh_gate_up` ->
+  `sh_act` -> `sh_down`, `expert_ug` -> `expert_down` -> `moe_push` ->
+  `moe_reduce` (`k2.moe_stages`), each the stand-alone launches' stage
+  with the polls the chain needs: `router` issues its gate weights, then
+  polls every row's `seam_in`; `ex_quant` and `sh_gate_up` poll `seam_in`;
+  `route` raises a `route_row` flag a row, which `expert_ug` polls before
+  its `ex_q`; `expert_down` polls the `sh_out` flags of the shared down
+  tiles its columns cover before its `ex_ug` flags; `moe_reduce` writes the
+  all-reduced MoE output. The 27 MoE addresses come from a device table
+  (`k2.moe_operand_table`, `MOE_OPERANDS`), each stage loading the ones it
+  reads where it runs (as `seam.operand_table`), and the peers are loaded
+  again for the all-reduce. Placement (`k2.moe_bases`): `router` on the
+  last 60 CTAs (free of step-4 stages through 7 rows, so its weights stream
+  from launch start), the row stages after the seam's `norm` / `gate` rows
+  from CTA 160, `sh_gate_up` on the 90 CTAs before the router's, `sh_down`
+  on the last 80, `expert_ug` / `expert_down` / `moe_reduce` from CTA 0.
+  The down stage takes 64 columns a task here (`k2.MOE_DOWN_BLOCK_N`; 128
+  stand-alone): the attention and seam hold about 450 VGPRs a lane (a
+  one-wave occupancy target), and a 128-column down task then spills 18
+  VGPRs at 6 rows. TP4 builds without VGPR spill or scratch at 1-32 rows
+  (`test_deepseek_v41_attn_compile.py --moe-registers`). TP2 does not:
+  the shared expert's down GEMV refuses K 1152 (36 scale groups, not whole
+  GEMV chunks, and the regular down GEMM's K tile divides it:
+  `shared.down_tail`), so `attn_wo_plan` refuses `moe` there.
 - **Join with the routed experts**: the regular decode adds the shared
   partial to the finalized routed output with `torch.add(routed, shared)`
   (`deepseek_v41_moe.py` `forward_normal`), i.e. `bf16(f32(bf16 routed) +
@@ -432,8 +458,11 @@ groups, `wo_b` K 4096 split 4 ways like the regular GEMM) and the experts
 stage (1152 columns a rank, through the regular direct decode's 12 rows)
 build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
 tests have TP2 cases; the shared-expert stage is TP4 only (TP2's down K is
-refused, below). The runtime ([Runtime](#runtime)) launches K1 and the K2
-of step 4 at TP4 and TP2.
+refused, below). Step 5's chain into K2 exists at TP4 (the chained MoE,
+above; GPU proof pending), not at TP2 (the shared expert's down K). The
+runtime ([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and
+TP2, and the K2 with the MoE chained at TP4 with
+`TOKENSPEED_DSV41_MONOKERNEL_MOE=1`.
 
 ## Runtime
 
@@ -467,9 +496,14 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
   the regular compressor write on the KV owners, the regular indexer and
   `backend.select_global` on compressed layers (K2i later) -> K2
   (`attn_wo_kernel(world=4, ffn_seam=True)`) -> the regular MoE
-  (`_forward_ffn`, its own all-reduce) on K2's FFN input: the runtime does
-  not launch K2's router, shared-expert and expert stages. The layer
-  returns the regular boundary with the MoE output reduced.
+  (`_forward_ffn`, its own all-reduce) on K2's FFN input. With
+  `TOKENSPEED_DSV41_MONOKERNEL_MOE=1` (default off; startup refuses it at
+  TP2) K2 is `attn_wo_plan(moe=True)` and the layer skips `_forward_ffn`:
+  `bind_moe` binds the BF16 gate and its bias, the shared expert's FP8
+  weights and the prepared MXFP4 experts in place (refusing MegaMoE,
+  Petit, a deferred finalize or other shapes), the state holds the MoE
+  buffers and a per-layer MoE operand table. The layer returns the
+  regular boundary with the MoE output reduced.
 - **Metadata**: positions and requests from the backend's decode query
   metadata; the step's SWA write slots, read slots and lengths from
   `backend.monokernel_decode_window` (made once a step), the SWA and
@@ -562,7 +596,8 @@ of the table below (no code is taken):
   `test/runtime/test_deepseek_v41_monokernel_decode.py` (see
   [Runtime](#runtime)).
 - Benches: `tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/`
-  (`k1_bench.py`, `k2_bench.py --part attn|shared`; see its `README.md`).
+  (`k1_bench.py`, `k2_bench.py --part attn|shared|moe|moe-chained`; see its
+  `README.md`).
 
 ## Reference sources
 

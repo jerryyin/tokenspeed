@@ -73,8 +73,11 @@
   ``silu_and_mul_quantize_fp8_group32`` -> ``gluon_mm_mxfp8_decode_gfx950``)
   bit for bit, at TP4.
 
-The MoE (router and shared expert into this launch, then the routed
-experts) joins this launch in later steps (README, build order). Placement: both stages run
+With ``moe=True`` (``attn_wo_plan`` / ``attn_wo_constants``, ``FFN_SEAM``,
+TP4) the FFN's MoE follows the seam in ``attn_wo_kernel`` (``moe_stages``:
+router, route, shared expert, routed experts with the shared join, MoE
+all-reduce), equal to the regular decode MoE block bit for bit (README,
+"The MoE chained into K2"). Placement (``attn_kernel``): both stages run
 in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
 order and polls nothing, so the launch is deadlock-free with all 256 CTAs
 resident. Launch with ``num_warps=attn.NUM_WARPS`` and
