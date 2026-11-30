@@ -955,32 +955,26 @@ def moe_plan_stages(rows: int, inter: int, world: int) -> tuple:
     """The chained MoE's stages (``moe_bases``) in program order: each polls
     only stages before it, the FFN seam's ``seam_in`` first."""
     bases = moe_bases(rows, inter)
-    block_n = moe_config(rows, inter)["S2_BLOCK_N"]
-    ug_block_n = moe_config(rows, inter)["UG_BLOCK_N"]
+    config = moe_config(rows, inter)
     pick = lambda names: {n: bases[n] for n in names}  # noqa: E731
+    router = route.stages(pick(("router", "route")), rows, chained=True)
+    # ex_quant runs before the shared expert, the expert rounds after it.
+    expert = experts.stages(
+        pick(("ex_quant", "expert_ug", "expert_down", "moe_push", "moe_reduce")),
+        rows,
+        inter,
+        config["S2_BLOCK_N"],
+        world,
+        config["UG_BLOCK_N"],
+        chained=True,
+    )
     return (
-        route.stages(pick(("router", "route")), rows, chained=True)
-        + experts.stages(
-            pick(("ex_quant", "expert_ug", "expert_down", "moe_push", "moe_reduce")),
-            rows,
-            inter,
-            block_n,
-            world,
-            ug_block_n,
-            chained=True,
-        )[:1]
+        router
+        + expert[:1]
         + shared.stages(
             pick(("sh_gate_up", "sh_act", "sh_down")), rows, inter, wait=True
         )
-        + experts.stages(
-            pick(("ex_quant", "expert_ug", "expert_down", "moe_push", "moe_reduce")),
-            rows,
-            inter,
-            block_n,
-            world,
-            ug_block_n,
-            chained=True,
-        )[1:]
+        + expert[1:]
     )
 
 
