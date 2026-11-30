@@ -155,18 +155,32 @@ def attn_kernel(
     )
     G: gl.constexpr = schedule.grid(PLAN)
     first, rounds = schedule.stage_rounds(PLAN, "attn_split")
-    for i in range(rounds):
-        attn.attn_split_stage(
-            mb,
-            first + i * G,
-            ops,
-            shp,
-            SPLITS,
-            HEAD_BLOCKS,
-            HEAD_GROUPS,
-            HAS_GLOBAL,
-            "attn_split",
-        )
+    if schedule.has_region(PLAN, "attn_count"):
+        # The fused variant (attn_plan(fused=True)): no attn_combine.
+        for i in range(rounds):
+            attn.attn_split_fused_stage(
+                mb,
+                first + i * G,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HAS_GLOBAL,
+                "attn_split",
+            )
+    else:
+        for i in range(rounds):
+            attn.attn_split_stage(
+                mb,
+                first + i * G,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HEAD_GROUPS,
+                HAS_GLOBAL,
+                "attn_split",
+            )
     if schedule.has_stage(PLAN, "attn_combine"):
         first, rounds = schedule.stage_rounds(PLAN, "attn_combine")
         for i in range(rounds):
@@ -191,11 +205,20 @@ def attn_constants(
     swa_width: int,
     global_width: int,
     live_heads: int | None = None,
+    fused: bool = False,
 ) -> dict[str, int]:
     """The launch's compile-time split and head grouping (the regular
-    launcher's, ``selected.py`` ``selected_attention_grid``) and
-    ``attn_combine``'s live 16-head groups (``attn.live_groups``)."""
-    head_groups, head_blocks, splits = attn.grid(rows, heads, swa_width, global_width)
+    launcher's, ``selected.py`` ``selected_attention_grid``; ``fused``: the
+    decode-shaped variant's, ``attn.fused_grid``) and ``attn_combine``'s
+    live 16-head groups (``attn.live_groups``)."""
+    if fused:
+        head_groups, head_blocks, splits = attn.fused_grid(
+            rows, heads, swa_width, global_width, live_heads
+        )
+    else:
+        head_groups, head_blocks, splits = attn.grid(
+            rows, heads, swa_width, global_width
+        )
     return {
         "SPLITS": splits,
         "HEAD_BLOCKS": head_blocks,
@@ -212,7 +235,19 @@ def attn_plan(
     swa_width: int,
     global_width: int,
     live_heads: int | None = None,
+    fused: bool = False,
 ) -> Plan:
+    """``fused``: the decode-shaped variant (``attn.fused_stages``)."""
+    if fused:
+        return Plan(
+            grid=GRID,
+            stages=attn.fused_stages(
+                {"attn_split": 0}, rows, heads, swa_width, global_width, live_heads
+            ),
+            regions=attn.FUSED_REGIONS,
+            rows=rows,
+            chain=1,
+        )
     return Plan(
         grid=GRID,
         stages=attn.stages(
@@ -381,32 +416,47 @@ def attn_wo_kernel(
     )
     G: gl.constexpr = schedule.grid(PLAN)
     first, rounds = schedule.stage_rounds(PLAN, "attn_split")
-    for i in range(rounds):
-        attn.attn_split_stage(
-            mb,
-            first + i * G,
-            ops,
-            shp,
-            SPLITS,
-            HEAD_BLOCKS,
-            HEAD_GROUPS,
-            HAS_GLOBAL,
-            "attn_split",
-        )
-    first, rounds = schedule.stage_rounds(PLAN, "attn_combine")
-    for i in range(rounds):
-        attn.attn_combine_stage(
-            mb,
-            first + i * G,
-            ops,
-            shp,
-            SPLITS,
-            HEAD_BLOCKS,
-            HEAD_GROUPS,
-            GROUPS16,
-            LIVE16,
-            "attn_combine",
-        )
+    if schedule.has_region(PLAN, "attn_count"):
+        # The fused variant (attn_wo_plan(fused_attn=True)): the row's last
+        # split task merges it; no attn_combine stage.
+        for i in range(rounds):
+            attn.attn_split_fused_stage(
+                mb,
+                first + i * G,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HAS_GLOBAL,
+                "attn_split",
+            )
+    else:
+        for i in range(rounds):
+            attn.attn_split_stage(
+                mb,
+                first + i * G,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HEAD_GROUPS,
+                HAS_GLOBAL,
+                "attn_split",
+            )
+        first, rounds = schedule.stage_rounds(PLAN, "attn_combine")
+        for i in range(rounds):
+            attn.attn_combine_stage(
+                mb,
+                first + i * G,
+                ops,
+                shp,
+                SPLITS,
+                HEAD_BLOCKS,
+                HEAD_GROUPS,
+                GROUPS16,
+                LIVE16,
+                "attn_combine",
+            )
     wo.wo_a_stages(
         mb,
         wo.WoaOperands(*woa_operands),
@@ -482,6 +532,7 @@ def attn_wo_constants(
     eps: float = 1e-6,
     hc_eps: float = 1e-6,
     live_heads: int | None = None,
+    fused_attn: bool = False,
 ) -> dict[str, int]:
     """``attn_wo_kernel``'s compile-time constants: the attention's
     (``attn_constants``), wo_a's regular ``BLOCK_K`` / split count
@@ -492,7 +543,7 @@ def attn_wo_constants(
     checkpoint's ``SINKHORN_ITERS``)."""
     block_k, woa_splits = wo.wo_a_config(rows, groups)
     return {
-        **attn_constants(rows, heads, swa_width, global_width, live_heads),
+        **attn_constants(rows, heads, swa_width, global_width, live_heads, fused_attn),
         "GROUPS": groups,
         "X_ROW": heads * 512,
         "BLOCK_K": block_k,
@@ -519,6 +570,7 @@ def attn_wo_plan(
     world: int = 1,
     ffn_seam: bool = False,
     live_heads: int | None = None,
+    fused_attn: bool = False,
 ) -> Plan:
     """The chained launch: the attention, then ``wo_a`` in rounds from CTA 0
     with its row quantization on CTAs 160.., then ``wo_b`` from CTA 0 (and
@@ -531,7 +583,10 @@ def attn_wo_plan(
     ``slice`` (CTAs 0-159 after ``wo_b``: task ``t`` polls the ranks'
     tagged pairs of its columns in ``attn_red`` itself), then ``mix`` there; ``norm``
     and ``gate`` row tasks on CTAs 160.., after ``wo_a_quant`` /
-    ``wo_b_sum``. ``live_heads``: ``attn.combine_tasks``."""
+    ``wo_b_sum``. ``live_heads``: ``attn.combine_tasks``. ``fused_attn``
+    (default off): the decode-shaped attention variant (``attn.fused_stages``,
+    ``attn_split`` alone, its last task a row merges it), with ``wo_a`` on the
+    CTAs past the split's when they fit."""
     if ffn_seam and world < 2:
         raise ValueError("the FFN seam follows the attention all-reduce")
     slices = int(seam.SLICES)
@@ -545,6 +600,34 @@ def attn_wo_plan(
         if ffn_seam
         else ()
     )
+    if fused_attn:
+        att = attn.fused_stages(
+            {"attn_split": 0}, rows, heads, swa_width, global_width, live_heads
+        )
+        woa_base = (
+            att[0].tasks if att[0].tasks + wo.wo_a_tasks(rows, groups) <= GRID else 0
+        )
+        return Plan(
+            grid=GRID,
+            stages=att
+            + wo.wo_a_plan_stages(
+                {"wo_a": woa_base, "wo_a_quant": 160}, rows, groups, chained=True
+            )
+            + wo.stages(
+                {"wo_b": 0, "wo_b_sum": 160}, rows, k, chained=True, world=world
+            )
+            + ((wo.reduce_stage_def(0, rows, k),) if world > 1 and not ffn_seam else ())
+            + seam_stages,
+            regions=attn.FUSED_REGIONS
+            + wo.REGIONS
+            + (wo.peer_regions(world) if world > 1 else ())
+            + ((seam.REGIONS + seam.PUBLISH_REGIONS) if ffn_seam else ()),
+            rows=rows,
+            chain=1,
+            world=world,
+            peers=wo.PEERS if world > 1 else (),
+            flags=wo.FLAGS if world > 1 else (),
+        )
     # attn_combine on the CTAs past the split's when both fit in one round
     # (its live tasks first, so they poll at launch start instead of
     # behind a split task); else from CTA 0.

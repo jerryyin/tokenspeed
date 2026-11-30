@@ -112,6 +112,12 @@ def has_stage(plan, name):
 
 
 @gluon.constexpr_function
+def has_region(plan, name):
+    """Whether the plan has mailbox region ``name``."""
+    return name in dict(plan.plan.regions)
+
+
+@gluon.constexpr_function
 def stage_event(plan, name, point):
     """Trace slot of ``point`` (``trace.START`` .. ``trace.END``)
     of stage ``name``."""

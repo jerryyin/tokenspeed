@@ -75,12 +75,14 @@ the stages call ``selected.py``'s programs.
 
 from __future__ import annotations
 
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _BLOCK_H,
     _HEAD_DIM,
     _MAX_SPLITS,
     _REDUCE_DIM_BLOCK,
+    _TARGET_CTAS,
     _TILE_K,
     selected_attention_grid,
     selected_reduce_program,
@@ -416,9 +418,190 @@ def attn_combine_stage(
     mb.stamp(STAGE, trace.END)
 
 
+# ---------------------------------------------------------------------------
+# Decode-shaped variant (``fused``, default off): ``attn_split`` alone.
+#
+# The regular grid gives a task four 16-head groups (``HEAD_GROUPS`` 4) and
+# pads the rank's heads to 64, so at TP4 (16 real heads) a task runs one
+# live group plus the zero-query row-sum pass, and ``attn_combine`` (its own
+# CTAs, polling every split flag of the row) merges the live groups and
+# writes the padded groups no stage reads. The variant
+#
+# * gives a task one live 16-head group (``HEAD_GROUPS`` 1, ``HEAD_BLOCKS``
+#   = live groups): no padded-group work and no row-sum pass while a group's
+#   query is nonzero, and the splits fill the grid over live groups
+#   (``fused_grid``: ``min(16, tiles, 256 // (rows x live groups))``, at
+#   least 2);
+# * merges a row in the split task that arrives last (a tagged arrival
+#   count a row, ``attn_count``): no polling stage, no CTAs held for it.
+#   That task runs ``selected_reduce_program`` over the row's live groups in
+#   128-dim blocks (the regular reduce's merge, split order, sink once) and
+#   raises the ``attn_out`` flags ``wo_a`` polls (``(g R + r) 8 + b`` for the
+#   64-dim blocks ``b`` of live group ``g``).
+#
+# Padded heads' outputs are not written (no stage reads them). The partial
+# arithmetic is the regular program's for the same split boundaries, so
+# where ``fused_grid`` keeps the regular split count the output equals the
+# regular kernel's; the tests hold it to an FP64 reference at a stated
+# tolerance instead (``test_deepseek_v41_attn_fused_gfx950.py``).
+# ---------------------------------------------------------------------------
+FUSED_REGIONS = REGIONS + (("attn_count", MAX_ROWS),)
+
+
+def fused_grid(
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    live_heads: int | None = None,
+):
+    """``(head_groups, head_blocks, splits)`` of the fused variant: one
+    16-head group a task over the live groups, splits filling 256 tasks."""
+    live = live_groups(heads, live_heads)
+    if live > MAX_HEAD_BLOCKS * 4 or rows > MAX_ROWS:
+        raise ValueError(f"unsupported attention shape: {rows} rows, {heads} heads")
+    tiles = -(-swa_width // _TILE_K) + -(-global_width // _TILE_K)
+    splits = max(2, min(_MAX_SPLITS, tiles, _TARGET_CTAS // (rows * live)))
+    return 1, live, splits
+
+
+def fused_stages(
+    bases: dict[str, int],
+    rows: int,
+    heads: int,
+    swa_width: int,
+    global_width: int,
+    live_heads: int | None = None,
+) -> tuple[Stage, ...]:
+    """The fused variant's one stage, ``attn_split`` (it polls nothing)."""
+    _, head_blocks, splits = fused_grid(
+        rows, heads, swa_width, global_width, live_heads
+    )
+    (first,) = placement(bases, ("attn_split",))
+    return (
+        Stage(
+            "attn_split",
+            rows * splits * head_blocks,
+            first,
+            writes=("attn_part", "attn_out", "attn_count"),
+        ),
+    )
+
+
+@gluon.jit
+def _arrive(mb, token):
+    """Count this task's arrival in row ``token``'s ``attn_count`` pair
+    ``(tag << 32) | count`` (a stale tag restarts at 1) and return the
+    count including it. One compare-and-swap loop a task (scalar atomics
+    run on one lane; the result is the CTA's)."""
+    ptr = mb.scratch + mb._base("attn_count") + token
+    tag = mb.tag.to(gl.int64)
+    cur = gl.atomic_add(ptr, 0, sem="acquire", scope="gpu")
+    new = gl.where((cur >> 32) == tag, cur + 1, (tag << 32) | 1)
+    prev = gl.atomic_cas(ptr, cur, new, sem="acq_rel", scope="gpu")
+    while prev != cur:
+        cur = prev
+        new = gl.where((cur >> 32) == tag, cur + 1, (tag << 32) | 1)
+        prev = gl.atomic_cas(ptr, cur, new, sem="acq_rel", scope="gpu")
+    return (new & 0xFFFFFFFF).to(gl.int32)
+
+
+@gluon.jit
+def attn_split_fused_stage(
+    mb,
+    task,
+    ops,
+    shp,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCKS: gl.constexpr,
+    HAS_GLOBAL: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Program ``(task // (S HB), (task // HB) % S, task % HB)`` of the
+    selected attention with one 16-head group a task (``fused_grid``); the
+    row's last task to arrive merges the row and raises its ``attn_out``
+    flags."""
+    mb.stamp(STAGE, trace.START)
+    gl.static_assert(gl.num_warps() == 4)
+    gl.static_assert(SPLITS > 1, "the fused merge needs split partials")
+    R: gl.constexpr = schedule.rows(mb.plan)
+    mb.stamp(STAGE, trace.READY)
+    token = task // (SPLITS * HEAD_BLOCKS)
+    selected_split_program(
+        token,
+        (task // HEAD_BLOCKS) % SPLITS,
+        SPLITS,
+        task % HEAD_BLOCKS,
+        HEAD_BLOCKS,
+        ops.q,
+        ops.swa_cache,
+        ops.swa_slots,
+        ops.swa_lens,
+        ops.global_cache,
+        ops.global_slots,
+        ops.global_lens,
+        ops.attn_sink,
+        ops.out,
+        ops.part_stats,
+        ops.part_acc,
+        ops.part_row_sum,
+        ops.part_count,
+        ops.part_active,
+        shp.stride_q_t,
+        shp.stride_q_h,
+        shp.swa_page_stride,
+        shp.swa_slot_stride,
+        shp.swa_width,
+        shp.global_page_stride,
+        shp.global_slot_stride,
+        shp.global_width,
+        shp.stride_o_t,
+        shp.stride_o_h,
+        shp.softmax_scale,
+        shp.swa_capacity,
+        shp.global_capacity,
+        shp.num_heads,
+        ops.rope_positions,
+        ops.rope_cos_sin,
+        shp.stride_rope,
+        HAS_GLOBAL,
+        1,
+        BLOCK_H,
+        TILE_K,
+        D,
+        ROPE,
+        ".wt",
+    )
+    mb.stamp(STAGE, trace.COMPUTED)
+    # The partials land (write-through) before the arrival counts.
+    _extern.release_wait_vmem()
+    gl.barrier()
+    arrived = _arrive(mb, token)
+    if arrived == SPLITS * HEAD_BLOCKS:
+        gl.barrier()
+        for g in gl.static_range(HEAD_BLOCKS):
+            for b in gl.static_range(PAD_B):
+                _combine_program(
+                    mb, token, g, b, ops, shp, SPLITS, HEAD_BLOCKS, 1, PAD_DB
+                )
+        _extern.release_wait_vmem()
+        gl.barrier()
+        NW: gl.constexpr = gl.num_warps()
+        lanes = gl.arange(0, 64 * NW, gl.BlockedLayout([1], [64], [NW], [0]))
+        flag = ((lanes // LIVE_B) * R + token) * LIVE_B + lanes % LIVE_B
+        mb.put(
+            "attn_out",
+            flag,
+            gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
+            lanes < HEAD_BLOCKS * LIVE_B,
+        )
+    mb.stamp(STAGE, trace.END)
+
+
 __all__ = [
     "AttnOperands",
     "AttnShape",
+    "FUSED_REGIONS",
     "LIVE_BLOCKS",
     "PAD_BLOCKS",
     "MAX_GROUPS16",
@@ -426,8 +609,11 @@ __all__ = [
     "NUM_WARPS",
     "REGIONS",
     "attn_combine_stage",
+    "attn_split_fused_stage",
     "attn_split_stage",
     "combine_tasks",
+    "fused_grid",
+    "fused_stages",
     "grid",
     "live_groups",
     "stages",
