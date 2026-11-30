@@ -356,7 +356,9 @@ def bench_shared(rows: int, layers: int, replays: int, trace: bool = False) -> d
 # --- attention -> wo_a -> wo_b -> all-reduce -> FFN seam (TP group) ----------
 
 
-def _k2_launcher(plan, scratch, step, inputs, weights, rank, world, bases, seam_in):
+def _k2_launcher(
+    plan, scratch, step, inputs, weights, rank, world, bases, seam_in, fused_attn=False
+):
     """The test's ``_launch`` with every buffer allocated once (graph
     capture): returns the launch and its outputs."""
     import test_deepseek_v41_k2_gfx950 as tk
@@ -386,6 +388,7 @@ def _k2_launcher(plan, scratch, step, inputs, weights, rank, world, bases, seam_
         tk.EPS,
         tk.HC_EPS,
         live_heads=tk.REAL_HEADS,
+        fused_attn=fused_attn,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -477,6 +480,7 @@ def _attn_worker(
     only=None,
     att_dispatch=None,
     att_launches=3,
+    fused_attn=False,
 ):
     import test_deepseek_v41_k2_gfx950 as tk
     import torch.distributed as dist
@@ -520,6 +524,7 @@ def _attn_worker(
             world=world,
             ffn_seam=True,
             live_heads=tk.REAL_HEADS,
+            fused_attn=fused_attn,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         step = torch.full((1,), 1, dtype=torch.int32, device=dev)
@@ -547,6 +552,7 @@ def _attn_worker(
                 world,
                 state.peers.bases,
                 seam_in,
+                fused_attn,
             )
             layer.append((inputs, weights, seam_in, launch, outs))
 
@@ -697,6 +703,7 @@ def bench_attn(
     only=None,
     att_dispatch=None,
     att_launches=3,
+    fused_attn=False,
 ) -> dict:
     import torch.multiprocessing as mp
 
@@ -719,6 +726,7 @@ def bench_attn(
             only,
             att_dispatch,
             att_launches,
+            fused_attn,
         ),
         nprocs=world,
         join=True,
@@ -739,6 +747,7 @@ def bench_attn(
         "context": context,
         "layers": layers,
         "replays": replays,
+        "fused_attn": fused_attn,
         "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
         **{k: ranks[0][k] for k in ("us_per_layer", "k2_minus_step_us")},
         "regular_us": ranks[0]["regular_us"],
@@ -988,7 +997,9 @@ def _moe_worker(
 
         def reg_router(i):
             d = layer[i]
-            _, weights, ids = tr._regular(d["x"], d["w_r"], d["bias"], None, None, False)
+            _, weights, ids = tr._regular(
+                d["x"], d["w_r"], d["bias"], None, None, False
+            )
             return weights, ids
 
         def reg_shared(i):
@@ -1242,6 +1253,14 @@ def main() -> None:
         "--att-launches", type=int, default=3, help="eager launches for --att-dispatch"
     )
     parser.add_argument(
+        "--fused-attn",
+        action="store_true",
+        help="attn: the decode-shaped attention variant (attn_wo_plan(fused_attn="
+        "True): one live head group a split task, the row's last split merging; "
+        "bits_equal_layer0 then reports bit identity, which the variant does not "
+        "promise)",
+    )
+    parser.add_argument(
         "--experts-grid",
         type=int,
         choices=(256, 512),
@@ -1323,6 +1342,7 @@ def main() -> None:
                 only,
                 args.att_dispatch,
                 args.att_launches,
+                args.fused_attn,
             )
         print(json.dumps(result), flush=True)
 
