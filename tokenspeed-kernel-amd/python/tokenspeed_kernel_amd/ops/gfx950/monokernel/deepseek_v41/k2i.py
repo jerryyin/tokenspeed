@@ -113,7 +113,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
 GRID = 256
 NUM_WARPS = 4
 PAGE_ROWS = 64  # index rows a page of the index plane
-INDEX_ROW_BYTES = 68  # 64 B E2M1 + 4 UE8M0 scales a row (page-planar)
 TILE = 16 * NUM_WARPS  # score columns a tile: one page, 16 a wave
 SLICE_ALIGN = 256  # the split select's slice granularity (columns)
 # The select body's shape at 4 waves: a lane loads VW = 16 columns a
