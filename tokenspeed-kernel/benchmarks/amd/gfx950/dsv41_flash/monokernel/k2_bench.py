@@ -104,6 +104,27 @@ so the regular chain is the serialized cost, the ceiling of chaining these
 stages into the K2 launch. Inputs are the stage tests' own
 (``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
 
+``--part moe-chained`` (``--world 4`` GPUs, one process a GPU): the served
+K2 with the MoE chained (build step 5, ``attn_wo_plan(world=4,
+ffn_seam=True, moe=True)``: attention -> ``wo_a`` -> ``wo_b`` -> attention
+all-reduce -> FFN seam -> router / route, shared expert, routed experts,
+the shared join and the MoE all-reduce in one launch) against what it
+replaces in serving, the step-4 K2 launch (``--part attn``'s) followed by
+the regular MoE block on its FFN input (router GEMV + sqrt-softplus top-6,
+the shared expert's ``quantize_fp8`` -> ``mm`` ->
+``silu_and_mul_quantize_fp8_group32`` -> ``mm``, the precomputed-route
+MXFP4 MoE, ``torch.add(routed, shared)`` into the Iris producer buffer and
+``iris_all_reduce_symmetric``), on one stream. Each side bumps its own
+mailbox step once a layer, so ``chained_saving_us`` is the difference of
+the two medians per layer. Layer 0 is checked bit for bit first: the
+chained launch's FFN seam against the step-4 launch's, and its route,
+shared partial, MoE partial and MoE output against the regular MoE block
+(``test_deepseek_v41_k2_gfx950._check_moe``). The attention inputs rotate
+over ``--layers``; the MoE weights are one set (each rank's 1.7 GB of
+expert weights exceed the MALL anyway; the 13 MB of gate and shared-expert
+weights may stay cached on both sides alike). ``--trace`` adds rank 0's
+per-stage spans of one traced chained launch.
+
 ``--summarize FILE...`` (no GPU) reads files of these JSON lines, one file a
 tree or variant, and prints per file and row count: the runs, rank 0's K2
 per layer minus the step (``k2_minus_step_us``) of each run with their median
@@ -135,10 +156,12 @@ sys.path[:0] = [
 
 def summarize(paths: list) -> list:
     """``--summarize``: one row a (file, row count) of the runs in ``paths``
-    (``k2_bench --part attn`` or ``--part moe`` JSON lines), as dicts. For
-    ``--part moe`` each launch alone is summarized too (``k2_<launch>``: the
-    router, shared and experts launches; ``regular_<part>``: the regular
-    router and shared expert), median, min and max over the runs."""
+    (``k2_bench --part attn``, ``--part moe`` or ``--part moe-chained`` JSON
+    lines), as dicts. For ``--part moe`` each launch alone is summarized too
+    (``k2_<launch>``: the router, shared and experts launches;
+    ``regular_<part>``: the regular router and shared expert), for
+    ``--part moe-chained`` the per-layer saving (``chained_saving``), median,
+    min and max over the runs."""
     out = []
     for path in paths:
         runs: dict = {}
@@ -192,6 +215,11 @@ def summarize(paths: list) -> list:
                     out[-1][f"{name}_median"] = round(statistics.median(xs), 2)
                     out[-1][f"{name}_min"] = round(min(xs), 2)
                     out[-1][f"{name}_max"] = round(max(xs), 2)
+            if rs[0].get("part") == "moe-chained":
+                xs = [r["chained_saving_us"] for r in rs]
+                out[-1]["chained_saving_median"] = round(statistics.median(xs), 2)
+                out[-1]["chained_saving_min"] = round(min(xs), 2)
+                out[-1]["chained_saving_max"] = round(max(xs), 2)
     return out
 
 
@@ -363,10 +391,21 @@ def bench_shared(rows: int, layers: int, replays: int, trace: bool = False) -> d
 
 
 def _k2_launcher(
-    plan, scratch, step, inputs, weights, rank, world, bases, seam_in, fused_attn=False
+    plan,
+    scratch,
+    step,
+    inputs,
+    weights,
+    rank,
+    world,
+    bases,
+    seam_in,
+    fused_attn=False,
+    moe_weights=None,
 ):
     """The test's ``_launch`` with every buffer allocated once (graph
-    capture): returns the launch and its outputs."""
+    capture): returns the launch and its outputs (``moe_weights``: the
+    chained MoE's too, ``attn_wo_plan(moe=True)``)."""
     import test_deepseek_v41_k2_gfx950 as tk
     from tokenspeed_kernel_amd._extern import extern_compile_options
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
@@ -375,11 +414,15 @@ def _k2_launcher(
         seam,
         wo,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import HIDDEN
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+        HIDDEN,
+        inter,
+    )
 
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
     groups, k, real_heads = tk.tp_shapes(world)
+    moe = {} if moe_weights is None else dict(moe=True, inter=inter(world))
     rows = q.shape[0]
     swa, swa_slots, swa_lens, glob, global_slots, global_lens = segments
     constants = k2.attn_wo_constants(
@@ -396,6 +439,7 @@ def _k2_launcher(
         tk.HC_EPS,
         live_heads=real_heads,
         fused_attn=fused_attn,
+        **moe,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -435,6 +479,10 @@ def _k2_launcher(
     reduced = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, **dev)
     seam_operands = tk._seam_buffers(rows, seam_in, reduced)
     table = seam.operand_table(seam_operands)
+    moe_operands = moe_table = None
+    if moe_weights is not None:
+        moe_operands = tk._moe_buffers(rows, seam_operands, moe_weights, world)
+        moe_table = k2.moe_operand_table(moe_operands)
     scalars = (
         q.stride(0),
         q.stride(1),
@@ -467,10 +515,13 @@ def _k2_launcher(
             *scalars,
             PLAN=plan.key,
             **constants,
+            moe_table=moe_table,
             num_warps=attn.NUM_WARPS,
             **extern_compile_options(),
         )
 
+    if moe_weights is not None:
+        return launch, (out_b, reduced, seam_operands, moe_operands)
     return launch, (out_b, reduced, seam_operands)
 
 
@@ -764,6 +815,170 @@ def bench_attn(
         "regular_attention_us": ranks[0].get("regular_attention_us"),
         "saving_us": ranks[0]["saving_us"],
         "ranks_k2_minus_step_us": [r["k2_minus_step_us"] for r in ranks],
+        "ranks_regular_us": [r["regular_us"] for r in ranks],
+        "trace_us": ranks[0]["trace_us"],
+    }
+
+
+# --- the served K2 with the MoE chained against step-4 K2 + regular MoE ------
+
+
+def _moe_chained_worker(
+    rank, port, world, rows, context, layers, replays, trace, results
+):
+    import test_deepseek_v41_k2_gfx950 as tk
+    import torch.distributed as dist
+    from tokenspeed_kernel.ops.communication._iris import get_or_create_context
+    from tokenspeed_kernel.ops.communication.iris import (
+        create_iris_state,
+        iris_acquire_outputs,
+        iris_all_reduce_symmetric,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import attn, k2
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+        HIDDEN,
+        inter,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        dev = torch.device(f"cuda:{rank}")
+        heap = 1 << 30
+        state = create_iris_state(
+            dist.group.WORLD, rank, 0, rows * HIDDEN, torch.bfloat16, heap, dev
+        )
+        ctx = get_or_create_context(heap_size=heap)
+        groups, k, real_heads = tk.tp_shapes(world)
+        args = (rows, tk.HEADS, tk.SWA_WIDTH, tk.GLOBAL_WIDTH, groups, k)
+        common = dict(world=world, ffn_seam=True, live_heads=real_heads)
+        plan4 = k2.attn_wo_plan(*args, **common)
+        plan = k2.attn_wo_plan(*args, **common, moe=True, inter=inter(world))
+        scratch4 = ctx.zeros((plan4.scratch_pairs,), dtype=torch.int64)
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        step4 = torch.full((1,), 1, dtype=torch.int32, device=dev)
+        step = torch.full((1,), 1, dtype=torch.int32, device=dev)
+        (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
+        mw = tk._moe_weights(rank, world)
+        layer = []
+        for i in range(layers):
+            seed = 31 * rows + 1000 * rank + 7 * i
+            inputs = tk._inputs(rows, context, real_heads, True, seed)
+            weights = tk._weights(seed + 1, world)
+            seam_in = tuple(t.cuda() for t in tk._seam_inputs(rows, 77 * rows + i))
+            bases = state.peers.bases
+            launch4, outs4 = _k2_launcher(
+                plan4, scratch4, step4, inputs, weights, rank, world, bases, seam_in
+            )
+            launch, outs = _k2_launcher(
+                plan,
+                scratch,
+                step,
+                inputs,
+                weights,
+                rank,
+                world,
+                bases,
+                seam_in,
+                moe_weights=mw,
+            )
+            layer.append((launch, outs, launch4, outs4))
+
+        def regular(i: int):
+            # The switch-off served layer: the step-4 K2, then the regular
+            # MoE block on its FFN input, its partial into the Iris
+            # producer buffer and the MoE all-reduce.
+            _, _, launch4, outs4 = layer[i]
+            step4.add_(1)
+            launch4()
+            tk._moe_regular(outs4[2][8], mw, world, out=target)
+            return iris_all_reduce_symmetric(state, (target,))[0]
+
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Layer 0, bit for bit.
+        step.add_(1)
+        layer[0][0]()
+        step4.add_(1)
+        layer[0][2]()
+        torch.cuda.synchronize()
+        dist.barrier()
+        seam_ops, moe_ops = layer[0][1][2], layer[0][1][3]
+        equal = all(
+            torch.equal(a, b) for a, b in zip(seam_ops[6:11], layer[0][3][2][6:11])
+        )
+        try:
+            tk._check_moe(state, seam_ops, moe_ops, mw, world, rank)
+        except AssertionError:
+            equal = False
+        torch.cuda.synchronize()
+        dist.barrier()
+        graphs = _capture(
+            layers, step, lambda i: layer[i][0](), regular, sync=dist.barrier
+        )
+        us = {}
+        for name, g in graphs.items():
+            torch.cuda.synchronize()
+            dist.barrier()
+            us[name] = _median_us(g, replays)
+        spans = None
+        if trace:
+            for _ in range(2):  # the first traced launch compiles its build
+                torch.cuda.synchronize()
+                dist.barrier()
+                step.add_(1)
+                spans = _spans(layer[0][0], plan, attn.NUM_WARPS)
+        summary = _summary(us, layers)
+        per = summary["us_per_layer"]
+        results[rank] = {
+            "bits_equal_layer0": equal,
+            **summary,
+            "chained_us": per["k2"]["median"],
+            "chained_saving_us": per["regular"]["median"] - per["k2"]["median"],
+            "trace_us": spans,
+        }
+        torch.cuda.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def bench_moe_chained(rows, world, context, layers, replays, trace=False) -> dict:
+    import torch.multiprocessing as mp
+
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    manager = mp.Manager()
+    results = manager.dict()
+    mp.spawn(
+        _moe_chained_worker,
+        args=(port, world, rows, context, layers, replays, trace, results),
+        nprocs=world,
+        join=True,
+    )
+    ranks = [results[r] for r in range(world)]
+    return {
+        "part": "moe-chained",
+        "rows": rows,
+        "world": world,
+        "context": context,
+        "layers": layers,
+        "replays": replays,
+        "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
+        "us_per_layer": ranks[0]["us_per_layer"],
+        "k2_minus_step_us": ranks[0]["k2_minus_step_us"],
+        "ranks_k2_minus_step_us": [r["k2_minus_step_us"] for r in ranks],
+        "chained_us": ranks[0]["chained_us"],
+        "regular_us": ranks[0]["regular_us"],
+        "chained_saving_us": ranks[0]["chained_saving_us"],
+        "ranks_chained_us": [r["chained_us"] for r in ranks],
         "ranks_regular_us": [r["regular_us"] for r in ranks],
         "trace_us": ranks[0]["trace_us"],
     }
@@ -1233,7 +1448,9 @@ def main() -> None:
             print(json.dumps(row), flush=True)
         return
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--part", choices=("shared", "attn", "moe"), required=True)
+    parser.add_argument(
+        "--part", choices=("shared", "attn", "moe", "moe-chained"), required=True
+    )
     parser.add_argument("--rows", type=int, nargs="+", default=[6, 48])
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--replays", type=int, default=50)
@@ -1329,6 +1546,10 @@ def main() -> None:
         parser.error("--part moe --att-dispatch takes k2 (the experts launch)")
     if args.part == "attn" and args.world not in (2, 4):
         parser.error("--part attn serves TP4 or TP2 (--world 4 or 2)")
+    if args.part == "moe-chained" and (args.world != 4 or args.att_dispatch):
+        # The chained MoE builds at TP4 only (shared.down_tail refuses TP2's
+        # shared down K); no ATT hook for it yet.
+        parser.error("--part moe-chained is TP4 only (--world 4), without ATT")
     if args.part == "moe" and args.world != 4:
         # The stage tests' MoE inputs are TP4's (576 columns a rank), and
         # the TP2 shared expert's plan is refused (shared.down_tail).
@@ -1336,6 +1557,15 @@ def main() -> None:
     for rows in args.rows:
         if args.part == "shared":
             result = bench_shared(rows, args.layers or 16, args.replays, args.trace)
+        elif args.part == "moe-chained":
+            result = bench_moe_chained(
+                rows,
+                args.world,
+                args.context,
+                args.layers or 4,
+                args.replays,
+                args.trace,
+            )
         elif args.part == "moe":
             result = bench_moe(
                 rows,
