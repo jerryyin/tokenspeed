@@ -749,13 +749,14 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     },
     # DeepSeek V4.1 TP2 decode shapes (benchmarks/amd/gfx950/dsv41_flash/
     # decode_gemm_sweep.py, measured at M = 6 and 12, 24, 48, 96). The
-    # fallback below gave these 144-512 programs and an 8-deep ring of
-    # 128-wide K tiles, so most CUs held one program streaming its whole K
-    # serially. These fill the CUs with narrower N tiles and 4-5 way split-K
-    # (deterministic split-order reduction); bucket 256 keeps the fallback.
-    # The shared down (5120, 1152) keeps the fallback: standalone a 320-program
-    # config was 0.5 us faster, but in serving it overlaps the routed experts
-    # on the side stream and ran 9-27 us against the fallback's 7-10 us.
+    # fallback below gives these 144-512 programs of 128-wide K tiles, so
+    # most CUs hold one program streaming its whole K serially. These fill
+    # the CUs with narrower N tiles and, for wo_b and gate/up, 2-5 way
+    # split-K (deterministic split-order reduction); wq_b keeps SPLIT_K 1.
+    # Bucket 256 keeps the fallback. The shared down (5120, 1152) keeps the
+    # fallback too: a wider-grid config was faster standalone, but in serving
+    # the shared down overlaps the routed experts on the side stream, where
+    # that config was slower than the fallback.
     # wo_b
     (5120, 4096): {
         16: (16, 16, 256, 1, 1, 2, 4, 8),
