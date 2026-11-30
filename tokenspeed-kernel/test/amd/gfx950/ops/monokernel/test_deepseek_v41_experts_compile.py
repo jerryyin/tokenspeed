@@ -105,6 +105,8 @@ def regular_isa(rows: int) -> tuple[str, str]:
         "SWIGLU_LIMIT": 10.0,
         "SWIGLU_BETA": 0.0,
         "PREFETCH_TILES": 0,
+        # TP4's W13 (384 x 2560 x 1152 bytes) stays below 2**31.
+        "W_EXPERT_IN_BASE": False,
         "stride_xk": 1,
         "stride_on": 1,
         "stride_tis": 1,
