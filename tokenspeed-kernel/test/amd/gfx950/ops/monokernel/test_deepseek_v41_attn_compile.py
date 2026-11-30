@@ -720,8 +720,9 @@ def test_attn_wo_plan_chains_the_stages():
 
 
 # The chained MoE (attn_wo_plan(moe=True), build step 5): the served K2 at
-# TP4 with the router, route, shared expert, routed experts and the MoE
-# all-reduce after its FFN seam, at the served decode / verify row counts.
+# TP4 and TP2 with the router, route, shared expert, routed experts and the
+# MoE all-reduce after its FFN seam, at the served decode / verify row
+# counts.
 MOE_ROWS = [1, 6, 12]
 
 

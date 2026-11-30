@@ -104,8 +104,8 @@ so the regular chain is the serialized cost, the ceiling of chaining these
 stages into the K2 launch. Inputs are the stage tests' own
 (``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
 
-``--part moe-chained`` (``--world 4`` GPUs, one process a GPU): the served
-K2 with the MoE chained (build step 5, ``attn_wo_plan(world=4,
+``--part moe-chained`` (``--world`` GPUs, 4 or 2, one process a GPU): the
+served K2 with the MoE chained (build step 5, ``attn_wo_plan(world,
 ffn_seam=True, moe=True)``: attention -> ``wo_a`` -> ``wo_b`` -> attention
 all-reduce -> FFN seam -> router / route, shared expert, routed experts,
 the shared join and the MoE all-reduce in one launch) against what it
@@ -1549,11 +1549,11 @@ def main() -> None:
     if args.part == "attn" and args.world not in (2, 4):
         parser.error("--part attn serves TP4 or TP2 (--world 4 or 2)")
     if args.part == "moe-chained" and (args.world not in (2, 4) or args.att_dispatch):
-        # The chained MoE serves TP4 and TP2; no ATT hook for it yet.
+        # The chained MoE serves TP4 and TP2; it has no ATT hook.
         parser.error("--part moe-chained serves --world 4 or 2, without ATT")
     if args.part == "moe" and args.world != 4:
-        # The stage tests' MoE inputs are TP4's (576 columns a rank), and
-        # the TP2 shared expert's plan is refused (shared.down_tail).
+        # The stage tests' MoE inputs it takes are TP4's (576 columns a
+        # rank).
         parser.error("--part moe is TP4 only (--world 4)")
     for rows in args.rows:
         if args.part == "shared":
