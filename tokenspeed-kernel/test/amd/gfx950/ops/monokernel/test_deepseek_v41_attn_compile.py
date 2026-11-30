@@ -32,7 +32,8 @@ launches a change to shared stages may reach (``mono_isa``), and with
 ``test_deepseek_v41_experts_compile.py`` at 1 and 4 ranks instead of its
 default experts builds; ``--compare BASE NEW`` compares two such directories;
 ``--moe-registers`` prints the register table of the chained K2 with the MoE
-(``attn_wo_plan(moe=True)``) beside the step-4 K2's."""
+(``attn_wo_plan(moe=True)``) beside the step-4 K2's, ``--moe-plan`` its
+stages and scratch."""
 
 from __future__ import annotations
 
@@ -104,12 +105,18 @@ def _given(**arguments) -> dict:
     return {name: value for name, value in arguments.items() if value}
 
 
+# The LDS bytes of the last ``_build`` (the compile metadata's ``shared``;
+# Gluon's shared memory is dynamic, so the listing's fixed group segment is 0).
+LAST_LDS = [0]
+
+
 def _build(fn, signature, constants, options):
     source = gluon._runtime.GluonASTSource(
         fn, signature, constexprs=constants, attrs=_attrs(fn, signature)
     )
     compiled = triton.compile(source, target=TARGET, options=options)
     assert compiled.asm["hsaco"]
+    LAST_LDS[0] = compiled.metadata.shared
     return compiled.asm["amdgcn"]
 
 
@@ -833,12 +840,14 @@ def test_attn_wo_moe_plan():
 
 def moe_registers() -> None:
     """``--moe-registers``: the register table of the chained K2 with the
-    MoE (TP4 and TP2, rows 1 / 6 / 12, rank 1), beside the step-4 K2 it
-    extends."""
-    print("| launch | TP | rows | VGPR | SGPR | VGPR spill | SGPR spill | scratch B |")
-    print("|---|---|---|---|---|---|---|---|")
-    for tp, k in ((4, 2048), (2, TP2_K)):
-        for rows in MOE_ROWS:
+    MoE (TP4 at rows 1 / 6 / 12 and the built 8 / 16 / 32, TP2 at rows
+    1 / 6 / 12; rank 1), beside the step-4 K2 it extends, with each build's
+    LDS bytes."""
+    head = "| launch | TP | rows | VGPR | SGPR | VGPR spill | SGPR spill | scratch B |"
+    print(head + " LDS B |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for tp, k, rows_list in ((4, 2048, MOE_ROWS + [8, 16, 32]), (2, TP2_K, MOE_ROWS)):
+        for rows in rows_list:
             for name, moe in (("step-4 K2", False), ("chained K2 + MoE", True)):
                 c = attn_wo_counts(
                     rows, 512, k, world=tp, rank=1, ffn_seam=True, tp=tp, moe=moe
@@ -846,8 +855,38 @@ def moe_registers() -> None:
                 print(
                     f"| {name} | {tp} | {rows} | {c['vgpr_count']} | "
                     f"{c['sgpr_count']} | {c['vgpr_spill_count']} | "
-                    f"{c['sgpr_spill_count']} | {c['scratch_bytes']} |",
+                    f"{c['sgpr_spill_count']} | {c['scratch_bytes']} | "
+                    f"{LAST_LDS[0]} |",
                     flush=True,
+                )
+
+
+def moe_plan() -> None:
+    """``--moe-plan``: the chained K2's MoE stages (tasks @ first CTA, polls,
+    flags), its down configuration and the launch's mailbox scratch pairs,
+    at TP4 and TP2, 6 and 12 rows (no compile)."""
+    for tp, groups, k, width, live in ((4, 2, 2048, 576, 16), (2, 4, TP2_K, 1152, 32)):
+        for rows in (6, 12):
+            plan = k2.attn_wo_plan(
+                rows,
+                HEADS,
+                128,
+                512,
+                groups,
+                k,
+                world=tp,
+                ffn_seam=True,
+                live_heads=live,
+                moe=True,
+                inter=width,
+            )
+            print(f"TP{tp} rows {rows}: scratch_pairs {plan.scratch_pairs}")
+            print(f"  config {k2.moe_config(rows, width)}")
+            for s in plan.stages:
+                rounds = -(-s.tasks // plan.grid)
+                print(
+                    f"  {s.name} {s.tasks}@{s.base} ({rounds} rounds) "
+                    f"polls {list(s.reads)} raises {list(s.writes)}"
                 )
 
 
@@ -876,6 +915,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if len(sys.argv) == 2 and sys.argv[1] == "--moe-registers":
         moe_registers()
+        sys.exit(0)
+    if len(sys.argv) == 2 and sys.argv[1] == "--moe-plan":
+        moe_plan()
         sys.exit(0)
     test_attn_grid_follows_the_regular_launcher()
     print("attn grid ok")
