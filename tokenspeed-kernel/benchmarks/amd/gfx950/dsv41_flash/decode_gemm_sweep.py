@@ -2,25 +2,49 @@
 # SPDX-License-Identifier: MIT
 """Sweep tile configs of the gfx950 MXFP8 decode GEMM at DeepSeek V4.1 shapes.
 
-For each ``(N, K)`` weight shape and row count, times the config
-``_choose_config`` selects today and candidate configs through the benchmark
+For each ``(N, K)`` weight shape of the ``--shapes`` layouts (``SHAPES``: one
+decoder layer's decode GEMMs at TP2 or TP4) and row count, times the config
+``_choose_config`` selects and candidate configs through the benchmark
 harness's ``GraphTimer`` (graph replay; cold L2 = caches cleared before every
 replay, warm = not), checks each candidate's output against the selected
-config's (bit-exact count and max abs difference), and prints one JSON line
-per (shape, rows, config). Achieved bandwidth counts weight values, weight
-scales, activation and output bytes once.
+config's (bit-exact count and max abs difference), and appends one JSON line
+per (shape, rows, config) to ``--out``. Achieved bandwidth counts weight
+values, weight scales, activation and output bytes once.
 
 ``--chain L`` instead times one graph of L launches over L distinct weight
 copies (a decode step's layers), so weights stream from HBM as in serving
 with no cache clear and no per-launch events; it reports time per launch.
-``--summarize`` turns sweep JSONL into the per-bucket selected-vs-best table.
 
-Run under the GPU lease with the snapshot first on PYTHONPATH:
-  python decode_gemm_sweep.py --shapes tp2 --rows 6,12,24 --block-m 16,32 \
-      --buffers 2,4,6 --warm --out sweep.jsonl
-  python decode_gemm_sweep.py --summarize sweep.jsonl
-  python decode_gemm_sweep.py --shapes tp2 --only wo_b --rows 6,24 --chain 40 \
-      --configs '[[16,16,256,1,1,2,4,8]]' --out chain.jsonl
+A config is the kernel's 8-tuple ``(BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M,
+WARPS_N, NUM_BUFFERS, SPLIT_K, NUM_XCDS)``; ``--configs`` takes a JSON list of
+them in place of the generated candidates. A record has ``layout``,
+``shape``, ``N``, ``K``, ``rows``, ``config``, ``selected`` (the config is
+``_choose_config``'s), ``grid`` (programs), ``bitexact_frac`` and
+``max_abs_diff_vs_selected``, then ``cold_us``/``cold_tbps`` (and with
+``--warm`` ``warm_us``/``warm_tbps``), or with ``--chain`` ``chain``,
+``chain_us``, ``chain_min_us``, ``chain_max_us`` and ``chain_tbps``. A config
+whose launch or timing raises gives ``shape``, ``rows``, ``config`` and
+``error`` only.
+
+``--summarize FILE...`` reads records with both cold and warm times and, per
+(layout, shape, M bucket), prints the selected config's and the best
+candidate's times at the bucket's rows (``BUCKET_ROWS``) as a markdown
+table, then the chosen config per bucket. The best candidate minimizes the
+sum of cold and warm medians over those rows, the selected config winning
+ties; ``--plan-shapes`` names shapes whose candidates must keep ``SPLIT_K`` 1
+and ``BLOCK_K`` dividing ``K``.
+
+Run from the repository root on a gfx950 GPU (under the host's GPU lease),
+for example:
+
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/decode_gemm_sweep.py \\
+        --shapes tp2 --rows 6,12,24 --block-m 16,32 --buffers 2,4,6 --warm \\
+        --out sweep.jsonl
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/decode_gemm_sweep.py \\
+        --summarize sweep.jsonl
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/decode_gemm_sweep.py \\
+        --shapes tp2 --only wo_b --rows 6,24 --chain 40 \\
+        --configs '[[16,16,256,1,1,2,4,8]]' --out chain.jsonl
 """
 
 from __future__ import annotations
