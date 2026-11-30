@@ -23,8 +23,9 @@ for gfx950 without a GPU, a `_gfx950` test runs on the GPU):
 | `shared.py` | K2 `sh_gate_up`, `sh_act`, `sh_down` | `test_deepseek_v41_shared_gfx950.py`, `test_deepseek_v41_shared_compile.py` |
 | `experts.py` | K2 `ex_quant`, `expert_ug`, `expert_down`, `moe_push`, `moe_reduce` | `test_deepseek_v41_experts_gfx950.py`, `test_deepseek_v41_experts_compile.py` |
 | `k2.py` | K2 launches: each stage group alone, and attention -> `wo_a` -> `wo_b` -> all-reduce -> FFN seam (-> MoE, `moe=True`) chained | `test_deepseek_v41_k2_gfx950.py`, `test_deepseek_v41_attn_compile.py` |
+| `k2i.py` | K2i: `score`, `select_part`, `select_merge` (+ `block_max`, `block_part`, `block_merge` on the candidate source) | `test_deepseek_v41_k2i_gfx950.py`, `test_deepseek_v41_k2i_compile.py` |
 
-Not built yet: `compress`, `index_q`, `tap` (K1) and K2i; see
+Not built yet: `compress`, `index_q`, `tap` (K1); see
 [Build order](#build-order).
 
 ## Why two launches, not one
@@ -431,8 +432,42 @@ every placement change.
   expert's weights once a route (the regular kernel's order), and the push
   is its own row stage.
 
+- **K2i** (`k2i.py`, `k2i.k2i_kernel`; build step 6, the score and the
+  selection; default off). The regular gfx950 index path after the query
+  pack (`run_dsv41_csa2_index_topk`: `dsv41_index_logits_gfx950`, the
+  two-launch split select, and on the candidate source the block maxima
+  and the block select) runs as one launch, from the same packed queries
+  (`_pack_index_q` stays a regular launch). `score`, `R x NS x SUB` tasks
+  (at most 256): task `(r, s, j)` scores row `r`'s 64-column tiles `j,
+  j + SUB, ..` of select slice `s`, each wave the regular scorer's
+  16 x 16 x 128 `mfma_scaled` e2m1 tile a head group, `max(., 0)`, weight
+  and 16-head sum (`_qtile_score` at 4 waves x 16 columns; the launch is
+  compiled with `enable_fp_fusion=False` as the scorer is), so the logits
+  are the regular bits; it writes them through, `-inf` up to the last
+  visible 8-row block, into the launch's work buffer and raises its flag.
+  `select_part` (`R x NS`) polls its slice's `SUB` score flags and runs the
+  regular select kernel's body (`index_topk_select_program`, which
+  `gluon_dsv41_index_topk_select_gfx950` also calls; `".cv"` loads, `".wt"`
+  stores) as launch 1 of the split select; `select_merge` (`R`) runs it
+  again over the slices' survivors with the column map (and the candidate
+  map on a Reindex row), as launch 2. `NS` is the regular launcher's
+  (`split_select_slices_gfx950` at the launch's rows and logits width, a
+  Full row's live width cut on the device), and the body is an exact
+  selection with the lowest-column tie rule, so the ids, their order and
+  counts are the regular ones. The candidate source adds `block_max`
+  (`R x NS`: `gluon_dsv41_index_block_max_gfx950`'s maxima, the newest
+  visible block `+inf`), `block_part` and `block_merge` (the same split
+  select over the maxima, 2048 slots). The scratch arrays live in one work
+  buffer (`k2i.work_words`) so the launch holds 12 pointers; the select body
+  spills scalar registers to VGPR lanes as the regular select kernel does
+  (no scratch). `run_dsv41_csa2_index_topk_k2i` (`tokenspeed_kernel/ops/
+  attention/dsv41/_gluon/indexer.py`) is the `run_dsv41_csa2_index_topk`
+  drop-in that launches it; `test_deepseek_v41_k2i_compile.py --isa`
+  shows the regular select kernel's instructions unchanged.
+
 The regular kernels whose bodies moved into jit programs (`selected.py`,
-`decode_stage1.py`, `decode_stage2.py`, `sqrt_softplus_topk.py`) must keep
+`decode_stage1.py`, `decode_stage2.py`, `sqrt_softplus_topk.py`, the index
+select in `attention/dsv41/indexer.py`) must keep
 their gfx950 instructions: `test_deepseek_v41_attn_compile.py --isa DIR`
 (and `test_deepseek_v41_experts_compile.py --isa`,
 `test_deepseek_v41_route_compile.py --isa`) write them,
@@ -465,10 +500,17 @@ stage (1152 columns a rank, through the regular direct decode's 12 rows)
 build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
 tests have TP2 cases; so does the shared-expert stage (TP2's down K takes
 `front.EXACT_TAIL`, above). Step 5's chain into
-K2 exists at TP4 and TP2 (the chained MoE, above; GPU proof pending). The
-runtime ([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and
-TP2, and the K2 with the MoE chained at both with
-`TOKENSPEED_DSV41_MONOKERNEL_MOE=1`.
+K2 exists at TP4 and TP2 (the chained MoE, above; GPU proof pending). Of
+step 6, K2i exists for every index source (Full 2, 8, 14; the candidate
+source 20 with its blocks; Reindex 24-36; GPU proof pending); it has no
+tensor-parallel dimension (the 32 index heads are replicated), so the one
+build serves TP4 and TP2. `compress` and `index_q` (K1 1h, 1i) are not
+built: the compressor write, the index query projection and the query pack
+keep the regular kernels between K1 and K2i. The runtime
+([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and TP2, the
+K2 with the MoE chained at both with `TOKENSPEED_DSV41_MONOKERNEL_MOE=1`,
+and K2i on the index sources at both with
+`TOKENSPEED_DSV41_MONOKERNEL_K2I=1`.
 
 ## Runtime
 
@@ -500,7 +542,12 @@ are wired (`models/monokernel.py`, `docs/design/monokernel.md`):
 - **A layer's step**: K1 (`k1_kernel`; on a settled input, layer 0 and the
   Engram layers 1 and 14, the regular seam kernels then `front_kernel`) ->
   the regular compressor write on the KV owners, the regular indexer and
-  `backend.select_global` on compressed layers (K2i later) -> K2
+  `backend.select_global` on compressed layers (with
+  `TOKENSPEED_DSV41_MONOKERNEL_K2I=1`, default off, an index source's
+  scoring and selection is the K2i launch: `select_global(index_topk=)`
+  takes `k2i_index_topk`, the `dsv41.index_topk` contract on K2i's own
+  mailbox scratch, tagged with the layer's K1 tag; unserved inputs keep
+  `dsv41.index_topk`) -> K2
   (`attn_wo_kernel(world=4, ffn_seam=True)`) -> the regular MoE
   (`_forward_ffn`, its own all-reduce) on K2's FFN input. With
   `TOKENSPEED_DSV41_MONOKERNEL_MOE=1` (default off; TP4 and TP2) K2 is
@@ -596,14 +643,15 @@ of the table below (no code is taken):
   GPUs), from `tokenspeed-kernel/`:
   `python3 -m pytest test/amd/gfx950/ops/monokernel/test_deepseek_v41_<module>_gfx950.py`.
 - Compile tests (no GPU needed; also runnable as `python3 <file>`):
-  `test_deepseek_v41_{attn,experts,front,route,shared}_compile.py`, with
-  the `--isa` / `--mono-isa` / `--compare` options above.
+  `test_deepseek_v41_{attn,experts,front,route,shared,k2i}_compile.py`, with
+  the `--isa` / `--mono-isa` / `--compare` options above
+  (`test_deepseek_v41_k2i_compile.py --registers`: K2i's register table).
 - Runtime: `test/runtime/test_deepseek_v41_monokernel_seam.py` and
   `test/runtime/test_deepseek_v41_monokernel_decode.py` (see
   [Runtime](#runtime)).
 - Benches: `tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/`
-  (`k1_bench.py`, `k2_bench.py --part attn|shared|moe|moe-chained`; see its
-  `README.md`).
+  (`k1_bench.py`, `k2_bench.py --part attn|shared|moe|moe-chained`,
+  `k2i_bench.py`; see its `README.md`).
 
 ## Reference sources
 
