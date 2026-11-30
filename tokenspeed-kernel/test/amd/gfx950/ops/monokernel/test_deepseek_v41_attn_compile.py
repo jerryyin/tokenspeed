@@ -95,6 +95,13 @@ def _attrs(fn, signature):
     return attrs
 
 
+def _given(**arguments) -> dict:
+    """The optional builder arguments that are set (not False or None): a
+    build passes only those, so that --mono-isa also builds revisions from
+    before them."""
+    return {name: value for name, value in arguments.items() if value}
+
+
 def _build(fn, signature, constants, options):
     source = gluon._runtime.GluonASTSource(
         fn, signature, constexprs=constants, attrs=_attrs(fn, signature)
@@ -110,10 +117,8 @@ def compile_attn(
     """attn_kernel at ``rows``; a persistent launch must not spill. ``fused``:
     the decode-shaped variant (``attn_plan(fused=True)``) at TP4's 16 live
     heads."""
-    # The variant's arguments only when asked for, so that --mono-isa also
-    # builds revisions from before it.
-    variant = {"live_heads": 16, "fused": True} if fused else {}
-    plan = k2.attn_plan(rows, HEADS, swa_width, global_width, **variant)
+    optional = _given(live_heads=16 if fused else None, fused=fused)
+    plan = k2.attn_plan(rows, HEADS, swa_width, global_width, **optional)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -124,7 +129,7 @@ def compile_attn(
     constants = {
         "trace_buf": None,
         "PLAN": plan.key,
-        **k2.attn_constants(rows, HEADS, swa_width, global_width, **variant),
+        **k2.attn_constants(rows, HEADS, swa_width, global_width, **optional),
     }
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
     counts = _isa_counts(_build(k2.attn_kernel, signature, constants, options))
@@ -199,11 +204,7 @@ def compile_attn_wo(
     rank; TP2: 32 and 4), wo_b K ``k``: no VGPR spill, no scratch (SGPR
     spills to VGPR lanes are allowed, as for attn_kernel)."""
     groups, live_heads = 8 // tp, HEADS // tp
-    # The FFN seam's and the variant's arguments only when asked for, so
-    # that --mono-isa also builds revisions from before them.
-    seam = {"ffn_seam": True} if ffn_seam else {}
-    if fused_attn:
-        seam["fused_attn"] = True
+    optional = _given(ffn_seam=ffn_seam, fused_attn=fused_attn)
     # The served launch: attn_combine spreads the rank's real heads.
     plan = k2.attn_wo_plan(
         rows,
@@ -214,7 +215,7 @@ def compile_attn_wo(
         k,
         world=world,
         live_heads=live_heads,
-        **seam,
+        **optional,
     )
     signature = {
         "scratch": "*i64",
@@ -238,7 +239,7 @@ def compile_attn_wo(
             rank,
             world,
             live_heads=live_heads,
-            **seam,
+            **optional,
         ),
     }
     if world > 1:
