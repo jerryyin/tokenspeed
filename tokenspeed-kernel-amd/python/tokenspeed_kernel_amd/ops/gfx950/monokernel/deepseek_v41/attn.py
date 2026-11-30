@@ -435,7 +435,7 @@ def attn_combine_stage(
 #   least 2);
 # * merges a row in the split task that arrives last (a tagged arrival
 #   count a row, ``attn_count``): no polling stage, no CTAs held for it.
-#   That task merges the row's live groups in 256-dim blocks
+#   That task merges the row's live groups in 64-dim blocks
 #   (``_fused_merge``: ``selected_reduce_program``'s merge order, split
 #   order, sink once, with every load of a block issued at once) and
 #   raises the ``attn_out`` flags ``wo_a`` polls (``(g R + r) 8 + b`` for the
@@ -511,8 +511,12 @@ def _arrive(mb, token):
     return (new & 0xFFFFFFFF).to(gl.int32)
 
 
-# The fused merge's dim block: two 256-dim blocks a 16-head group.
-FUSED_DB = gl.constexpr(256)
+# The fused merge's dim block: eight 64-dim blocks a 16-head group (the
+# regular reduce's DIM_BLOCK). With every split's loads of a block issued at
+# once, 256- and 128-dim blocks spilled 238-270 / 34-50 VGPRs at 10 splits
+# (rows <= 25 with a global segment; test_deepseek_v41_attn_compile.py
+# test_fused_attn_*_compiles); 64-dim blocks do not spill.
+FUSED_DB = gl.constexpr(64)
 
 
 @gluon.jit
