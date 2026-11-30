@@ -304,40 +304,80 @@ def _flag_lanes(N: gl.constexpr):
 
 
 @gluon.jit
-def _page_keys(
-    cache,
+def _page_of(
     table_row,
     tile_start,
     end,
-    page_stride,
-    num_pages,
     table_width,
+    mfma: gl.constexpr,
     dot_b: gl.constexpr,
     b_scale: gl.constexpr,
 ):
-    """A Full tile: the 64 rows of one page (``_qtile_load_keys``'s loads,
-    64 columns wide); columns at or past ``end`` load as zero."""
-    page = gl.load(table_row + gl.minimum(tile_start // PAGE, table_width - 1)).to(
-        gl.int64
+    """The index page of a Full tile (its 64 rows are one page), loaded a
+    column at a time in the three layouts that use it (keys, scales, live
+    columns). Each column's address clamps to the scored end, so the
+    compiler cannot prove it uniform: a uniform load would be moved to a
+    scalar register at once, and that wait would drain every load in
+    flight; a vector load is waited for by its consumers alone."""
+    last = gl.maximum(end - 1, 0)
+    key_cols = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+    scale_cols = gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
+    out_cols = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    return (
+        _column_page(table_row, tile_start + key_cols, last, table_width),
+        _column_page(table_row, tile_start + scale_cols, last, table_width),
+        _column_page(table_row, tile_start + out_cols, last, table_width),
     )
-    page_ok = (page >= 0) & (page < num_pages)
-    base = cache + gl.where(page_ok, page, 0) * page_stride
+
+
+@gluon.jit
+def _column_page(table_row, columns, last, table_width):
+    page = gl.minimum(gl.minimum(columns, last) // PAGE, table_width - 1)
+    return gl.load(table_row + page).to(gl.int64)
+
+
+@gluon.jit
+def _full_tile(
+    ops,
+    pages,
+    tile_start,
+    end,
+    vis,
+    page_stride,
+    num_pages,
+    mfma: gl.constexpr,
+    dot_b: gl.constexpr,
+    b_scale: gl.constexpr,
+):
+    """A Full tile's keys, scales and live columns from its page ids
+    (``_page_of``): ``_qtile_load_keys``'s loads, 64 columns wide; columns
+    at or past ``end`` load as zero."""
+    key_page, scale_page, out_page = pages
     row0 = tile_start % PAGE
     dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
     columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, dot_b))[None, :]
+    key_ok = (key_page >= 0) & (key_page < num_pages)
     key = gl.load(
-        base + ((row0 + columns) * PACKED + dims),
+        ops.cache
+        + gl.where(key_ok, key_page, 0) * page_stride
+        + ((row0 + columns) * PACKED + dims),
         mask=(tile_start + columns) < end,
         other=0,
     )
     scale_columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(1, b_scale))[:, None]
     groups = gl.arange(0, SCALES, layout=gl.SliceLayout(0, b_scale))[None, :]
+    scale_ok = (scale_page >= 0) & (scale_page < num_pages)
     key_scales = gl.load(
-        base + (PAGE * PACKED + (row0 + scale_columns) * SCALES + groups),
+        ops.cache
+        + gl.where(scale_ok, scale_page, 0) * page_stride
+        + (PAGE * PACKED + (row0 + scale_columns) * SCALES + groups),
         mask=(tile_start + scale_columns) < end,
         other=127,
     )
-    return key, key_scales, page_ok
+    out_columns = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    page_ok = (out_page >= 0) & (out_page < num_pages)
+    live = (out_columns < end) & (out_columns < vis) & page_ok
+    return key, key_scales, live
 
 
 @gluon.jit
@@ -360,18 +400,18 @@ def _tile_keys(
     (``_token_tile_keys`` at 64 columns)."""
     out_columns = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
     if CANDIDATES < 0:
-        key, key_scales, page_ok = _page_keys(
-            ops.cache,
-            table_row,
+        key, key_scales, live = _full_tile(
+            ops,
+            _page_of(table_row, tile_start, end, table_width, mfma, dot_b, b_scale),
             tile_start,
             end,
+            vis,
             page_stride,
             num_pages,
-            table_width,
+            mfma,
             dot_b,
             b_scale,
         )
-        live = (out_columns < end) & (out_columns < vis) & page_ok
     else:
         dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, dot_b))[:, None]
         columns = (
@@ -470,6 +510,25 @@ def _score(q0, qs0, w0, q1, qs1, w1, key, key_scales, mfma: gl.constexpr):
     )
     heads_1 = gl.maximum(heads_1, 0.0, propagate_nan=tl.PropagateNan.ALL)
     return scores + gl.sum(heads_1 * w1[:, None], axis=0)
+
+
+@gluon.jit
+def _score_store(
+    out_row, tile_start, end, q0, qs0, w0, q1, qs1, w1, key, key_scales, live, mfma
+):
+    """One tile's logits (``_score``), written through; ``-inf`` where no
+    row is scored, nothing at or past ``end``."""
+    scores = _score(q0, qs0, w0, q1, qs1, w1, key, key_scales, mfma)
+    positions = tile_start + gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
+    # A buffer store: a write-through global store is followed by a wait
+    # for it (vmcnt 0), which would drain the key loads in flight.
+    gl.amd.cdna4.buffer_store(
+        gl.where(live, scores, -float("inf")),
+        out_row,
+        positions,
+        mask=positions < end,
+        cache=".wt",
+    )
 
 
 @gluon.jit
@@ -575,30 +634,133 @@ def score_stage(
     mb.stamp(STAGE, trace.READY)
     table_row = ops.table + r * table_stride
     out_row = logits + r * cap
-    out_columns = gl.arange(0, TILE_C, layout=gl.SliceLayout(0, mfma))
     first = col0 + j * TILE_C
-    key, key_scales, live = _tile_keys(
-        ops,
-        r,
-        table_row,
-        first,
-        end,
-        vis,
-        page_stride,
-        num_pages,
-        table_width,
-        CANDIDATES,
-        mfma,
-        dot_b,
-        b_scale,
-    )
-    for tile_start in range(first, end, SUB * TILE_C):
-        # The next tile's loads are in flight during this tile's MFMAs.
-        next_key, next_scales, next_live = _tile_keys(
+    STEP: gl.constexpr = SUB * TILE_C
+    if CANDIDATES < 0:
+        # Three key tiles in flight behind the MFMAs, and the page ids two
+        # tiles ahead of the key loads that need them: waiting for a page id
+        # leaves the later tiles' key loads in flight (vmcnt counts in issue
+        # order). The loop takes four tiles an iteration, so every carried
+        # tile keeps its registers (no copy of a load still in flight).
+        pa = _page_of(table_row, first, end, table_width, mfma, dot_b, b_scale)
+        pb = _page_of(table_row, first + STEP, end, table_width, mfma, dot_b, b_scale)
+        pc = _page_of(
+            table_row, first + 2 * STEP, end, table_width, mfma, dot_b, b_scale
+        )
+        k0, s0, l0 = _full_tile(
+            ops, pa, first, end, vis, page_stride, num_pages, mfma, dot_b, b_scale
+        )
+        p3 = _page_of(
+            table_row, first + 3 * STEP, end, table_width, mfma, dot_b, b_scale
+        )
+        k1, s1, l1 = _full_tile(
+            ops,
+            pb,
+            first + STEP,
+            end,
+            vis,
+            page_stride,
+            num_pages,
+            mfma,
+            dot_b,
+            b_scale,
+        )
+        p4 = _page_of(
+            table_row, first + 4 * STEP, end, table_width, mfma, dot_b, b_scale
+        )
+        k2, s2, l2 = _full_tile(
+            ops,
+            pc,
+            first + 2 * STEP,
+            end,
+            vis,
+            page_stride,
+            num_pages,
+            mfma,
+            dot_b,
+            b_scale,
+        )
+        for t in range(first, end, 4 * STEP):
+            p5 = _page_of(
+                table_row, t + 5 * STEP, end, table_width, mfma, dot_b, b_scale
+            )
+            k3, s3, l3 = _full_tile(
+                ops,
+                p3,
+                t + 3 * STEP,
+                end,
+                vis,
+                page_stride,
+                num_pages,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            _score_store(out_row, t, end, q0, qs0, w0, q1, qs1, w1, k0, s0, l0, mfma)
+            p6 = _page_of(
+                table_row, t + 6 * STEP, end, table_width, mfma, dot_b, b_scale
+            )
+            k0, s0, l0 = _full_tile(
+                ops,
+                p4,
+                t + 4 * STEP,
+                end,
+                vis,
+                page_stride,
+                num_pages,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            _score_store(
+                out_row, t + STEP, end, q0, qs0, w0, q1, qs1, w1, k1, s1, l1, mfma
+            )
+            p7 = _page_of(
+                table_row, t + 7 * STEP, end, table_width, mfma, dot_b, b_scale
+            )
+            k1, s1, l1 = _full_tile(
+                ops,
+                p5,
+                t + 5 * STEP,
+                end,
+                vis,
+                page_stride,
+                num_pages,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            _score_store(
+                out_row, t + 2 * STEP, end, q0, qs0, w0, q1, qs1, w1, k2, s2, l2, mfma
+            )
+            p8 = _page_of(
+                table_row, t + 8 * STEP, end, table_width, mfma, dot_b, b_scale
+            )
+            k2, s2, l2 = _full_tile(
+                ops,
+                p6,
+                t + 6 * STEP,
+                end,
+                vis,
+                page_stride,
+                num_pages,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            _score_store(
+                out_row, t + 3 * STEP, end, q0, qs0, w0, q1, qs1, w1, k3, s3, l3, mfma
+            )
+            p3 = p7
+            p4 = p8
+    else:
+        # A candidate tile's keys wait on its candidate and page lookups;
+        # the next tile's are issued before this tile's MFMAs.
+        key, key_scales, live = _tile_keys(
             ops,
             r,
             table_row,
-            tile_start + SUB * TILE_C,
+            first,
             end,
             vis,
             page_stride,
@@ -609,17 +771,40 @@ def score_stage(
             dot_b,
             b_scale,
         )
-        scores = _score(q0, qs0, w0, q1, qs1, w1, key, key_scales, mfma)
-        positions = tile_start + out_columns
-        gl.store(
-            out_row + positions,
-            gl.where(live, scores, -float("inf")),
-            mask=positions < end,
-            cache_modifier=".wt",
-        )
-        key = next_key
-        key_scales = next_scales
-        live = next_live
+        for tile_start in range(first, end, STEP):
+            next_key, next_scales, next_live = _tile_keys(
+                ops,
+                r,
+                table_row,
+                tile_start + STEP,
+                end,
+                vis,
+                page_stride,
+                num_pages,
+                table_width,
+                CANDIDATES,
+                mfma,
+                dot_b,
+                b_scale,
+            )
+            _score_store(
+                out_row,
+                tile_start,
+                end,
+                q0,
+                qs0,
+                w0,
+                q1,
+                qs1,
+                w1,
+                key,
+                key_scales,
+                live,
+                mfma,
+            )
+            key = next_key
+            key_scales = next_scales
+            live = next_live
     mb.stamp(STAGE, trace.COMPUTED)
     mb.row(r).raise_flag("k2i_score", s * SUB + j)
     mb.stamp(STAGE, trace.END)
