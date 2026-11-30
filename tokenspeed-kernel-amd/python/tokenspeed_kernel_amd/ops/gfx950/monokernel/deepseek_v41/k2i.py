@@ -123,7 +123,7 @@ SLICE_ALIGN = 256  # the split select's slice granularity (columns)
 # collects into a REGION of LDS, and 4 x (REGION - SEGMENT) keys fit the
 # row's 512 picks and the blocks' 2048, so the exact in-LDS selection
 # serves both (the three-pass fallback stays for overflow). A 1024-column
-# collect step (REGION 2048) spilled 200-800 SGPRs.
+# collect step (REGION 2048) spills far more SGPRs.
 ROW_REGION, BLOCK_REGION, SEGMENT, VW = 1024, 1024, 512, 16
 
 TILE_C = gl.constexpr(TILE)

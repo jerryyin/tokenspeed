@@ -40,14 +40,14 @@
   is the rank's BF16 ``wo_b`` partial ``[R, 5120]`` the attention
   all-reduce sums, equal to the regular ``selected_attention_rope`` ->
   grouped ``wo_a`` (``quantize=True``) -> ``gluon_mm_mxfp8_decode_gfx950``
-  chain bit for bit. TP4 (2 ``wo_a`` groups a rank) and launches with an
-  ``attn_combine`` (more than one attention split: every row count up to
-  ``MAX_ROWS``). With ``WORLD`` > 1 (``attn_wo_plan(world=)``) the launch
-  also all-reduces the partials over the tensor-parallel group in the
-  regular Iris order (``wo.py``: the producers' peer puts, then
-  ``attn_reduce``) into ``reduced``. With ``FFN_SEAM``
-  (``attn_wo_plan(world=, ffn_seam=True)``, ``WORLD`` > 1) the FFN's mHC
-  seam follows in the same launch: K1's seam stages (``seam.py``:
+  chain bit for bit. TP4 (2 ``wo_a`` groups a rank) or TP2 (4), and
+  launches with an ``attn_combine`` (more than one attention split: every
+  row count up to ``MAX_ROWS``). With ``WORLD`` > 1
+  (``attn_wo_plan(world=)``) the launch also all-reduces the partials over
+  the tensor-parallel group in the regular Iris order (``wo.py``: the
+  producers' peer puts, then ``attn_reduce``) into ``reduced``. With
+  ``FFN_SEAM`` (``attn_wo_plan(world=, ffn_seam=True)``, ``WORLD`` > 1) the
+  FFN's mHC seam follows in the same launch: K1's seam stages (``seam.py``:
   ``slice``, ``norm``, ``mix``, ``gate``) on ``seam_table``'s operands with the
   layer's ``hc_ffn_*`` weights and ``ffn_norm``, with ``attn_reduce``
   folded into ``slice``: task ``t`` sums the ranks' partials of its 32
@@ -71,16 +71,16 @@
   input's codes and scales the host supplies, equal to the regular
   ``GatedMLP`` decode chain (``gluon_mm_mxfp8_decode_gfx950`` ->
   ``silu_and_mul_quantize_fp8_group32`` -> ``gluon_mm_mxfp8_decode_gfx950``)
-  bit for bit, at TP4.
+  bit for bit, at TP4 and TP2.
 
 With ``moe=True`` (``attn_wo_plan`` / ``attn_wo_constants``, ``FFN_SEAM``,
-TP4) the FFN's MoE follows the seam in ``attn_wo_kernel`` (``moe_stages``:
-router, route, shared expert, routed experts with the shared join, MoE
-all-reduce), equal to the regular decode MoE block bit for bit (README,
-"The MoE chained into K2"). Placement (``attn_kernel``): both stages run
-in rounds from CTA 0; ``attn_split`` comes first in every CTA's program
-order and polls nothing, so the launch is deadlock-free with all 256 CTAs
-resident. Launch with ``num_warps=attn.NUM_WARPS`` and
+TP4 or TP2) the FFN's MoE follows the seam in ``attn_wo_kernel``
+(``moe_stages``: router, route, shared expert, routed experts with the
+shared join, MoE all-reduce), equal to the regular decode MoE block bit
+for bit (README, "The MoE chained into K2"). Placement (``attn_kernel``):
+both stages run in rounds from CTA 0; ``attn_split`` comes first in every
+CTA's program order and polls nothing, so the launch is deadlock-free with
+all 256 CTAs resident. Launch with ``num_warps=attn.NUM_WARPS`` and
 ``_extern.extern_compile_options()``.
 """
 
@@ -893,7 +893,7 @@ def attn_wo_constants(
 
 # expert_down's columns a task in the chained K2. The stand-alone experts
 # launch takes 128 (experts.DOWN_BLOCK_N); in the K2 launch, whose attention
-# and seam already hold about 450 VGPRs a lane (a one-wave occupancy
+# and seam already hold most of a lane's VGPRs (a one-wave occupancy
 # target, so the scheduler keeps more of a stage's loads in flight), a
 # 128-column down task spills VGPRs to scratch at 6 rows and a 64-column one
 # does not (test_deepseek_v41_attn_compile.py's MoE cases). The tile changes
@@ -903,7 +903,7 @@ MOE_DOWN_BLOCK_N = 64
 # The widest rank intermediate (expert down K) whose down task keeps the
 # regular slot-parallel schedule in the chained K2: at TP4 (576, 5 K tiles
 # of 128) a task issues the six routes' K tiles together; at TP2 (1152, 9
-# K tiles) those 54 tiles' loads spill about 835 VGPRs in the K2 build, so
+# K tiles) those 54 tiles' loads spill VGPRs in the K2 build, so
 # the down task sums the routes one after another (the regular program's
 # other schedule, SLOT_PARALLEL off: the same per-route MFMA chain over the
 # K tiles in order and the same slot-order sum, so the same bits).

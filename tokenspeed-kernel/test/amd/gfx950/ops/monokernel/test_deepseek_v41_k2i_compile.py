@@ -121,8 +121,8 @@ def compile_k2i(
     """k2i_kernel for ``kind`` at ``rows``: no VGPR spill, no scratch, LDS
     within the CU's 160 KB. Scalar registers spill to VGPR lanes (no
     memory) in the selection stages, as they do in the regular select kernel
-    whose body those stages run (``test_regular_select_compiles`` prints
-    its counts: 22 to 31 SGPRs spilled at 16 waves). ``only``: build those
+    whose body those stages run (``python3 <this file>`` prints its counts
+    beside K2i's). ``only``: build those
     stages alone (``Plan.only``); ``listing``: append the AMDGCN to it."""
     cfg = build_config(rows, kind, width, chain)
     plan = cfg["plan"] if only is None else cfg["plan"].only(only)
