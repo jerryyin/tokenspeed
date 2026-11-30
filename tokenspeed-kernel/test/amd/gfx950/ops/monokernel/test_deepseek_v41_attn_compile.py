@@ -104,9 +104,16 @@ def _build(fn, signature, constants, options):
     return compiled.asm["amdgcn"]
 
 
-def compile_attn(rows: int, swa_width: int, global_width: int) -> dict[str, int]:
-    """attn_kernel at ``rows``; a persistent launch must not spill."""
-    plan = k2.attn_plan(rows, HEADS, swa_width, global_width)
+def compile_attn(
+    rows: int, swa_width: int, global_width: int, fused: bool = False
+) -> dict[str, int]:
+    """attn_kernel at ``rows``; a persistent launch must not spill. ``fused``:
+    the decode-shaped variant (``attn_plan(fused=True)``) at TP4's 16 live
+    heads."""
+    # The variant's arguments only when asked for, so that --mono-isa also
+    # builds revisions from before it.
+    variant = {"live_heads": 16, "fused": True} if fused else {}
+    plan = k2.attn_plan(rows, HEADS, swa_width, global_width, **variant)
     signature = {
         "scratch": "*i64",
         "step": "*i32",
@@ -117,7 +124,7 @@ def compile_attn(rows: int, swa_width: int, global_width: int) -> dict[str, int]
     constants = {
         "trace_buf": None,
         "PLAN": plan.key,
-        **k2.attn_constants(rows, HEADS, swa_width, global_width),
+        **k2.attn_constants(rows, HEADS, swa_width, global_width, **variant),
     }
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
     counts = _isa_counts(_build(k2.attn_kernel, signature, constants, options))
@@ -182,15 +189,18 @@ def compile_attn_wo(
     world: int = 1,
     rank: int = 0,
     ffn_seam: bool = False,
+    fused_attn: bool = False,
 ) -> dict[str, int]:
     """attn_wo_kernel (attention -> wo_a -> wo_b in one launch, and with
     ``world`` > 1 the attention all-reduce, with ``ffn_seam`` the FFN's mHC
-    seam after it) at ``rows``, TP4 (2 wo_a groups, wo_b K ``k``): no VGPR
-    spill, no scratch (SGPR spills to VGPR lanes are allowed, as for
-    attn_kernel)."""
-    # The FFN seam's arguments only when asked for, so that --mono-isa also
-    # builds revisions from before the seam.
+    seam after it; with ``fused_attn`` the decode-shaped attention variant)
+    at ``rows``, TP4 (2 wo_a groups, wo_b K ``k``): no VGPR spill, no
+    scratch (SGPR spills to VGPR lanes are allowed, as for attn_kernel)."""
+    # The FFN seam's and the variant's arguments only when asked for, so
+    # that --mono-isa also builds revisions from before them.
     seam = {"ffn_seam": True} if ffn_seam else {}
+    if fused_attn:
+        seam["fused_attn"] = True
     # The served launch: attn_combine spreads the rank's 16 real heads.
     plan = k2.attn_wo_plan(
         rows, HEADS, 128, global_width, 2, k, world=world, live_heads=16, **seam
@@ -525,6 +535,19 @@ ATTN_WO_SEAM_ROWS = [1, 6, 8, 16, 32, 48]
 @pytest.mark.parametrize("rows", ATTN_WO_SEAM_ROWS)
 def test_attn_wo_ffn_seam_kernel_compiles(rows):
     compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True)
+
+
+@pytest.mark.parametrize(("rows", "swa_width", "global_width"), SHAPES)
+def test_fused_attn_kernel_compiles(rows, swa_width, global_width):
+    """The decode-shaped attention variant (default off) does not spill."""
+    compile_attn(rows, swa_width, global_width, fused=True)
+
+
+@pytest.mark.parametrize("rows", ATTN_WO_SEAM_ROWS)
+def test_fused_attn_wo_ffn_seam_kernel_compiles(rows):
+    """The served launch with the variant (TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN=1:
+    TP4, in-kernel all-reduce, FFN seam) does not spill."""
+    compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, fused_attn=True)
 
 
 def test_attn_wo_ffn_seam_plan():
