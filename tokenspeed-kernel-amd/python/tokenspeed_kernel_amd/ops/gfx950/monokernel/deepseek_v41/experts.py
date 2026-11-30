@@ -211,8 +211,23 @@ PEERS = ("moe_red", "moe_red_flag")
 FLAGS = ("moe_red_flag",)
 
 
+# Byte alignment ``load_strides(ALIGN=True)`` states for the experts' weight
+# strides (the checkpoint's are multiples of 2^15); ``stride_table`` refuses
+# tensors that break it.
+W_STRIDE_ALIGN_BYTES = 256
+W_STRIDE_ALIGN = gl.constexpr(W_STRIDE_ALIGN_BYTES)
+
+
 def stride_table(q_hidden_scale, w13, w13_scale, q_inter_scale, w2, w2_scale):
-    """The ``ExpertStrides`` values, as the regular invokers pass them."""
+    """The ``ExpertStrides`` values, as the regular invokers pass them. The
+    weights' expert strides must be multiples of ``W_STRIDE_ALIGN_BYTES``
+    (``load_strides(ALIGN=True)`` states it to the compiler)."""
+    for name, w in (("w13", w13), ("w2", w2)):
+        if w.stride(0) % W_STRIDE_ALIGN_BYTES:
+            raise ValueError(
+                f"{name} expert stride {w.stride(0)} is not a multiple of "
+                f"{W_STRIDE_ALIGN_BYTES} bytes"
+            )
     return [
         q_hidden_scale.stride(0),
         q_hidden_scale.stride(1),
@@ -326,20 +341,38 @@ class ExpertStrides:
 
 
 @gluon.jit
-def load_strides(strides):
+def load_strides(strides, ALIGN: gl.constexpr = False):
     """``ExpertStrides`` from the launch's int32 ``[12]`` stride table (in
     the field order; ``stride_table`` builds it), so a unit stride is not
-    specialized into a launch constant."""
+    specialized into a launch constant.
+
+    A stride read from memory carries no alignment, where the regular
+    kernels' stride arguments are specialized (divisible by 16): the stage
+    programs then load every weight tile a byte at a time
+    (``buffer_load_ubyte``, 18 for each 16-byte load; ATT of the experts
+    launch at 6 rows: 70% of stage 1's and 63% of stage 2's latency).
+    ``ALIGN`` states the two weights' expert strides as multiples of
+    ``W_STRIDE_ALIGN`` bytes: the launch then takes 72 / 120 us at 6 / 12
+    rows instead of 202 / 382 (``k2_bench.py --part moe
+    --experts-align-strides``), bits equal, but the 4-rank build spills two
+    SGPRs, which ``test_deepseek_v41_experts_compile.py`` refuses, so it is
+    off until the strides are launch constants or the spill is gone."""
+    if ALIGN:
+        w13_e = gl.multiple_of(gl.load(strides + 2), W_STRIDE_ALIGN)
+        w2_e = gl.multiple_of(gl.load(strides + 8), W_STRIDE_ALIGN)
+    else:
+        w13_e = gl.load(strides + 2)
+        w2_e = gl.load(strides + 8)
     return ExpertStrides(
         gl.load(strides + 0),
         gl.load(strides + 1),
-        gl.load(strides + 2),
+        w13_e,
         gl.load(strides + 3),
         gl.load(strides + 4),
         gl.load(strides + 5),
         gl.load(strides + 6),
         gl.load(strides + 7),
-        gl.load(strides + 8),
+        w2_e,
         gl.load(strides + 9),
         gl.load(strides + 10),
         gl.load(strides + 11),

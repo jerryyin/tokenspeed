@@ -90,7 +90,9 @@ stuck-poll fail-stop when its build allows one CTA a CU only) and
 ``--experts-x-cache .cg`` (non-volatile loads of rows other CTAs wrote:
 a speed probe, not coherent). ``--att-dispatch k2`` (``--part moe``) runs
 the ATT hook on the experts launch alone (``experts_kernel`` dispatch
-ordinals, as for ``--part attn``). Serving runs the shared expert on an aux stream,
+ordinals, as for ``--part attn``). ``--experts-align-strides`` states the
+weights' expert strides' alignment (``experts.load_strides``), which turns
+the weight tiles' byte loads into 16-byte loads. Serving runs the shared expert on an aux stream,
 so the regular chain is the serialized cost, the ceiling of chaining these
 stages into the K2 launch. Inputs are the stage tests' own
 (``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
@@ -751,6 +753,7 @@ def _moe_worker(
     experts_ug_block_n=None,
     att_dispatch=None,
     att_launches=3,
+    experts_align_strides=False,
 ):
     """``--part moe`` on one rank: the stand-alone MoE launches
     (``k2.router_kernel`` -> ``k2.shared_kernel`` -> ``k2.experts_kernel``
@@ -837,6 +840,8 @@ def _moe_worker(
             e_const["X_CACHE"] = experts_x_cache
         if experts_ug_block_n is not None:
             e_const["UG_BLOCK_N"] = experts_ug_block_n
+        if experts_align_strides:
+            e_const["ALIGN_W_STRIDES"] = True
         r_scratch = torch.zeros(r_plan.scratch_pairs, dtype=torch.int64, device=dev)
         s_scratch = torch.zeros(s_plan.scratch_pairs, dtype=torch.int64, device=dev)
         e_scratch = ctx.zeros((e_plan.scratch_pairs,), dtype=torch.int64)
@@ -1111,6 +1116,7 @@ def bench_moe(
     experts_ug_block_n=None,
     att_dispatch=None,
     att_launches=3,
+    experts_align_strides=False,
 ) -> dict:
     import torch.multiprocessing as mp
 
@@ -1137,6 +1143,7 @@ def bench_moe(
             experts_ug_block_n,
             att_dispatch,
             att_launches,
+            experts_align_strides,
         ),
         nprocs=world,
         join=True,
@@ -1162,6 +1169,7 @@ def bench_moe(
         "experts_block_n": experts_block_n,
         "experts_x_cache": experts_x_cache,
         "experts_ug_block_n": experts_ug_block_n,
+        "experts_align_strides": experts_align_strides,
         "bits_equal_layer0": all(r["bits_equal_layer0"] for r in ranks),
         "checks_layer0_rank0": r0["checks_layer0"],
         "us_per_layer": r0["us_per_layer"],
@@ -1254,6 +1262,13 @@ def main() -> None:
         help="moe: override stage 1's gate/up columns a task (the launch's "
         "by default; 64 is the regular kernel's; a probe, checked bit for bit)",
     )
+    parser.add_argument(
+        "--experts-align-strides",
+        action="store_true",
+        help="moe: state the experts' weight strides as 256-byte multiples "
+        "(experts.load_strides ALIGN; off by default: its 4-rank build spills "
+        "two SGPRs; a probe, checked bit for bit)",
+    )
     args = parser.parse_args()
     only = "k2" if args.only_k2 else "regular" if args.only_regular else None
     if args.att_dispatch is not None and args.part == "shared":
@@ -1278,6 +1293,7 @@ def main() -> None:
                 args.experts_ug_block_n,
                 args.att_dispatch,
                 args.att_launches,
+                args.experts_align_strides,
             )
         else:
             result = bench_attn(
