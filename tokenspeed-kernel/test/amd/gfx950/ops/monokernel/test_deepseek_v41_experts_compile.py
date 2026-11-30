@@ -187,7 +187,7 @@ def test_regular_stages_compile(rows):
 
 def test_experts_plan_follows_the_regular_dispatch():
     """Stage 1: a task a route and 64-column slice (18 at TP4), 128 columns
-    (9) from 12 rows; stage 2: the regular slot-parallel schedule through 32
+    (9) from 8 rows; stage 2: the regular slot-parallel schedule through 32
     rows (the regular tiles: 16 columns below 12 rows, 32 from 12), which
     the launch runs on 128-column down tasks with stage 1 prefetching 4
     tiles (``experts.stage_config``). At 48 rows the regular dispatch leaves
@@ -199,7 +199,7 @@ def test_experts_plan_follows_the_regular_dispatch():
         assert config["S2_BLOCK_N"] == expected[rows]
         assert config["S2_BLOCK_K"] == 128 and config["PREFETCH"] == 0
         launch = experts.stage_config(rows, INTER)
-        ug = 128 if rows >= 12 else 64
+        ug = 128 if rows >= 8 else 64
         assert launch == {**config, "S2_BLOCK_N": 128, "PREFETCH": 4, "UG_BLOCK_N": ug}
         assert {
             k: v
