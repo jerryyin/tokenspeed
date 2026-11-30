@@ -625,6 +625,15 @@ def test_fused_attn_wo_ffn_seam_kernel_compiles(rows):
     compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, fused_attn=True)
 
 
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_fused_attn_wo_ffn_seam_kernel_compiles_tp2(rows):
+    """The served K2 at TP2 with the variant (two live 16-head groups) does
+    not spill either."""
+    compile_attn_wo(
+        rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, fused_attn=True, tp=2
+    )
+
+
 def test_attn_wo_ffn_seam_plan():
     """The FFN seam's slice task t is attn_reduce task t folded in: it polls
     the ranks' attn_red flags of its 32 columns itself (no attn_reduce
