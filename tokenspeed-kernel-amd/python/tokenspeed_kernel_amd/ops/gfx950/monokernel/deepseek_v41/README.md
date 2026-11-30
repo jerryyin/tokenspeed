@@ -127,7 +127,7 @@ the tie rule is pinned first (ties are the medium accuracy risk in the plan).
 | 3i | `ex_quant` | S | MXFP4 (E2M1) quantization of the MoE input, as `fused/moe.py` does (`_mxfp4_quantize_block`'s arithmetic) | `_mxfp4_quantize_cdna4_scale_kernel` | `mx.py` quantizer |
 | 3j | `sh_gate_up`, `sh_act`, `sh_down` | 90 (16 rows; 180 above), S, 80 (160 above) | FP8 gate/up GEMV (1152 cols a rank at TP4, the regular 5-way K split), split sum + BF16 + clamped SwiGLU (limit 10) + group-32 FP8, FP8 down GEMV (K 576, the regular K tail) -> BF16 partial | `_forward_shared_experts` on the aux stream | vLLM `stages/moe.py` shared expert; ATOM `kernels/moe.py` |
 | 3k | `expert_ug` | S x 6 x 18 (a route and 64 gate/up columns) | the regular direct stage 1's program a task: MXFP4 x MXFP4 gate/up of the route's expert, SwiGLU (limit 10), MXFP4 requantization | `decode_stage1` | `mx.py` GEMV; Muse Spark `moe_experts.py` |
-| 3l | `expert_down`, `moe_push` | S x 320 (16 columns; 160 of 32 from 12 rows), S | the regular finalized stage 2's program a task (six routes in slot order, weighted, BF16), + shared as `torch.add`; the row put to every rank | `decode_stage2`, the `torch.add` join | Muse Spark `moe_experts.py`; ATOM / vLLM `moe.py` `down` |
+| 3l | `expert_down`, `moe_push` | S x 80 (64 columns, `experts.stage_config`), S | the regular finalized stage 2's program a task (six routes in slot order, weighted, BF16), + shared as `torch.add`; the row put to every rank | `decode_stage2`, the `torch.add` join | Muse Spark `moe_experts.py`; ATOM / vLLM `moe.py` `down` |
 | 3m | `moe_reduce` | 160 | rank-order sum -> the MoE output of the `V41HCPost` (`wo.attn_reduce_stage` on the MoE regions) | post-MoE Iris all-reduce | as 3e |
 
 A layer replaced this way removes the two graph all-reduces, the hc and
@@ -380,7 +380,9 @@ every placement change.
   `expert_ug` (rows x 6 x 18 tasks at TP4, a route and 64-column gate/up
   slice, SwiGLU limit 10 and the MXFP4 requantization fused) polls its
   row's `ex_q`; `expert_down` (a row and down column tile; the regular
-  slot-parallel schedule: 16 columns below 12 rows, 32 from 12) polls its
+  slot-parallel schedule on 64-column tiles where the regular kernel takes
+  16 below 12 rows and 32 from 12, and stage 1 prefetching 8 K tiles:
+  `experts.stage_config`, which changes no element's arithmetic) polls its
   row's 108 `ex_ug` flags, sums the six routes in slot order and with
   `JOIN` adds the shared partial as `torch.add` does; `moe_push` (a row,
   CTAs 160..) puts the joined row as BF16 pairs to every rank's `moe_red`,

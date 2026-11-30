@@ -745,8 +745,9 @@ def experts_constants(
     rank: int = 0,
     world: int = 1,
 ) -> dict[str, object]:
-    """``experts_kernel``'s constants: the regular dispatch's tiles at
-    ``rows`` (``experts.regular_config``), the SwiGLU of the checkpoint and
+    """``experts_kernel``'s constants: the launch's tiles at ``rows``
+    (``experts.stage_config``: the regular dispatch's schedule on wider down
+    tiles and a deeper stage-1 prefetch), the SwiGLU of the checkpoint and
     the MoE all-reduce's rank, world and order (``wo.attn_reduce_two_shot``:
     the post-MoE producer all-reduce has the attention one's size) and the
     stage programs' loads of rows other CTAs wrote (``X_CACHE``: every
@@ -756,7 +757,7 @@ def experts_constants(
         "WORLD": world,
         "TWO_SHOT": world > 1 and wo.attn_reduce_two_shot(rows, world),
         "INTER": inter,
-        **experts.regular_config(rows, inter),
+        **experts.stage_config(rows, inter),
         "ALPHA": float(alpha),
         "LIMIT": float(limit),
         "BETA": float(beta),
@@ -774,15 +775,15 @@ def experts_plan(
 ) -> Plan:
     # quantize rows on 160..; stage 1 then stage 2 in rounds from CTA 0;
     # at world > 1 the row pushes on 160.. and moe_reduce on 0-159.
-    # ``grid``: resident CTAs (512 = two 4-wave CTAs a CU, which a build of
-    # at most 256 / 2 VGPR pairs allows: the regular tiles' 205 VGPRs do,
-    # prefetch 8's 253 do not, and a 512 grid then hangs until the
-    # stuck-poll fail-stop; a probe of how much the rounds of latency-bound
-    # tasks cost, not a served layout). ``block_n``: the
-    # down tile's columns (the regular dispatch's by default; the launch's
-    # ``S2_BLOCK_N`` must be the same).
+    # ``grid``: resident CTAs (512 = two 4-wave CTAs a CU, which a build
+    # of at most 128 VGPR pairs a lane allows: the regular tiles' 205
+    # VGPRs did, prefetch 8's 253 (``experts.stage_config``) do not, and a
+    # 512 grid then hangs until the stuck-poll fail-stop; a probe of how
+    # much the rounds of latency-bound tasks cost, not a served layout).
+    # ``block_n``: the down tile's columns (``experts.stage_config``'s by
+    # default; the launch's ``S2_BLOCK_N`` must be the same).
     if block_n is None:
-        block_n = experts.regular_config(rows, inter)["S2_BLOCK_N"]
+        block_n = experts.stage_config(rows, inter)["S2_BLOCK_N"]
     return Plan(
         grid=grid,
         stages=experts.stages(

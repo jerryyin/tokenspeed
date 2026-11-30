@@ -46,8 +46,9 @@ Three stages run it:
   activation rows and top-k IDs read past the caches (``".cv"``), the MXFP4
   intermediate and its scales written through; flag ``task`` of ``ex_ug``.
 * ``expert_down``, the regular stage 2's programs as tasks
-  (``decode_stage2.stage2_direct_program``, the regular slot-parallel /
-  tile choice of the row count): polls its row's ``ex_ug`` flags, then, with
+  (``decode_stage2.stage2_direct_program``, the regular slot-parallel
+  choice of the row count, on wider column tiles: ``stage_config``): polls
+  its row's ``ex_ug`` flags, then, with
   ``JOIN``, adds the shared expert's BF16 tile to the BF16 routed tile as
   ``torch.add`` does; the rank's MoE partial is written through and flag
   ``task`` of ``ex_out`` raised for the MoE all-reduce.
@@ -55,7 +56,16 @@ Three stages run it:
 The instructions are the regular kernels' (the programs are their bodies),
 so every element equals the regular path's whatever the CTA's wave count:
 each is one scaled-MFMA chain over the K tiles in order and one slot-order
-route sum in one lane.
+route sum in one lane. For the same reason the launch may take other
+tiles and load depths than the regular dispatch (``stage_config``): the
+down tile's width and stage 1's prefetch depth change which elements a
+task holds and when its loads issue, not any element's arithmetic, so the
+GPU test still compares every output with ``torch.equal``. A persistent
+launch runs one task a CU at a time where the regular grid overlaps
+several programs a CU, so fewer, wider down tasks and deeper stage-1
+prefetch cut its rounds of latency-bound tasks (``k2_bench.py --part
+moe``: the experts launch at 6 rows 424 -> 200 us, at 12 rows 593 -> 379
+us, still far above the regular block's 77 / 109 us).
 
 Technique (routed experts as stages of the decode megakernel, the shared
 expert joined in the down stage's epilogue): ATOM
@@ -146,6 +156,27 @@ def regular_config(rows: int, inter: int) -> dict[str, object]:
         "S2_BLOCK_N": block_n,
         "S2_BLOCK_K": block_k,
     }
+
+
+# The launch's own choices (``stage_config``): the down stage's columns a
+# task in the slot-parallel schedule and stage 1's K-loop prefetch depth.
+DOWN_BLOCK_N = 64
+UG_PREFETCH = 8
+
+
+def stage_config(rows: int, inter: int) -> dict[str, object]:
+    """The launch's tiles at ``rows``: ``regular_config``'s slot-parallel
+    choice and down ``BLOCK_K``, with ``DOWN_BLOCK_N`` columns a down task
+    (slot-parallel only) and ``UG_PREFETCH`` stage-1 prefetch tiles. Both
+    leave every element's arithmetic as the regular kernels' (module
+    docstring); measured with ``k2_bench.py --part moe --experts-block-n
+    16|32|64|128 --experts-prefetch 0|4|8`` (64 and 128 equal at 6 rows,
+    prefetch 4 and 8 equal)."""
+    config = dict(regular_config(rows, inter))
+    if config["SLOT_PARALLEL"]:
+        config["S2_BLOCK_N"] = DOWN_BLOCK_N
+    config["PREFETCH"] = UG_PREFETCH
+    return config
 
 
 def ug_tasks(rows: int, inter: int) -> int:
@@ -675,6 +706,7 @@ __all__ = [
     "expert_stages",
     "quant_stage",
     "regular_config",
+    "stage_config",
     "load_strides",
     "peer_regions",
     "push_stage",

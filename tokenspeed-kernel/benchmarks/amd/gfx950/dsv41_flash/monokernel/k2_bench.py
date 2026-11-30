@@ -1166,16 +1166,17 @@ def main() -> None:
         "--experts-prefetch",
         type=int,
         default=None,
-        help="moe: override stage 1's K-loop prefetch depth (the regular "
-        "dispatch's choice by default; a probe)",
+        help="moe: override stage 1's K-loop prefetch depth (the launch's, "
+        "experts.stage_config, by default; 0 is the regular dispatch's; a probe)",
     )
     parser.add_argument(
         "--experts-block-n",
         type=int,
         choices=(16, 32, 64, 128),
         default=None,
-        help="moe: override the down stage's column tile (the regular "
-        "dispatch's by default; a probe, checked bit for bit)",
+        help="moe: override the down stage's column tile (the launch's, "
+        "experts.stage_config, by default; 16 below 12 rows and 32 from 12 "
+        "are the regular dispatch's; a probe, checked bit for bit)",
     )
     parser.add_argument(
         "--experts-x-cache",
