@@ -347,9 +347,7 @@ class ExpertStrides:
 
 
 @gluon.jit
-def load_strides(
-    strides, ALIGN_W13: gl.constexpr = True, ALIGN_W2: gl.constexpr = True
-):
+def load_strides(strides, ALIGN_W2: gl.constexpr = True):
     """``ExpertStrides`` from the launch's int32 ``[12]`` stride table (in
     the field order; ``stride_table`` builds it), so a unit stride is not
     specialized into a launch constant.
@@ -358,16 +356,14 @@ def load_strides(
     kernels' stride arguments are specialized (divisible by 16): the stage
     programs then load every weight tile a byte at a time
     (``buffer_load_ubyte``, 18 for each 16-byte load), and those byte loads
-    dominate the launch's latency. ``ALIGN_W13`` / ``ALIGN_W2`` state the
-    gate/up and down weights' expert strides as multiples of
-    ``W_STRIDE_ALIGN`` bytes; both are on, which keeps the 16-byte loads and
-    the bits equal either way. The 4-rank build stays spill-free with both
-    because ``k2.experts_kernel`` loads the MoE all-reduce's peers only after
-    the expert stages."""
-    if ALIGN_W13:
-        w13_e = gl.multiple_of(gl.load(strides + 2), W_STRIDE_ALIGN)
-    else:
-        w13_e = gl.load(strides + 2)
+    dominate the launch's latency. The gate/up weights' expert stride is
+    stated as a multiple of ``W_STRIDE_ALIGN`` bytes, and with ``ALIGN_W2``
+    (on; off only as ``k2_bench.py --experts-unaligned-w2``'s probe) the down
+    weights' too, which keeps the 16-byte loads; the bits are equal either
+    way. The 4-rank build stays spill-free with both because
+    ``k2.experts_kernel`` loads the MoE all-reduce's peers only after the
+    expert stages."""
+    w13_e = gl.multiple_of(gl.load(strides + 2), W_STRIDE_ALIGN)
     if ALIGN_W2:
         w2_e = gl.multiple_of(gl.load(strides + 8), W_STRIDE_ALIGN)
     else:

@@ -775,7 +775,6 @@ def experts_kernel(
     TWO_SHOT: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = 64,
-    ALIGN_W13_STRIDE: gl.constexpr = True,
     ALIGN_W2_STRIDE: gl.constexpr = True,
 ):
     """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
@@ -793,7 +792,7 @@ def experts_kernel(
     table = trace.allocate(trace_buf)
     tag = mailbox.launch_tag(step, 0)
     ops = experts.ExpertOperands(*operands)
-    st = experts.load_strides(strides, ALIGN_W13_STRIDE, ALIGN_W2_STRIDE)
+    st = experts.load_strides(strides, ALIGN_W2_STRIDE)
     # The expert stages touch no peer region: their mailbox has no peers,
     # which are loaded only for the all-reduce, so the peer deltas hold no
     # registers through the stage-1 and stage-2 rounds.
@@ -858,7 +857,6 @@ def experts_constants(
         "BETA": float(beta),
         "JOIN": join,
         "X_CACHE": ".cv",
-        "ALIGN_W13_STRIDE": True,
         "ALIGN_W2_STRIDE": True,
     }
 
