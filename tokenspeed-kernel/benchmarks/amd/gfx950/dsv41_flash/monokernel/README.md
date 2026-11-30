@@ -23,6 +23,11 @@ a step tag per launch.
   `torch.add`, Iris all-reduce), with each part timed alone, `--trace`
   spans of the experts launch and its tile / prefetch probes. Inputs and
   references are the GPU tests' own. Enablement numbers, not claims.
+  `--att-dispatch` prints the dispatch ordinals of the launches to trace
+  with ATT; `att_experts_stages.json` is the experts launch's stage rules
+  for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
+  FILE...` tabulates its JSON lines without a GPU. Its docstring shows how
+  to run it.
 - `decode_step_bench.py`: the served decode round at TP4 on the checkpoint,
   one headless engine with and one without `--decode-monokernel` (built with
   `test/runtime/test_deepseek_v41_monokernel_decode.py`'s `engine_args`),
