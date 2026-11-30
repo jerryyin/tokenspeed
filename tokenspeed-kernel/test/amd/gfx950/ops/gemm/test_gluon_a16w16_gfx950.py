@@ -901,9 +901,12 @@ def test_k_major_value_projection_row_count_does_not_recompile() -> None:
             run(rows)
 
 
-def test_grouped_decode_gemm_splitk_writes_strided_out() -> None:
+# DeepSeek V4.1 wo_a: TP4 (2 groups) and TP2 (4 groups) at the M buckets
+# the decode monokernel follows (8, 32, 64).
+@pytest.mark.parametrize(("m", "g"), [(8, 2), (8, 4), (24, 4), (48, 4)])
+def test_grouped_decode_gemm_splitk_writes_strided_out(m: int, g: int) -> None:
     torch.manual_seed(0)
-    m, g, n, k = 8, 2, 1024, 4096
+    n, k = 1024, 4096
     x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16) * 0.25
     weight = torch.randn((g, n, k), device="cuda", dtype=torch.bfloat16) * 0.25
     backing = torch.full((m, g, n + 64), 7.0, device="cuda", dtype=torch.bfloat16)

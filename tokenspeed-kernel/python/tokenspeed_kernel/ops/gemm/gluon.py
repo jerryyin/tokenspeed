@@ -655,8 +655,8 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            # Shapes with measured grouped decode GEMM configs (V4.1 wo_a TP4).
-            "batch": frozenset({2}),
+            # Shapes with grouped decode GEMM configs (V4.1 wo_a TP4, TP2).
+            "batch": frozenset({2, 4}),
             "n": frozenset({1024}),
             "k": frozenset({4096}),
             "a_inner_stride_one": frozenset({True}),
@@ -699,7 +699,7 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            "batch": frozenset({2}),
+            "batch": frozenset({2, 4}),
             "n": frozenset({1024}),
             "k": frozenset({4096}),
             "a_inner_stride_one": frozenset({True}),

@@ -2160,6 +2160,20 @@ _GROUPED_DECODE_CONFIGS: dict[
         64: (32, 32, 512, 2, 2, 2, 2, 8),
         128: (32, 32, 64, 2, 2, 3, 4, 8),
     },
+    # DeepSeek V4.1 wo_a at TP2: four 1024x4096 groups (not swept yet).
+    # TP4's configuration at each bucket, so a program does TP4's work and the
+    # launch has twice TP4's programs (256 up to 16 rows). The DeepSeek V4.1
+    # decode monokernel's wo_a stage follows these splits and BLOCK_K for its
+    # bits (monokernel/deepseek_v41/wo.py wo_a_config); at bucket 32 half the
+    # split (2) would hold twice the K range's weights a task there and spill.
+    (4, 1024, 4096): {
+        4: (16, 64, 256, 1, 4, 3, 4, 1),
+        8: (16, 64, 256, 1, 4, 3, 4, 1),
+        16: (16, 64, 256, 1, 4, 3, 4, 1),
+        32: (32, 32, 512, 2, 2, 2, 4, 1),
+        64: (32, 32, 512, 2, 2, 2, 2, 8),
+        128: (32, 32, 64, 2, 2, 3, 4, 8),
+    },
     # Absorbed MLA q_nope [M, 12, 128] against K-major w_kc: a 512-wide latent per head.
     (12, 512, 128): {
         4: (16, 32, 64, 2, 2, 2, 1, 8),
