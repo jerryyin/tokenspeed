@@ -116,11 +116,15 @@ PAGE_ROWS = 64  # index rows a page of the index plane
 INDEX_ROW_BYTES = 68  # 64 B E2M1 + 4 UE8M0 scales a row (page-planar)
 TILE = 16 * NUM_WARPS  # score columns a tile: one page, 16 a wave
 SLICE_ALIGN = 256  # the split select's slice granularity (columns)
-# The select body's LDS shape at 4 waves: a wave's region of collected keys
-# and the columns it scans a step. 4 x (REGION - SEGMENT) collected keys
-# fit the row's 512 picks (1024) and the blocks' 2048 (3072), so the exact
-# in-LDS selection serves both (the three-pass fallback stays for overflow).
-ROW_REGION, BLOCK_REGION, SEGMENT = 512, 1024, 256
+# The select body's shape at 4 waves: a lane loads VW = 16 columns a
+# histogram step (4x the regular 16-wave kernel's, so a step moves as many
+# bytes: the logits come past the caches, a memory round trip a step) and a
+# wave scans SEGMENT = 512 columns a collect step (8 a lane, 2x); a wave
+# collects into a REGION of LDS, and 4 x (REGION - SEGMENT) keys fit the
+# row's 512 picks and the blocks' 2048, so the exact in-LDS selection
+# serves both (the three-pass fallback stays for overflow). A 1024-column
+# collect step (REGION 2048) spilled 200-800 SGPRs.
+ROW_REGION, BLOCK_REGION, SEGMENT, VW = 1024, 1024, 512, 16
 
 TILE_C = gl.constexpr(TILE)
 HEADS = gl.constexpr(INDEX_HEADS)
@@ -133,6 +137,7 @@ RADIX = gl.constexpr(_SELECT_RADIX_BITS)
 ROW_REGION_C = gl.constexpr(ROW_REGION)
 BLOCK_REGION_C = gl.constexpr(BLOCK_REGION)
 SEGMENT_C = gl.constexpr(SEGMENT)
+VW_C = gl.constexpr(VW)
 
 REGIONS = ("k2i_pack", "k2i_score", "k2i_part", "k2i_bmax", "k2i_bpart")
 
@@ -1169,6 +1174,7 @@ def select_part_stage(
         VEC,
         ".cv",
         ".wt",
+        VW_C,
     )
     mb.stamp(STAGE, trace.COMPUTED)
     mb.row(r).raise_flag("k2i_part", s)
@@ -1239,6 +1245,7 @@ def select_merge_stage(
         W % 4 == 0,
         ".cv",
         "",
+        VW_C,
     )
     mb.stamp(STAGE, trace.END)
 
@@ -1376,6 +1383,7 @@ def block_part_stage(
         BVEC,
         ".cv",
         ".wt",
+        VW_C,
     )
     mb.stamp(STAGE, trace.COMPUTED)
     mb.row(r).raise_flag("k2i_bpart", s)
@@ -1446,6 +1454,7 @@ def block_merge_stage(
         MVEC,
         ".cv",
         "",
+        VW_C,
     )
     mb.stamp(STAGE, trace.END)
 

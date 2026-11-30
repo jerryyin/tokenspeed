@@ -1216,6 +1216,7 @@ def index_topk_select_program(
     VEC: gl.constexpr,  # the row capacity is a multiple of four columns
     LOAD_CACHE: gl.constexpr,  # logits / col_map loads ("" or ".cv")
     STORE_CACHE: gl.constexpr,  # row_out / val_out / row_lens stores ("" or ".wt")
+    VW: gl.constexpr,  # columns a lane loads per histogram-pass step (4)
 ):
     """The body of ``gluon_dsv41_index_topk_select_gfx950`` for query row
     ``q`` (and, with ``SPLIT``, column slice ``s`` of ``slices``). The
@@ -1225,9 +1226,9 @@ def index_topk_select_program(
     past the caches (``".cv"``) and storing what they read through
     (``".wt"``). The algorithm and the tie rule are the kernel's (below).
     """
-    BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
+    BLOCK: gl.constexpr = VW * 64 * NUM_WARPS
     BINS: gl.constexpr = 1 << RADIX_BITS
-    L: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
+    L: gl.constexpr = gl.BlockedLayout([VW], [64], [NUM_WARPS], [0])
     LBIN: gl.constexpr = gl.BlockedLayout(
         [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
     )
@@ -1725,6 +1726,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         VEC,
         "",
         "",
+        4,
     )
 
 
