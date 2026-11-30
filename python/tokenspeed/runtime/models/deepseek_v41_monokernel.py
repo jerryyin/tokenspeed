@@ -72,6 +72,7 @@ symmetric heap (K2's peers write it), reserved at packing and allocated in
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 
@@ -120,6 +121,10 @@ GLOBAL_RECORD = 288  # bytes of a compressed row (256 B E2M1 + 32 E4M3 scales)
 PAGE_ROWS = 64
 # The most attention splits of a launch (attn.selected_attention_grid's cap).
 MAX_ATTN_SPLITS = 16
+# K2's decode-shaped attention variant (k2.attn_wo_plan(fused_attn=True)):
+# off unless TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN=1. It is held to a stated
+# tolerance, not to the regular attention's bits.
+FUSED_ATTN = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN", "0") == "1"
 
 
 def _config_dict(config) -> dict:
@@ -489,6 +494,7 @@ def _k2_plans(rows: int):
                     world=TP,
                     ffn_seam=True,
                     live_heads=d.heads,
+                    fused_attn=FUSED_ATTN,
                 )
             )
         except ValueError:
@@ -805,6 +811,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             self.norm_eps,
             self.hc_eps,
             live_heads=d.heads,
+            fused_attn=FUSED_ATTN,
         )
         splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
         plan = k2.attn_wo_plan(
@@ -817,6 +824,7 @@ class DeepseekV41MonokernelLayer(MonokernelLayer):
             world=TP,
             ffn_seam=True,
             live_heads=d.heads,
+            fused_attn=FUSED_ATTN,
         )
         q = b.view("q", rows, HEADS_PADDED, HEAD_DIM)
         out = b.view("attn_out", rows, HEADS_PADDED, HEAD_DIM)
