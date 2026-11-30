@@ -27,11 +27,14 @@ GPUs are busy (``python3 <this file>``); ``--isa DIR`` also writes the
 regular kernels' AMDGCN (used to show that moving their bodies into
 ``selected_split_program`` / ``selected_reduce_program`` left the
 instructions unchanged); ``--mono-isa DIR`` writes those of the monokernel
-launches a change to shared stages may reach (``mono_isa``); ``--compare
-BASE NEW`` compares two such directories."""
+launches a change to shared stages may reach (``mono_isa``), and with
+``MONO_ISA_EXPERTS_ALL=1`` ``experts_kernel`` at every row count of
+``test_deepseek_v41_experts_compile.py`` at 1 and 4 ranks instead of its
+default experts builds; ``--compare BASE NEW`` compares two such directories."""
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -367,6 +370,20 @@ def mono_isa(out: Path) -> None:
                     lambda r=rows: experts_compile.compile_experts(r, world=4),
                 )
             )
+    if os.environ.get("MONO_ISA_EXPERTS_ALL") == "1":
+        # every row count of the experts compile test, at 1 and 4 ranks
+        builds = [b for b in builds if not b[0].startswith("experts")]
+        for world in (1, 4):
+            for rows in experts_compile.ROWS:
+                builds.append(
+                    (
+                        f"experts{world}-r{rows}",
+                        experts_compile,
+                        lambda r=rows, w=world: experts_compile.compile_experts(
+                            r, world=w
+                        ),
+                    )
+                )
     for name, owner, build in builds:
         owner._isa_counts = capture
         try:
