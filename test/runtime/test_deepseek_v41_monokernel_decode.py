@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """DeepSeek V4.1 decode with ``--decode-monokernel`` equals the regular decode
-bit for bit (4 GPUs, the real checkpoint, TP4).
+bit for bit (the real checkpoint, TP4 on 4 GPUs or TP2 on 2).
 
 Two headless TokenSpeed engines serve the same checkpoint one after the
 other, the regular one and one with ``--decode-monokernel``, and each
@@ -38,9 +38,11 @@ real weights needs a loader option first; every layer here is a monokernel
 layer, which a few-layer test would only sample.
 
 Environment: ``DSV41_MONOKERNEL_MODEL`` (the checkpoint directory; the test
-skips without it) and ``DSV41_MONOKERNEL_ARGS`` (more server arguments, for
-example the serving recipe's, shell-quoted). The engines run at TP4 on the
-first 4 visible GPUs."""
+skips without it), ``DSV41_MONOKERNEL_ARGS`` (more server arguments, for
+example the serving recipe's, shell-quoted) and ``DSV41_MONOKERNEL_TP`` (the
+engines' tensor-parallel size, 4 by default or 2: attention TP over MoE TP,
+the layouts ``--decode-monokernel`` serves). The engines run on the first
+``DSV41_MONOKERNEL_TP`` visible GPUs."""
 
 from __future__ import annotations
 
@@ -71,6 +73,9 @@ PROMPTS = (
     "12 * 17 =",
 )
 GREEDY = {"temperature": 0.0, "max_new_tokens": 24, "ignore_eos": True}
+TP = int(os.environ.get("DSV41_MONOKERNEL_TP", "4"))
+if TP not in (2, 4):
+    raise ValueError(f"DSV41_MONOKERNEL_TP={TP}: the monokernels serve TP4 or TP2")
 MODES = {
     "eager": ["--enforce-eager"],
     "graph": ["--cudagraph-capture-sizes", "1", "2", "4"],
@@ -82,8 +87,10 @@ def engine_args(
     monokernel: bool,
     max_model_len: int = 4096,
     logprobs: bool = True,
+    tp: int | None = None,
 ) -> list[str]:
-    """The engine command line of this test's TP4 engines: ``mode_args``
+    """The engine command line of this test's engines at tensor-parallel
+    size ``tp`` (``DSV41_MONOKERNEL_TP`` when None): ``mode_args``
     (``MODES``' values or other graph flags), ``DSV41_MONOKERNEL_ARGS`` and
     ``--decode-monokernel`` when ``monokernel``; ``logprobs=False`` drops
     ``--enable-output-logprobs`` (synthetic acceptance refuses it). The
@@ -94,7 +101,7 @@ def engine_args(
         "--model",
         MODEL,
         "--tensor-parallel-size",
-        "4",
+        str(TP if tp is None else tp),
         "--max-model-len",
         str(max_model_len),
         # The checkpoint's tokenizer runs its encoding/encoding.py.

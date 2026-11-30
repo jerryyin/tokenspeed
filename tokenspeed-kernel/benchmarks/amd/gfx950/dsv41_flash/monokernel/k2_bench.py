@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """Time the DeepSeek V4.1 K2 launches against the regular gfx950 kernels
-they replace, at TP4 (enablement numbers for iteration, not claims).
+they replace, at TP4 (``--part attn``: and TP2) (enablement numbers for
+iteration, not claims).
 
 ``--part shared`` (one GPU): the shared-expert launch (``k2.shared_kernel``)
 against the regular decode shared expert, ``mm(quant="mxfp8")`` gate/up ->
@@ -28,7 +29,9 @@ against the regular decode shared expert, ``mm(quant="mxfp8")`` gate/up ->
 ``--part attn`` (``--world`` GPUs, one process a GPU, the TP group): the
 chained launch ``k2.attn_wo_kernel`` with the in-kernel attention all-reduce
 and the FFN mHC seam (``attn_wo_plan(world, ffn_seam=True)``) against the
-regular chain on one stream: ``selected_attention_rope`` -> the grouped
+regular chain on one stream (``--world 4``: TP4's per-rank shapes;
+``--world 2``: TP2's, 32 heads, 4 ``wo_a`` groups and ``wo_b`` K 4096,
+``test_deepseek_v41_k2_gfx950.py`` ``tp_shapes``): ``selected_attention_rope`` -> the grouped
 ``wo_a`` decode GEMM with its quantizing epilogue -> the ``wo_b`` decode
 GEMM into the Iris producer buffer -> ``iris_all_reduce_symmetric`` ->
 ``mhc_post`` -> ``mhc_apply_pre`` (``ffn_norm``) -> ``quantize_fp8``
@@ -52,6 +55,9 @@ Run from the repository root under the host's GPU lease, for example:
     HIP_VISIBLE_DEVICES=0,1,2,3 python \\
         tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/k2_bench.py \\
         --part attn --rows 6 48 --layers 4 --replays 50
+    HIP_VISIBLE_DEVICES=6,7 python \\
+        tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/k2_bench.py \\
+        --part attn --world 2 --rows 6 12 24 48 --layers 4 --replays 50
 
 The output is one JSON line per row count: median us per layer of each side
 over ``--replays`` graph replays (each replay ``--layers`` launches), with the
@@ -373,6 +379,7 @@ def _k2_launcher(
 
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
+    groups, k, real_heads = tk.tp_shapes(world)
     rows = q.shape[0]
     swa, swa_slots, swa_lens, glob, global_slots, global_lens = segments
     constants = k2.attn_wo_constants(
@@ -380,14 +387,14 @@ def _k2_launcher(
         tk.HEADS,
         tk.SWA_WIDTH,
         tk.GLOBAL_WIDTH,
-        tk.GROUPS,
-        tk.K,
+        groups,
+        k,
         rank,
         world,
         True,
         tk.EPS,
         tk.HC_EPS,
-        live_heads=tk.REAL_HEADS,
+        live_heads=real_heads,
         fused_attn=fused_attn,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
@@ -406,7 +413,7 @@ def _k2_launcher(
         positions,
         cos_sin,
     )
-    cols = tk.GROUPS * wo.WOA_N
+    cols = groups * wo.WOA_N
     codes = torch.empty((rows, cols), dtype=torch.uint8, **dev)
     scales = torch.empty((rows, cols // 32), dtype=torch.uint8, **dev)
     woa_operands = (
@@ -514,22 +521,25 @@ def _attn_worker(
             dist.group.WORLD, rank, 0, rows * HIDDEN, torch.bfloat16, heap, dev
         )
         ctx = get_or_create_context(heap_size=heap)
+        # The TP's per-rank shapes (TP4: 16 heads, 2 wo_a groups, wo_b K
+        # 2048; TP2: 32, 4, 4096).
+        groups, k, real_heads = tk.tp_shapes(world)
         plan = k2.attn_wo_plan(
             rows,
             tk.HEADS,
             tk.SWA_WIDTH,
             tk.GLOBAL_WIDTH,
-            tk.GROUPS,
-            tk.K,
+            groups,
+            k,
             world=world,
             ffn_seam=True,
-            live_heads=tk.REAL_HEADS,
+            live_heads=real_heads,
             fused_attn=fused_attn,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         step = torch.full((1,), 1, dtype=torch.int32, device=dev)
         counters = torch.zeros(
-            max(1, gluon_mm_mxfp8_decode_num_counters_gfx950(rows, HIDDEN, tk.K)),
+            max(1, gluon_mm_mxfp8_decode_num_counters_gfx950(rows, HIDDEN, k)),
             dtype=torch.int32,
             device=dev,
         )
@@ -539,8 +549,8 @@ def _attn_worker(
             # Each rank its own heads' query, caches and weights; the seam's
             # residual streams and mixes are replicated (one seed a layer).
             seed = 31 * rows + 1000 * rank + 7 * i
-            inputs = tk._inputs(rows, context, tk.REAL_HEADS, True, seed)
-            weights = tk._weights(seed + 1)
+            inputs = tk._inputs(rows, context, real_heads, True, seed)
+            weights = tk._weights(seed + 1, world)
             seam_in = tuple(t.cuda() for t in tk._seam_inputs(rows, 77 * rows + i))
             launch, outs = _k2_launcher(
                 plan,
@@ -560,7 +570,7 @@ def _attn_worker(
             inputs, (w_a, w_b, w_b_scales), seam_in, _, _ = layer[i]
             _, residual, post, comb, pre, weight, hc_fn, hc_scale, hc_base = seam_in
             attn_out = tk._reference(*inputs)
-            x = attn_out.view(rows, tk.HEADS // 8, wo.WOA_K)[:, : tk.GROUPS]
+            x = attn_out.view(rows, tk.HEADS // 8, wo.WOA_K)[:, :groups]
             codes, scales = tk._woa_regular(x, w_a)
             launch_gluon_mm_mxfp8_decode_gfx950(
                 codes,
@@ -680,9 +690,9 @@ def _att_launches(rank, layers, step, layer, regular, side, launches) -> dict:
                     {
                         "att_launch": n,
                         "side": side,
-                        "kernel": "attn_wo_kernel"
-                        if side == "k2"
-                        else "each chain kernel",
+                        "kernel": (
+                            "attn_wo_kernel" if side == "k2" else "each chain kernel"
+                        ),
                         "dispatch_ordinal": ordinal,
                         "ATT_KERNEL_ITERATION_RANGE": f"[{ordinal}-{ordinal}]",
                     }
@@ -1227,7 +1237,13 @@ def main() -> None:
     parser.add_argument("--rows", type=int, nargs="+", default=[6, 48])
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--replays", type=int, default=50)
-    parser.add_argument("--world", type=int, default=4, help="attn / moe: TP ranks")
+    parser.add_argument(
+        "--world",
+        type=int,
+        default=4,
+        help="attn / moe: TP ranks; attn takes the TP's per-rank shapes "
+        "(2: TP2's 32 heads, 4 wo_a groups, wo_b K 4096)",
+    )
     parser.add_argument(
         "--context", type=int, default=70000, help="attn: the test's context length"
     )
@@ -1311,6 +1327,12 @@ def main() -> None:
         parser.error("--att-dispatch needs --part attn or moe")
     if args.part == "moe" and args.att_dispatch == "regular":
         parser.error("--part moe --att-dispatch takes k2 (the experts launch)")
+    if args.part == "attn" and args.world not in (2, 4):
+        parser.error("--part attn serves TP4 or TP2 (--world 4 or 2)")
+    if args.part == "moe" and args.world != 4:
+        # The stage tests' MoE inputs are TP4's (576 columns a rank), and
+        # the TP2 shared expert's plan is refused (shared.down_tail).
+        parser.error("--part moe is TP4 only (--world 4)")
     for rows in args.rows:
         if args.part == "shared":
             result = bench_shared(rows, args.layers or 16, args.replays, args.trace)

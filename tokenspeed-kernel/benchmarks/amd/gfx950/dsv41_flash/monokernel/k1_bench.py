@@ -20,7 +20,7 @@
 
 """Time the DeepSeek V4.1 K1 launch of an SWA layer (``deepseek_v41/k1.py``:
 mHC seam + attention front) against the regular gfx950 kernels it replaces,
-on one GPU (TP4 shapes of one rank).
+on one GPU (one rank's shapes: TP4 by default, ``--world 2`` TP2's 32 heads).
 
 The regular chain is the one ``test_deepseek_v41_front_gfx950.py`` checks
 the launch against, kernel by kernel on one stream: ``mhc_post`` ->
@@ -42,6 +42,13 @@ Run from the repository root under the host's GPU lease, for example:
     HIP_VISIBLE_DEVICES=4 python \\
         tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/k1_bench.py \\
         --rows 6 48 --layers 16 --replays 50
+    HIP_VISIBLE_DEVICES=6 python \\
+        tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/k1_bench.py \\
+        --world 2 --rows 6 12 24 48 --layers 16 --replays 50
+
+K1 has no cross-rank traffic (wq_a_wkv is replicated), so a TP rank's K1 is
+one GPU's: ``--world W`` only sets the rank's heads (64 / W; ``--heads`` sets
+them directly).
 
 The output is one JSON line per row count: median us per layer of each side
 over ``--replays`` graph replays (each replay ``--layers`` launches), with the
@@ -363,10 +370,29 @@ def bench(
     }
 
 
+def bench_heads(heads: int | None, world: int | None) -> int:
+    """A rank's query heads from ``--heads`` / ``--world`` (16 when neither
+    is given); both must agree."""
+    if world is not None:
+        if heads is not None and heads != 64 // world:
+            raise SystemExit(f"--heads {heads} is not TP{world}'s {64 // world}")
+        return 64 // world
+    return 16 if heads is None else heads
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--rows", type=int, nargs="+", default=[6, 48])
-    parser.add_argument("--heads", type=int, default=16)
+    parser.add_argument(
+        "--heads", type=int, default=None, help="query heads a rank (default 16)"
+    )
+    parser.add_argument(
+        "--world",
+        type=int,
+        choices=(2, 4),
+        default=None,
+        help="the rank's TP: its heads are 64 / world (TP2: 32)",
+    )
     parser.add_argument("--layers", type=int, default=16)
     parser.add_argument("--replays", type=int, default=50)
     parser.add_argument(
@@ -381,10 +407,12 @@ def main() -> None:
         "and the stage names to PREFIX.<rows> (torch.save)",
     )
     args = parser.parse_args()
+    heads = bench_heads(args.heads, args.world)
     for rows in args.rows:
         result = bench(
-            rows, args.heads, args.layers, args.replays, args.trace, args.trace_out
+            rows, heads, args.layers, args.replays, args.trace, args.trace_out
         )
+        result["world"] = 64 // heads
         print(json.dumps(result), flush=True)
 
 

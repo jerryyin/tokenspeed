@@ -19,10 +19,10 @@
 # SOFTWARE.
 
 """Time the served DeepSeek V4.1 decode round with and without
-``--decode-monokernel`` on the checkpoint at TP4 (enablement numbers, not
-claims).
+``--decode-monokernel`` on the checkpoint at TP4 or, with ``--tp 2``, TP2
+(enablement numbers, not claims).
 
-One headless TP4 engine per mode (regular, then monokernel), built with the
+One headless TP4 (``--tp``) engine per mode (regular, then monokernel), built with the
 end-to-end decode test's own construction
 (``test/runtime/test_deepseek_v41_monokernel_decode.py`` ``engine_args``),
 plus DSpark speculative decoding under forced acceptance (the serving
@@ -59,6 +59,11 @@ first on ``PYTHONPATH``, for example:
     python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/decode_step_bench.py \\
         --model /models/DeepSeek-V4.1-Flash-1017 --modes regular monokernel \\
         --contexts 65536 131072 262144 524288 --batches 1 2 4 8 --out steps.jsonl
+    HIP_VISIBLE_DEVICES=6,7 \\
+    PYTHONPATH=python:tokenspeed-kernel/python:tokenspeed-kernel-amd/python \\
+    python tokenspeed-kernel/benchmarks/amd/gfx950/dsv41_flash/monokernel/decode_step_bench.py \\
+        --model /models/DeepSeek-V4.1-Flash-1017 --tp 2 --modes regular monokernel \\
+        --contexts 110000 --batches 1 2 4 8 --out steps-tp2.jsonl
 
 ``--summarize FILE...`` (no GPU) prints the agreement verdict and the off /
 on / difference table of each such file and, for several files (runs on
@@ -158,7 +163,7 @@ def run_mode(args, monokernel: bool, emit) -> None:
     # Synthetic acceptance refuses output logprobs (and draws its accepted
     # lengths at random, so its tokens differ run to run).
     server = test.engine_args(
-        graph, monokernel, args.max_model_len, logprobs=not synthetic
+        graph, monokernel, args.max_model_len, logprobs=not synthetic, tp=args.tp
     ) + [
         "--speculative-config",
         spec,
@@ -176,7 +181,7 @@ def run_mode(args, monokernel: bool, emit) -> None:
     ) as driver:
         engines = driver.engines()
         emit({"mode": mode, "event": "started", "startup_s": time.monotonic() - t0,
-              "engines": engines, "argv": server})
+              "engines": engines, "argv": server, "tp": args.tp})
         capacity = min(int(e.get("kv_cache_size_tokens") or 0) for e in engines)
         out = driver.generate(
             [test.generate_request(tokenizer.encode(p), test.GREEDY,
@@ -321,6 +326,9 @@ def main() -> None:
         return
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--model", required=True)
+    p.add_argument("--tp", type=int, choices=(2, 4), default=4,
+                   help="the engines' tensor-parallel size (TP4 or TP2, the "
+                        "layouts --decode-monokernel serves)")
     p.add_argument("--modes", nargs="+", choices=("regular", "monokernel"),
                    default=["regular", "monokernel"])
     p.add_argument("--contexts", nargs="+", type=int,

@@ -9,9 +9,11 @@ a step tag per launch.
 - `k1_bench.py`: the K1 launch of an SWA layer (mHC seam + attention front,
   `k1.k1_kernel`) against the regular kernels it replaces, both as CUDA graph
   replays with layer weights rotating, after a bit-for-bit check of one layer;
-  `--trace` adds each stage's span from one traced launch. Enablement numbers
-  for iteration, not claims. Its docstring shows how to run it.
-- `k2_bench.py`: the K2 launches at TP4 against the regular kernels they
+  `--trace` adds each stage's span from one traced launch; `--world 2` takes
+  a TP2 rank's 32 heads. Enablement numbers for iteration, not claims. Its
+  docstring shows how to run it.
+- `k2_bench.py`: the K2 launches at TP4 (`--part attn`: and TP2,
+  `--world 2`) against the regular kernels they
   replace, as CUDA graph replays with layer inputs rotating, after a
   bit-for-bit check of one layer: `--part attn` runs the chained
   attention -> `wo_a` -> `wo_b` -> in-kernel all-reduce -> FFN mHC seam launch
@@ -28,7 +30,8 @@ a step tag per launch.
   for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
   FILE...` tabulates its JSON lines without a GPU. Its docstring shows how
   to run it.
-- `decode_step_bench.py`: the served decode round at TP4 on the checkpoint,
+- `decode_step_bench.py`: the served decode round at TP4 (or `--tp 2`) on
+  the checkpoint,
   one headless engine with and one without `--decode-monokernel` (built with
   `test/runtime/test_deepseek_v41_monokernel_decode.py`'s `engine_args`),
   timed from the driver's per-chunk receive times (`WireDriver`'s
