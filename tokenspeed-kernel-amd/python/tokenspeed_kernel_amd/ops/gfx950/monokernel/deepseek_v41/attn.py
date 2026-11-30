@@ -498,12 +498,15 @@ def _arrive(mb, token):
     run on one lane; the result is the CTA's)."""
     ptr = mb.scratch + mb._base("attn_count") + token
     tag = mb.tag.to(gl.int64)
-    cur = gl.atomic_add(ptr, 0, sem="acquire", scope="gpu")
-    new = gl.where((cur >> 32) == tag, cur + 1, (tag << 32) | 1)
+    first = (tag << 32) | 1
+    cur = gl.atomic_add(ptr, first * 0, sem="acquire", scope="gpu")
+    same = ((cur >> 32) == tag).to(gl.int64)
+    new = same * (cur + 1) + (1 - same) * first
     prev = gl.atomic_cas(ptr, cur, new, sem="acq_rel", scope="gpu")
     while prev != cur:
         cur = prev
-        new = gl.where((cur >> 32) == tag, cur + 1, (tag << 32) | 1)
+        same = ((cur >> 32) == tag).to(gl.int64)
+        new = same * (cur + 1) + (1 - same) * first
         prev = gl.atomic_cas(ptr, cur, new, sem="acq_rel", scope="gpu")
     return (new & 0xFFFFFFFF).to(gl.int32)
 
