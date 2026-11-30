@@ -725,6 +725,13 @@ def test_attn_wo_moe_kernel_compiles(rows):
     compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, moe=True)
 
 
+@pytest.mark.parametrize("rows", MOE_ROWS)
+def test_attn_wo_moe_kernel_compiles_tp2(rows):
+    """At TP2 (2 ranks, intermediate 1152: the shared down GEMV's exact
+    tail, the routes summed one after another in the down task)."""
+    compile_attn_wo(rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, tp=2, moe=True)
+
+
 def test_fused_attn_wo_moe_kernel_compiles():
     """With the decode-shaped attention variant too (both switches on)."""
     compile_attn_wo(6, 512, world=4, rank=1, ffn_seam=True, fused_attn=True, moe=True)
@@ -801,25 +808,47 @@ def test_attn_wo_moe_plan():
         assert not k2.attn_wo_constants(rows, HEADS, 128, 512, 2, 2048)["MOE"]
     with pytest.raises(ValueError):  # the MoE reads the FFN seam's input
         k2.attn_wo_plan(6, HEADS, 128, 512, 2, 2048, world=4, moe=True, inter=576)
+    # TP2: the same stages on 2 ranks at intermediate 1152, the down task
+    # summing the routes one after another (k2.MOE_SLOT_PARALLEL_INTER).
+    for rows in MOE_ROWS:
+        plan = k2.attn_wo_plan(
+            rows,
+            HEADS,
+            128,
+            512,
+            4,
+            TP2_K,
+            world=2,
+            ffn_seam=True,
+            live_heads=32,
+            moe=True,
+            inter=1152,
+        )
+        assert [s.name for s in plan.stages][-10:] == [n for n, _, _ in moe]
+        assert plan.world == 2 and "moe_red" in plan.peers
+        config = k2.moe_config(rows, 1152)
+        assert not config["SLOT_PARALLEL"] and config["S2_BLOCK_N"] == 64
+        assert k2.moe_config(rows, 576)["SLOT_PARALLEL"]
 
 
 def moe_registers() -> None:
     """``--moe-registers``: the register table of the chained K2 with the
-    MoE (TP4, rows 1 / 6 / 12, rank 1), beside the step-4 K2 it extends."""
-    print("| launch | rows | VGPR | SGPR | VGPR spill | SGPR spill | scratch B |")
-    print("|---|---|---|---|---|---|---|")
-    for rows in MOE_ROWS:
-        for name, moe in (
-            ("step-4 K2 (attn_wo4seam)", False),
-            ("chained K2 + MoE", True),
-        ):
-            c = attn_wo_counts(rows, 512, world=4, rank=1, ffn_seam=True, moe=moe)
-            print(
-                f"| {name} | {rows} | {c['vgpr_count']} | {c['sgpr_count']} | "
-                f"{c['vgpr_spill_count']} | {c['sgpr_spill_count']} | "
-                f"{c['scratch_bytes']} |",
-                flush=True,
-            )
+    MoE (TP4 and TP2, rows 1 / 6 / 12, rank 1), beside the step-4 K2 it
+    extends."""
+    print("| launch | TP | rows | VGPR | SGPR | VGPR spill | SGPR spill | scratch B |")
+    print("|---|---|---|---|---|---|---|---|")
+    for tp, k in ((4, 2048), (2, TP2_K)):
+        for rows in MOE_ROWS:
+            for name, moe in (("step-4 K2", False), ("chained K2 + MoE", True)):
+                c = attn_wo_counts(
+                    rows, 512, k, world=tp, rank=1, ffn_seam=True, tp=tp, moe=moe
+                )
+                print(
+                    f"| {name} | {tp} | {rows} | {c['vgpr_count']} | "
+                    f"{c['sgpr_count']} | {c['vgpr_spill_count']} | "
+                    f"{c['sgpr_spill_count']} | {c['scratch_bytes']} |",
+                    flush=True,
+                )
 
 
 @pytest.mark.parametrize("global_width", [512, 0])

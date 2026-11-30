@@ -114,7 +114,9 @@ the regular MoE block on its FFN input (router GEMV + sqrt-softplus top-6,
 the shared expert's ``quantize_fp8`` -> ``mm`` ->
 ``silu_and_mul_quantize_fp8_group32`` -> ``mm``, the precomputed-route
 MXFP4 MoE, ``torch.add(routed, shared)`` into the Iris producer buffer and
-``iris_all_reduce_symmetric``), on one stream. Each side bumps its own
+``iris_all_reduce_symmetric``), on one stream (``--world 2``: TP2's shapes,
+the routed experts' regular direct decode serving through 12 rows there).
+Each side bumps its own
 mailbox step once a layer, so ``chained_saving_us`` is the difference of
 the two medians per layer. Layer 0 is checked bit for bit first: the
 chained launch's FFN seam against the step-4 launch's, and its route,
@@ -1546,10 +1548,9 @@ def main() -> None:
         parser.error("--part moe --att-dispatch takes k2 (the experts launch)")
     if args.part == "attn" and args.world not in (2, 4):
         parser.error("--part attn serves TP4 or TP2 (--world 4 or 2)")
-    if args.part == "moe-chained" and (args.world != 4 or args.att_dispatch):
-        # The chained MoE builds at TP4 only (shared.down_tail refuses TP2's
-        # shared down K); no ATT hook for it yet.
-        parser.error("--part moe-chained is TP4 only (--world 4), without ATT")
+    if args.part == "moe-chained" and (args.world not in (2, 4) or args.att_dispatch):
+        # The chained MoE serves TP4 and TP2; no ATT hook for it yet.
+        parser.error("--part moe-chained serves --world 4 or 2, without ATT")
     if args.part == "moe" and args.world != 4:
         # The stage tests' MoE inputs are TP4's (576 columns a rank), and
         # the TP2 shared expert's plan is refused (shared.down_tail).

@@ -63,7 +63,8 @@ expert (``mm(quant="mxfp8")`` -> ``silu_and_mul_quantize_fp8_group32`` ->
 shared)`` (each rank's MoE partial), and ``iris_all_reduce_symmetric`` of
 those partials (the MoE output). Each rank holds its own shared-expert and
 expert shards; the gate, its bias, the residual streams and the seam's
-mixes are replicated, as at TP4. Every MoE output starts as NaN / -1."""
+mixes are replicated, as at TP4. Every MoE output starts as NaN / -1.
+``..._tp2``: the same on 2 ranks of TP2's shapes."""
 
 from __future__ import annotations
 
@@ -709,6 +710,15 @@ def test_attn_wo_moe_equals_regular(rows):
     against the regular MoE block on the launch's FFN input (one-shot
     order below 16 rows, two-shot at 32)."""
     _spawn(rows, True, WORLD, moe=True)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 12])
+def test_attn_wo_moe_equals_regular_tp2(rows):
+    """The served K2 with the MoE chained at TP2 (2 GPUs; intermediate
+    1152: the shared down GEMV's exact tail, the down task summing the
+    routes one after another; the regular direct decode serves through 12
+    rows at this width), the MoE all-reduce one-shot."""
+    _spawn(rows, True, 2, moe=True)
 
 
 @pytest.mark.parametrize("rows", TP2_ROWS)

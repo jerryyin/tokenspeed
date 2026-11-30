@@ -900,13 +900,25 @@ def attn_wo_constants(
 # which elements a task holds, not any element's arithmetic
 # (experts.stage_config).
 MOE_DOWN_BLOCK_N = 64
+# The widest rank intermediate (expert down K) whose down task keeps the
+# regular slot-parallel schedule in the chained K2: at TP4 (576, 5 K tiles
+# of 128) a task issues the six routes' K tiles together; at TP2 (1152, 9
+# K tiles) those 54 tiles' loads spill about 835 VGPRs in the K2 build, so
+# the down task sums the routes one after another (the regular program's
+# other schedule, SLOT_PARALLEL off: the same per-route MFMA chain over the
+# K tiles in order and the same slot-order sum, so the same bits).
+MOE_SLOT_PARALLEL_INTER = 576
 
 
 def moe_config(rows: int, inter: int) -> dict[str, object]:
     """The routed experts' tiles in the chained K2: ``experts.stage_config``
-    with ``MOE_DOWN_BLOCK_N`` down columns a task."""
+    with ``MOE_DOWN_BLOCK_N`` down columns a task, slot-parallel only up to
+    ``MOE_SLOT_PARALLEL_INTER``."""
     config = dict(experts.stage_config(rows, inter))
     config["S2_BLOCK_N"] = MOE_DOWN_BLOCK_N
+    config["SLOT_PARALLEL"] = (
+        bool(config["SLOT_PARALLEL"]) and inter <= MOE_SLOT_PARALLEL_INTER
+    )
     return config
 
 

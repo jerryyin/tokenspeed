@@ -361,8 +361,8 @@ every placement change.
   `front.EXACT_TAIL` (`shared.down_tail`), the last chunk's groups past K
   adding nothing. TP8's gate/up split (8 over 160 groups) is not whole
   GEMV chunks.
-- **The MoE chained into K2** (`k2.attn_wo_plan(world=4, ffn_seam=True,
-  moe=True)`, default off; build step 5, TP4): after the FFN seam the
+- **The MoE chained into K2** (`k2.attn_wo_plan(world=4 or 2, ffn_seam=True,
+  moe=True)`, default off; build step 5, TP4 and TP2): after the FFN seam the
   same launch runs `router` -> `route`, `ex_quant`, `sh_gate_up` ->
   `sh_act` -> `sh_down`, `expert_ug` -> `expert_down` -> `moe_push` ->
   `moe_reduce` (`k2.moe_stages`), each the stand-alone launches' stage
@@ -382,11 +382,13 @@ every placement change.
   The down stage takes 64 columns a task here (`k2.MOE_DOWN_BLOCK_N`; 128
   stand-alone): the attention and seam hold about 450 VGPRs a lane (a
   one-wave occupancy target), and a 128-column down task then spills 18
-  VGPRs at 6 rows. TP4 builds without VGPR spill or scratch at 1-32 rows
-  (`test_deepseek_v41_attn_compile.py --moe-registers`). TP2 does not:
-  the shared expert's down GEMV refuses K 1152 (36 scale groups, not whole
-  GEMV chunks, and the regular down GEMM's K tile divides it:
-  `shared.down_tail`), so `attn_wo_plan` refuses `moe` there.
+  VGPRs at 6 rows. At TP2 (down K 1152: 9 K tiles of 128) the down task
+  sums the six routes one after another (the regular program's other
+  schedule, `SLOT_PARALLEL` off: the same per-route MFMA chain and the same
+  slot-order sum, so the same bits): issuing the six routes' 54 K tiles
+  together spills about 835 VGPRs (`k2.MOE_SLOT_PARALLEL_INTER`). TP4
+  builds without VGPR spill or scratch at 1-32 rows and TP2 at 1-12
+  (`test_deepseek_v41_attn_compile.py --moe-registers`).
 - **Join with the routed experts**: the regular decode adds the shared
   partial to the finalized routed output with `torch.add(routed, shared)`
   (`deepseek_v41_moe.py` `forward_normal`), i.e. `bf16(f32(bf16 routed) +
@@ -462,10 +464,10 @@ groups, `wo_b` K 4096 split 4 ways like the regular GEMM) and the experts
 stage (1152 columns a rank, through the regular direct decode's 12 rows)
 build at TP2 without spill (the `_compile` tests' TP2 cases), and their GPU
 tests have TP2 cases; so does the shared-expert stage (TP2's down K takes
-`front.EXACT_TAIL`, above). Step 5's chain into K2 exists at TP4 (the
-chained MoE, above; GPU proof pending), not yet at TP2. The
+`front.EXACT_TAIL`, above). Step 5's chain into
+K2 exists at TP4 and TP2 (the chained MoE, above; GPU proof pending). The
 runtime ([Runtime](#runtime)) launches K1 and the K2 of step 4 at TP4 and
-TP2, and the K2 with the MoE chained at TP4 with
+TP2, and the K2 with the MoE chained at both with
 `TOKENSPEED_DSV41_MONOKERNEL_MOE=1`.
 
 ## Runtime
