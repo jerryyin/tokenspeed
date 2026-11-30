@@ -692,7 +692,8 @@ def experts_kernel(
     TWO_SHOT: gl.constexpr,
     X_CACHE: gl.constexpr = ".cv",
     UG_BLOCK_N: gl.constexpr = 64,
-    ALIGN_W_STRIDES: gl.constexpr = False,
+    ALIGN_W13_STRIDE: gl.constexpr = True,
+    ALIGN_W2_STRIDE: gl.constexpr = False,
 ):
     """The routed MXFP4 experts of ``R`` rows (``experts.ExpertOperands``;
     ``strides`` the int32 ``experts.stride_table``) of a rank, joined with its shared partial
@@ -713,7 +714,7 @@ def experts_kernel(
     else:
         mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, table)
     ops = experts.ExpertOperands(*operands)
-    st = experts.load_strides(strides, ALIGN_W_STRIDES)
+    st = experts.load_strides(strides, ALIGN_W13_STRIDE, ALIGN_W2_STRIDE)
     experts.expert_stages(
         mb,
         ops,
@@ -755,8 +756,9 @@ def experts_constants(
     the post-MoE producer all-reduce has the attention one's size); the
     stage programs' loads of rows other CTAs wrote (``X_CACHE``) and stage
     1's columns a task (``UG_BLOCK_N``, the regular 64; 128 measured slower
-    at 6 rows, ``k2_bench.py --experts-ug-block-n``); ``ALIGN_W_STRIDES``
-    off (``experts.load_strides``)."""
+    at 6 rows, ``k2_bench.py --experts-ug-block-n``); the gate/up weight
+    stride's alignment stated, the down weight's not
+    (``experts.load_strides``)."""
     return {
         "RANK": rank,
         "WORLD": world,
@@ -769,7 +771,8 @@ def experts_constants(
         "JOIN": join,
         "X_CACHE": ".cv",
         "UG_BLOCK_N": experts.STAGE1_BLOCK_N,
-        "ALIGN_W_STRIDES": False,
+        "ALIGN_W13_STRIDE": True,
+        "ALIGN_W2_STRIDE": False,
     }
 
 

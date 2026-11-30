@@ -90,9 +90,10 @@ stuck-poll fail-stop when its build allows one CTA a CU only) and
 ``--experts-x-cache .cg`` (non-volatile loads of rows other CTAs wrote:
 a speed probe, not coherent). ``--att-dispatch k2`` (``--part moe``) runs
 the ATT hook on the experts launch alone (``experts_kernel`` dispatch
-ordinals, as for ``--part attn``). ``--experts-align-strides`` states the
-weights' expert strides' alignment (``experts.load_strides``), which turns
-the weight tiles' byte loads into 16-byte loads. Serving runs the shared expert on an aux stream,
+ordinals, as for ``--part attn``). ``--experts-align-strides`` also states the
+down weight's expert stride's alignment (``experts.load_strides``; the
+gate/up one is stated by default), which turns its tiles' byte loads into
+16-byte loads. Serving runs the shared expert on an aux stream,
 so the regular chain is the serialized cost, the ceiling of chaining these
 stages into the K2 launch. Inputs are the stage tests' own
 (``test_deepseek_v41_{route,shared,experts}_gfx950.py``).
@@ -841,7 +842,7 @@ def _moe_worker(
         if experts_ug_block_n is not None:
             e_const["UG_BLOCK_N"] = experts_ug_block_n
         if experts_align_strides:
-            e_const["ALIGN_W_STRIDES"] = True
+            e_const["ALIGN_W2_STRIDE"] = True
         r_scratch = torch.zeros(r_plan.scratch_pairs, dtype=torch.int64, device=dev)
         s_scratch = torch.zeros(s_plan.scratch_pairs, dtype=torch.int64, device=dev)
         e_scratch = ctx.zeros((e_plan.scratch_pairs,), dtype=torch.int64)
@@ -1265,9 +1266,9 @@ def main() -> None:
     parser.add_argument(
         "--experts-align-strides",
         action="store_true",
-        help="moe: state the experts' weight strides as 256-byte multiples "
-        "(experts.load_strides ALIGN; off by default: its 4-rank build spills "
-        "two SGPRs; a probe, checked bit for bit)",
+        help="moe: also state the down weight's expert stride as a 16-byte "
+        "multiple (experts.load_strides ALIGN_W2; off by default: its 4-rank "
+        "build spills two SGPRs; a probe, checked bit for bit)",
     )
     args = parser.parse_args()
     only = "k2" if args.only_k2 else "regular" if args.only_regular else None
