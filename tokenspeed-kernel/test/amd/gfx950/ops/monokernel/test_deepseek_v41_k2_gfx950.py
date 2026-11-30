@@ -49,7 +49,21 @@ post / comb), the FFN input (``mhc_apply_pre`` with its pre and
 ``ffn_norm``), that input's group-32 E4M3 codes and UE8M0 scales as the
 shared expert's ``v41_quantize_fp8`` makes them (``quantize_fp8``,
 token_group 32, ue8m0), and the FFN mixes (``mhc_mixes`` with
-``hc_ffn_*``)."""
+``hc_ffn_*``).
+
+``test_attn_wo_moe_equals_regular`` adds the FFN's MoE (build step 5,
+``attn_wo_plan(world=4, ffn_seam=True, moe=True)``): from the launch's FFN
+input, its ``router`` / ``route``, shared expert, routed MXFP4 experts with
+the shared join and in-kernel MoE all-reduce must give TokenSpeed's regular
+decode MoE block bit for bit: the router GEMV + sqrt-softplus top-6
+(``launch_gluon_router_sqrt_softplus_topk_gemv_gfx950`` ->
+``launch_gluon_sqrt_softplus_topk_gfx950``: weights and ids), the shared
+expert (``mm(quant="mxfp8")`` -> ``silu_and_mul_quantize_fp8_group32`` ->
+``mm``), the precomputed-route MXFP4 MoE joined as ``torch.add(routed,
+shared)`` (each rank's MoE partial), and ``iris_all_reduce_symmetric`` of
+those partials (the MoE output). Each rank holds its own shared-expert and
+expert shards; the gate, its bias, the residual streams and the seam's
+mixes are replicated, as at TP4. Every MoE output starts as NaN / -1."""
 
 from __future__ import annotations
 
@@ -89,6 +103,10 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: 
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     HIDDEN,
+    ROUTED,
+    ROUTED_SCALE,
+    TOPK,
+    inter,
 )
 
 K = GROUPS * wo.WOA_N  # wo_b's K at TP4
@@ -113,6 +131,151 @@ def _weights(seed: int, tp: int = 4):
 
 
 EPS = 1e-6  # the checkpoint's rms_norm_eps (ffn_norm and the mixes' RMS)
+
+
+def _moe_weights(rank: int, tp: int = 4):
+    """A rank's MoE weights at MoE TP ``tp``: the replicated router gate
+    (BF16) and correction bias, the rank's shared-expert shard (FP8 gate/up
+    and down with UE8M0 group-32 scales, ``test_deepseek_v41_shared_gfx950``'s
+    kind) and its routed-expert shard (MXFP4, prepared by the regular
+    preprocessing: ``test_deepseek_v41_experts_gfx950._weights``)."""
+    from test_deepseek_v41_experts_gfx950 import _weights as expert_weights
+
+    width = inter(tp)
+    g = torch.Generator().manual_seed(4321)  # replicated over the ranks
+    gate = (torch.randn(ROUTED, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
+    bias = (torch.randn(ROUTED, generator=g) * 0.01).cuda()
+    g = torch.Generator().manual_seed(5000 + rank)
+    w_gu = _fp8((2 * width, HIDDEN), 32.0, g).cuda()
+    w_gu_scales = torch.randint(110, 118, (2 * width, HIDDEN // 32), generator=g)
+    w_down = _fp8((HIDDEN, width), 32.0, g).cuda()
+    w_down_scales = torch.randint(110, 118, (HIDDEN, width // 32), generator=g)
+    return {
+        "gate": gate,
+        "bias": bias,
+        "w_gu": w_gu,
+        "w_gu_scales": w_gu_scales.to(torch.uint8).cuda(),
+        "w_down": w_down,
+        "w_down_scales": w_down_scales.to(torch.uint8).cuda(),
+        "experts": expert_weights(4100 + 17 * rank, width),
+    }
+
+
+def _moe_buffers(rows, seam_operands, mw, tp=4):
+    """The chained MoE's operands in ``k2.MOE_OPERANDS`` order: the FFN
+    input, its codes and scales from the seam's outputs, the weights of
+    ``_moe_weights``, the launch scratch, and outputs that start as NaN /
+    -1 / 0xFF."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        experts,
+        route,
+        shared,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+        empty_swizzled_cdna4_mxfp4_scale,
+    )
+
+    width = inter(tp)
+    dev = dict(device="cuda")
+    nan = float("nan")
+    wt = mw["experts"]
+    sh_splits = k2.shared_constants(rows, width)["SPLITS"]
+    q_hidden_scale = empty_swizzled_cdna4_mxfp4_scale(rows, HIDDEN // 32, **dev)
+    q_inter_scale = empty_swizzled_cdna4_mxfp4_scale(rows * TOPK, width // 32, **dev)
+    strides = experts.stride_table(
+        q_hidden_scale, wt.w13, wt.w13_scale, q_inter_scale, wt.w2, wt.w2_scale
+    )
+    assert shared.gate_up_tasks(rows, width) <= shared.MAX_GU_TASKS
+    tensors = (
+        seam_operands[8],  # x: the FFN input
+        seam_operands[9],  # its codes
+        seam_operands[10],  # its scales
+        mw["gate"],
+        torch.full((route.SPLITS, rows, ROUTED), nan, **dev),
+        mw["bias"],
+        torch.full((rows, TOPK), nan, **dev),
+        torch.full((rows, TOPK), -1, dtype=torch.int32, **dev),
+        mw["w_gu"],
+        mw["w_gu_scales"],
+        torch.empty(sh_splits, rows, 2 * width, **dev),
+        torch.full((rows, width), 0x7F, dtype=torch.uint8, **dev).view(
+            torch.float8_e4m3fn
+        ),
+        torch.full((rows, width // 32), 0xFF, dtype=torch.uint8, **dev),
+        mw["w_down"],
+        mw["w_down_scales"],
+        torch.full((rows, HIDDEN), nan, dtype=torch.bfloat16, **dev),
+        torch.full((rows, HIDDEN // 2), 0x77, dtype=torch.uint8, **dev),
+        q_hidden_scale.fill_(0xFF),
+        wt.w13,
+        wt.w13_scale,
+        torch.full((rows * TOPK, width // 2), 0x77, dtype=torch.uint8, **dev),
+        q_inter_scale.fill_(0xFF),
+        wt.w2,
+        wt.w2_scale,
+        torch.full((rows, HIDDEN), nan, dtype=torch.bfloat16, **dev),
+        torch.tensor(strides, dtype=torch.int32, **dev),
+        torch.full((rows, HIDDEN), nan, dtype=torch.bfloat16, **dev),
+    )
+    assert len(tensors) == len(k2.MOE_OPERANDS)
+    return tensors
+
+
+def _moe_regular(x, mw, tp=4, out=None):
+    """TokenSpeed's regular decode MoE block on the FFN input ``x`` (the
+    shared expert quantizes it as ``v41_quantize_fp8`` does): ``(topk
+    weights, topk ids, shared partial, routed + shared)`` of the rank, the
+    sum written into ``out`` when given (the Iris producer buffer, as
+    ``forward_normal`` writes it)."""
+    from test_deepseek_v41_experts_gfx950 import SWIGLU
+    from test_deepseek_v41_shared_gfx950 import _mm
+    from tokenspeed_kernel.ops.quantization import (
+        quantize_fp8,
+        silu_and_mul_quantize_fp8_group32,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
+        SWIGLU_LIMIT,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_router_sqrt_softplus_topk_gemv_gfx950,
+        launch_gluon_sqrt_softplus_topk_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+        gluon_mxfp_precomputed_mxfp4_fused_moe,
+    )
+
+    partials = launch_gluon_router_sqrt_softplus_topk_gemv_gfx950(x, mw["gate"])
+    weights, ids, _ = launch_gluon_sqrt_softplus_topk_gfx950(
+        partials, TOPK, True, mw["bias"], None, None, False, ROUTED_SCALE
+    )
+    codes, scales = quantize_fp8(
+        x,
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    gate_up = _mm(codes, scales, mw["w_gu"], mw["w_gu_scales"])
+    act_codes, act_scales = silu_and_mul_quantize_fp8_group32(gate_up, SWIGLU_LIMIT)
+    shared_out = _mm(act_codes, act_scales, mw["w_down"], mw["w_down_scales"])
+    wt = mw["experts"]
+    routed = gluon_mxfp_precomputed_mxfp4_fused_moe(
+        x,
+        weights,
+        ids,
+        wt.w13_weight,
+        wt.w2_weight,
+        w13_mx_scale=wt.w13_mx_scale,
+        w2_mx_scale=wt.w2_mx_scale,
+        expert_start=0,
+        global_num_experts=ROUTED,
+        do_finalize=True,
+        x_quantized=None,
+        **SWIGLU,
+    )
+    return weights, ids, shared_out, torch.add(routed, shared_out, out=out)
 
 
 def _seam_buffers(rows, seam_inputs, reduced):
@@ -148,6 +311,7 @@ def _launch(
     bases=None,
     seam_inputs=None,
     tp=4,
+    moe_weights=None,
 ):
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
@@ -156,6 +320,7 @@ def _launch(
     swa, swa_slots, swa_lens, glob, global_slots, global_lens = segments
     with_global = glob is not None
     global_width = GLOBAL_WIDTH if with_global else 0
+    moe = {} if moe_weights is None else dict(moe=True, inter=inter(tp))
     constants = k2.attn_wo_constants(
         rows,
         HEADS,
@@ -169,6 +334,7 @@ def _launch(
         EPS,
         HC_EPS,
         live_heads=real_heads,
+        **moe,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -212,6 +378,10 @@ def _launch(
         reduced = torch.full((rows, HIDDEN), float("nan"), dtype=torch.bfloat16, **dev)
     if seam_inputs is not None:
         seam_operands = _seam_buffers(rows, seam_inputs, reduced)
+    moe_operands = moe_table = None
+    if moe_weights is not None:
+        moe_operands = _moe_buffers(rows, seam_operands, moe_weights, tp)
+        moe_table = k2.moe_operand_table(moe_operands)
     k2.attn_wo_kernel[(plan.grid,)](
         scratch,
         torch.full((1,), step, dtype=torch.int32, **dev),
@@ -239,10 +409,13 @@ def _launch(
         cos_sin.stride(0),
         PLAN=plan.key,
         **constants,
+        moe_table=moe_table,
         num_warps=attn.NUM_WARPS,
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
+    if moe_weights is not None:
+        return out, codes, scales, out_b, reduced, seam_operands, moe_operands
     if seam_inputs is not None:
         return out, codes, scales, out_b, reduced, seam_operands
     if world > 1:
@@ -355,10 +528,15 @@ def _check_ffn_seam(rows, reduced, seam_inputs, seam_operands, where):
 
 
 def _reduce_worker(
-    rank: int, port: int, rows: int, ffn_seam: bool = False, world: int = WORLD
+    rank: int,
+    port: int,
+    rows: int,
+    ffn_seam: bool = False,
+    world: int = WORLD,
+    moe: bool = False,
 ) -> None:
     """One rank of a ``world``-rank TP group (``world`` 4 or 2, the TP's
-    shapes)."""
+    shapes); ``moe``: the chained MoE after the FFN seam (``ffn_seam``)."""
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
     from tokenspeed_kernel.ops.communication.iris import (
         _use_two_stage_producer_direct,
@@ -396,8 +574,10 @@ def _reduce_worker(
             world=world,
             ffn_seam=ffn_seam,
             live_heads=real_heads,
+            **(dict(moe=True, inter=inter(world)) if moe else {}),
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        moe_weights = _moe_weights(rank, world) if moe else None
         torch.cuda.synchronize()
         dist.barrier()
         # Each rank its own heads' query, caches and weights (a TP rank).
@@ -429,6 +609,7 @@ def _reduce_worker(
                 state.peers.bases,
                 seam_inputs,
                 world,
+                moe_weights,
             )
             out, codes, scales, out_b, reduced = got[:5]
             assert torch.equal(out_b, ref_b), (rank, step, "wo_b partial")
@@ -439,9 +620,42 @@ def _reduce_worker(
             )
             if ffn_seam:
                 _check_ffn_seam(rows, expected, seam_inputs, got[5], (rank, step))
+            if moe:
+                _check_moe(state, got[5], got[6], moe_weights, world, (rank, step))
         dist.barrier()
     finally:
         dist.destroy_process_group()
+
+
+def _check_moe(state, seam_operands, moe_operands, mw, tp, where):
+    """The launch's MoE outputs against the regular decode MoE block on the
+    launch's FFN input (already checked equal to the regular seam's), and
+    its MoE output against ``iris_all_reduce_symmetric`` of the regular
+    partials (a collective: every rank calls it)."""
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_acquire_outputs,
+        iris_all_reduce_symmetric,
+    )
+
+    rows = seam_operands[8].shape[0]
+    ref_w, ref_ids, ref_shared, ref_partial = _moe_regular(seam_operands[8], mw, tp)
+    (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
+    target.copy_(ref_partial)
+    (ref_out,) = iris_all_reduce_symmetric(state, (target,))
+    ref_out = ref_out.clone()
+    torch.cuda.synchronize()
+    got = dict(zip(k2.MOE_OPERANDS, moe_operands))
+    assert torch.equal(got["topk_ids"], ref_ids.to(torch.int32)), (where, "ids")
+    assert torch.equal(got["topk_weights"], ref_w), (where, "weights")
+    assert torch.equal(got["shared"], ref_shared), (where, "shared partial")
+    assert torch.equal(got["moe_out"], ref_partial), (
+        where,
+        (got["moe_out"] != ref_partial).sum().item(),
+    )
+    assert torch.equal(got["moe_reduced"], ref_out), (
+        where,
+        (got["moe_reduced"] != ref_out).sum().item(),
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
@@ -469,15 +683,32 @@ def test_attn_wo_ffn_seam_equals_regular(rows):
     mp.spawn(_reduce_worker, args=(port, rows, True), nprocs=WORLD, join=True)
 
 
-def _spawn(rows: int, ffn_seam: bool, world: int) -> None:
+def _spawn(rows: int, ffn_seam: bool, world: int, moe: bool = False) -> None:
     if torch.cuda.device_count() < world:
         pytest.skip(f"{world} GPUs are required")
     with socket.socket() as sock:
         sock.bind(("localhost", 0))
         port = sock.getsockname()[1]
     mp.spawn(
-        _reduce_worker, args=(port, rows, ffn_seam, world), nprocs=world, join=True
+        _reduce_worker,
+        args=(port, rows, ffn_seam, world, moe),
+        nprocs=world,
+        join=True,
     )
+
+
+# The chained MoE at the served decode / verify rows (SERVED_MAX_ROWS 12)
+# and 32 (the routed experts' direct-decode bound at TP4).
+MOE_ROWS = [1, 6, 8, 12, 32]
+
+
+@pytest.mark.parametrize("rows", MOE_ROWS)
+def test_attn_wo_moe_equals_regular(rows):
+    """The served K2 with the MoE chained (TP4, 4 GPUs): the route, the
+    shared and routed experts, their join and the in-kernel MoE all-reduce
+    against the regular MoE block on the launch's FFN input (one-shot
+    order below 16 rows, two-shot at 32)."""
+    _spawn(rows, True, WORLD, moe=True)
 
 
 @pytest.mark.parametrize("rows", TP2_ROWS)
