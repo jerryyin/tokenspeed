@@ -24,14 +24,16 @@ bit for bit: ``selected_attention_rope`` (the attention output), the grouped
 ``wo_a`` decode GEMM with its quantizing epilogue (the codes and scales) and
 ``gluon_mm_mxfp8_decode_gfx950`` (the rank's ``wo_b`` partial), at TP4
 (16 real heads of 64 padded, 2 ``wo_a`` groups, ``wo_b`` K 2048) and
-1/6/8/16/32/48 rows. Each intermediate the launch hands from stage to stage
+1/6/8/16/32/48 rows, and at TP2 (32 real heads, 4 groups, K 4096: ``wo_b``
+split 4 ways) and 1/6/12/24/48 rows (``tp_shapes``). Each intermediate the launch hands from stage to stage
 through the mailbox is compared too, so a missing flag or a stale cache
 line shows as a wrong attention output, wrong codes or wrong ``wo_b``
 bits. Every output starts as NaN / 0x7F / 0xFF, and one scratch serves
 three launches (a new tag each).
 
 ``test_attn_wo_all_reduce_equals_iris`` runs the launch on 4 ranks (one
-process a GPU, 4 GPUs) with the attention all-reduce in the kernel: each
+process a GPU, 4 GPUs; ``..._tp2``: 2 ranks of TP2's shapes, 2 GPUs, always
+one-shot) with the attention all-reduce in the kernel: each
 rank's ``reduced`` must equal the model's producer all-reduce of the
 regular chain's partials (``create_iris_state``, ``iris_acquire_outputs``,
 ``iris_all_reduce_symmetric``: one-shot below 16 rows, two-shot from 16)
@@ -91,13 +93,22 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # n
 
 K = GROUPS * wo.WOA_N  # wo_b's K at TP4
 REAL_HEADS = 16  # TP4
+TP2_ROWS = [1, 6, 12, 24, 48]
 
 
-def _weights(seed: int):
+def tp_shapes(tp: int) -> tuple[int, int, int]:
+    """``(wo_a groups, wo_b K, real heads)`` of a rank at attention TP
+    ``tp``: ``(2, 2048, 16)`` at TP4, ``(4, 4096, 32)`` at TP2."""
+    groups = 8 // tp
+    return groups, groups * wo.WOA_N, HEADS // tp
+
+
+def _weights(seed: int, tp: int = 4):
+    groups, k, _ = tp_shapes(tp)
     g = torch.Generator().manual_seed(seed)
-    w_a = (torch.randn(GROUPS, wo.WOA_N, wo.WOA_K, generator=g) * 0.02).bfloat16()
-    w_b = _fp8((HIDDEN, K), 32.0, g)
-    w_b_scales = torch.randint(110, 118, (HIDDEN, K // 32), generator=g)
+    w_a = (torch.randn(groups, wo.WOA_N, wo.WOA_K, generator=g) * 0.02).bfloat16()
+    w_b = _fp8((HIDDEN, k), 32.0, g)
+    w_b_scales = torch.randint(110, 118, (HIDDEN, k // 32), generator=g)
     return w_a.cuda(), w_b.cuda(), w_b_scales.to(torch.uint8).cuda()
 
 
@@ -136,9 +147,11 @@ def _launch(
     world=1,
     bases=None,
     seam_inputs=None,
+    tp=4,
 ):
     q, sink, segments, positions, cos_sin = inputs
     w_a, w_b, w_b_scales = weights
+    groups, k, real_heads = tp_shapes(tp)
     rows = q.shape[0]
     swa, swa_slots, swa_lens, glob, global_slots, global_lens = segments
     with_global = glob is not None
@@ -148,14 +161,14 @@ def _launch(
         HEADS,
         SWA_WIDTH,
         global_width,
-        GROUPS,
-        K,
+        groups,
+        k,
         rank,
         world,
         seam_inputs is not None,
         EPS,
         HC_EPS,
-        live_heads=REAL_HEADS,
+        live_heads=real_heads,
     )
     splits, head_blocks = constants["SPLITS"], constants["HEAD_BLOCKS"]
     dev = dict(device="cuda")
@@ -175,7 +188,7 @@ def _launch(
         positions,
         cos_sin,
     )
-    cols = GROUPS * wo.WOA_N
+    cols = groups * wo.WOA_N
     codes = torch.full((rows, cols), 0x7F, dtype=torch.uint8, **dev)
     scales = torch.full((rows, cols // 32), 0xFF, dtype=torch.uint8, **dev)
     woa_operands = (
@@ -237,23 +250,24 @@ def _launch(
     return out, codes, scales, out_b
 
 
-def _check(rows, context, with_global, seed, plan=None, scratch=None):
+def _check(rows, context, with_global, seed, plan=None, scratch=None, tp=4):
+    groups, k, real_heads = tp_shapes(tp)
     global_width = GLOBAL_WIDTH if with_global else 0
     if plan is None:
         plan = k2.attn_wo_plan(
-            rows, HEADS, SWA_WIDTH, global_width, GROUPS, K, live_heads=REAL_HEADS
+            rows, HEADS, SWA_WIDTH, global_width, groups, k, live_heads=real_heads
         )
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-    inputs = _inputs(rows, context, REAL_HEADS, with_global, seed)
-    weights = _weights(seed + 1)
+    inputs = _inputs(rows, context, real_heads, with_global, seed)
+    weights = _weights(seed + 1, tp)
     ref = _reference(*inputs)
-    x = ref.view(rows, HEADS // 8, wo.WOA_K)[:, :GROUPS]
+    x = ref.view(rows, HEADS // 8, wo.WOA_K)[:, :groups]
     ref_codes, ref_scales = _woa_regular(x, weights[0])
     ref_b = _gemm(ref_codes, ref_scales, weights[1], weights[2])
     ref_codes = ref_codes.view(torch.uint8)
     for step in range(1, 4):  # the same scratch serves every launch (new tag)
         out, codes, scales, out_b = _launch(
-            plan, scratch, seed * 8 + step, inputs, weights
+            plan, scratch, seed * 8 + step, inputs, weights, tp=tp
         )
         assert torch.equal(out, ref), (step, (out != ref).sum().item())
         assert torch.equal(codes, ref_codes), (step, (codes != ref_codes).sum().item())
@@ -272,6 +286,16 @@ def test_attn_wo_swa_only_layer(rows):
     _check(rows, 3000, False, 500 + rows)
 
 
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_attn_wo_equals_regular_chain_tp2(rows):
+    """TP2's rank: 32 real heads (two live 16-head combine groups), 4 wo_a
+    groups at the regular grouped GEMM's splits, wo_b K 4096 split 4 ways
+    (wo_b_sum)."""
+    _check(rows, 70000, True, 13 * rows + 7, tp=2)
+    if rows in (6, 48):
+        _check(rows, 3000, False, 600 + rows, tp=2)
+
+
 def test_attn_wo_alternating_rows_share_scratch():
     """6- and 48-row launches (10 / 5 attention splits, unsplit / split
     wo_b) alternate on one scratch."""
@@ -288,7 +312,7 @@ def test_attn_wo_alternating_rows_share_scratch():
         _check(rows, 70000, True, 9100 + i, plans[rows], scratch)
 
 
-WORLD = 4
+WORLD = 4  # the TP4 tests' ranks; the TP2 tests run 2
 
 
 def _check_ffn_seam(rows, reduced, seam_inputs, seam_operands, where):
@@ -330,7 +354,11 @@ def _check_ffn_seam(rows, reduced, seam_inputs, seam_operands, where):
     assert torch.equal(comb_out.view(rows, 4, 4), ref_comb), (where, "comb")
 
 
-def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> None:
+def _reduce_worker(
+    rank: int, port: int, rows: int, ffn_seam: bool = False, world: int = WORLD
+) -> None:
+    """One rank of a ``world``-rank TP group (``world`` 4 or 2, the TP's
+    shapes)."""
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
     from tokenspeed_kernel.ops.communication.iris import (
         _use_two_stage_producer_direct,
@@ -344,13 +372,14 @@ def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> N
         "gloo",
         init_method=f"tcp://localhost:{port}",
         rank=rank,
-        world_size=WORLD,
+        world_size=world,
         timeout=timedelta(seconds=900),
     )
     try:
         dev = torch.device(f"cuda:{rank}")
-        assert wo.attn_reduce_two_shot(rows, WORLD) == _use_two_stage_producer_direct(
-            WORLD, rows * HIDDEN, torch.bfloat16
+        groups, k, real_heads = tp_shapes(world)
+        assert wo.attn_reduce_two_shot(rows, world) == _use_two_stage_producer_direct(
+            world, rows * HIDDEN, torch.bfloat16
         )
         heap = 256 << 20
         state = create_iris_state(
@@ -362,21 +391,21 @@ def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> N
             HEADS,
             SWA_WIDTH,
             GLOBAL_WIDTH,
-            GROUPS,
-            K,
-            world=WORLD,
+            groups,
+            k,
+            world=world,
             ffn_seam=ffn_seam,
-            live_heads=REAL_HEADS,
+            live_heads=real_heads,
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         torch.cuda.synchronize()
         dist.barrier()
-        # Each rank its own heads' query, caches and weights (a TP4 rank).
+        # Each rank its own heads' query, caches and weights (a TP rank).
         seed = 31 * rows + 1000 * rank
-        inputs = _inputs(rows, 70000, REAL_HEADS, True, seed)
-        weights = _weights(seed + 1)
+        inputs = _inputs(rows, 70000, real_heads, True, seed)
+        weights = _weights(seed + 1, world)
         ref = _reference(*inputs)
-        x = ref.view(rows, HEADS // 8, wo.WOA_K)[:, :GROUPS]
+        x = ref.view(rows, HEADS // 8, wo.WOA_K)[:, :groups]
         ref_codes, ref_scales = _woa_regular(x, weights[0])
         ref_b = _gemm(ref_codes, ref_scales, weights[1], weights[2])
         (target,) = iris_acquire_outputs(state, ((rows, HIDDEN),))
@@ -396,9 +425,10 @@ def _reduce_worker(rank: int, port: int, rows: int, ffn_seam: bool = False) -> N
                 inputs,
                 weights,
                 rank,
-                WORLD,
+                world,
                 state.peers.bases,
                 seam_inputs,
+                world,
             )
             out, codes, scales, out_b, reduced = got[:5]
             assert torch.equal(out_b, ref_b), (rank, step, "wo_b partial")
@@ -437,3 +467,27 @@ def test_attn_wo_ffn_seam_equals_regular(rows):
         sock.bind(("localhost", 0))
         port = sock.getsockname()[1]
     mp.spawn(_reduce_worker, args=(port, rows, True), nprocs=WORLD, join=True)
+
+
+def _spawn(rows: int, ffn_seam: bool, world: int) -> None:
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"{world} GPUs are required")
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(
+        _reduce_worker, args=(port, rows, ffn_seam, world), nprocs=world, join=True
+    )
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_attn_wo_all_reduce_equals_iris_tp2(rows):
+    """2 ranks of TP2's shapes: the one-shot order (Iris takes no two-shot
+    at 2 ranks); wo_b split 4 ways, so wo_b_sum pushes at every row count."""
+    _spawn(rows, False, 2)
+
+
+@pytest.mark.parametrize("rows", TP2_ROWS)
+def test_attn_wo_ffn_seam_equals_regular_tp2(rows):
+    """The served K2 at TP2: the FFN seam after the 2-rank all-reduce."""
+    _spawn(rows, True, 2)
