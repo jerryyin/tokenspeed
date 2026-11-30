@@ -322,6 +322,117 @@ def run_dsv41_csa2_index_topk(
     return out
 
 
+# K2i (``monokernel/deepseek_v41/k2i.py``) serves a captured step's rows in
+# one launch of at most this many rows (the monokernel's dims.MAX_ROWS).
+K2I_MAX_ROWS = 48
+
+
+def k2i_serves(index_q, index_cache, page_table, candidate_blocks, topk, out):
+    """Whether ``run_dsv41_csa2_index_topk_k2i`` serves these inputs: the
+    regular gfx950 path's MXFP4 rows and replicated heads (checked by the
+    caller's dispatch), at most ``K2I_MAX_ROWS`` rows, V4.1's top 512, Full
+    or 2048-block candidates, unit inner strides and contiguous outputs."""
+    rows = index_q.shape[0]
+    return (
+        1 <= rows <= K2I_MAX_ROWS
+        and int(topk) == 512
+        and index_cache.ndim == 3
+        and index_cache.shape[1:] == (_PAGE_SIZE, 68)
+        and index_cache.stride(2) == 1
+        and index_cache.stride(1) == 68
+        and index_cache.stride(0) % 16 == 0
+        and page_table.ndim == 2
+        and page_table.shape[1] > 0
+        and page_table.stride(1) == 1
+        and (candidate_blocks is None or candidate_blocks.shape[1] == 2048)
+        and (out is None or all(t.stride(-1) == 1 for t in out))
+        and (out is None or out[0].stride(0) == out[0].shape[1])
+        and (out is None or out[2].shape[1] == 0 or out[2].stride(0) == out[2].shape[1])
+    )
+
+
+def run_dsv41_csa2_index_topk_k2i(
+    index_q,
+    weights,
+    index_cache,
+    page_table,
+    visible_lens,
+    candidate_blocks,
+    topk,
+    candidate_topk,
+    candidate_block_size,
+    query_chunk_size,
+    score_chunk_size,
+    process_group,
+    out,
+    index_metadata,
+    scratch,
+    step,
+):
+    """``run_dsv41_csa2_index_topk`` with the gfx950 kernels after the query
+    pack (scorer, split row select, block maxima and block select) replaced
+    by one K2i launch (``monokernel/deepseek_v41/k2i.py``): the same logits
+    bit for bit, the same row and block ids, order and counts.
+
+    ``scratch`` is K2i's int64 mailbox scratch (``k2i.scratch_pairs()``
+    pairs, zeroed once) and ``step`` an int32 device word whose value gives
+    the launch its tag (``step * 64 + 1``): a new value for every launch on
+    that scratch. The inputs must satisfy ``k2i_serves``.
+    """
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.k2i import (
+        launch_k2i,
+    )
+
+    del index_metadata, query_chunk_size, score_chunk_size
+    out = _index_topk_outputs(
+        index_q,
+        weights,
+        index_cache,
+        page_table,
+        visible_lens,
+        candidate_blocks,
+        topk,
+        candidate_topk,
+        candidate_block_size,
+        1,
+        8,
+        process_group,
+        out,
+    )
+    if process_group is not None:
+        raise ValueError("K2i requires local or replicated index heads")
+    if not k2i_serves(index_q, index_cache, page_table, candidate_blocks, topk, out):
+        raise ValueError("K2i does not serve these index_topk inputs")
+    row_out, row_lens, block_out, block_lens = out
+    cache_2d = index_cache.flatten(1)
+    make_blocks = bool(candidate_topk)
+    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    table = page_table.contiguous() if page_table.stride(0) else page_table
+    width = int(table.shape[1]) * _PAGE_SIZE
+    take = min(int(candidate_topk), width // 8) if make_blocks else 0
+    if make_blocks and take < 1:
+        block_out.fill_(-1)
+        block_lens.zero_()
+    launch_k2i(
+        scratch,
+        step,
+        values,
+        scales,
+        folded,
+        cache_2d,
+        table,
+        visible_lens.contiguous(),
+        None if candidate_blocks is None else candidate_blocks.contiguous(),
+        row_out,
+        row_lens,
+        block_out,
+        block_lens,
+        take,
+    )
+    return out
+
+
 def launch_gfx950_logits(
     values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
 ):
