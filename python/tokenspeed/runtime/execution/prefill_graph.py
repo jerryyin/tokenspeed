@@ -1612,6 +1612,7 @@ class PrefillGraph:
         bounds = self._dp_decoder_bounds(ctx, rows)
         decoder_bucket = self._decoder_bucket(rows if bounds is None else max(bounds))
         route = "decoder graph" if decoder_bucket is not None else "decoder eager"
+        self._count_route(route)
         if route not in self._engaged_logged:
             self._engaged_logged.add(route)
             logger.info(

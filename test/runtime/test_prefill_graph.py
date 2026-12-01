@@ -1377,7 +1377,8 @@ class TestNarrowingPrefillGraphTest:
         pg.decoder_buckets = decoder_buckets
         pg.dp_size = 1
         pg._engaged_logged = set()
-        pg.config = SimpleNamespace(world_size=1)
+        pg.config = SimpleNamespace(world_size=1, global_rank=0)
+        pg._route_counts = {}
         pg.attn_backend = SimpleNamespace(
             step_counter=None,
             prepare_prefill_metadata=lambda *args, **kwargs: False,
@@ -1466,6 +1467,16 @@ class TestNarrowingPrefillGraphTest:
             ]
         )
         assert (hidden.shape) == ((300, 2))
+
+    def test_narrowed_replays_are_counted_by_route(self):
+        """The narrowing path counts its replays like the ordinary graph, so
+        a run logs how many forwards took the decoder graph or ran it eager."""
+        calls = []
+        model, State = self._model(100, calls)
+        pg = self._bare(model, State, [64, 192], calls)
+        pg._replay_narrowed(256, self._ctx(200), 200, noted_waits_done=False)
+        pg._replay_narrowed(256, self._ctx(200), 200, noted_waits_done=False)
+        assert (pg._route_counts) == ({"decoder graph": 2})
 
     def test_narrowing_disagreeing_with_the_metadata_is_fatal(self):
         calls = []
