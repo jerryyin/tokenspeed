@@ -161,7 +161,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import socket
+import tempfile
 import statistics
 import sys
 from datetime import timedelta
@@ -175,6 +175,13 @@ sys.path[:0] = [
     str(_TEST),
     str(_TEST / "amd" / "gfx950" / "ops" / "monokernel"),
 ]
+
+
+def _rendezvous() -> str:
+    """A ``file://`` init_method for one spawned process group. A TCP port
+    picked free and released can be taken by another process on a shared host
+    before rank 0 binds it (EADDRINUSE at the TCP store)."""
+    return f"file://{tempfile.mkdtemp(prefix='rdzv-')}/store"
 
 
 def summarize(paths: list) -> list:
@@ -619,7 +626,7 @@ def _k2_launcher(
 
 def _attn_worker(
     rank,
-    port,
+    rendezvous,
     world,
     rows,
     context,
@@ -652,7 +659,7 @@ def _attn_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=900),
@@ -873,15 +880,13 @@ def bench_attn(
 ) -> dict:
     import torch.multiprocessing as mp
 
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
+    rendezvous = _rendezvous()
     manager = mp.Manager()
     results = manager.dict()
     mp.spawn(
         _attn_worker,
         args=(
-            port,
+            rendezvous,
             world,
             rows,
             context,
@@ -930,7 +935,7 @@ def bench_attn(
 
 def _moe_chained_worker(
     rank,
-    port,
+    rendezvous,
     world,
     rows,
     context,
@@ -958,7 +963,7 @@ def _moe_chained_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=900),
@@ -1092,15 +1097,13 @@ def bench_moe_chained(
 ) -> dict:
     import torch.multiprocessing as mp
 
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
+    rendezvous = _rendezvous()
     manager = mp.Manager()
     results = manager.dict()
     mp.spawn(
         _moe_chained_worker,
         args=(
-            port,
+            rendezvous,
             world,
             rows,
             context,
@@ -1148,7 +1151,7 @@ def bench_moe_chained(
 
 def _moe_worker(
     rank,
-    port,
+    rendezvous,
     world,
     rows,
     layers,
@@ -1210,7 +1213,7 @@ def _moe_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=900),
@@ -1532,15 +1535,13 @@ def bench_moe(
 ) -> dict:
     import torch.multiprocessing as mp
 
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
+    rendezvous = _rendezvous()
     manager = mp.Manager()
     results = manager.dict()
     mp.spawn(
         _moe_worker,
         args=(
-            port,
+            rendezvous,
             world,
             rows,
             layers,

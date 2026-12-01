@@ -43,7 +43,7 @@ the all-reduce on 2 ranks (one-shot)."""
 
 from __future__ import annotations
 
-import socket
+import tempfile
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -96,6 +96,13 @@ SWIGLU = dict(swiglu_alpha=1.0, swiglu_limit=SWIGLU_LIMIT, swiglu_beta=0.0)
 
 
 WORLD = 4
+
+
+def _rendezvous() -> str:
+    """A ``file://`` init_method for one spawned process group. A TCP port
+    picked free and released can be taken by another process on a shared host
+    before rank 0 binds it (EADDRINUSE at the TCP store)."""
+    return f"file://{tempfile.mkdtemp(prefix='rdzv-')}/store"
 
 
 @pytest.fixture(scope="module")
@@ -345,7 +352,7 @@ def test_experts_equal_regular_decode_tp2(weights_tp2, rows, pattern):
     _check(weights_tp2, rows, pattern, seed, width=TP2_INTER)
 
 
-def _reduce_worker(rank: int, port: int, rows: int, world: int = WORLD) -> None:
+def _reduce_worker(rank: int, rendezvous: str, rows: int, world: int = WORLD) -> None:
     """One rank of a ``world``-rank MoE TP group at that TP's shard."""
     width = inter(world)
     from tokenspeed_kernel.ops.communication._iris import get_or_create_context
@@ -359,7 +366,7 @@ def _reduce_worker(rank: int, port: int, rows: int, world: int = WORLD) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=900),
@@ -426,10 +433,8 @@ def test_experts_all_reduce_equals_iris(rows):
     (rank order, gl.sum) from 16 rows."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"{WORLD} GPUs are required")
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_reduce_worker, args=(port, rows), nprocs=WORLD, join=True)
+    rendezvous = _rendezvous()
+    mp.spawn(_reduce_worker, args=(rendezvous, rows), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("rows", TP2_ROWS)
@@ -438,7 +443,5 @@ def test_experts_all_reduce_equals_iris_tp2(rows):
     2 ranks)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("2 GPUs are required")
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_reduce_worker, args=(port, rows, 2), nprocs=2, join=True)
+    rendezvous = _rendezvous()
+    mp.spawn(_reduce_worker, args=(rendezvous, rows, 2), nprocs=2, join=True)

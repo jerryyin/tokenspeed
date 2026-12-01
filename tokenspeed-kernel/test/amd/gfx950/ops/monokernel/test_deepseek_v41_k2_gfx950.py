@@ -68,7 +68,7 @@ mixes are replicated, as at TP4. Every MoE output starts as NaN / -1.
 
 from __future__ import annotations
 
-import socket
+import tempfile
 from datetime import timedelta
 
 import pytest
@@ -113,6 +113,13 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # n
 K = GROUPS * wo.WOA_N  # wo_b's K at TP4
 REAL_HEADS = 16  # TP4
 TP2_ROWS = [1, 6, 12, 24, 48]
+
+
+def _rendezvous() -> str:
+    """A ``file://`` init_method for one spawned process group. A TCP port
+    picked free and released can be taken by another process on a shared host
+    before rank 0 binds it (EADDRINUSE at the TCP store)."""
+    return f"file://{tempfile.mkdtemp(prefix='rdzv-')}/store"
 
 
 def tp_shapes(tp: int) -> tuple[int, int, int]:
@@ -530,7 +537,7 @@ def _check_ffn_seam(rows, reduced, seam_inputs, seam_operands, where):
 
 def _reduce_worker(
     rank: int,
-    port: int,
+    rendezvous: str,
     rows: int,
     ffn_seam: bool = False,
     world: int = WORLD,
@@ -549,7 +556,7 @@ def _reduce_worker(
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world,
         timeout=timedelta(seconds=900),
@@ -665,10 +672,8 @@ def test_attn_wo_all_reduce_equals_iris(rows):
     (rank order, gl.sum) from 16 rows; 48 rows push from wo_b_sum."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"{WORLD} GPUs are required")
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_reduce_worker, args=(port, rows), nprocs=WORLD, join=True)
+    rendezvous = _rendezvous()
+    mp.spawn(_reduce_worker, args=(rendezvous, rows), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("rows", [1, 6, 8, 16, 32, 48])
@@ -678,21 +683,17 @@ def test_attn_wo_ffn_seam_equals_regular(rows):
     48 rows: split wo_b, norm / gate row tasks on CTAs 160-255)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"{WORLD} GPUs are required")
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_reduce_worker, args=(port, rows, True), nprocs=WORLD, join=True)
+    rendezvous = _rendezvous()
+    mp.spawn(_reduce_worker, args=(rendezvous, rows, True), nprocs=WORLD, join=True)
 
 
 def _spawn(rows: int, ffn_seam: bool, world: int, moe: bool = False) -> None:
     if torch.cuda.device_count() < world:
         pytest.skip(f"{world} GPUs are required")
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
+    rendezvous = _rendezvous()
     mp.spawn(
         _reduce_worker,
-        args=(port, rows, ffn_seam, world, moe),
+        args=(rendezvous, rows, ffn_seam, world, moe),
         nprocs=world,
         join=True,
     )
