@@ -292,7 +292,25 @@ def attn_wo_counts(
     elif "moe_table" in k2.attn_wo_kernel.arg_names:
         constants["moe_table"] = None
     options = {"num_warps": attn.NUM_WARPS, **extern_compile_options()}
-    return _isa_counts(_build(k2.attn_wo_kernel, signature, constants, options))
+    asm = _build(k2.attn_wo_kernel, signature, constants, options)
+    return {**_isa_counts(asm), "waterfall_byte_loads": waterfall_byte_loads(asm)}
+
+
+def waterfall_byte_loads(asm: str) -> int:
+    """The byte loads of ``asm`` that sit in a waterfall loop (right after
+    ``s_and_saveexec``): a buffer resource the compiler could not prove
+    uniform, with a base it could not prove aligned, as the chained MoE's
+    operand addresses were before ``k2._moe_pointer`` loaded them into
+    SGPRs and stated their alignment."""
+    ops = [
+        line.split()[0]
+        for line in asm.splitlines()
+        if line.startswith("\t") and line.strip() and line.strip()[0].isalpha()
+    ]
+    return sum(
+        prev.startswith("s_and_saveexec") and op.startswith("buffer_load_ubyte")
+        for prev, op in zip(ops, ops[1:])
+    )
 
 
 def regular_isa(module, rows: int, global_width: int) -> tuple[str, str]:
@@ -729,20 +747,43 @@ MOE_ROWS = [1, 6, 12]
 @pytest.mark.parametrize("rows", MOE_ROWS)
 def test_attn_wo_moe_kernel_compiles(rows):
     """The chained K2 with the MoE does not spill VGPRs and has no scratch
-    (its register table: ``python3 <this file> --moe-registers``)."""
-    compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, moe=True)
+    (its register table: ``python3 <this file> --moe-registers``), and its
+    expert operands load as the stand-alone launch's do: no byte load in a
+    waterfall loop (``waterfall_byte_loads``)."""
+    counts = compile_attn_wo(rows, 512, world=4, rank=1, ffn_seam=True, moe=True)
+    assert counts["waterfall_byte_loads"] == 0, counts
 
 
 @pytest.mark.parametrize("rows", MOE_ROWS)
 def test_attn_wo_moe_kernel_compiles_tp2(rows):
     """At TP2 (2 ranks, intermediate 1152: the shared down GEMV's exact
     tail, the routes summed one after another in the down task)."""
-    compile_attn_wo(rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, tp=2, moe=True)
+    counts = compile_attn_wo(
+        rows, 512, TP2_K, world=2, rank=1, ffn_seam=True, tp=2, moe=True
+    )
+    assert counts["waterfall_byte_loads"] == 0, counts
 
 
 def test_fused_attn_wo_moe_kernel_compiles():
     """With the decode-shaped attention variant too (both switches on)."""
-    compile_attn_wo(6, 512, world=4, rank=1, ffn_seam=True, fused_attn=True, moe=True)
+    counts = compile_attn_wo(
+        6, 512, world=4, rank=1, ffn_seam=True, fused_attn=True, moe=True
+    )
+    assert counts["waterfall_byte_loads"] == 0, counts
+
+
+def test_moe_operand_table_needs_aligned_operands():
+    """``k2.moe_operand_table`` holds the operands' addresses in order and
+    refuses one that is not ``MOE_OPERAND_ALIGN_BYTES``-aligned, which the
+    chained launch states of every address (``k2._moe_pointer``)."""
+    import torch
+
+    tensors = [torch.empty(64, dtype=torch.uint8) for _ in k2.MOE_OPERANDS]
+    table = k2.moe_operand_table(tensors)
+    assert table.tolist() == [t.data_ptr() for t in tensors]
+    tensors[18] = torch.empty(64 + k2.MOE_OPERAND_ALIGN_BYTES, dtype=torch.uint8)[1:]
+    with pytest.raises(ValueError, match="w13 .* not 16-byte aligned"):
+        k2.moe_operand_table(tensors)
 
 
 def test_attn_wo_moe_plan():

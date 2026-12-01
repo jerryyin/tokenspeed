@@ -608,21 +608,54 @@ def moe_operand_table(tensors) -> "torch.Tensor":  # noqa: F821
     base addresses (``MOE_OPERANDS`` order; ``load_moe_operands``), so the
     K2 launch takes one pointer for them, as it takes ``seam.operand_table``
     for the seam's. Under graph capture the tensors, hence the table, stay
-    fixed."""
+    fixed. Every address must be ``MOE_OPERAND_ALIGN_BYTES``-aligned: the
+    launch states it (``_moe_pointer``), as Triton specializes the
+    stand-alone launches' pointer arguments that are."""
     import torch
 
     if len(tensors) != len(MOE_OPERANDS):
         raise ValueError(
             f"expected {len(MOE_OPERANDS)} MoE operands, got {len(tensors)}"
         )
+    for name, t in zip(MOE_OPERANDS, tensors):
+        if t.data_ptr() % MOE_OPERAND_ALIGN_BYTES:
+            raise ValueError(
+                f"MoE operand {name} at {t.data_ptr():#x} is not "
+                f"{MOE_OPERAND_ALIGN_BYTES}-byte aligned"
+            )
     return torch.tensor(
         [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
     )
 
 
+# The alignment every chained-MoE operand address has (``moe_operand_table``
+# checks it): a 16-byte load's.
+MOE_OPERAND_ALIGN_BYTES = 16
+MOE_OPERAND_ALIGN = gl.constexpr(MOE_OPERAND_ALIGN_BYTES)
+
+
 @gluon.jit
 def _moe_pointer(table, i: gl.constexpr, dtype: gl.constexpr):
-    return gl.load(table + i).to(gl.pointer_type(dtype))
+    """Operand ``i``'s address, read with a scalar load into SGPRs and
+    stated ``MOE_OPERAND_ALIGN``-aligned, so the compiler knows it is
+    uniform and aligned, as it knows the stand-alone ``experts_kernel``'s
+    pointer arguments. A vector load (``gl.load``) left both unknown: every
+    16-byte weight or activation load of the expert stages became 16
+    ``buffer_load_ubyte``, each in a waterfall loop over the buffer
+    resource's lanes (23,721 instructions an ``expert_ug`` task at TP4 6
+    rows against the stand-alone launch's 863). ``is_pure``: the table is
+    written before the launch and only read in it, so the load is a function
+    of its address; an unused one is dead, as an unused ``gl.load`` was. The
+    asm waits for its own load (``lgkmcnt``), which the compiler does not
+    track."""
+    v = gl.inline_asm(
+        "s_load_dwordx2 $0, $1, 0\ns_waitcnt lgkmcnt(0)",
+        "=s,s",
+        [table + i],
+        gl.int64,
+        is_pure=True,
+    )
+    return gl.multiple_of(v.to(gl.pointer_type(dtype)), MOE_OPERAND_ALIGN)
 
 
 @gluon.jit
