@@ -127,6 +127,46 @@ class Completion:
         self.accept_draft_tokens = chunk["accept_draft_tokens"]
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_process_group(process: subprocess.Popen, grace_s: float) -> None:
+    """Stop a launcher that leads its own process group, and every rank in it.
+
+    SIGTERM goes to the launcher first, then to whatever is left of its group,
+    and both get ``grace_s`` (one budget) to exit before the group is
+    SIGKILLed: a rank running under a profiler such as rocprofv3 writes its
+    traces when it exits on SIGTERM, and a SIGKILL right after the launcher
+    exits would lose them."""
+    deadline = time.monotonic() + grace_s
+    pgid = process.pid
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    # The launcher is reaped by poll(), so the group is gone once its ranks are.
+    while process.poll() is not None and _group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    # Whatever is left of the process group: ranks that did not stop in the
+    # grace, or all of it when the launcher itself did not stop.
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 class WireDriver:
     """A headless engine and the frontend connection to it.
 
@@ -275,18 +315,7 @@ class WireDriver:
         self._stop_process()
 
     def _stop_process(self) -> None:
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
-            deadline = time.monotonic() + _SHUTDOWN_GRACE_S
-            while self.process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.2)
-        # Whatever is left of the process group: ranks the launcher could not
-        # stop, or all of it when the launcher itself did not stop.
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.process.wait()
+        stop_process_group(self.process, _SHUTDOWN_GRACE_S)
 
     def __enter__(self) -> WireDriver:
         return self

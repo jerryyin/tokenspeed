@@ -87,3 +87,45 @@ def test_completion_rejects_misaligned_diagnostics_before_adding_tokens(
     assert completion.output_ids == []
     assert completion.output_token_logprobs == []
     assert completion.output_token_cumulative_probs == []
+
+
+def test_stop_process_group_lets_ranks_exit_on_sigterm_before_the_sigkill(tmp_path):
+    """A rank that writes something on SIGTERM (a profiled rank's traces) gets
+    to write it after its launcher exits; the group is gone afterwards."""
+    import os
+    import subprocess
+    import time
+
+    from tokenspeed.runtime.entrypoints.wire_driver import stop_process_group
+
+    marker = tmp_path / "trace-written"
+    rank = (
+        "import signal, sys, time\n"
+        "def term(*_):\n"
+        "    time.sleep(1)\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, term)\n"
+        f"open({str(tmp_path / 'rank-ready')!r}, 'w').close()\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    launcher = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {rank!r}])\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    process = subprocess.Popen([sys.executable, "-c", launcher], start_new_session=True)
+    for _ in range(100):
+        if (tmp_path / "rank-ready").exists():
+            break
+        time.sleep(0.05)
+    stop_process_group(process, grace_s=20.0)
+    assert marker.exists()
+    try:
+        os.killpg(process.pid, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    assert not alive
