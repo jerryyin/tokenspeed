@@ -290,9 +290,17 @@ class DistributedInitializer:
                             max_token_num=max_workspace_tokens,
                             hidden_dim=config.hidden_size,
                         )
+                        # Off NVIDIA the workspace never arms and all-reduce goes
+                        # through the platform's own path (Iris on AMD), so
+                        # "NCCL fallback" would misname it.
+                        fallback = (
+                            "unavailable (NCCL fallback)"
+                            if current_platform().is_nvidia
+                            else "not applicable (the platform's all-reduce path)"
+                        )
                         logger.info(
                             f"trtllm one-shot all-reduce for group {group!s}: "
-                            f"{('enabled' if ok else 'unavailable (NCCL fallback)')!s}",
+                            f"{('enabled' if ok else fallback)!s}",
                         )
 
         logger.info(
