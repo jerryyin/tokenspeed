@@ -33,8 +33,11 @@ a step tag per launch.
   with ATT (`--part attn`, `moe`, and `moe-chained`, whose `attn_wo_kernel`
   ordinals count the step-4 K2's dispatches too); `att_experts_stages.json` is the experts launch's stage rules
   for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
-  FILE...` tabulates its JSON lines without a GPU. Its docstring shows how
-  to run it.
+  FILE...` tabulates its JSON lines without a GPU; `--summarize-trace
+  FILE... [--trace-stages NAME...] [--trace-origin STAGE]` tabulates their
+  `--trace` stamps per stage (medians over the runs of the first and last
+  wave's START, READY and END, the START-to-READY and READY-to-END spans and
+  the stage's window), also without a GPU. Its docstring shows how to run it.
 - `k2i_bench.py`: the K2i launch (an index source's score and selection,
   `k2i.k2i_kernel`) against the regular gfx950 index path after the query
   projection (pack, scorer, split select, block maxima and block select) on

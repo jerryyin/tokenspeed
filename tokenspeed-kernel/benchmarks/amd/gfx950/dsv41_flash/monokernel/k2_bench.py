@@ -137,6 +137,24 @@ per layer minus the step (``k2_minus_step_us``) of each run with their median
 regular chain's median [min, max] of the run medians, the widest spread of
 the ranks' K2 medians in a run, and whether every run had layer 0 equal bit
 for bit.
+
+``--summarize-trace FILE... [--trace-stages NAME...]`` (no GPU) reads the
+same files' ``--trace`` spans (``trace_us`` or ``experts_trace_us``: each
+stage's first and last wave's START, READY, END stamp, us from the launch's
+first stamp) and prints per file, row count and stage the median over the
+runs of: the first wave's START, the first and last wave's READY and END,
+START-to-READY (first READY minus first START, last READY minus last START),
+READY-to-END (first END minus first READY, last END minus last READY) and
+the stage's window (last END minus first READY); with ``--trace-stages``
+only those stages (in the order they were traced); with ``--trace-origin
+STAGE`` the stamps are measured from that stage's last END in the same run
+instead (the spans and windows do not change). The stamps are measured from
+the launch's first stamp, so a traced launch that carries rank skew in an
+earlier stage (the chained K2's seam) shifts the stamps of later stages;
+``--trace-origin`` takes them from a stage of the same launch instead. A
+stage a run did not stamp is left out of that stage's medians (``runs``
+counts the runs that stamped it). Without ``--summarize-trace`` nothing
+above changes.
 """
 
 from __future__ import annotations
@@ -225,6 +243,75 @@ def summarize(paths: list) -> list:
                 out[-1]["chained_saving_median"] = round(statistics.median(xs), 2)
                 out[-1]["chained_saving_min"] = round(min(xs), 2)
                 out[-1]["chained_saving_max"] = round(max(xs), 2)
+    return out
+
+
+def summarize_trace(
+    paths: list, stages: list | None = None, origin: str | None = None
+) -> list:
+    """``--summarize-trace``: one row a (file, row count, stage) of the runs'
+    traced spans in ``paths`` (``trace_us`` or ``experts_trace_us``, as
+    ``k1_bench._stage_spans`` writes them), medians over the runs, as dicts.
+    With ``origin`` the stamps are taken from that stage's last END in the
+    same run."""
+    out = []
+    for path in paths:
+        runs: dict = {}
+        for line in Path(path).read_text().splitlines():
+            if line.strip():
+                d = json.loads(line)
+                tr = d.get("trace_us") or d.get("experts_trace_us")
+                if tr:
+                    if origin and "end" not in tr.get(origin, {}):
+                        raise SystemExit(
+                            f"{path}: rows {d['rows']}: --trace-origin {origin} "
+                            f"has no END stamp (stages: {', '.join(tr)})"
+                        )
+                    o = tr[origin]["end"][1] if origin else 0.0
+                    tr = {
+                        n: {k: [v - o for v in vs] for k, vs in c.items()}
+                        for n, c in tr.items()
+                    }
+                    runs.setdefault(d["rows"], []).append(tr)
+        for rows in sorted(runs):
+            rs = runs[rows]
+            traced = list(dict.fromkeys(n for r in rs for n in r))
+            names = [n for n in traced if stages is None or n in stages]
+            for name in names:
+                cells = [r[name] for r in rs if r.get(name)]
+                if not cells or not all(
+                    k in c for c in cells for k in ("start", "ready", "end")
+                ):
+                    continue
+
+                def med(f, cells=cells):
+                    return round(statistics.median(f(c) for c in cells), 2)
+
+                out.append(
+                    {
+                        "file": str(path),
+                        "rows": rows,
+                        "stage": name,
+                        "origin": origin or "launch",
+                        "runs": len(cells),
+                        "start_first": med(lambda c: c["start"][0]),
+                        "ready_first": med(lambda c: c["ready"][0]),
+                        "ready_last": med(lambda c: c["ready"][1]),
+                        "end_first": med(lambda c: c["end"][0]),
+                        "end_last": med(lambda c: c["end"][1]),
+                        "start_to_ready_first": med(
+                            lambda c: c["ready"][0] - c["start"][0]
+                        ),
+                        "start_to_ready_last": med(
+                            lambda c: c["ready"][1] - c["start"][1]
+                        ),
+                        "ready_to_end_first": med(
+                            lambda c: c["end"][0] - c["ready"][0]
+                        ),
+                        "ready_to_end_last": med(lambda c: c["end"][1] - c["ready"][1]),
+                        "window": med(lambda c: c["end"][1] - c["ready"][0]),
+                    }
+                )
     return out
 
 
@@ -1513,6 +1600,17 @@ def bench_moe(
 
 
 def main() -> None:
+    if "--summarize-trace" in sys.argv[1:]:
+        summary = argparse.ArgumentParser(description="summarize k2_bench trace spans")
+        summary.add_argument(
+            "--summarize-trace", nargs="+", required=True, metavar="FILE"
+        )
+        summary.add_argument("--trace-stages", nargs="+", default=None, metavar="NAME")
+        summary.add_argument("--trace-origin", default=None, metavar="STAGE")
+        a = summary.parse_args()
+        for row in summarize_trace(a.summarize_trace, a.trace_stages, a.trace_origin):
+            print(json.dumps(row), flush=True)
+        return
     if "--summarize" in sys.argv[1:]:
         summary = argparse.ArgumentParser(description="summarize k2_bench JSON lines")
         summary.add_argument("--summarize", nargs="+", required=True, metavar="FILE")
