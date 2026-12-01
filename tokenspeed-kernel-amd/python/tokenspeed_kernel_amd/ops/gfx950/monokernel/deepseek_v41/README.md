@@ -431,7 +431,12 @@ every placement change.
   route-tiled path refuses SwiGLU limits), so `regular_config` refuses 33+
   rows until that kernel's semantics are matched. `expert_ug` reads an
   expert's weights once a route (the regular kernel's order), and the push
-  is its own row stage.
+  is its own row stage. Where the rank's W13 ends past 2**31 bytes (MoE
+  TP2: 384 x 2560 x 2304), `expert_ug` takes the regular launch's
+  `W_EXPERT_IN_BASE` (the expert's W13 offset in the buffer base rather
+  than the int32 buffer offsets, which wrap there), as a compile-time
+  choice from the unpadded size (`experts.w13_expert_in_base`);
+  `experts.stride_table` refuses a W13 whose real size disagrees.
 
 - **K2i** (`k2i.py`, `k2i.k2i_kernel`; build step 6, the score and the
   selection; default off). The regular gfx950 index path from the

@@ -121,11 +121,12 @@ W13_OFFSET_LIMIT = 2**31  # the int32 buffer offsets of stage 1's W13 loads
 def w13_expert_in_base(inter):
     """Whether the rank's W13 (``N_ROUTED x HIDDEN / 2 x 2 inter`` bytes)
     ends past 2**31 bytes, so ``expert_ug`` moves the expert's offset into
-    the buffer base (``stage1_direct_program``'s ``W_EXPERT_IN_BASE``, as
-    the regular ``fused/moe.py`` launch chooses it from the same size): at
-    MoE TP2 (inter 1152) the int32 offsets of experts 364 and above wrap
-    and their loads read zeros; TP4's W13 stays below. Host code calls it
-    too (a plain ``bool`` there)."""
+    the buffer base (``stage1_direct_program``'s ``W_EXPERT_IN_BASE``, which
+    the regular launch, ``decode_stage1.invoke_stage1_mxfp4_mfma_decode_gluon``,
+    takes from the tensor's experts x expert stride; ``stride_table`` refuses
+    a W13 where the two disagree): at MoE TP2 (inter 1152) the int32 offsets
+    of experts 364 and above wrap and their loads read zeros; TP4's W13
+    stays below. Host code calls it too (a plain ``bool`` there)."""
     return N_ROUTED * (HIDDEN // 2) * 2 * inter > W13_OFFSET_LIMIT
 
 
