@@ -30,7 +30,8 @@ a step tag per launch.
   first, `--trace` spans of the chained launch). Inputs and
   references are the GPU tests' own. Enablement numbers, not claims.
   `--att-dispatch` prints the dispatch ordinals of the launches to trace
-  with ATT; `att_experts_stages.json` is the experts launch's stage rules
+  with ATT (`--part attn`, `moe`, and `moe-chained`, whose `attn_wo_kernel`
+  ordinals count the step-4 K2's dispatches too); `att_experts_stages.json` is the experts launch's stage rules
   for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
   FILE...` tabulates its JSON lines without a GPU. Its docstring shows how
   to run it.

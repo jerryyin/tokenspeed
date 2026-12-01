@@ -96,7 +96,10 @@ stuck-poll fail-stop when its build allows one CTA a CU only) and
 ``--experts-x-cache .cg`` (non-volatile loads of rows other CTAs wrote:
 a speed probe, not coherent). ``--att-dispatch k2`` (``--part moe``) runs
 the ATT hook on the experts launch alone (``experts_kernel`` dispatch
-ordinals, as for ``--part attn``). ``--experts-unaligned-w2`` leaves the
+ordinals, as for ``--part attn``). ``--att-dispatch k2`` (``--part
+moe-chained``) runs it on the chained K2 (``attn_wo_kernel`` with the MoE;
+its ordinals count the step-4 K2's dispatches too, which share the kernel
+name). ``--experts-unaligned-w2`` leaves the
 down weight's expert stride's alignment unstated (``experts.load_strides``
 states both by default), which turns its tiles' 16-byte loads back into
 byte loads: a probe of what the hint is worth. Serving runs the shared expert on an aux stream,
@@ -672,7 +675,13 @@ def _attn_worker(
         dist.barrier()
         if att_dispatch is not None:
             results[rank] = _att_launches(
-                rank, layers, step, layer, regular, att_dispatch, att_launches
+                rank,
+                layers,
+                step,
+                lambda i: layer[i][3](),
+                regular,
+                att_dispatch,
+                att_launches,
             )
             torch.cuda.synchronize()
             dist.barrier()
@@ -713,18 +722,24 @@ def _attn_worker(
         dist.destroy_process_group()
 
 
-def _att_launches(rank, layers, step, layer, regular, side, launches) -> dict:
+def _att_launches(
+    rank, layers, step, launch, regular, side, launches, before=None
+) -> dict:
     """The ATT hook: warm as before capture, then ``launches`` eager
-    launches of ``side``, each after a device sync and a TP barrier.
+    launches of ``side`` (``launch(0)`` or ``regular(0)``), each after a
+    device sync and a TP barrier.
 
     A dispatch ordinal counts every dispatch of that kernel in the process
     so far: the layer-0 check (one K2, one regular chain) and ``layers``
     warm launches of each. Each kernel of the regular chain dispatches once
     a chain, so one ordinal names launch n of every chain kernel (a kernel
-    the chain dispatches k times has its n-th chain at ``k`` times that)."""
+    the chain dispatches k times has its n-th chain at ``k`` times that).
+    ``before``: the traced kernel's dispatches before the eager launches
+    when they are not ``1 + layers`` (``--part moe-chained``: the step-4 K2
+    of each regular chain is an ``attn_wo_kernel`` too)."""
     import torch.distributed as dist
 
-    _warm(layers, step, lambda i: layer[i][3](), regular)
+    _warm(layers, step, launch, regular)
     torch.cuda.synchronize()
     out = []
     for n in range(launches):
@@ -732,11 +747,11 @@ def _att_launches(rank, layers, step, layer, regular, side, launches) -> dict:
         dist.barrier()
         if side == "k2":
             step.add_(1)
-            layer[0][3]()
+            launch(0)
         else:
             regular(0)
         torch.cuda.synchronize()
-        ordinal = 1 + layers + n + 1
+        ordinal = (1 + layers if before is None else before) + n + 1
         if rank == 0:
             print(
                 json.dumps(
@@ -826,7 +841,17 @@ def bench_attn(
 
 
 def _moe_chained_worker(
-    rank, port, world, rows, context, layers, replays, trace, results
+    rank,
+    port,
+    world,
+    rows,
+    context,
+    layers,
+    replays,
+    trace,
+    results,
+    att_dispatch=None,
+    att_launches=3,
 ):
     import test_deepseek_v41_k2_gfx950 as tk
     import torch.distributed as dist
@@ -921,6 +946,23 @@ def _moe_chained_worker(
             equal = False
         torch.cuda.synchronize()
         dist.barrier()
+        if att_dispatch is not None:
+            # attn_wo_kernel dispatches before the eager launches: the
+            # chained and step-4 checks, then a chained launch and a
+            # regular chain (one step-4 K2) a layer.
+            results[rank] = _att_launches(
+                rank,
+                layers,
+                step,
+                lambda i: layer[i][0](),
+                regular,
+                att_dispatch,
+                att_launches,
+                before=2 + 2 * layers,
+            )
+            torch.cuda.synchronize()
+            dist.barrier()
+            return
         graphs = _capture(
             layers, step, lambda i: layer[i][0](), regular, sync=dist.barrier
         )
@@ -951,7 +993,16 @@ def _moe_chained_worker(
         dist.destroy_process_group()
 
 
-def bench_moe_chained(rows, world, context, layers, replays, trace=False) -> dict:
+def bench_moe_chained(
+    rows,
+    world,
+    context,
+    layers,
+    replays,
+    trace=False,
+    att_dispatch=None,
+    att_launches=3,
+) -> dict:
     import torch.multiprocessing as mp
 
     with socket.socket() as sock:
@@ -961,11 +1012,30 @@ def bench_moe_chained(rows, world, context, layers, replays, trace=False) -> dic
     results = manager.dict()
     mp.spawn(
         _moe_chained_worker,
-        args=(port, world, rows, context, layers, replays, trace, results),
+        args=(
+            port,
+            world,
+            rows,
+            context,
+            layers,
+            replays,
+            trace,
+            results,
+            att_dispatch,
+            att_launches,
+        ),
         nprocs=world,
         join=True,
     )
     ranks = [results[r] for r in range(world)]
+    if att_dispatch is not None:
+        return {
+            "part": "moe-chained",
+            "rows": rows,
+            "world": world,
+            "att_dispatch": att_dispatch,
+            "att_ordinals_rank0": ranks[0]["att_ordinals"],
+        }
     return {
         "part": "moe-chained",
         "rows": rows,
@@ -1481,8 +1551,9 @@ def main() -> None:
         "--att-dispatch",
         choices=("k2", "regular"),
         default=None,
-        help="attn: no graphs or timing; eager launches of one side for ATT, "
-        "each after a sync and TP barrier, printing per-kernel dispatch ordinals",
+        help="attn (k2 or regular), moe / moe-chained (k2): no graphs or timing; "
+        "eager launches of one side for ATT, each after a sync and TP barrier, "
+        "printing per-kernel dispatch ordinals",
     )
     parser.add_argument(
         "--att-launches", type=int, default=3, help="eager launches for --att-dispatch"
@@ -1548,9 +1619,11 @@ def main() -> None:
         parser.error("--part moe --att-dispatch takes k2 (the experts launch)")
     if args.part == "attn" and args.world not in (2, 4):
         parser.error("--part attn serves TP4 or TP2 (--world 4 or 2)")
-    if args.part == "moe-chained" and (args.world not in (2, 4) or args.att_dispatch):
-        # The chained MoE serves TP4 and TP2; it has no ATT hook.
-        parser.error("--part moe-chained serves --world 4 or 2, without ATT")
+    if args.part == "moe-chained" and args.world not in (2, 4):
+        # The chained MoE serves TP4 and TP2.
+        parser.error("--part moe-chained serves --world 4 or 2")
+    if args.part == "moe-chained" and args.att_dispatch == "regular":
+        parser.error("--part moe-chained --att-dispatch takes k2 (the chained K2)")
     if args.part == "moe" and args.world != 4:
         # The stage tests' MoE inputs it takes are TP4's (576 columns a
         # rank).
@@ -1566,6 +1639,8 @@ def main() -> None:
                 args.layers or 4,
                 args.replays,
                 args.trace,
+                args.att_dispatch,
+                args.att_launches,
             )
         elif args.part == "moe":
             result = bench_moe(
