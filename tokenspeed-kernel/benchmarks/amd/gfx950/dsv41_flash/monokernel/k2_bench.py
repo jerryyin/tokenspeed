@@ -98,8 +98,8 @@ a speed probe, not coherent). ``--att-dispatch k2`` (``--part moe``) runs
 the ATT hook on the experts launch alone (``experts_kernel`` dispatch
 ordinals, as for ``--part attn``). ``--att-dispatch k2`` (``--part
 moe-chained``) runs it on the chained K2 (``attn_wo_kernel`` with the MoE;
-its ordinals count the step-4 K2's dispatches too, which share the kernel
-name). ``--experts-unaligned-w2`` leaves the
+its ordinals count the chained build's dispatches only: rocprofv3 counts per
+code object, and the step-4 K2 is another build of the same kernel name). ``--experts-unaligned-w2`` leaves the
 down weight's expert stride's alignment unstated (``experts.load_strides``
 states both by default), which turns its tiles' 16-byte loads back into
 byte loads: a probe of what the hint is worth. Serving runs the shared expert on an aux stream,
@@ -816,14 +816,15 @@ def _att_launches(
     launches of ``side`` (``launch(0)`` or ``regular(0)``), each after a
     device sync and a TP barrier.
 
-    A dispatch ordinal counts every dispatch of that kernel in the process
-    so far: the layer-0 check (one K2, one regular chain) and ``layers``
-    warm launches of each. Each kernel of the regular chain dispatches once
-    a chain, so one ordinal names launch n of every chain kernel (a kernel
-    the chain dispatches k times has its n-th chain at ``k`` times that).
-    ``before``: the traced kernel's dispatches before the eager launches
-    when they are not ``1 + layers`` (``--part moe-chained``: the step-4 K2
-    of each regular chain is an ``attn_wo_kernel`` too)."""
+    A dispatch ordinal counts every dispatch of that kernel's code object in
+    the process so far (rocprofv3 counts ``ATT_KERNEL_ITERATION_RANGE`` per
+    code object, so another build of the same kernel name, such as
+    ``--part moe-chained``'s step-4 K2, is not counted): the layer-0 check
+    (one K2, one regular chain) and ``layers`` warm launches of each. Each
+    kernel of the regular chain dispatches once a chain, so one ordinal names
+    launch n of every chain kernel (a kernel the chain dispatches k times has
+    its n-th chain at ``k`` times that). ``before``: the traced code object's
+    dispatches before the eager launches when they are not ``1 + layers``."""
     import torch.distributed as dist
 
     _warm(layers, step, launch, regular)
@@ -1034,9 +1035,9 @@ def _moe_chained_worker(
         torch.cuda.synchronize()
         dist.barrier()
         if att_dispatch is not None:
-            # attn_wo_kernel dispatches before the eager launches: the
-            # chained and step-4 checks, then a chained launch and a
-            # regular chain (one step-4 K2) a layer.
+            # rocprofv3 counts ATT_KERNEL_ITERATION_RANGE per code object:
+            # the step-4 K2 is another build of attn_wo_kernel, so only the
+            # chained build's check and warm launches come before.
             results[rank] = _att_launches(
                 rank,
                 layers,
@@ -1045,7 +1046,6 @@ def _moe_chained_worker(
                 regular,
                 att_dispatch,
                 att_launches,
-                before=2 + 2 * layers,
             )
             torch.cuda.synchronize()
             dist.barrier()

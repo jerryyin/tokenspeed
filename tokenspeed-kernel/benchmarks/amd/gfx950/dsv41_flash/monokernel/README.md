@@ -31,7 +31,8 @@ a step tag per launch.
   references are the GPU tests' own. Enablement numbers, not claims.
   `--att-dispatch` prints the dispatch ordinals of the launches to trace
   with ATT (`--part attn`, `moe`, and `moe-chained`, whose `attn_wo_kernel`
-  ordinals count the step-4 K2's dispatches too); `att_experts_stages.json` is the experts launch's stage rules
+  ordinals count the chained build alone: rocprofv3 counts per code object,
+  and the step-4 K2 is another build); `att_experts_stages.json` is the experts launch's stage rules
   for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
   FILE...` tabulates its JSON lines without a GPU; `--summarize-trace
   FILE... [--trace-stages NAME...] [--trace-origin STAGE]` tabulates their
