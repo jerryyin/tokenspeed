@@ -324,6 +324,7 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
         "residual_gate_coefficients",
+        "try_mhc_post_apply_pre",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
@@ -338,7 +339,11 @@ def test_residual_family_exports_and_modes():
         "hyperconnection_combine",
         "hyperconnection_mix",
         "mhc_apply_pre",
-        *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
+        *(
+            {"mhc_apply_pre_fp8_group32", "mhc_post_apply_pre"}
+            if Platform.get().is_amd
+            else set()
+        ),
         "mhc_init",
         "mhc_mixes",
         "mhc_post",
