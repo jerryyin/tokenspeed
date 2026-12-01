@@ -1095,8 +1095,10 @@ def launch_gluon_mhc_apply_pre_gfx950(
             QUANT=quantize,
             NUM_WARPS=4,
             num_warps=4,
-            # Match the portable kernels' rounding: the plain collapse rounds
-            # each product (no FMA), the normalized one contracts to FMA.
+            # Match the portable kernels' rounding, which round each product of
+            # both collapses before adding it (no FMA): a probe on gfx950 found
+            # the reference equal to the unfused normalized collapse and not to
+            # an FMA one, so enable_fp_fusion=norm does not contract it here.
             enable_fp_fusion=norm,
         )
     return (out, codes, scales) if quantize else out
