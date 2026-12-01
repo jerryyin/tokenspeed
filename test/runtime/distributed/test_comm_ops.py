@@ -347,6 +347,13 @@ def test_fabric_map_gathers_world_once_and_serves_groups_locally(monkeypatch):
     original_tensor = torch.tensor
     original_empty_like = torch.empty_like
     monkeypatch.setattr(fabric, "_fabric_map", None)
+    # The gather runs on NVIDIA only (off NVIDIA every rank is filled in as
+    # no-fabric without a collective), so the test presents an NVIDIA host
+    # wherever it runs.
+    monkeypatch.setattr(
+        fabric, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+    )
+    monkeypatch.setattr(fabric, "host_identity", lambda: 0)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     monkeypatch.setattr(fabric, "fabric_allocation_supported", lambda device: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
