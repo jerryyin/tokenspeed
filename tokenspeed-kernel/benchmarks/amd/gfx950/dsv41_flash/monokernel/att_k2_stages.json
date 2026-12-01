@@ -1,0 +1,95 @@
+{
+  "stages": [
+    {
+      "stage": "peer_put",
+      "frames": [
+        "mailbox\\.py:(store_pairs_peer|store_words_peer|raise_flag_peers|raise_flag_peer|put_peer):"
+      ]
+    },
+    {
+      "stage": "reduce",
+      "frames": [
+        "wo\\.py:(attn_reduce_tile|_sum_red_pairs|_poll_red_pairs):"
+      ]
+    },
+    {
+      "stage": "attn_split",
+      "frames": [
+        "attn\\.py:attn_split_stage:"
+      ]
+    },
+    {
+      "stage": "attn_combine",
+      "frames": [
+        "attn\\.py:(attn_combine_stage|_combine_program):"
+      ]
+    },
+    {
+      "stage": "wo_a_quant",
+      "frames": [
+        "wo\\.py:wo_a_quant_stage:"
+      ]
+    },
+    {
+      "stage": "wo_a",
+      "frames": [
+        "wo\\.py:(wo_a_stages|wo_a_stage):"
+      ]
+    },
+    {
+      "stage": "wo_b_sum",
+      "frames": [
+        "wo\\.py:wo_b_sum_stage:"
+      ]
+    },
+    {
+      "stage": "wo_b",
+      "frames": [
+        "wo\\.py:(wo_b_stages|wo_b_stage|wo_b_weights):"
+      ]
+    },
+    {
+      "stage": "seam_slice",
+      "frames": [
+        "seam\\.py:(slice_stage|slice_operands|slice_finish|slice_layout):"
+      ]
+    },
+    {
+      "stage": "seam_norm",
+      "frames": [
+        "seam\\.py:norm_stage:"
+      ]
+    },
+    {
+      "stage": "seam_mix",
+      "frames": [
+        "seam\\.py:mix_stage:"
+      ]
+    },
+    {
+      "stage": "seam_gate",
+      "frames": [
+        "seam\\.py:gate_stage:"
+      ]
+    },
+    {
+      "stage": "seam_operands",
+      "frames": [
+        "seam\\.py:load_operands:"
+      ]
+    },
+    {
+      "stage": "prologue",
+      "frames": [
+        "k2\\.py:attn_wo_kernel:"
+      ]
+    }
+  ],
+  "sync": [
+    {
+      "frames": [
+        "mailbox\\.py:(poll|_poll\\w*|pre_poll|_pre_poll|poll_flags|poll_waves|poll_many\\w*|poll_pairs|poll_peer_pairs|poll_rows|_spin_all|_poll_n|_record_flag_timeout|_stuck_record):"
+      ]
+    }
+  ]
+}

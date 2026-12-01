@@ -33,7 +33,10 @@ a step tag per launch.
   with ATT (`--part attn`, `moe`, and `moe-chained`, whose `attn_wo_kernel`
   ordinals count the chained build alone: rocprofv3 counts per code object,
   and the step-4 K2 is another build); `att_experts_stages.json` is the experts launch's stage rules
-  for the toolkit's `profiling/att_analyze.py --stages`. `--summarize
+  for the toolkit's `profiling/att_analyze.py --stages`, and `att_k2_stages.json`
+  the K2 attention launch's (`attn_wo_kernel`: attention split and combine,
+  wo_a with its quant, wo_b with its sum, the peer puts and reduce, the FFN
+  seam; mailbox polls are sync). `--summarize
   FILE...` tabulates its JSON lines without a GPU; `--summarize-trace
   FILE... [--trace-stages NAME...] [--trace-origin STAGE]` tabulates their
   `--trace` stamps per stage (medians over the runs of the first and last
