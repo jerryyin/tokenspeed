@@ -882,7 +882,7 @@ def test_ordinary_dp_tp_moe_needs_tp1_dense_and_a_group_of_every_rank(
         moe_ep_size=moe_ep_size,
     )
     with pytest.raises(NotImplementedError, match="V4.1 requires attention TP == MoE"):
-        DeepseekV41Model(_config(), mapping, None, "model", False, "gpu", None)
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
 def test_ordinary_dp_ep_requires_disabled_prefill_graph(monkeypatch):
