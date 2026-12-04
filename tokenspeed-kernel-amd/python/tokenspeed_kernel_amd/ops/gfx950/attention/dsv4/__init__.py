@@ -21,9 +21,11 @@
 """DeepSeek V4 attention kernels for AMD GFX950."""
 
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.prefill import (
+    DSV4_PREFILL_MAX_KV_ROWS,
     launch_gluon_dsv4_prefill_gfx950,
 )
 
 __all__ = [
+    "DSV4_PREFILL_MAX_KV_ROWS",
     "launch_gluon_dsv4_prefill_gfx950",
 ]

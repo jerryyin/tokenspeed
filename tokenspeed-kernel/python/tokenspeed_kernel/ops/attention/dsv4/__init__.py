@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -158,6 +159,26 @@ def dsv4_prefill(
         )
 
 
+def dsv4_prefill_max_kv_rows() -> int | None:
+    """Return the most ``kv`` rows one ``dsv4_prefill`` call accepts here.
+
+    Callers that pack several requests into one dense workspace start another
+    call before this bound.
+
+    Returns:
+        The gfx950 kernels' row bound (their 32-bit buffer offsets reach 2 GiB
+        of 1 KiB rows), or None where the backends address ``kv`` with 64-bit
+        offsets and bound no row count.
+    """
+    if current_platform().is_cdna4:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4 import (
+            DSV4_PREFILL_MAX_KV_ROWS,
+        )
+
+        return DSV4_PREFILL_MAX_KV_ROWS
+    return None
+
+
 # Backend registration (side-effect imports)
 # isort: off
 import tokenspeed_kernel.ops.attention.dsv4.cuda  # noqa: E402,F401
@@ -168,4 +189,5 @@ import tokenspeed_kernel.ops.attention.dsv4.gluon  # noqa: E402,F401
 
 __all__ = [
     "dsv4_prefill",
+    "dsv4_prefill_max_kv_rows",
 ]
