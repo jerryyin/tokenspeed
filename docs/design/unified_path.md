@@ -2971,15 +2971,17 @@ ownership, graph lifetime and supported configurations.
 
 ### V4.1 context encoder/decoder with attention DP
 
-Ordinary EP supports attention, dense, and MoE TP1 with attention DP; other
-ordinary-EP attention-DP layouts are rejected during model construction. Its
-prefills require `--disable-prefill-graph`: CED narrowing changes each rank's
-decoder row count, which eager execution exchanges on a dedicated host
-process group before the CED source layer and again before the remaining
-decoder layers. Idle ranks enter the same exchanges and expert collectives
-with zero rows. The stage-local counts are restored after each stage; decode
-keeps the scheduler's graph-compatible counts. Fused EP retains its own
-dispatch and row-count exchange.
+With attention DP, attention and dense layers run TP1, and the MoE runs either
+ordinary EP (MoE TP1) or an MoE TPxEP group that spans every rank, such as DP2
+attention with MoE TP2: each MoE gathers every DP rank's rows over that group
+and reduce-scatters the partial sums back, the same exchange whether the group
+splits the experts or their intermediate dimension. Other attention-DP layouts
+(attention or dense TP > 1) are rejected during model construction. Prefill
+requires `--disable-prefill-graph`. Each rank exchanges its narrowed row count
+on a dedicated host process group before the source FFN and again before the
+remaining decoder layers. Idle ranks join both exchanges and the expert
+collectives with zero rows. Pure decode uses the scheduler's counts. Fused EP
+manages its own dispatch and row-count exchange.
 
 For mixed text/image prefills, ordinary EP gathers the routing mask with
 the activations in eight additional aligned lanes. The mask therefore
