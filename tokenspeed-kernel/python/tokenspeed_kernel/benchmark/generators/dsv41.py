@@ -239,6 +239,18 @@ def spread_rows(visible: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.
     return rows.to(torch.int32), lens.to(torch.int32)
 
 
+def pad_query_rows(x: torch.Tensor, rows: int, fill: int | float) -> torch.Tensor:
+    """Append ``fill`` rows to ``x`` up to ``rows`` leading rows.
+
+    A captured decode graph replays its bucket's row count: the rows past the
+    live batch keep empty selections (zero lengths, -1 slots).
+    """
+    if rows < x.shape[0]:
+        raise ValueError("padded rows must cover the live rows")
+    pad = x.new_full((rows - x.shape[0], *x.shape[1:]), fill)
+    return torch.cat((x, pad), dim=0)
+
+
 def _query_positions(
     batch: int, q_len_per_req: int, context_length: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -260,6 +272,13 @@ def prepare_dsv41_selected_attention(
     (``compress_ratio`` 1 or 2), up to ``index_topk`` global rows. Every
     request keeps its window in a page-aligned ring of the SWA field and its
     compressed history in a separate global field, as the LCM groups do.
+
+    Optional parameters shape the call as a serving decode step makes it:
+    ``output_rope`` (default false) calls ``dsv41_selected_attention_rope``,
+    which also applies the inverse RoPE to the output (CDNA4 decode does);
+    ``graph_batch`` (default ``batch``) pads the query rows to a captured
+    graph bucket of that many requests, whose rows past ``batch`` select
+    nothing.
     """
 
     config = _resolve_config(request)
@@ -270,12 +289,22 @@ def prepare_dsv41_selected_attention(
     ratio = _implemented_value(
         "compress_ratio", parameters["compress_ratio"], _IMPLEMENTED_COMPRESS_RATIOS
     )
+    output_rope = parameters.get("output_rope", False)
+    if not isinstance(output_rope, bool):
+        raise _invalid("DSV4.1 output_rope must be a boolean")
+    graph_batch = parameters.get("graph_batch", batch)
+    if (
+        not isinstance(graph_batch, int)
+        or isinstance(graph_batch, bool)
+        or graph_batch < batch
+    ):
+        raise _invalid("DSV4.1 graph_batch must be an integer >= batch")
     spec, kernel = _select(
         request,
         platform,
-        "dsv41_selected_attention",
+        "dsv41_selected_attention_rope" if output_rope else "dsv41_selected_attention",
         {"x": torch.bfloat16},
-        {"flashmla_eligible": False},
+        {} if output_rope else {"flashmla_eligible": False},
     )
 
     generator = _generator(request.seed)
@@ -312,7 +341,40 @@ def prepare_dsv41_selected_attention(
             rows >= 0, rows + (requests * global_rows)[:, None].to(torch.int32), -1
         ).to(torch.int32)
 
+    query_rows = graph_batch * q_len_per_req
+    if query_rows > tokens:
+        q = pad_query_rows(q, query_rows, 0.0)
+        positions = pad_query_rows(positions, query_rows, 0)
+        swa_slots = pad_query_rows(swa_slots, query_rows, -1)
+        swa_lens = pad_query_rows(swa_lens, query_rows, 0)
+        if ratio:
+            global_slots = pad_query_rows(global_slots, query_rows, -1)
+            global_lens = pad_query_rows(global_lens, query_rows, 0)
+
     out = torch.empty_like(q)
+
+    if output_rope:
+        # The inverse RoPE table [positions, rope_dim] the decode epilogue
+        # reads; its values do not change the work.
+        rope_cos_sin = _randn(
+            (context_length, 64), generator=generator, dtype=torch.float32
+        )
+
+        def invoke_rope() -> object:
+            return kernel(
+                q,
+                swa_cache,
+                swa_slots,
+                swa_lens,
+                global_cache,
+                global_slots,
+                global_lens,
+                attn_sink,
+                config.softmax_scale,
+                None,
+                positions,
+                rope_cos_sin,
+            )
 
     def invoke() -> object:
         return kernel(
@@ -334,13 +396,16 @@ def prepare_dsv41_selected_attention(
 
     return PreparedBenchmark(
         registration=spec,
-        invocation=PreparedInvocation(invoke=invoke),
+        invocation=PreparedInvocation(invoke=invoke_rope if output_rope else invoke),
         parameters={
             **_common_parameters(config),
             "batch": batch,
             "q_len_per_req": q_len_per_req,
             "context_length": context_length,
             "compress_ratio": ratio,
+            "output_rope": output_rope,
+            "graph_batch": graph_batch,
+            "query_rows": query_rows,
             "swa_ring_rows_per_request": ring_rows,
             "global_rows_per_request": global_rows,
             "selected_width": config.swa_window + (config.index_topk if ratio else 0),
