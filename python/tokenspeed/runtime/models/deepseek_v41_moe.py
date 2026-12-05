@@ -77,6 +77,62 @@ def _deepseek_v4_mega_moe_max_num_tokens() -> int:
     return max([int(value or 0) for value in candidates] + [1])
 
 
+def check_deepseek_v4_expert_placement(
+    placement: ExpertLocationMetadata,
+    config: PretrainedConfig,
+    mapping: Mapping,
+    layer_index: int,
+    *,
+    use_gluon_petit: bool,
+) -> None:
+    """Refuse an expert placement this DeepSeek V4 MoE layer cannot serve.
+
+    Gluon Petit takes the router's expert ids as global ids and gives every
+    rank the contiguous shard of ``n_routed_experts / ep_size`` slots, so a
+    placement that permutes the experts of each layer over those slots fits
+    it unchanged: the router maps its logical ids to the slots and each slot
+    holds its logical expert's weights. Replicas would need more slots per
+    rank than Petit holds.
+    """
+    if not use_gluon_petit:
+        raise ValueError(
+            "DeepSeek V4 serves an expert placement (--init-expert-location, "
+            "--expert-distribution-recorder-mode) only under --moe-backend "
+            "gluon_petit, whose exchange takes the router's slot ids"
+        )
+    if placement.num_logical_experts != config.n_routed_experts:
+        raise ValueError(
+            f"expert placement has {placement.num_logical_experts} logical "
+            f"experts, DeepSeek V4 routes {config.n_routed_experts}"
+        )
+    if not 0 <= layer_index < placement.num_layers:
+        raise ValueError(
+            f"DeepSeek V4 MoE layer {layer_index} is outside the placement's "
+            f"{placement.num_layers} layers"
+        )
+    if placement.ep_size != mapping.moe.ep_size:
+        raise ValueError(
+            f"expert placement spans ep_size={placement.ep_size}, the MoE mapping "
+            f"has ep_size={mapping.moe.ep_size}"
+        )
+    if placement.num_physical_experts != placement.num_logical_experts:
+        raise ValueError(
+            "DeepSeek V4 under Gluon Petit serves a permutation of its "
+            f"{placement.num_logical_experts} experts over EP{placement.ep_size} "
+            f"({placement.num_logical_experts // placement.ep_size} slots per "
+            f"rank); {placement.num_physical_experts - placement.num_logical_experts}"
+            " redundant experts (--ep-num-redundant-experts) would need Petit to "
+            "hold more slots per rank"
+        )
+    algorithm = global_server_args_dict["ep_dispatch_algorithm"]
+    if algorithm != "static":
+        raise ValueError(
+            "DeepSeek V4 expert placement needs --ep-dispatch-algorithm static: "
+            "the router maps ids through this rank's static slot map, not "
+            f"{algorithm}"
+        )
+
+
 def _random_expert_ids(
     param: torch.Tensor, generator: torch.Generator, num_experts: int
 ) -> None:
@@ -197,62 +253,6 @@ def _deepseek_v4_routed_expert_quant_config(
         ),
         False,
     )
-
-
-def check_deepseek_v4_expert_placement(
-    placement: ExpertLocationMetadata,
-    config: PretrainedConfig,
-    mapping: Mapping,
-    layer_index: int,
-    *,
-    use_gluon_petit: bool,
-) -> None:
-    """Refuse an expert placement this DeepSeek V4 MoE layer cannot serve.
-
-    Gluon Petit takes the router's expert ids as global ids and gives every
-    rank the contiguous shard of ``n_routed_experts / ep_size`` slots, so a
-    placement that permutes the experts of each layer over those slots fits
-    it unchanged: the router maps its logical ids to the slots and each slot
-    holds its logical expert's weights. Replicas would need more slots per
-    rank than Petit holds.
-    """
-    if not use_gluon_petit:
-        raise ValueError(
-            "DeepSeek V4 serves an expert placement (--init-expert-location, "
-            "--expert-distribution-recorder-mode) only under --moe-backend "
-            "gluon_petit, whose exchange takes the router's slot ids"
-        )
-    if placement.num_logical_experts != config.n_routed_experts:
-        raise ValueError(
-            f"expert placement has {placement.num_logical_experts} logical "
-            f"experts, DeepSeek V4 routes {config.n_routed_experts}"
-        )
-    if not 0 <= layer_index < placement.num_layers:
-        raise ValueError(
-            f"DeepSeek V4 MoE layer {layer_index} is outside the placement's "
-            f"{placement.num_layers} layers"
-        )
-    if placement.ep_size != mapping.moe.ep_size:
-        raise ValueError(
-            f"expert placement spans ep_size={placement.ep_size}, the MoE mapping "
-            f"has ep_size={mapping.moe.ep_size}"
-        )
-    if placement.num_physical_experts != placement.num_logical_experts:
-        raise ValueError(
-            "DeepSeek V4 under Gluon Petit serves a permutation of its "
-            f"{placement.num_logical_experts} experts over EP{placement.ep_size} "
-            f"({placement.num_logical_experts // placement.ep_size} slots per "
-            f"rank); {placement.num_physical_experts - placement.num_logical_experts}"
-            " redundant experts (--ep-num-redundant-experts) would need Petit to "
-            "hold more slots per rank"
-        )
-    algorithm = global_server_args_dict["ep_dispatch_algorithm"]
-    if algorithm != "static":
-        raise ValueError(
-            "DeepSeek V4 expert placement needs --ep-dispatch-algorithm static: "
-            "the router maps ids through this rank's static slot map, not "
-            f"{algorithm}"
-        )
 
 
 class DeepseekV4MoE(nn.Module):
