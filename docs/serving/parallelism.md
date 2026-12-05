@@ -536,7 +536,11 @@ the routed experts: Kimi-K3's 896 experts run at EP20 with
    size, a prefill graph at a bucket, an idle attention-DP rank) feeds
    filler rows through the MoE layers, and the graph owners mark those rows
    in a device-side live-row mask before the replay and clear it after, so
-   the counters see traffic, not padding. Startup forwards (autotune,
+   the counters see traffic, not padding. The mask is kept in two layouts:
+   the MoE input rows (every attention-DP rank's rows gathered over the
+   MoE TP-EP group), and this rank's own rows, which a router reads when
+   the MoE kernel owns the expert-parallel exchange under attention DP
+   (Gluon Petit, MegaMoE). Startup forwards (autotune,
    warm-up, graph capture) are not traffic either: the runtime zeroes the
    counters once capture is done, so the first window -- a profile's or a
    rebalance's -- starts at the first served forward.

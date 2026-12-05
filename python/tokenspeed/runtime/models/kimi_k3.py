@@ -2806,6 +2806,8 @@ class KimiLinearMoE(nn.Module):
                 expert_location_metadata=self.expert_placement,
                 # Attention DP: each rank routes only its own tokens.
                 all_to_all_ep=True,
+                # No load counters: _check_k3_expert_placement refuses them.
+                local_rows=False,
             )
 
         # AMD replicates both: no folded AR→GEMM→AR, and its native tail packs the weight.

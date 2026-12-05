@@ -385,6 +385,8 @@ class _RuntimeLongcatMoE(nn.Module):
                 ep_dispatch_algorithm=global_server_args_dict["ep_dispatch_algorithm"],
                 expert_location_metadata=self.expert_placement,
                 all_to_all_ep=self.experts.supports_all_to_all_ep,
+                # The load counters read the MoE input row layout.
+                local_rows=False,
             )
 
     def get_moe_routed_weights(self):
