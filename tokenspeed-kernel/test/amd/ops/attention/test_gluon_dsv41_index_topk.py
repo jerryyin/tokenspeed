@@ -87,11 +87,14 @@ def test_gluon_index_topk_is_selected_on_supported_amd():
 
 @pytest.mark.parametrize(
     ("width", "expected"),
-    [(32768, 256), (131072, 64), (1048576, 8)],
+    [(32768, 256), (524288, 256), (1048576, 256), (2097152, 128), (8388608, 32)],
 )
 def test_gluon_index_topk_query_tile_bounds_logits(width, expected):
+    # A 256-query API chunk stays one tile up to a 1M-column page table (the
+    # V4.1 decode capacity); wider tables tile within the 1 GiB bound.
     assert gluon_indexer._score_query_tile(256, width) == expected
-    assert expected * width * torch.float32.itemsize <= 32 << 20
+    assert gluon_indexer._score_query_tile(7, width) == 7
+    assert expected * width * torch.float32.itemsize <= 1 << 30
 
 
 @pytest.fixture
@@ -107,7 +110,7 @@ def test_gluon_index_topk_graph_budget_scores_decode_in_one_tile():
     budget = gluon_indexer._GRAPH_LOGITS_BUDGET_BYTES
     for rows in (6, 24, 48, 96, 192, 256):
         assert gluon_indexer._score_query_tile(rows, 1 << 20, budget) == rows
-    assert gluon_indexer._score_query_tile(256, 1 << 20) == 8
+    assert gluon_indexer._score_query_tile(256, 1 << 20, 32 << 20) == 8
     assert gluon_indexer._logits_budget_bytes() == gluon_indexer._LOGITS_BUDGET_BYTES
 
 
@@ -183,6 +186,9 @@ def test_index_topk_gluon_graph_one_tile_equals_tiled(
         return tile
 
     monkeypatch.setattr(gluon_indexer, "_score_query_tile", spy)
+    # The eager budget tiles a 1M-column capacity at 8 rows, as before the
+    # 1 GiB eager budget; a captured step takes the graph budget.
+    monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 32 << 20)
 
     def run(out):
         return dsv41.index_topk(
