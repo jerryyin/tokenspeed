@@ -1715,9 +1715,17 @@ of the row's 64-row tiles (SWA tiles, then global tiles). Each wave loads 16
 contiguous bytes of a row per lane, dequantizes with the CDNA4 scaled
 conversions (`v_cvt_scalef32_pk_bf16_fp8`; E2M1 through
 `v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) into BF16 rows
-in LDS, and the waves split the tile's rows for QK and the head dims for PV
-(16x16x32 BF16 MFMA). Slots are prefetched two tiles ahead and rows one tile
-ahead.
+in LDS. Slots are prefetched two tiles ahead and rows one tile ahead.
+
+When all four 16-head groups of a 64-head block have a nonzero query (64 real
+local heads, e.g. DP attention at TP1), one pass serves all of them: each
+tile's slots and rows are loaded, dequantized and stored to LDS once, and each
+wave owns 16 heads, reading the whole tile back as the transposed K operand
+and as V in four 128-dim chunks (16x16x32 BF16 MFMA, four 16x128 FP32
+accumulators a wave). Its softmax rows stay within the wave. Otherwise the
+heads run as one pass per active 16-head group, in which the waves split the
+tile's rows for QK and the head dims for PV; each pass reloads and
+redequantizes the tile.
 
 The decode layout pads queries to 64/128 heads with zero rows. A 16-head
 group whose query is all zero scores exactly zero, so its output is
