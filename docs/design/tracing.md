@@ -48,7 +48,8 @@ Attributes follow the GenAI semantic conventions exactly
 `gen_ai.usage.output_tokens`, and `gen_ai.response.finish_reasons` as an
 array, on the span), so Langfuse, Datadog and the Jaeger UIs read them
 natively; TokenSpeed-specific facts (cached prompt tokens, preemption
-count and seconds) carry `tokenspeed.` prefixes. The span is a SERVER
+count and seconds, the attention-DP rank that served the request) carry
+`tokenspeed.` prefixes. The span is a SERVER
 span; an aborted or transfer-failed request carries the error status. The
 lifecycle points ride as time-stamped events
 (`tokenspeed.request.scheduled`, `…prefill_done`, `…first_token`)

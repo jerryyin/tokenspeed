@@ -63,6 +63,8 @@ pub struct TraceRecord {
     pub rid: String,
     /// Whether this span covers local prefill, decode, or both.
     pub role: Role,
+    /// The attention-DP rank that served it, when the host named one.
+    pub dp_rank: Option<i64>,
     /// The continual-prompting session, when the request named one.
     pub session: Option<String>,
     /// The span's start: the frontend's creation time, or the engine's
@@ -354,6 +356,9 @@ fn span(record: &TraceRecord) -> Value {
             Role::Decode => "decode",
         },
     ));
+    if let Some(dp_rank) = record.dp_rank {
+        attributes.push(int_attribute("tokenspeed.dp_rank", dp_rank));
+    }
     // These are host-observed lifecycle intervals, not GPU execution times.
     // Creation is frontend-supplied; queue time can include frontend preparation
     // and, on D, remote prefill. Neither is a scheduler-only measurement. From
@@ -487,6 +492,7 @@ mod tests {
         TraceRecord {
             rid: "chatcmpl-1".to_owned(),
             role: Role::Plain,
+            dp_rank: Some(3),
             session: Some("sess-7".to_owned()),
             start: Some(LatencyStart::Created(1_700_000_000.0)),
             scheduled: 1_700_000_000.5,
@@ -716,6 +722,25 @@ mod tests {
         assert_eq!(timing(&value, "decode_process"), None);
         assert_eq!(timing(&value, "tpot"), None);
         assert_eq!(timing(&value, "ttft"), Some(1250.0));
+    }
+
+    #[test]
+    fn the_span_names_its_attention_dp_rank_when_known() {
+        let mut record = record();
+        let rank = |value: &Value| {
+            value["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|attribute| attribute["key"] == "tokenspeed.dp_rank")
+                .cloned()
+        };
+        assert_eq!(
+            rank(&span(&record)),
+            Some(int_attribute("tokenspeed.dp_rank", 3))
+        );
+        record.dp_rank = None;
+        assert_eq!(rank(&span(&record)), None);
     }
 
     #[test]

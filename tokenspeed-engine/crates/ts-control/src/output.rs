@@ -670,6 +670,14 @@ impl OutputProcessor {
         self
     }
 
+    /// The attention-DP rank serving this processor's requests, once the
+    /// host supplied it: the request lines and spans name it, so they join
+    /// the rank's batch lines (`#dp-rank`). The attention-TP rank is not
+    /// named: only the attention-TP group's first rank logs and traces.
+    fn dp_rank(&self) -> Option<i64> {
+        self.timing_ranks.map(|(dp_rank, _)| dp_rank)
+    }
+
     /// Per-request latency samples and token totals since the last drain.
     pub fn take_request_metrics(&mut self) -> RequestMetrics {
         RequestMetrics {
@@ -852,6 +860,7 @@ impl OutputProcessor {
             tracing::info!(
                 rid,
                 role = ?self.role,
+                dp_rank = self.dp_rank(),
                 prompt_tokens = state.prompt_len,
                 completion_tokens = state.output_ids.len(),
                 finish_reason = state.finished_reason.as_ref().map(FinishReason::wire_type),
@@ -934,6 +943,7 @@ impl OutputProcessor {
         trace.emit(crate::trace::TraceRecord {
             rid: rid.to_owned(),
             role: self.role,
+            dp_rank: self.dp_rank(),
             session: state.session_id.clone(),
             start: LatencyStart::of(state),
             scheduled,
@@ -1096,6 +1106,7 @@ impl OutputProcessor {
             tracing::info!(
                 rid,
                 role = ?self.role,
+                dp_rank = self.dp_rank(),
                 session_id = state.session_id.as_deref(),
                 input_tokens = state.prompt_len,
                 max_new_tokens = state.max_new_tokens,
@@ -4542,8 +4553,8 @@ mod tests {
             .is_err());
     }
 
-    /// The finish lines `run` logs.
-    fn finish_lines(run: impl FnOnce()) -> Vec<String> {
+    /// The `event` lines `run` logs.
+    fn event_lines(event: &str, run: impl FnOnce()) -> Vec<String> {
         use std::{io::Read, os::unix::net::UnixStream};
         let (writer, mut reader) = UnixStream::pair().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -4555,7 +4566,7 @@ mod tests {
         let mut log = String::new();
         reader.read_to_string(&mut log).unwrap();
         log.lines()
-            .filter(|line| line.contains("event=ts_request_finished"))
+            .filter(|line| line.contains(&format!("event={event}")))
             .map(str::to_owned)
             .collect()
     }
@@ -4574,7 +4585,7 @@ mod tests {
         // request whose frontend sent a creation time keeps it.
         let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
         let created = wall_seconds() - 5.0;
-        let lines = finish_lines(|| {
+        let lines = event_lines("ts_request_finished", || {
             let mut p = OutputProcessor::new(
                 None,
                 1,
@@ -4663,6 +4674,58 @@ mod tests {
             "{line}"
         );
         assert!(number(line, "queue_s") >= 5.0, "{line}");
+    }
+
+    #[test]
+    fn request_lines_and_spans_name_the_attention_dp_rank() {
+        // Under attention DP each rank logs and traces its own requests;
+        // the rank joins them to the rank's batch lines. A processor the
+        // host gave no ranks names none.
+        for ranks in [Some((5, 0)), None] {
+            let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
+            let lines = event_lines("ts_request_", || {
+                let p = OutputProcessor::new(
+                    None,
+                    1,
+                    Some(4096),
+                    Role::Plain,
+                    false,
+                    FinishLog {
+                        enabled: true,
+                        request_stats: true,
+                        ttft_percentage: 0,
+                    },
+                    false,
+                    Some(trace),
+                );
+                let mut p = match ranks {
+                    Some((dp_rank, tp_rank)) => p.with_timing_ranks(dp_rank, tp_rank),
+                    None => p,
+                };
+                register(&mut p, "r", 4, 10, &[2]);
+                p.mark_scheduled(&["r".to_owned()]);
+                let c = p
+                    .commit(&batch(&[("r", 4, 0, 4)], 1), None, &result(&[2], &[1]))
+                    .unwrap();
+                assert_eq!(c.released, ["r"]);
+            });
+            let record = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            let dp_rank = ranks.map(|(dp_rank, _)| dp_rank);
+            assert_eq!(record.dp_rank, dp_rank);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("event=ts_request_accepted"), "{lines:?}");
+            assert!(lines[1].contains("event=ts_request_finished"), "{lines:?}");
+            for line in &lines {
+                assert_eq!(
+                    field(line, "dp_rank"),
+                    dp_rank.map(|rank| rank.to_string()).as_deref(),
+                    "{line}"
+                );
+                assert_eq!(field(line, "tp_rank"), None, "{line}");
+            }
+            // The request stats stay the finish line's last field.
+            assert!(lines[1].ends_with(")\""), "{}", lines[1]);
+        }
     }
 
     #[test]

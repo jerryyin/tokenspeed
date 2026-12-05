@@ -1580,7 +1580,8 @@ tracing UI groups one conversation's requests under the session. Trace ids deriv
 line and its Prometheus samples cross-reference. The span carries the GenAI
 attribute conventions (`gen_ai.request.model`, prompt and completion tokens,
 finish reason) plus the cached prompt tokens and preemption counts, with the
-lifecycle points as time-stamped events. The span starts at the request's
+lifecycle points as time-stamped events, and the attention-DP rank that
+served the request (`tokenspeed.dp_rank`). The span starts at the request's
 latency start (see request lifecycle logs below); `tokenspeed.timing_scope`
 names it: `request_created_to_engine_release` from the frontend's creation
 time, `engine_accepted_to_engine_release` from the engine's registration. See
@@ -1595,11 +1596,11 @@ carry `bootstrap_room` to correlate peers that use different request IDs.
 
 | Event | When it appears | Fields besides `rid` |
 | --- | --- | --- |
-| `ts_request_accepted` | The engine registers the request. | Role, session ID when present, input tokens and effective maximum new tokens |
+| `ts_request_accepted` | The engine registers the request. | Role, attention-DP rank (`dp_rank`), session ID when present, input tokens and effective maximum new tokens |
 | `ts_prefill_kv_transfer_queued` | A prefill rank queues the final KV chunk for a data transfer. | Bootstrap room, rank, token range `[start_idx, end_idx)` and block count across cache groups |
 | `ts_decode_kv_transfer_success` | The decode replica confirms receipt of KV and the bootstrap token. | Bootstrap room, rank, cached tokens and output token count |
 | `ts_decode_kv_transfer_failed` | The decode replica confirms transfer failure. | Bootstrap room (also retained as `room` for compatibility), rank and failure reason when available |
-| `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, the latency start (`latency_start`, `start_ts`) with `queue_s`, `ttft_s` and `total_s` measured from it, and optional `request_stats` |
+| `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, attention-DP rank (`dp_rank`), prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, the latency start (`latency_start`, `start_ts`) with `queue_s`, `ttft_s` and `total_s` measured from it, and optional `request_stats` |
 
 These events are enabled for every request at the default INFO log level, with
 WARN for a failed transfer. They are independent of the request-stats flag and
