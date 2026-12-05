@@ -225,6 +225,7 @@ class Inkling2MoE(nn.Module):
                 ep_dispatch_algorithm=global_server_args_dict["ep_dispatch_algorithm"],
                 expert_location_metadata=placement,
                 all_to_all_ep=False,
+                local_rows=False,
             )
         )
         self.gate = _Gate(
