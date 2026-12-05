@@ -4729,6 +4729,57 @@ mod tests {
     }
 
     #[test]
+    fn finish_lines_without_lifecycle_stamps_carry_only_the_start_and_total() {
+        // Neither request stats nor tracing: the request keeps no lifecycle
+        // stamps, so its finish line names the start and the total but no
+        // queue or TTFT; request stats add both. A refusal before
+        // registration whose frontend sent no creation time names no start.
+        for request_stats in [false, true] {
+            let lines = event_lines("ts_request_finished", || {
+                let mut p = OutputProcessor::new(
+                    None,
+                    1,
+                    Some(4096),
+                    Role::Plain,
+                    false,
+                    FinishLog {
+                        enabled: true,
+                        request_stats,
+                        ttft_percentage: 0,
+                    },
+                    false,
+                    None,
+                );
+                register(&mut p, "r", 4, 10, &[2]);
+                p.mark_scheduled(&["r".to_owned()]);
+                let c = p
+                    .commit(&batch(&[("r", 4, 0, 4)], 1), None, &result(&[2], &[1]))
+                    .unwrap();
+                assert_eq!(c.released, ["r"]);
+                let mut refused =
+                    RequestState::new(vec![12], 1, BTreeSet::new(), true, None, false);
+                refused.abort("invalid request", true, Some(400));
+                assert_eq!(p.publish_finished_at_admission("refused", refused).len(), 1);
+            });
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            let line = &lines[0];
+            assert_eq!(field(line, "rid"), Some("r"), "{line}");
+            assert_eq!(field(line, "latency_start"), Some("accepted"), "{line}");
+            let start: f64 = field(line, "start_ts").unwrap().parse().unwrap();
+            let total: f64 = field(line, "total_s").unwrap().parse().unwrap();
+            assert!(start > 0.0 && (0.0..4.0).contains(&total), "{line}");
+            for key in ["queue_s", "ttft_s"] {
+                assert_eq!(field(line, key).is_some(), request_stats, "{key}: {line}");
+            }
+            let line = &lines[1];
+            assert_eq!(field(line, "rid"), Some("refused"), "{line}");
+            for key in ["latency_start", "start_ts", "queue_s", "ttft_s", "total_s"] {
+                assert_eq!(field(line, key), None, "{key}: {line}");
+            }
+        }
+    }
+
+    #[test]
     fn decode_trace_starts_at_the_first_local_output() {
         for (max_new, metrics_enabled) in [(1, false), (1, true), (2, false), (2, true)] {
             let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
