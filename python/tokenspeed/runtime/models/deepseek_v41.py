@@ -70,7 +70,7 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, replace
 from weakref import WeakValueDictionary
@@ -196,7 +196,10 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
-from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
+from tokenspeed.runtime.moe.expert_location import (
+    ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
+)
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
     VisionEmbedder,
@@ -3307,6 +3310,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     model_cls = DeepseekV41Model
     logits_processor_cls = _DeepseekV41LogitsProcessor
+    # Under Gluon Petit the MoE layers route through a permutation of the
+    # routed experts and the loader fills each slot from its logical expert;
+    # check_deepseek_v4_expert_placement refuses any other placement.
+    supports_expert_placement = True
 
     def __init__(
         self,
@@ -3369,6 +3376,26 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             raise ValueError("DSpark capture layers must be ordered target layer IDs")
         self.model.dspark_capture_layers = layers
         self.capture_aux_hidden_states = True
+
+    @property
+    def expert_placement(self) -> ExpertLocationMetadata | None:
+        """The placement the routed experts were built with; None holds them contiguously."""
+        for module in self.modules():
+            if isinstance(module, DeepseekV4MoE):
+                return module.expert_placement
+        return None
+
+    def _local_routed_experts(self, layer_id: int) -> Sequence[int]:
+        """The logical experts this rank's slots of ``layer_id`` hold, in slot order."""
+        placement = self.expert_placement
+        if placement is not None:
+            return placement.local_slot_logical_experts(
+                layer_id, self.mapping.moe.ep_rank
+            )
+        count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
+        return range(
+            self.mapping.moe.ep_rank * count, (self.mapping.moe.ep_rank + 1) * count
+        )
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -3496,11 +3523,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     "weight_scale",
                 ):
                     raise ValueError(f"Unsupported V4.1 expert parameter: {name}")
-                count = self.model.config.n_routed_experts // self.mapping.moe.ep_size
-                for expert in range(
-                    self.mapping.moe.ep_rank * count,
-                    (self.mapping.moe.ep_rank + 1) * count,
-                ):
+                layer_id = int(re.fullmatch(r"layers\.(\d+)\.ffn", prefix)[1])
+                for expert in self._local_routed_experts(layer_id):
                     for shard in ("w1", "w3") if projection == "w13" else ("w2",):
                         field = "scale" if suffix == "weight_scale" else "weight"
                         targets[f"{prefix}.experts.{expert}.{shard}.{field}"] = (
@@ -3636,6 +3660,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         params = dict(self.named_parameters())
         targets = self._checkpoint_targets()
         config = self.model.config
+        local_experts = [
+            frozenset(self._local_routed_experts(layer_id))
+            for layer_id in range(config.num_hidden_layers)
+        ]
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params,
             expert_schema=ExpertCheckpointSchema(
@@ -3653,6 +3681,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             include_bias=False,
             fused_load_style="per_expert",
             transpose_local_tensor_non_bias=False,
+            expert_placement=self.expert_placement,
         )
         seen, loaded = set(), set()
         skipped = Counter()
@@ -3695,8 +3724,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise TypeError(
                         f"{raw_name}: expected packed FP4/E8M0, got {tensor.dtype}"
                     )
-                local_count = config.n_routed_experts // self.mapping.moe.ep_size
-                if expert_id // local_count != self.mapping.moe.ep_rank:
+                if expert_id not in local_experts[layer_id]:
                     skipped["remote_expert"] += 1
                     continue
                 if name not in targets:

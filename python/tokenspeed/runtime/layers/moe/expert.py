@@ -101,6 +101,17 @@ def moe_expert_weight_dtype(quant_config, prefix: str) -> str:
     return moe_quant_config.moe_weight_dtype(prefix)
 
 
+def _target_expert_placement():
+    """The target model's expert placement, or None (hidden while a draft is built)."""
+    # Deferred: the placement module reaches the model registry, which
+    # imports this layer.
+    from tokenspeed.runtime.moe.expert_location import (
+        get_global_expert_location_metadata,
+    )
+
+    return get_global_expert_location_metadata()
+
+
 class MoELayer(torch.nn.Module):
     def __init__(
         self,
@@ -135,6 +146,11 @@ class MoELayer(torch.nn.Module):
         # The routed-expert bank layout the selected kernel must read
         # (``moe_plan``'s ``expert_layout``); None leaves it to selection.
         expert_layout: str | None = None,
+        # Whether the caller's router maps logical expert ids to the target's
+        # expert placement slots before this layer (DeepSeek V4 under Gluon
+        # Petit). A kernel with fixed contiguous shards then serves the
+        # placement as is; otherwise it refuses one.
+        routes_physical_experts: bool = False,
     ):
         super().__init__()
         self.layer_index = layer_index
@@ -361,15 +377,17 @@ class MoELayer(torch.nn.Module):
                     f"{mapping.world_size}, moe.ep_size={mapping.moe.ep_size}, "
                     f"layer ep_size={self.ep_size}"
                 )
-            if (
-                global_server_args_dict["enable_eplb"]
-                or self.ep_num_redundant_experts
-                or global_server_args_dict["init_expert_location"]
-                not in (None, "trivial")
-            ):
+            if global_server_args_dict["enable_eplb"] or self.ep_num_redundant_experts:
                 raise ValueError(
-                    "Gluon Petit MegaMoE requires trivial expert placement "
-                    "without EPLB or redundant experts"
+                    "Gluon Petit MegaMoE holds num_experts / ep_size experts per "
+                    "rank: it serves neither online EPLB nor redundant experts"
+                )
+            if not routes_physical_experts and _target_expert_placement() is not None:
+                raise ValueError(
+                    "Gluon Petit MegaMoE serves a non-trivial expert placement "
+                    "only for a model whose router maps expert ids to the "
+                    "placement's slots (DeepSeek V4); this layer routes "
+                    "logical ids"
                 )
             if self._quant_kind != "mxfp4" or not (
                 (
