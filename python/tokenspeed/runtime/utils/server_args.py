@@ -5017,7 +5017,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.eplb_algorithm,
             help="EPLB algorithm deriving the placement from a load record: "
-            "auto, deepseek or deepseek_hierarchical.",
+            "auto, deepseek, deepseek_hierarchical or deepseek_refined "
+            "(deepseek, then pairwise exchanges lowering each layer's busiest "
+            "rank).",
         )
         parser.add_argument(
             "--expert-distribution-recorder-mode",
