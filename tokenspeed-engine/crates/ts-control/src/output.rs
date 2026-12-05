@@ -4556,6 +4556,32 @@ mod tests {
             .is_err());
     }
 
+    /// A plain processor that logs its request lines, with request stats
+    /// when asked, and traces every request to the returned receiver.
+    fn logging_traced_processor(
+        request_stats: bool,
+    ) -> (
+        OutputProcessor,
+        std::sync::mpsc::Receiver<crate::trace::TraceRecord>,
+    ) {
+        let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
+        let p = OutputProcessor::new(
+            None,
+            1,
+            Some(4096),
+            Role::Plain,
+            false,
+            FinishLog {
+                enabled: true,
+                request_stats,
+                ttft_percentage: 0,
+            },
+            false,
+            Some(trace),
+        );
+        (p, received)
+    }
+
     /// The `event` lines `run` logs.
     fn event_lines(event: &str, run: impl FnOnce()) -> Vec<String> {
         use std::{io::Read, os::unix::net::UnixStream};
@@ -4586,23 +4612,9 @@ mod tests {
         // SMG's gateway sends `created_time` 0: the span and the finish line
         // measure queue, TTFT and total from the engine's registration. A
         // request whose frontend sent a creation time keeps it.
-        let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
+        let (mut p, received) = logging_traced_processor(false);
         let created = wall_seconds() - 5.0;
         let lines = event_lines("ts_request_finished", || {
-            let mut p = OutputProcessor::new(
-                None,
-                1,
-                Some(4096),
-                Role::Plain,
-                false,
-                FinishLog {
-                    enabled: true,
-                    request_stats: false,
-                    ttft_percentage: 0,
-                },
-                false,
-                Some(trace),
-            );
             for (rid, created_time) in [("gateway", 0.0), ("frontend", created)] {
                 let registered = wall_seconds();
                 register(&mut p, rid, 4, 10, &[2]);
@@ -4685,22 +4697,8 @@ mod tests {
         // the rank joins them to the rank's batch lines. A processor the
         // host gave no ranks names none.
         for ranks in [Some((5, 0)), None] {
-            let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
+            let (p, received) = logging_traced_processor(true);
             let lines = event_lines("ts_request_", || {
-                let p = OutputProcessor::new(
-                    None,
-                    1,
-                    Some(4096),
-                    Role::Plain,
-                    false,
-                    FinishLog {
-                        enabled: true,
-                        request_stats: true,
-                        ttft_percentage: 0,
-                    },
-                    false,
-                    Some(trace),
-                );
                 let mut p = match ranks {
                     Some((dp_rank, tp_rank)) => p.with_timing_ranks(dp_rank, tp_rank),
                     None => p,
