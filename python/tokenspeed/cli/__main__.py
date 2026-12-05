@@ -48,6 +48,12 @@ def _reload_forward(args: argparse.Namespace) -> None:
     reload_forward_main(args)
 
 
+def _expert_placement(args: argparse.Namespace) -> None:
+    from tokenspeed.cli.expert_placement import main as expert_placement_main
+
+    expert_placement_main(args.placement_args)
+
+
 def _version(args: argparse.Namespace) -> None:
     from tokenspeed.version import __version__
 
@@ -107,6 +113,15 @@ def main() -> None:
     add_reload_arguments(reload_parser)
     reload_parser.set_defaults(func=_reload_forward)
 
+    # Parsed by the command itself, so `ts` starts without importing torch.
+    placement_parser = subparsers.add_parser(
+        "expert-placement",
+        add_help=False,
+        help="Preview, and pin, the expert placement a recorded expert load "
+        "gives (EXPERT_LOAD profile records).",
+    )
+    placement_parser.set_defaults(func=_expert_placement, placement_args=[])
+
     version_parser = subparsers.add_parser(
         "version",
         help="Print the TokenSpeed version.",
@@ -121,6 +136,11 @@ def main() -> None:
 
     if args.func is _merge_traces:
         args.merge_args = extra_args
+        args.func(args)
+        return
+
+    if args.func is _expert_placement:
+        args.placement_args = extra_args
         args.func(args)
         return
 

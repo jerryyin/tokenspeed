@@ -1,0 +1,292 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""``ts expert-placement``: preview, and pin, the expert placement a recorded load gives.
+
+A server started with ``--expert-distribution-recorder-mode stat`` writes one
+``*.expert-load.pt`` record per rank when an ``EXPERT_LOAD`` profile stops.
+This command merges them exactly as ``--init-expert-location`` does, derives
+the placement with the chosen EPLB algorithm, and prints, per MoE layer, how
+far the busiest rank's routed rows sit above the mean rank's under the
+placement the records were counted with and under the derived one -- the
+expert-load part of the wait at an EP collective is that excess on the
+critical path. ``--out`` writes the derived ``physical_to_logical_map``,
+which ``--init-expert-location`` then pins exactly.
+
+``--synthetic-lognormal SIGMA`` plans a lognormal per-expert load instead, to
+size a placement's effect before any load is recorded.
+
+    ts expert-placement --records /tmp/expert-load --algorithm deepseek_refined \\
+        --out /tmp/plan.pt
+    ts expert-placement --synthetic-lognormal 1.5 --layers 40 --experts 384 \\
+        --ep-size 8 --seed 0 --algorithm deepseek_refined
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import torch
+
+from tokenspeed.runtime.moe.eplb_algorithms import EplbAlgorithm
+from tokenspeed.runtime.moe.placement_maps import compute_placement_maps
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the command's flags on ``parser``."""
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--records",
+        nargs="+",
+        help="Per-rank *.expert-load.pt records, or directories holding them "
+        "(every rank's record of one profile).",
+    )
+    source.add_argument(
+        "--synthetic-lognormal",
+        type=float,
+        metavar="SIGMA",
+        help="Plan exp(SIGMA * N(0, 1)) routes per expert instead of records.",
+    )
+    parser.add_argument(
+        "--algorithm",
+        required=True,
+        choices=[algorithm.name for algorithm in EplbAlgorithm],
+        help="The EPLB algorithm (--eplb-algorithm) deriving the placement.",
+    )
+    parser.add_argument(
+        "--redundant-experts",
+        type=int,
+        default=0,
+        help="Extra slots per layer (--ep-num-redundant-experts); 0 permutes.",
+    )
+    parser.add_argument(
+        "--ep-size",
+        type=int,
+        help="Ranks the slots span; required with --synthetic-lognormal "
+        "(records carry their own).",
+    )
+    parser.add_argument("--layers", type=int, help="Synthetic MoE layers.")
+    parser.add_argument("--experts", type=int, help="Synthetic routed experts.")
+    parser.add_argument("--seed", type=int, help="Seed of the synthetic load.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="Write the derived physical_to_logical_map here (.pt) for "
+        "--init-expert-location.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the per-layer rows and the summary as one JSON object.",
+    )
+
+
+@dataclass(frozen=True)
+class LayerBalance:
+    """One layer's busiest-rank load over the mean rank load.
+
+    Attributes:
+        layer: The MoE layer (row of the placement tables).
+        before: Under the placement the load was counted with (trivial for a
+            synthetic load).
+        after: Under the derived placement.
+        bound: The least any permutation can reach: the mean, or the hottest
+            expert sharing its rank with the coldest; 1.0 with replicas.
+        hottest_share: The hottest expert's share of the layer's routes.
+    """
+
+    layer: int
+    before: float
+    after: float
+    bound: float
+    hottest_share: float
+
+
+def rank_loads(
+    logical_count: torch.Tensor, physical_to_logical: torch.Tensor, ep_size: int
+) -> torch.Tensor:
+    """``[layers, ep_size]`` routes per rank, each expert's split evenly over its slots."""
+    logical = logical_count.double()
+    replicas = torch.zeros_like(logical).scatter_add_(
+        1, physical_to_logical.long(), torch.ones_like(physical_to_logical).double()
+    )
+    per_slot = (logical / replicas.clamp_min(1)).gather(1, physical_to_logical.long())
+    return per_slot.view(logical.shape[0], ep_size, -1).sum(-1)
+
+
+def permutation_bound(logical_count: torch.Tensor, ep_size: int) -> torch.Tensor:
+    """``[layers]`` least busiest-rank load of any permutation, over the mean rank load."""
+    ordered = logical_count.double().sort(-1).values
+    per_rank = ordered.shape[1] // ep_size
+    mean = ordered.sum(-1) / ep_size
+    hottest = ordered[:, -1] + ordered[:, : per_rank - 1].sum(-1)
+    return torch.maximum(mean, hottest) / mean.clamp_min(1e-30)
+
+
+def balance(
+    logical_count: torch.Tensor,
+    before: torch.Tensor,
+    after: torch.Tensor,
+    ep_size: int,
+) -> list[LayerBalance]:
+    """Per-layer busiest-over-mean rank load before and after a placement."""
+
+    def busiest_over_mean(physical_to_logical):
+        loads = rank_loads(logical_count, physical_to_logical, ep_size)
+        return loads.max(-1).values / loads.mean(-1).clamp_min(1e-30)
+
+    permutes = after.shape[1] == logical_count.shape[1]
+    bound = (
+        permutation_bound(logical_count, ep_size)
+        if permutes
+        else torch.ones(logical_count.shape[0], dtype=torch.float64)
+    )
+    total = logical_count.double().sum(-1).clamp_min(1e-30)
+    hottest = logical_count.double().max(-1).values / total
+    return [
+        LayerBalance(layer, float(b), float(a), float(lb), float(h))
+        for layer, (b, a, lb, h) in enumerate(
+            zip(
+                busiest_over_mean(before).tolist(),
+                busiest_over_mean(after).tolist(),
+                bound.tolist(),
+                hottest.tolist(),
+            )
+        )
+    ]
+
+
+def summarize(rows: list[LayerBalance]) -> dict[str, float]:
+    """Mean busiest-over-mean before and after, and the share of the excess removed."""
+    before = sum(row.before - 1 for row in rows)
+    after = sum(row.after - 1 for row in rows)
+    return {
+        "layers": len(rows),
+        "mean_before": 1 + before / len(rows),
+        "mean_after": 1 + after / len(rows),
+        "mean_bound": sum(row.bound for row in rows) / len(rows),
+        "max_before": max(row.before for row in rows),
+        "max_after": max(row.after for row in rows),
+        "excess_removed": 1 - after / before if before > 0 else 0.0,
+    }
+
+
+def synthetic_load(sigma: float, layers: int, experts: int, seed: int) -> torch.Tensor:
+    """``[layers, experts]`` int64 routes, ``round(1000 * exp(sigma * N(0, 1)))``."""
+    generator = torch.Generator().manual_seed(seed)
+    draws = torch.randn(layers, experts, generator=generator, dtype=torch.float64)
+    return (1000 * torch.exp(sigma * draws)).round().long()
+
+
+def _records(paths: list[str]) -> dict:
+    # Deferred: the record format lives with the runtime's placement tables.
+    from tokenspeed.runtime.moe.expert_location import (
+        EXPERT_LOAD_RECORD_SUFFIX,
+        merge_expert_load_records,
+    )
+
+    files: list[str] = []
+    for path in map(Path, paths):
+        if path.is_dir():
+            found = sorted(str(p) for p in path.glob(f"*{EXPERT_LOAD_RECORD_SUFFIX}"))
+            if not found:
+                raise SystemExit(
+                    f"{path} holds no *{EXPERT_LOAD_RECORD_SUFFIX} records"
+                )
+            files += found
+        else:
+            files.append(str(path))
+    return merge_expert_load_records(files)
+
+
+def run(args: argparse.Namespace) -> int:
+    """Derive the placement, print its balance and write it with ``--out``."""
+    if args.records is not None:
+        if any(v is not None for v in (args.layers, args.experts, args.seed)):
+            raise SystemExit("--layers, --experts and --seed describe a synthetic load")
+        merged = _records(args.records)
+        logical_count = merged["logical_count"]
+        before = merged["physical_to_logical_map"]
+        ep_size = merged["ep_size"]
+        if args.ep_size is not None and args.ep_size != ep_size:
+            raise SystemExit(f"the records were counted at ep_size={ep_size}")
+    else:
+        if None in (args.ep_size, args.layers, args.experts, args.seed):
+            raise SystemExit(
+                "--synthetic-lognormal needs --ep-size, --layers, --experts, --seed"
+            )
+        logical_count = synthetic_load(
+            args.synthetic_lognormal, args.layers, args.experts, args.seed
+        )
+        ep_size = args.ep_size
+        before = torch.arange(args.experts).repeat(args.layers, 1)
+    num_physical = logical_count.shape[1] + args.redundant_experts
+    start = time.perf_counter()
+    after, _ = compute_placement_maps(
+        logical_count,
+        num_physical_experts=num_physical,
+        ep_size=ep_size,
+        num_groups=None,
+        num_nodes=1,
+        algorithm=EplbAlgorithm[args.algorithm],
+    )
+    seconds = time.perf_counter() - start
+    rows = balance(logical_count, before, after, ep_size)
+    summary = summarize(rows) | {"plan_seconds": seconds}
+    if args.out is not None:
+        torch.save({"physical_to_logical_map": after.to(torch.int64)}, args.out)
+    if args.json:
+        print(json.dumps({"rows": [asdict(row) for row in rows], "summary": summary}))
+        return 0
+    print("layer  before   after   bound  hottest")
+    for row in rows:
+        print(
+            f"{row.layer:5d}  {row.before:6.4f}  {row.after:6.4f}  {row.bound:6.4f}"
+            f"  {row.hottest_share:7.4f}"
+        )
+    print(
+        f"busiest/mean rank load, mean over {summary['layers']} layers: "
+        f"{summary['mean_before']:.4f} -> {summary['mean_after']:.4f} "
+        f"(bound {summary['mean_bound']:.4f}; max {summary['max_before']:.4f} -> "
+        f"{summary['max_after']:.4f}); excess removed "
+        f"{summary['excess_removed']:.4f}; planned in {seconds:.2f} s"
+    )
+    if args.out is not None:
+        print(f"wrote {args.out}: pass it to --init-expert-location")
+    return 0
+
+
+def main(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="tokenspeed expert-placement",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_arguments(parser)
+    sys.exit(run(parser.parse_args(argv)))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
