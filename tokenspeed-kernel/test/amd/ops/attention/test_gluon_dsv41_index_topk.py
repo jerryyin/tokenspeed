@@ -87,11 +87,14 @@ def test_gluon_index_topk_is_selected_on_supported_amd():
 
 @pytest.mark.parametrize(
     ("width", "expected"),
-    [(32768, 256), (131072, 64), (1048576, 8)],
+    [(32768, 256), (524288, 256), (1048576, 256), (2097152, 128), (8388608, 32)],
 )
 def test_gluon_index_topk_query_tile_bounds_logits(width, expected):
+    # A 256-query API chunk stays one tile up to a 1M-column page table (the
+    # V4.1 decode capacity); wider tables tile within the 1 GiB bound.
     assert gluon_indexer._score_query_tile(256, width) == expected
-    assert expected * width * torch.float32.itemsize <= 32 << 20
+    assert gluon_indexer._score_query_tile(7, width) == 7
+    assert expected * width * torch.float32.itemsize <= 1 << 30
 
 
 @pytest.fixture

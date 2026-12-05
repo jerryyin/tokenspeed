@@ -390,12 +390,19 @@ class DeepseekV41Recipe(CacheRecipe):
         # takes that path with the 256-row prefill tile and decode scores its
         # whole batch. One such buffer at a 1M-token context is 512 MiB. Hopper
         # tiles FP32 logits within 128 MiB for broadcast prefill and 32 MiB for
-        # paged rows. `3 *` below covers the logits, the cleaned copy and the
-        # selection scratch.
+        # paged rows; the AMD Gluon scorer scores a 256-query chunk's FP32
+        # logits in one tile of at most 1 GiB. `3 *` below covers the logits,
+        # the cleaned copy and the selection scratch.
         paged_scores = max(
             (min(128 << 20, min(queries, 1024) * score_columns * 4) if prefills else 0),
             min(queries, 256) * score_columns * 2 if prefills else 0,
+            (min(1 << 30, min(queries, 256) * score_columns * 4) if prefills else 0),
             min(32 << 20, decode_rows * decode_columns * 4) if decodes else 0,
+            (
+                min(1 << 30, min(decode_rows, 256) * decode_columns * 4)
+                if decodes
+                else 0
+            ),
             decode_rows * decode_columns * 2 if decodes else 0,
         )
         block_k = max(32, 1 << (min(2048, max(1, score_columns // 8)) - 1).bit_length())
