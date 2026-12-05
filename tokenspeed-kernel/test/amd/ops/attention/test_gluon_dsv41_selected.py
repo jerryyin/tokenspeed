@@ -236,6 +236,8 @@ def _decode_shape(with_rope, tokens, real_heads, heads):
         _decode_shape(True, 192, 16, 64),
         _decode_shape(True, 192, 64, 64),
         _decode_shape(True, 6, 16, 128),
+        _decode_shape(True, 24, 128, 128),
+        _decode_shape(True, 6, 48, 64),
     ],
 )
 def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_rope):
@@ -248,6 +250,10 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
     softmax over their (all-zero) scores. 128 heads span several head blocks,
     so the split reduce maps active groups per block and every block writes
     the shared row sum.
+
+    On gfx950 a 64-head block whose four 16-head groups are all real (64 and
+    128 real heads) runs the one-pass all-heads path, split (6, 24 rows) and
+    single (192 rows); 16 or 48 real heads of 64 run the per-group passes.
     """
     platform = current_platform()
     if not (platform.is_cdna4 or platform.is_cdna5):
