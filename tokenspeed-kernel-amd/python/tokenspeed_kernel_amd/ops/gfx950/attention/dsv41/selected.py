@@ -61,9 +61,6 @@ _MAX_SPLITS = 16
 _REDUCE_DIM_BLOCK = 64
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
-# The all-heads pass splits the 512 head dims into four 128-dim chunks: one
-# K chunk per score MFMA chain and one accumulator per PV chain.
-_DIM_CHUNK = 128
 
 
 @gluon.jit
@@ -443,6 +440,7 @@ def _all_heads_pass(
     softmax and PV. Same software pipeline, softmax and outputs as the
     per-group passes: slots two tiles ahead, rows one tile ahead.
     """
+    # Four 128-dim chunks: one K chunk per score MFMA, one accumulator each.
     DIM_CHUNK: gl.constexpr = 128
     mfma: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
         version=4,
