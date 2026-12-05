@@ -62,6 +62,16 @@ def test_spread_rows_selects_distinct_sorted_visible_rows() -> None:
     assert 0 <= long_history.min() and long_history.max() < 5000
 
 
+def test_pad_query_rows_appends_empty_selections() -> None:
+    lens = dsv41_generator.pad_query_rows(torch.tensor([3, 5], dtype=torch.int32), 4, 0)
+    slots = dsv41_generator.pad_query_rows(torch.tensor([[7, 8]]), 3, -1)
+
+    assert lens.dtype == torch.int32 and lens.tolist() == [3, 5, 0, 0]
+    assert slots.tolist() == [[7, 8], [-1, -1], [-1, -1]]
+    with pytest.raises(ValueError, match="cover the live rows"):
+        dsv41_generator.pad_query_rows(lens, 2, 0)
+
+
 def test_prefill_swa_indices_address_retained_prefix_and_chunk() -> None:
     # Prefix 200 retains positions 73..199; the chunk starts at row 127.
     indices = dsv41_generator.prefill_swa_indices(
@@ -101,6 +111,30 @@ def test_prefill_swa_indices_cold_chunk_masks_missing_history() -> None:
                 "index_shards": 1,
                 "native_indexer": False,
             },
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 83,
+                "q_len_per_req": 6,
+                "context_length": 196608,
+                "compress_ratio": 2,
+            },
+            {"flashmla_eligible": False},
+        ),
+        (
+            "dsv41_selected_attention_rope",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 83,
+                "q_len_per_req": 6,
+                "context_length": 196608,
+                "compress_ratio": 2,
+                "output_rope": True,
+                "graph_batch": 128,
+            },
+            {},
         ),
         (
             "dsv4_prefill",
@@ -166,6 +200,32 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
 
     with pytest.raises(BenchmarkCaseError, match=message):
         dsv41_generator.prepare_dsv41_index_topk(request, None)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        ({"graph_batch": 82}, "graph_batch must be an integer >= batch"),
+        ({"graph_batch": True}, "graph_batch must be an integer >= batch"),
+        ({"output_rope": 1}, "output_rope must be a boolean"),
+    ],
+)
+def test_dsv41_selected_attention_rejects_inconsistent_serving_options(
+    parameters: dict[str, object], message: str
+) -> None:
+    request = _request(
+        "dsv41_selected_attention",
+        {
+            "batch": 83,
+            "q_len_per_req": 6,
+            "context_length": 196608,
+            "compress_ratio": 2,
+            **parameters,
+        },
+    )
+
+    with pytest.raises(BenchmarkCaseError, match=message):
+        dsv41_generator.prepare_dsv41_selected_attention(request, None)
 
 
 def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
