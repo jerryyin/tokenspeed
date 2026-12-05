@@ -42,7 +42,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-use crate::output::Role;
+use crate::{output::Role, request_stats::LatencyStart};
 
 /// How many spans may wait for the export thread.
 const CHANNEL_SPANS: usize = 4096;
@@ -65,8 +65,10 @@ pub struct TraceRecord {
     pub role: Role,
     /// The continual-prompting session, when the request named one.
     pub session: Option<String>,
-    /// Request creation supplied by the frontend: the span's start.
-    pub created: f64,
+    /// The span's start: the frontend's creation time, or the engine's
+    /// registration of the request when the frontend sent none; `None`
+    /// (start 0) when neither exists.
+    pub start: Option<LatencyStart>,
     /// First dispatched into a forward batch.
     pub scheduled: f64,
     /// The prompt's last chunk committed.
@@ -339,7 +341,10 @@ fn span(record: &TraceRecord) -> Value {
     ];
     attributes.push(string_attribute(
         "tokenspeed.timing_scope",
-        "request_created_to_engine_release",
+        match record.start {
+            Some(LatencyStart::Accepted(_)) => "engine_accepted_to_engine_release",
+            Some(LatencyStart::Created(_)) | None => "request_created_to_engine_release",
+        },
     ));
     attributes.push(string_attribute(
         "tokenspeed.engine_role",
@@ -351,11 +356,14 @@ fn span(record: &TraceRecord) -> Value {
     ));
     // These are host-observed lifecycle intervals, not GPU execution times.
     // Creation is frontend-supplied; queue time can include frontend preparation
-    // and, on D, remote prefill. Neither is a scheduler-only measurement.
+    // and, on D, remote prefill. Neither is a scheduler-only measurement. From
+    // the engine's registration (no creation time sent) they exclude the
+    // gateway's time.
+    let start = record.start.map_or(0.0, LatencyStart::seconds);
     for (name, start, end) in [
-        ("tokenspeed.ttft_ms", record.created, record.first_token),
-        ("tokenspeed.total_ms", record.created, record.finish),
-        ("tokenspeed.queue_ms", record.created, record.scheduled),
+        ("tokenspeed.ttft_ms", start, record.first_token),
+        ("tokenspeed.total_ms", start, record.finish),
+        ("tokenspeed.queue_ms", start, record.scheduled),
     ] {
         if let Some(ms) = elapsed_ms(start, end) {
             attributes.push(double_attribute(name, ms));
@@ -392,7 +400,7 @@ fn span(record: &TraceRecord) -> Value {
         "spanId": span_id(&record.rid),
         "name": "tokenspeed.request",
         "kind": 2,
-        "startTimeUnixNano": nanos(record.created),
+        "startTimeUnixNano": nanos(start),
         "endTimeUnixNano": nanos(record.finish),
         "attributes": attributes,
         "events": events,
@@ -480,7 +488,7 @@ mod tests {
             rid: "chatcmpl-1".to_owned(),
             role: Role::Plain,
             session: Some("sess-7".to_owned()),
-            created: 1_700_000_000.0,
+            start: Some(LatencyStart::Created(1_700_000_000.0)),
             scheduled: 1_700_000_000.5,
             prefill_done: 1_700_000_001.0,
             first_token: 1_700_000_001.25,
@@ -605,6 +613,34 @@ mod tests {
     }
 
     #[test]
+    fn a_request_without_a_creation_time_spans_from_its_registration() {
+        // Behind a gateway that sends no creation time, the engine's own
+        // registration starts the span and its queue, TTFT and total.
+        let mut record = record();
+        record.start = Some(LatencyStart::Accepted(1_699_999_999.5));
+        let value = span(&record);
+        assert_eq!(value["startTimeUnixNano"], "1699999999500000000");
+        for (name, expected) in [("ttft", 1750.0), ("total", 2500.0), ("queue", 1000.0)] {
+            assert_eq!(timing(&value, name), Some(expected), "{name}");
+        }
+        assert!(value["attributes"]
+            .as_array()
+            .unwrap()
+            .contains(&string_attribute(
+                "tokenspeed.timing_scope",
+                "engine_accepted_to_engine_release",
+            )));
+        // Neither: the span starts at 0 and carries no start-based duration.
+        record.start = None;
+        let value = span(&record);
+        assert_eq!(value["startTimeUnixNano"], "0");
+        for name in ["ttft", "total", "queue"] {
+            assert_eq!(timing(&value, name), None, "{name}");
+        }
+        assert_eq!(timing(&value, "decode_process"), Some(750.0));
+    }
+
+    #[test]
     fn phase_durations_follow_the_engine_role() {
         let mut record = record();
         for (role, name) in [(Role::Prefill, "prefill"), (Role::Decode, "decode")] {
@@ -667,7 +703,7 @@ mod tests {
             1_700_000_003.0,
         ] {
             let mut record = record();
-            record.created = invalid;
+            record.start = Some(LatencyStart::Created(invalid));
             let value = span(&record);
             for name in ["ttft", "total", "queue"] {
                 assert_eq!(timing(&value, name), None, "{name}: {invalid}");

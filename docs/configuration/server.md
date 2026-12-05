@@ -1580,7 +1580,10 @@ tracing UI groups one conversation's requests under the session. Trace ids deriv
 line and its Prometheus samples cross-reference. The span carries the GenAI
 attribute conventions (`gen_ai.request.model`, prompt and completion tokens,
 finish reason) plus the cached prompt tokens and preemption counts, with the
-lifecycle points as time-stamped events. See
+lifecycle points as time-stamped events. The span starts at the request's
+latency start (see request lifecycle logs below); `tokenspeed.timing_scope`
+names it: `request_created_to_engine_release` from the frontend's creation
+time, `engine_accepted_to_engine_release` from the engine's registration. See
 [the tracing design](../design/tracing.md).
 
 ### Request lifecycle logs
@@ -1596,7 +1599,7 @@ carry `bootstrap_room` to correlate peers that use different request IDs.
 | `ts_prefill_kv_transfer_queued` | A prefill rank queues the final KV chunk for a data transfer. | Bootstrap room, rank, token range `[start_idx, end_idx)` and block count across cache groups |
 | `ts_decode_kv_transfer_success` | The decode replica confirms receipt of KV and the bootstrap token. | Bootstrap room, rank, cached tokens and output token count |
 | `ts_decode_kv_transfer_failed` | The decode replica confirms transfer failure. | Bootstrap room (also retained as `room` for compatibility), rank and failure reason when available |
-| `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, and optional `request_stats` |
+| `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, the latency start (`latency_start`, `start_ts`) with `queue_s`, `ttft_s` and `total_s` measured from it, and optional `request_stats` |
 
 These events are enabled for every request at the default INFO log level, with
 WARN for a failed transfer. They are independent of the request-stats flag and
@@ -1606,6 +1609,18 @@ stats. Each PD role records its own completion time. Ingress refusals have a
 finish event only. A duplicate-ID refusal logs a finish event for the rejected
 submission with an abort reason; the original request with that ID remains live
 and emits its own finish event later.
+
+A request's latencies start at the frontend's `created_time` when it supplied
+one (`latency_start="created"`), and otherwise at the engine's registration of
+the request, the `ts_request_accepted` boundary (`latency_start="accepted"`):
+SMG's gateway sends no creation time. A start at registration leaves out the
+gateway's own time and the wait between the transport receiving the request and
+the control loop taking it at its next round. `start_ts` and the lifecycle
+points are this host's wall clock in seconds; `queue_s` (to the first
+dispatch) and `ttft_s` (to the first output token) need the lifecycle stamps
+that `--enable-log-request-stats` or tracing switch on, and are absent until
+reached. The `request_stats` field and the trace span measure from the same
+start.
 
 Logging uses synchronous writers by default. `--enable-async-logging` moves
 Rust and Python root logger writes to bounded background queues; C++ scheduler

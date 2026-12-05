@@ -34,7 +34,7 @@ use ts_wire::output::FinishDetails;
 use crate::{
     codec::{Reader, Writer},
     request::{AbortCode, FinishReason, InputLogprobs, RequestState},
-    request_stats::{self, wall_seconds, RequestTimings},
+    request_stats::{self, wall_seconds, LatencyStart, RequestTimings},
     request_timing::EventStamp,
 };
 
@@ -837,6 +837,18 @@ impl OutputProcessor {
                         self.spec_num_tokens,
                     )
                 });
+            // Queue, TTFT and total from the request's latency start: the
+            // frontend's creation time, else its registration here (the
+            // gateway sends none). Queue and TTFT need the lifecycle stamps
+            // (request stats or tracing on); each is absent until reached.
+            let start = LatencyStart::of(state);
+            let since_start = |end: f64| {
+                start.and_then(|start| request_stats::elapsed_seconds(start.seconds(), end))
+            };
+            let (scheduled, _, first_token, _, _) = state
+                .timings
+                .as_ref()
+                .map_or((0.0, 0.0, 0.0, 0, 0.0), RequestTimings::trace_points);
             tracing::info!(
                 rid,
                 role = ?self.role,
@@ -847,6 +859,11 @@ impl OutputProcessor {
                 cached_tokens = state.cached_tokens,
                 e2e_latency_s = (state.created_time > 0.0)
                     .then(|| (finished_at - state.created_time).max(0.0)),
+                latency_start = start.map(LatencyStart::source),
+                start_ts = start.map(LatencyStart::seconds),
+                queue_s = since_start(scheduled),
+                ttft_s = since_start(first_token),
+                total_s = since_start(finished_at),
                 request_stats = stats.as_deref(),
                 "event=ts_request_finished"
             );
@@ -918,7 +935,7 @@ impl OutputProcessor {
             rid: rid.to_owned(),
             role: self.role,
             session: state.session_id.clone(),
-            created: state.created_time,
+            start: LatencyStart::of(state),
             scheduled,
             prefill_done,
             first_token,
@@ -4525,6 +4542,129 @@ mod tests {
             .is_err());
     }
 
+    /// The finish lines `run` logs.
+    fn finish_lines(run: impl FnOnce()) -> Vec<String> {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        log.lines()
+            .filter(|line| line.contains("event=ts_request_finished"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A `key=value` field of a log line, unquoted.
+    fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        line.split(' ')
+            .find_map(|word| word.strip_prefix(&format!("{key}=")))
+            .map(|value| value.trim_matches('"'))
+    }
+
+    #[test]
+    fn a_request_without_a_creation_time_measures_from_its_registration() {
+        // SMG's gateway sends `created_time` 0: the span and the finish line
+        // measure queue, TTFT and total from the engine's registration. A
+        // request whose frontend sent a creation time keeps it.
+        let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
+        let created = wall_seconds() - 5.0;
+        let lines = finish_lines(|| {
+            let mut p = OutputProcessor::new(
+                None,
+                1,
+                Some(4096),
+                Role::Plain,
+                false,
+                FinishLog {
+                    enabled: true,
+                    request_stats: false,
+                    ttft_percentage: 0,
+                },
+                false,
+                Some(trace),
+            );
+            for (rid, created_time) in [("gateway", 0.0), ("frontend", created)] {
+                let registered = wall_seconds();
+                register(&mut p, rid, 4, 10, &[2]);
+                p.states.get_mut(rid).unwrap().created_time = created_time;
+                assert!(
+                    p.state(rid)
+                        .unwrap()
+                        .request_timing
+                        .accepted
+                        .as_ref()
+                        .unwrap()
+                        .wall_seconds()
+                        >= registered
+                );
+                p.mark_scheduled(&[rid.to_owned()]);
+                p.commit(&batch(&[(rid, 4, 0, 4)], 1), None, &result(&[7], &[1]))
+                    .unwrap();
+                let c = p
+                    .commit(&batch(&[(rid, 1, 0, 4)], 0), None, &result(&[2], &[1]))
+                    .unwrap();
+                assert_eq!(c.released, [rid]);
+            }
+        });
+        let gateway = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let frontend = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Some(LatencyStart::Accepted(accepted)) = gateway.start else {
+            panic!("{:?}", gateway.start);
+        };
+        assert!(accepted > created + 4.0 && accepted <= gateway.scheduled);
+        assert_eq!(frontend.start, Some(LatencyStart::Created(created)));
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let number = |line: &str, key: &str| -> f64 {
+            field(line, key)
+                .unwrap_or_else(|| panic!("{key} in {line}"))
+                .parse()
+                .unwrap()
+        };
+        let line = &lines[0];
+        assert_eq!(field(line, "rid"), Some("gateway"), "{line}");
+        assert_eq!(field(line, "latency_start"), Some("accepted"), "{line}");
+        assert_eq!(field(line, "e2e_latency_s"), None, "{line}");
+        assert_eq!(number(line, "start_ts"), accepted, "{line}");
+        let (queue, ttft, total) = (
+            number(line, "queue_s"),
+            number(line, "ttft_s"),
+            number(line, "total_s"),
+        );
+        assert_eq!(queue, gateway.scheduled - accepted, "{line}");
+        assert_eq!(ttft, gateway.first_token - accepted, "{line}");
+        assert!(
+            0.0 <= queue && queue <= ttft && ttft <= total && total < 4.0,
+            "{line}"
+        );
+        let line = &lines[1];
+        assert_eq!(field(line, "rid"), Some("frontend"), "{line}");
+        assert_eq!(field(line, "latency_start"), Some("created"), "{line}");
+        assert_eq!(number(line, "start_ts"), created, "{line}");
+        assert_eq!(
+            number(line, "queue_s"),
+            frontend.scheduled - created,
+            "{line}"
+        );
+        assert_eq!(
+            number(line, "ttft_s"),
+            frontend.first_token - created,
+            "{line}"
+        );
+        assert_eq!(
+            number(line, "total_s"),
+            number(line, "e2e_latency_s"),
+            "{line}"
+        );
+        assert!(number(line, "queue_s") >= 5.0, "{line}");
+    }
+
     #[test]
     fn decode_trace_starts_at_the_first_local_output() {
         for (max_new, metrics_enabled) in [(1, false), (1, true), (2, false), (2, true)] {
@@ -4574,7 +4714,10 @@ mod tests {
             }
             let metrics = p.take_request_metrics();
             if metrics_enabled {
-                assert_eq!(metrics.ttft_seconds, [record.first_token - record.created]);
+                assert_eq!(
+                    metrics.ttft_seconds,
+                    [record.first_token - record.start.unwrap().seconds()]
+                );
                 assert_eq!(metrics.request_seconds.len(), 1);
                 assert_eq!(metrics.decode_seconds.len(), 1);
                 // Bootstrap and decode tokens are emitted together in this test.

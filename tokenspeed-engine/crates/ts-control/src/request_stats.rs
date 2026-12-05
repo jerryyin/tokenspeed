@@ -164,6 +164,59 @@ pub fn wall_seconds() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
+/// Where a request's latencies (queue, TTFT, total) start, in wall-clock
+/// seconds: the finish line, its request stats and the trace all measure
+/// from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LatencyStart {
+    /// The frontend's positive `created_time`: when it received the request.
+    Created(f64),
+    /// The output processor's registration of the request, the
+    /// `event=ts_request_accepted` boundary, for a frontend that sent no
+    /// `created_time` (SMG's ZMQ lane sends 0). It leaves out the time
+    /// before the engine took the request: the gateway's own (HTTP,
+    /// tokenization, routing, the hop to the engine) and the wait in the
+    /// transport until the control loop's next round head.
+    Accepted(f64),
+}
+
+impl LatencyStart {
+    /// `state`'s start: its frontend creation time when positive, else its
+    /// registration; `None` for a request refused before registration
+    /// whose frontend sent no creation time.
+    pub fn of(state: &RequestState) -> Option<Self> {
+        if state.created_time > 0.0 {
+            return Some(Self::Created(state.created_time));
+        }
+        state
+            .request_timing
+            .accepted
+            .as_ref()
+            .map(|accepted| Self::Accepted(accepted.wall_seconds()))
+    }
+
+    /// The start, wall-clock seconds.
+    pub fn seconds(self) -> f64 {
+        match self {
+            Self::Created(seconds) | Self::Accepted(seconds) => seconds,
+        }
+    }
+
+    /// The start's name on the finish line.
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Created(_) => "created",
+            Self::Accepted(_) => "accepted",
+        }
+    }
+}
+
+/// `end - start` in seconds when both points were reached (positive) and
+/// in order; a clock reversal is no measurement, not a zero.
+pub(crate) fn elapsed_seconds(start: f64, end: f64) -> Option<f64> {
+    (start.is_finite() && end.is_finite() && start > 0.0 && end >= start).then(|| end - start)
+}
+
 /// A request's lifecycle timestamps, wall-clock seconds, 0 until reached.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestTimings {
@@ -314,7 +367,9 @@ pub fn stats_line(
     } else {
         0.0
     };
-    let created = state.created_time;
+    // Behind a frontend that sends no creation time, the engine's own
+    // registration (`LatencyStart`): `recv_ts` then names it.
+    let created = LatencyStart::of(state).map_or(0.0, LatencyStart::seconds);
     // A decode node's remote prefill stamps `prefill_done` when the KV
     // lands, before its first decode dispatch stamps `scheduled`; the gap is
     // then decode admission wait, not prefill time. It is part of `ttft_ms`
@@ -472,6 +527,45 @@ mod tests {
              preempt_ms=0.0, preempt_count=0, decode_tps=4.0, acc_len=1.0, acc_rate=0.0, \
              recv_ts=100.0, commit_ts=100.5, finish_ts=101.25)"
         );
+    }
+
+    #[test]
+    fn without_a_creation_time_the_stats_line_measures_from_registration() {
+        let mut state = RequestState::new(vec![1, 2, 3, 4], 8, BTreeSet::new(), true, None, false);
+        state.output_ids = vec![5, 6];
+        state.finished_reason = Some(FinishReason::Length(2));
+        let mut timings = RequestTimings::default();
+        timings.mark_scheduled(100.5);
+        timings.mark_prefill_done(100.75);
+        timings.mark_first_token(100.75);
+        // Neither a creation time nor a registration: nothing to measure from.
+        let unregistered = stats_line("r", &state, &timings, 101.0, None);
+        assert!(
+            unregistered.contains("queue_ms=0.0, ") && unregistered.contains("recv_ts=0.0, "),
+            "{unregistered}"
+        );
+        assert_eq!(LatencyStart::of(&state), None);
+        // A gateway request: registered at 100.0, no creation time.
+        state.request_timing.accepted = Some(crate::request_timing::EventStamp::at(
+            UNIX_EPOCH + std::time::Duration::from_secs(100),
+            std::time::Instant::now(),
+        ));
+        assert_eq!(
+            LatencyStart::of(&state),
+            Some(LatencyStart::Accepted(100.0))
+        );
+        let line = stats_line("r", &state, &timings, 101.0, None);
+        assert!(
+            line.contains("queue_ms=500.0, prefill_ms=250.0, decode_wait_ms=0.0, ttft_ms=750.0, total_ms=1000.0,"),
+            "{line}"
+        );
+        assert!(line.contains("recv_ts=100.0, commit_ts=100.5,"), "{line}");
+        // A creation time, when the frontend sent one, still wins.
+        state.created_time = 99.0;
+        assert_eq!(LatencyStart::of(&state), Some(LatencyStart::Created(99.0)));
+        let line = stats_line("r", &state, &timings, 101.0, None);
+        assert!(line.contains("queue_ms=1500.0, "), "{line}");
+        assert!(line.contains("recv_ts=99.0, "), "{line}");
     }
 
     #[test]
