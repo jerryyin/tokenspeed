@@ -64,6 +64,7 @@ def _info(ep_rank: int, algorithm: str, *, all_to_all_ep: bool):
         ep_dispatch_algorithm=algorithm,
         expert_location_metadata=placement,
         all_to_all_ep=all_to_all_ep,
+        local_rows=False,
     )
     # Only all-to-all EP under a static algorithm pays for the static map.
     assert (placement._rank_dispatch_map is not None) == (

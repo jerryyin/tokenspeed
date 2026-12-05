@@ -157,6 +157,7 @@ def test_k3_router_selects_physical_slot_ids(tokens: int, ep_rank: int):
         ep_dispatch_algorithm="static",
         expert_location_metadata=placement,
         all_to_all_ep=True,
+        local_rows=False,
     )
     # Experts 0..3, the replicated ones, win every token.
     bias = torch.zeros(_EXPERTS, device="cuda")

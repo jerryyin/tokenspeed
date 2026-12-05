@@ -35,6 +35,14 @@ graph owners mark before a padded replay and clear right after it, on the
 same stream. Eager forwards are never padded and read the all-True mask;
 ``record_expert_load`` counts a route iff its row is marked. The buffer is
 reserved once before the first forward, so captured graphs hold its address.
+
+Two layouts are kept side by side, because a layer's router may see either:
+the MoE input rows (``moe_input_row_segments``: the attention-DP ranks' rows
+gathered over the MoE TP-EP group, or this rank's share of them), and this
+rank's own rows alone, which is what a router sees when the MoE kernel owns
+the expert-parallel exchange under attention DP (Gluon Petit, MegaMoE: each
+rank routes its own tokens and the kernel moves them). A layer picks its
+view once, when its counters are sliced (``LayerExpertLoad``).
 """
 
 from __future__ import annotations
@@ -43,7 +51,10 @@ from collections.abc import Sequence
 
 import torch
 
-from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
+from tokenspeed.runtime.distributed.comm_manager import (
+    moe_input_row_segments,
+    scattered_moe_source_rows,
+)
 from tokenspeed.runtime.distributed.mapping import Mapping
 
 __all__ = ["ExpertLoadRowMask", "LayerExpertLoad"]
@@ -59,8 +70,12 @@ class ExpertLoadRowMask:
 
     def __init__(self, mapping: Mapping) -> None:
         self._mapping = mapping
-        # [max_rows] bool on the placement's device; None until reserved.
+        # [max_rows] bool on the placement's device, in the MoE input layout;
+        # None until reserved.
         self.mask: torch.Tensor | None = None
+        # [max_rows] bool: this rank's own rows alone (a router fed by the
+        # rank's rows before an expert-owned exchange); None until reserved.
+        self.local_mask: torch.Tensor | None = None
 
     @property
     def max_rows(self) -> int:
@@ -81,20 +96,30 @@ class ExpertLoadRowMask:
         if max_rows <= 0:
             raise ValueError("max_rows must be positive")
         self.mask = torch.ones(max_rows, dtype=torch.bool, device=device)
+        # A rank's own rows never outnumber the MoE input's.
+        self.local_mask = torch.ones(max_rows, dtype=torch.bool, device=device)
 
     def rows(self, num_rows: int) -> torch.Tensor:
         """The ``[num_rows]`` view the router reads for a forward of that many rows."""
-        if self.mask is None:
+        return self._view(self.mask, num_rows)
+
+    def local_rows(self, num_rows: int) -> torch.Tensor:
+        """The ``[num_rows]`` view of this rank's own rows, for a router fed by them."""
+        return self._view(self.local_mask, num_rows)
+
+    @staticmethod
+    def _view(mask: torch.Tensor | None, num_rows: int) -> torch.Tensor:
+        if mask is None:
             raise RuntimeError(
                 "the expert load row mask has not been reserved; "
                 "ModelRunner.prepare_communication_runtime reserves it"
             )
-        if num_rows > self.mask.shape[0]:
+        if num_rows > mask.shape[0]:
             raise ValueError(
                 f"a forward with {num_rows} MoE rows exceeds the reserved "
-                f"{self.mask.shape[0]}"
+                f"{mask.shape[0]}"
             )
-        return self.mask[:num_rows]
+        return mask[:num_rows]
 
     def mark_padded(
         self,
@@ -114,25 +139,59 @@ class ExpertLoadRowMask:
             padded_global_num_tokens=padded_global_num_tokens,
             live_global_num_tokens=live_global_num_tokens,
         )
-        total = sum(rows for rows, _ in segments)
-        mask = self.rows(total)
-        if all(live == rows for rows, live in segments):
-            mask.fill_(True)
-            return
-        host = torch.zeros(total, dtype=torch.bool, pin_memory=mask.is_cuda)
-        start = 0
-        for rows, live in segments:
-            host[start : start + live] = True
-            start += rows
-        # A fresh pinned staging per call: a reused one would race the next
-        # forward's host writes against this copy (see InputBuffers._bulk_pinned).
-        mask.copy_(host, non_blocking=True)
+        _mark_segments(self.rows, segments)
+        # This rank's own rows: its scatter shard of its attention-DP group's
+        # padded rows (the whole group's rows at attention TP1).
+        _mark_segments(
+            self.local_rows,
+            scattered_moe_source_rows(
+                self._mapping,
+                padded_global_num_tokens,
+                live_global_num_tokens,
+                (self._mapping.rank,),
+            ),
+        )
+
+    def mark_local(self, *, num_rows: int, live_rows: int) -> None:
+        """Mark a forward whose MoE input is this rank's own rows in both layouts.
+
+        A DP-local decode graph pads each rank on its own (no peer counts), so
+        every MoE layer's input, gathered or not, is the rank's ``num_rows``
+        rows of which the first ``live_rows`` are real.
+        """
+        if not 0 <= live_rows <= num_rows:
+            raise ValueError(f"{live_rows} live rows do not fit {num_rows} rows")
+        for view in (self.rows, self.local_rows):
+            _mark_segments(view, [(num_rows, live_rows)])
 
     def clear(self) -> None:
         """Every row counts again: called right after a padded replay."""
         if self.mask is None:
             raise RuntimeError("the expert load row mask has not been reserved")
         self.mask.fill_(True)
+        self.local_mask.fill_(True)
+
+
+def _mark_segments(view, segments: Sequence[tuple[int, int]]) -> None:
+    """Write ``(rows, live_rows)`` segments, in row order, into a mask view.
+
+    Args:
+        view: ``ExpertLoadRowMask.rows`` or ``local_rows``.
+        segments: The forward's segments; a segment's live rows lead it.
+    """
+    total = sum(rows for rows, _ in segments)
+    mask = view(total)
+    if all(live == rows for rows, live in segments):
+        mask.fill_(True)
+        return
+    host = torch.zeros(total, dtype=torch.bool, pin_memory=mask.is_cuda)
+    start = 0
+    for rows, live in segments:
+        host[start : start + live] = True
+        start += rows
+    # A fresh pinned staging per call: a reused one would race the next
+    # forward's host writes against this copy (see InputBuffers._bulk_pinned).
+    mask.copy_(host, non_blocking=True)
 
 
 class LayerExpertLoad:
@@ -143,11 +202,21 @@ class LayerExpertLoad:
             placement's counters (a view, so captured graphs and an in-place
             table switch keep reading the same storage).
         rows: The model-wide live-row mask.
+        local_rows: Whether the layer routes this rank's own rows (the MoE
+            kernel owns the expert-parallel exchange under attention DP)
+            rather than the MoE input rows; selects the mask layout.
     """
 
-    def __init__(self, physical_load: torch.Tensor, rows: ExpertLoadRowMask) -> None:
+    def __init__(
+        self,
+        physical_load: torch.Tensor,
+        rows: ExpertLoadRowMask,
+        *,
+        local_rows: bool,
+    ) -> None:
         self.physical_load = physical_load
         self.rows = rows
+        self.local_rows = local_rows
 
     def record(self, topk_ids: torch.Tensor) -> None:
         """Count every real route of ``topk_ids`` into the counters.
@@ -159,7 +228,8 @@ class LayerExpertLoad:
         Args:
             topk_ids: ``[rows, top_k]`` physical ids of this layer's routing.
         """
-        valid = (topk_ids >= 0) & self.rows.rows(topk_ids.shape[0]).unsqueeze(1)
+        view = self.rows.local_rows if self.local_rows else self.rows.rows
+        valid = (topk_ids >= 0) & view(topk_ids.shape[0]).unsqueeze(1)
         self.physical_load.scatter_add_(
             0,
             topk_ids.masked_fill(~valid, 0).reshape(-1).long(),
