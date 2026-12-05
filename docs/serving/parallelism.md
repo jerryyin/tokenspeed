@@ -585,7 +585,13 @@ the routed experts: Kimi-K3's 896 experts run at EP20 with
    `logical_count` alone). A file holding only a `physical_to_logical_map`
    pins a placement exactly. `--eplb-algorithm` selects the balancing
    algorithm (`auto` picks the hierarchical variant when the model's expert
-   groups divide over the nodes). The merged record's per-layer
+   groups divide over the nodes). `deepseek_refined` follows the greedy
+   packing with pairwise exchanges between each layer's busiest rank and
+   the others, which the greedy order cannot undo; it matters most without
+   redundant slots, where the placement is a permutation (on lognormal
+   loads the greedy packing leaves the busiest of 8 ranks of 48 experts up
+   to a few percent above the mean, the exchanges bring it to the mean or
+   to the hottest expert's own bound). The merged record's per-layer
    *balancedness* (mean rank load over the busiest rank's load) is what to
    compare between placements.
 

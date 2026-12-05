@@ -356,7 +356,7 @@ def test_eplb_placement_balances_a_skewed_load():
         return (per_rank.max(-1).values / per_rank.mean(-1)).max().item()
 
     p2l, log2phy, logcnt = eplb_algorithms.deepseek.rebalance_experts(
-        load, experts + 8, 1, 1, ep, False
+        load, experts + 8, 1, 1, ep, False, False
     )
     assert busiest_over_mean(trivial) > 1.5
     assert busiest_over_mean(p2l) < 1.15
