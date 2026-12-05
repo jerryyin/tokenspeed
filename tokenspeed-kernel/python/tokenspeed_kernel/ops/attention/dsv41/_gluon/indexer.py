@@ -32,9 +32,16 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
 )
 
 _PAGE_SIZE = 64
-# Match the native paged scorer's transient score budget. Heads are gathered
-# once per API chunk; only score/selection work is split at wider histories.
-_LOGITS_BUDGET_BYTES = 32 << 20
+# Transient FP32 logits budget of one score tile. Heads are gathered once per
+# API chunk (at most 256 queries); only score/selection work is split at wider
+# histories. The width is the page-table capacity, not the live history (no
+# host read of device lengths), so a 32 MiB budget left 8-query tiles at a
+# 1M-column decode table: an eager verify step (e.g. a mixed round's decode
+# rows) ran its rows as dozens of launches, the row select one 1,024-thread
+# workgroup per query on 256 CUs. 1 GiB keeps a 256-query chunk in one tile
+# up to 1,048,576 columns (4 B x 256 x 1,048,576); wider tables still tile.
+# The DeepSeek V4.1 KV recipe's workspace_bytes reserves this tile.
+_LOGITS_BUDGET_BYTES = 1 << 30
 _FP32_BYTES = 4
 
 
