@@ -486,6 +486,15 @@ fn window_ref<T>(values: &[T], start: usize, len: usize) -> &[T] {
     &values[start.min(end)..end]
 }
 
+/// `state`'s [`RequestTimings::trace_points`], zero when it keeps no
+/// lifecycle stamps (neither request stats nor tracing on).
+fn trace_points(state: &RequestState) -> (f64, f64, f64, i64, f64) {
+    state
+        .timings
+        .as_ref()
+        .map_or((0.0, 0.0, 0.0, 0, 0.0), RequestTimings::trace_points)
+}
+
 fn event(kind: ForwardEventKind, rid: &str, tokens: Vec<i32>, reserve: i32) -> ForwardEvent {
     ForwardEvent {
         kind,
@@ -845,18 +854,14 @@ impl OutputProcessor {
                         self.spec_num_tokens,
                     )
                 });
-            // Queue, TTFT and total from the request's latency start: the
-            // frontend's creation time, else its registration here (the
-            // gateway sends none). Queue and TTFT need the lifecycle stamps
-            // (request stats or tracing on); each is absent until reached.
+            // Queue, TTFT and total from the request's `LatencyStart`. Queue
+            // and TTFT need the lifecycle stamps (request stats or tracing
+            // on); each is absent until reached.
             let start = LatencyStart::of(state);
             let since_start = |end: f64| {
                 start.and_then(|start| request_stats::elapsed_seconds(start.seconds(), end))
             };
-            let (scheduled, _, first_token, _, _) = state
-                .timings
-                .as_ref()
-                .map_or((0.0, 0.0, 0.0, 0, 0.0), RequestTimings::trace_points);
+            let (scheduled, _, first_token, _, _) = trace_points(state);
             tracing::info!(
                 rid,
                 role = ?self.role,
@@ -936,10 +941,8 @@ impl OutputProcessor {
         if !trace.sampled(rid) {
             return;
         }
-        let (scheduled, prefill_done, first_token, preempt_count, preempt_seconds) = state
-            .timings
-            .as_ref()
-            .map_or((0.0, 0.0, 0.0, 0, 0.0), |timings| timings.trace_points());
+        let (scheduled, prefill_done, first_token, preempt_count, preempt_seconds) =
+            trace_points(state);
         trace.emit(crate::trace::TraceRecord {
             rid: rid.to_owned(),
             role: self.role,

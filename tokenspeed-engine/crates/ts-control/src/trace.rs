@@ -42,7 +42,10 @@ use std::{
 
 use serde_json::{json, Value};
 
-use crate::{output::Role, request_stats::LatencyStart};
+use crate::{
+    output::Role,
+    request_stats::{elapsed_seconds, LatencyStart},
+};
 
 /// How many spans may wait for the export thread.
 const CHANNEL_SPANS: usize = 4096;
@@ -67,9 +70,8 @@ pub struct TraceRecord {
     pub dp_rank: Option<i64>,
     /// The continual-prompting session, when the request named one.
     pub session: Option<String>,
-    /// The span's start: the frontend's creation time, or the engine's
-    /// registration of the request when the frontend sent none; `None`
-    /// (start 0) when neither exists.
+    /// The span's start ([`LatencyStart::of`]); `None` (start 0) when the
+    /// request has none.
     pub start: Option<LatencyStart>,
     /// First dispatched into a forward batch.
     pub scheduled: f64,
@@ -361,9 +363,8 @@ fn span(record: &TraceRecord) -> Value {
     }
     // These are host-observed lifecycle intervals, not GPU execution times.
     // Creation is frontend-supplied; queue time can include frontend preparation
-    // and, on D, remote prefill. Neither is a scheduler-only measurement. From
-    // the engine's registration (no creation time sent) they exclude the
-    // gateway's time.
+    // and, on D, remote prefill. Neither is a scheduler-only measurement. A
+    // `LatencyStart::Accepted` start says what it leaves out.
     let start = record.start.map_or(0.0, LatencyStart::seconds);
     for (name, start, end) in [
         ("tokenspeed.ttft_ms", start, record.first_token),
@@ -417,11 +418,12 @@ fn span(record: &TraceRecord) -> Value {
     })
 }
 
-/// Zero marks an unreached boundary; clock reversals must not become zero latency.
+/// [`elapsed_seconds`] in milliseconds, the finish line's rule: an unreached
+/// boundary or a clock reversal is no measurement.
 fn elapsed_ms(start: f64, end: f64) -> Option<f64> {
-    let ms = (end - start) * 1000.0;
-    (start.is_finite() && end.is_finite() && start > 0.0 && end >= start && ms.is_finite())
-        .then_some(ms)
+    elapsed_seconds(start, end)
+        .map(|seconds| seconds * 1000.0)
+        .filter(|ms| ms.is_finite())
 }
 
 fn string_attribute(key: &str, value: &str) -> Value {

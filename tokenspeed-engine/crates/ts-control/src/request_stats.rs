@@ -214,7 +214,7 @@ impl LatencyStart {
 /// `end - start` in seconds when both points were reached (positive) and
 /// in order; a clock reversal is no measurement, not a zero.
 pub(crate) fn elapsed_seconds(start: f64, end: f64) -> Option<f64> {
-    (start.is_finite() && end.is_finite() && start > 0.0 && end >= start).then(|| end - start)
+    (start.is_finite() && end.is_finite() && start > 0.0 && end >= start).then_some(end - start)
 }
 
 /// A request's lifecycle timestamps, wall-clock seconds, 0 until reached.
@@ -367,9 +367,8 @@ pub fn stats_line(
     } else {
         0.0
     };
-    // Behind a frontend that sends no creation time, the engine's own
-    // registration (`LatencyStart`): `recv_ts` then names it.
-    let created = LatencyStart::of(state).map_or(0.0, LatencyStart::seconds);
+    // `recv_ts` and the latencies measured from it name the `LatencyStart`.
+    let start = LatencyStart::of(state).map_or(0.0, LatencyStart::seconds);
     // A decode node's remote prefill stamps `prefill_done` when the KV
     // lands, before its first decode dispatch stamps `scheduled`; the gap is
     // then decode admission wait, not prefill time. It is part of `ttft_ms`
@@ -389,15 +388,15 @@ pub fn stats_line(
          acc_rate={acc_rate}, recv_ts={}, commit_ts={}, finish_ts={})",
         state.cached_tokens,
         py_float(hit_rate),
-        py_float(ms(timings.scheduled, created)),
+        py_float(ms(timings.scheduled, start)),
         py_float(prefill_ms),
         py_float(decode_wait_ms),
-        py_float(ms(timings.first_token, created)),
-        py_float(ms(finish, created)),
+        py_float(ms(timings.first_token, start)),
+        py_float(ms(finish, start)),
         py_float(round(timings.preempt_time * 1e3, 2)),
         timings.preempt_count,
         py_float(decode_tps),
-        py_float(round(created, 3)),
+        py_float(round(start, 3)),
         py_float(round(timings.scheduled, 3)),
         py_float(round(finish, 3)),
     )
