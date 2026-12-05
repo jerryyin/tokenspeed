@@ -480,6 +480,7 @@ def test_build_expert_placement_owns_the_all_to_all_static_dispatch_map(
             ep_dispatch_algorithm=algorithm,
             expert_location_metadata=placement,
             all_to_all_ep=True,
+            local_rows=False,
         )
         # The layer's view shares the storage the placement allocated.
         assert (

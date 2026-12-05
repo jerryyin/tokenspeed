@@ -129,13 +129,57 @@ def test_mask_marks_filler_rows_then_clears_and_the_counters_follow():
     # Rows past this forward's input are untouched.
     assert rows.rows(8)[6:].all()
 
-    load = LayerExpertLoad(torch.zeros(4, dtype=torch.int64), rows)
+    load = LayerExpertLoad(torch.zeros(4, dtype=torch.int64), rows, local_rows=False)
     load.record(torch.tensor([[0, 1], [1, 2], [3, 3], [2, -1], [0, 0], [3, 0]]))
     assert load.physical_load.tolist() == [1, 2, 2, 0]
     rows.clear()
     assert rows.rows(8).all()
     load.record(torch.tensor([[0, 1], [1, 2], [3, 3], [2, -1], [0, 0], [3, 0]]))
     assert load.physical_load.tolist() == [5, 4, 4, 3]
+
+
+def test_local_view_marks_only_this_ranks_own_rows():
+    # Attention DP4 with an expert-owned exchange (Gluon Petit): rank 2's
+    # router sees its own 3 padded rows, of which 1 is real, while the
+    # gathered layout holds every rank's rows.
+    mapping = Mapping(
+        rank=2, world_size=4, attn_tp_size=1, attn_dp_size=4, moe_ep_size=4
+    )
+    rows = ExpertLoadRowMask(mapping)
+    rows.reserve(12, "cpu")
+    rows.mark_padded(
+        padded_global_num_tokens=[3, 3, 3, 3], live_global_num_tokens=[3, 0, 1, 2]
+    )
+    assert rows.local_rows(3).tolist() == [True, False, False]
+    assert rows.rows(12).tolist() == [True] * 3 + [False] * 3 + [
+        True,
+        False,
+        False,
+        True,
+        True,
+        False,
+    ]
+    routes = torch.tensor([[0, 1], [2, 3], [3, 3]])
+    local = LayerExpertLoad(torch.zeros(4, dtype=torch.int64), rows, local_rows=True)
+    local.record(routes)
+    # Only the one real row counts; the gathered view would have counted all
+    # three (rank 0's live rows lead the gathered input).
+    assert local.physical_load.tolist() == [1, 1, 0, 0]
+    rows.clear()
+    assert rows.local_rows(12).all() and rows.rows(12).all()
+
+
+def test_dp_local_graph_marks_both_views_with_the_ranks_rows():
+    mapping = Mapping(
+        rank=1, world_size=2, attn_tp_size=1, attn_dp_size=2, moe_ep_size=2
+    )
+    rows = ExpertLoadRowMask(mapping)
+    rows.reserve(8, "cpu")
+    rows.mark_local(num_rows=4, live_rows=3)
+    assert rows.rows(4).tolist() == [True, True, True, False]
+    assert rows.local_rows(4).tolist() == [True, True, True, False]
+    with pytest.raises(ValueError, match="do not fit"):
+        rows.mark_local(num_rows=2, live_rows=3)
 
 
 def test_mask_rejects_a_forward_wider_than_the_reservation():

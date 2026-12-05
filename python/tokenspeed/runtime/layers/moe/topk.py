@@ -95,6 +95,7 @@ class ExpertLocationDispatchInfo:
         expert_location_metadata: Any,
         *,
         all_to_all_ep: bool,
+        local_rows: bool,
     ):
         """Slice ``layer_id``'s routing tables out of the placement.
 
@@ -106,6 +107,9 @@ class ExpertLocationDispatchInfo:
                 dispatch (DeepEP), so each rank routes only its own tokens.
                 Otherwise every rank routes every token and a static
                 algorithm must pick the same replica on every rank.
+            local_rows: Whether the router sees this rank's own rows rather
+                than the MoE input rows (``ExpertLoadRowMask``): the layout
+                the load counters read the live-row mask in.
         """
         static = ep_dispatch_algorithm in STATIC_EP_DISPATCH_ALGORITHMS
         if not all_to_all_ep and not static:
@@ -142,6 +146,7 @@ class ExpertLocationDispatchInfo:
                 LayerExpertLoad(
                     expert_location_metadata.physical_load[layer_id],
                     expert_location_metadata.load_rows,
+                    local_rows=local_rows,
                 )
                 if expert_location_metadata.physical_load is not None
                 else None
