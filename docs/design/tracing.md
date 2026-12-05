@@ -54,9 +54,9 @@ span; an aborted or transfer-failed request carries the error status. The
 lifecycle points ride as time-stamped events
 (`tokenspeed.request.scheduled`, `…prefill_done`, `…first_token`)
 between the span's start (received) and end (finished). The start is the
-frontend's `created_time`, or the engine's registration of the request when the
-frontend sends none (SMG's gateway does not), so queue, TTFT and total exist
-behind every frontend; `tokenspeed.timing_scope` says which. On a decode role
+request's latency start, which the
+[request lifecycle logs](../configuration/server.md#request-lifecycle-logs)
+define; `tokenspeed.timing_scope` says which one. On a decode role
 `prefill_done` is the remote KV landing and `first_token` is the first local
 decode output; the span's TTFT therefore includes the wait for a decode
 execution permit, and `decode_process` / `tpot` start after it.

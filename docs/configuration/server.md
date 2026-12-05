@@ -1579,9 +1579,9 @@ share. A request that names a continual-prompting session
 tracing UI groups one conversation's requests under the session. Trace ids derive from the request id, so a span, its `Req: … Finish!`
 line and its Prometheus samples cross-reference. The span carries the GenAI
 attribute conventions (`gen_ai.request.model`, prompt and completion tokens,
-finish reason) plus the cached prompt tokens and preemption counts, with the
-lifecycle points as time-stamped events, and the attention-DP rank that
-served the request (`tokenspeed.dp_rank`). The span starts at the request's
+finish reason) plus the cached prompt tokens, preemption counts and the
+attention-DP rank that served the request (`tokenspeed.dp_rank`), with the
+lifecycle points as time-stamped events. The span starts at the request's
 latency start (see request lifecycle logs below); `tokenspeed.timing_scope`
 names it: `request_created_to_engine_release` from the frontend's creation
 time, `engine_accepted_to_engine_release` from the engine's registration. See
