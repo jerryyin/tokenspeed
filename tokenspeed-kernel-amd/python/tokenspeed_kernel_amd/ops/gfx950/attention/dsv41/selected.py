@@ -25,7 +25,10 @@ directly. One online softmax includes both segments and a single sink. This
 replaces the portable gather-then-``dsv4_prefill`` path.
 
 A workgroup owns one query row, up to 64 heads and a contiguous share of the
-row's selected tiles, so each selected row is loaded and dequantized once per
+row's selected tiles. When all four 16-head groups of a 64-head block have a
+nonzero query (every head is real, e.g. 64 local heads), each selected tile is
+loaded, dequantized and stored to LDS once and feeds all 64 heads: each wave
+owns 16 heads. Otherwise each selected row is loaded and dequantized once per
 16-head group that needs it. Head groups whose queries are all zero (the
 64/128-head padding of the decode layout) skip the score MFMAs: their scores
 are exactly zero, so their output is the V row sum scaled per head by the
@@ -58,6 +61,9 @@ _MAX_SPLITS = 16
 _REDUCE_DIM_BLOCK = 64
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
+# The all-heads pass splits the 512 head dims into four 128-dim chunks: one
+# K chunk per score MFMA chain and one accumulator per PV chain.
+_DIM_CHUNK = 128
 
 
 @gluon.jit
@@ -237,6 +243,133 @@ def _attend_tile(
 
 
 @gluon.jit
+def _attend_tile_all_heads(
+    kv,
+    kv_shared,
+    valid_rows,
+    q0,
+    q1,
+    q2,
+    q3,
+    valid_heads,
+    softmax_scale,
+    max_value,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    BLOCK_M: gl.constexpr,
+    TILE_K: gl.constexpr,
+    DIM_CHUNK: gl.constexpr,
+    MFMA_LAYOUT: gl.constexpr,
+):
+    """Fold one dequantized BF16 tile [TILE_K, 512] into the softmax of all
+    BLOCK_M heads.
+
+    The tile is stored to LDS once. Each wave owns 16 heads: it reads the
+    whole tile back as the transposed K operand and as V, in 128-dim chunks
+    (q0..q3 and acc0..acc3 hold dims 0-127 .. 384-511), so its softmax rows
+    stay within the wave.
+    """
+    k_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=MFMA_LAYOUT, k_width=8
+    )
+    p_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=MFMA_LAYOUT, k_width=8
+    )
+    kv_shared.store(kv)
+    keys = kv_shared.permute([1, 0])
+    scores = gl.zeros([BLOCK_M, TILE_K], dtype=gl.float32, layout=MFMA_LAYOUT)
+    scores = gl.amd.cdna4.mfma(
+        q0, keys.slice(0, DIM_CHUNK, dim=0).load(k_dot_layout), scores
+    )
+    scores = gl.amd.cdna4.mfma(
+        q1, keys.slice(DIM_CHUNK, DIM_CHUNK, dim=0).load(k_dot_layout), scores
+    )
+    scores = gl.amd.cdna4.mfma(
+        q2, keys.slice(2 * DIM_CHUNK, DIM_CHUNK, dim=0).load(k_dot_layout), scores
+    )
+    scores = gl.amd.cdna4.mfma(
+        q3, keys.slice(3 * DIM_CHUNK, DIM_CHUNK, dim=0).load(k_dot_layout), scores
+    )
+    scores = scores * softmax_scale
+    scores = gl.where(valid_heads[:, None] & valid_rows[None, :], scores, -float("inf"))
+    tile_max = gl.max(scores, axis=1)
+    next_max = gl.maximum(max_value, tile_max)
+    safe_next_max = gl.where(next_max > -float("inf"), next_max, 0.0)
+    previous_scale = gl.exp(max_value - safe_next_max)
+    probabilities = gl.exp(scores - safe_next_max[:, None])
+    denominator = previous_scale * denominator + gl.sum(probabilities, axis=1)
+    p_dot = gl.convert_layout(probabilities.to(gl.bfloat16), p_dot_layout)
+    acc0 = gl.amd.cdna4.mfma(
+        p_dot,
+        kv_shared.slice(0, DIM_CHUNK, dim=1).load(k_dot_layout),
+        acc0 * previous_scale[:, None],
+    )
+    acc1 = gl.amd.cdna4.mfma(
+        p_dot,
+        kv_shared.slice(DIM_CHUNK, DIM_CHUNK, dim=1).load(k_dot_layout),
+        acc1 * previous_scale[:, None],
+    )
+    acc2 = gl.amd.cdna4.mfma(
+        p_dot,
+        kv_shared.slice(2 * DIM_CHUNK, DIM_CHUNK, dim=1).load(k_dot_layout),
+        acc2 * previous_scale[:, None],
+    )
+    acc3 = gl.amd.cdna4.mfma(
+        p_dot,
+        kv_shared.slice(3 * DIM_CHUNK, DIM_CHUNK, dim=1).load(k_dot_layout),
+        acc3 * previous_scale[:, None],
+    )
+    return next_max, denominator, acc0, acc1, acc2, acc3
+
+
+@gluon.jit
+def _store_all_heads_chunk(
+    acc,
+    scale,
+    dim_base: gl.constexpr,
+    out_base,
+    stride_o_h,
+    part_acc,
+    part_row,
+    heads,
+    num_heads,
+    single,
+    rope_row,
+    DIM_CHUNK: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    OUT_LAYOUT: gl.constexpr,
+):
+    """Store one 128-dim chunk of the all-heads accumulator.
+
+    One split writes BF16 acc * scale (inverse RoPE on the tail chunk);
+    otherwise the FP32 partial accumulator.
+    """
+    dims = dim_base + gl.arange(0, DIM_CHUNK, layout=gl.SliceLayout(0, OUT_LAYOUT))
+    valid = (heads < num_heads)[:, None]
+    if single:
+        result = gl.convert_layout((acc * scale[:, None]).to(gl.bfloat16), OUT_LAYOUT)
+        if ROPE_DIM > 0:
+            if dim_base + DIM_CHUNK > 512 - ROPE_DIM:
+                result = _inverse_rope(
+                    result, dims, heads, rope_row, dim_base, ROPE_DIM
+                )
+        gl.store(
+            out_base + heads[:, None].to(tl.int64) * stride_o_h + dims[None, :],
+            result,
+            mask=valid,
+        )
+    else:
+        gl.store(
+            part_acc + (part_row * num_heads + heads[:, None]) * 512 + dims[None, :],
+            gl.convert_layout(acc, OUT_LAYOUT),
+            mask=valid,
+        )
+
+
+@gluon.jit
 def _inverse_rope(values, dims, rows, rope_row, dim_base, ROPE_DIM: gl.constexpr):
     """Rotate the interleaved RoPE tail of BF16 [rows, dims] output tiles.
 
@@ -257,6 +390,372 @@ def _inverse_rope(values, dims, rows, rope_row, dim_base, ROPE_DIM: gl.constexpr
     second = partner * sine[None, :]
     rotated = gl.where(((dims & 1) != 0)[None, :], first + second, first - second)
     return gl.where(rope[None, :], rotated, value).to(gl.bfloat16)
+
+
+@gluon.jit
+def _all_heads_pass(
+    q,
+    swa_cache,
+    swa_slots,
+    global_cache,
+    global_slots,
+    attn_sink,
+    out,
+    part_stats,
+    part_acc,
+    stride_q_t,
+    stride_q_h,
+    swa_page_stride,
+    swa_width,
+    global_page_stride,
+    global_width,
+    stride_o_t,
+    stride_o_h,
+    softmax_scale,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    stride_rope,
+    token_idx,
+    head_base,
+    single,
+    swa_row,
+    swa_first,
+    swa_stop,
+    swa_bound,
+    global_row,
+    global_first,
+    global_stop,
+    global_bound,
+    part_row,
+    rope_row,
+    kv_shared,
+    HAS_GLOBAL: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    TILE_K: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """One pass over this split's selected tiles for all BLOCK_M heads.
+
+    Each tile's slots and rows are loaded, dequantized and stored to LDS once
+    (not once per 16-head group); the four waves each own 16 heads for QK,
+    softmax and PV. Same software pipeline, softmax and outputs as the
+    per-group passes: slots two tiles ahead, rows one tile ahead.
+    """
+    DIM_CHUNK: gl.constexpr = 128
+    mfma: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[4, 1],
+    )
+    swa_raw_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 16], [2, 32, 1], [4, 1, 1], [2, 1, 0]
+    )
+    global_raw_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 2, 2], [4, 16, 1, 1], [4, 1, 1, 1], [3, 2, 1, 0]
+    )
+    swa_row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, swa_raw_layout))
+    global_row_layout: gl.constexpr = gl.SliceLayout(
+        1, gl.SliceLayout(2, gl.SliceLayout(3, global_raw_layout))
+    )
+    score_row_layout: gl.constexpr = gl.SliceLayout(0, mfma)
+    head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
+    q_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma, k_width=8
+    )
+    out_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [4, 1], [1, 0])
+
+    dot_heads = head_base + gl.arange(
+        0, BLOCK_M, layout=gl.SliceLayout(1, q_dot_layout)
+    )
+    dot_dims = gl.arange(0, DIM_CHUNK, layout=gl.SliceLayout(0, q_dot_layout))
+    q_rows = (
+        q
+        + token_idx.to(tl.int64) * stride_q_t
+        + dot_heads[:, None].to(tl.int64) * stride_q_h
+        + dot_dims[None, :]
+    )
+    q_mask = (dot_heads < num_heads)[:, None]
+    q0 = gl.load(q_rows, mask=q_mask, other=0.0)
+    q1 = gl.load(q_rows + DIM_CHUNK, mask=q_mask, other=0.0)
+    q2 = gl.load(q_rows + 2 * DIM_CHUNK, mask=q_mask, other=0.0)
+    q3 = gl.load(q_rows + 3 * DIM_CHUNK, mask=q_mask, other=0.0)
+    score_heads = head_base + gl.arange(0, BLOCK_M, layout=head_layout)
+    valid_heads = score_heads < num_heads
+    # One split starts from the sink (logit sink, weight 1); split partials
+    # start empty and the reduce kernel adds the sink once.
+    sink = gl.load(attn_sink + score_heads, mask=valid_heads, other=0.0).to(gl.float32)
+    max_value = gl.where(single, sink, -float("inf"))
+    denominator = gl.where(single, 1.0, 0.0) + gl.zeros(
+        [BLOCK_M], dtype=gl.float32, layout=head_layout
+    )
+    acc0 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
+    acc1 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
+    acc2 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
+    acc3 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
+
+    if HAS_GLOBAL:
+        g_slot, g_valid = _tile_slots(
+            global_slots,
+            global_row,
+            global_first,
+            global_bound,
+            global_width,
+            global_capacity,
+            TILE_K,
+            global_row_layout,
+        )
+        _, g_score = _tile_slots(
+            global_slots,
+            global_row,
+            global_first,
+            global_bound,
+            global_width,
+            global_capacity,
+            TILE_K,
+            score_row_layout,
+        )
+        g_values, g_scales = _load_global_rows(
+            global_cache, g_slot, g_valid, global_page_stride, global_raw_layout
+        )
+    s_slot, s_valid = _tile_slots(
+        swa_slots,
+        swa_row,
+        swa_first,
+        swa_bound,
+        swa_width,
+        swa_capacity,
+        TILE_K,
+        swa_row_layout,
+    )
+    _, s_score = _tile_slots(
+        swa_slots,
+        swa_row,
+        swa_first,
+        swa_bound,
+        swa_width,
+        swa_capacity,
+        TILE_K,
+        score_row_layout,
+    )
+    s_values, s_scales = _load_swa_rows(
+        swa_cache, s_slot, s_valid, swa_page_stride, swa_raw_layout
+    )
+    n_slot, n_valid = _tile_slots(
+        swa_slots,
+        swa_row,
+        swa_first + 1,
+        swa_bound,
+        swa_width,
+        swa_capacity,
+        TILE_K,
+        swa_row_layout,
+    )
+    _, n_score = _tile_slots(
+        swa_slots,
+        swa_row,
+        swa_first + 1,
+        swa_bound,
+        swa_width,
+        swa_capacity,
+        TILE_K,
+        score_row_layout,
+    )
+    for tile in range(swa_first, swa_stop):
+        nn_slot, nn_valid = _tile_slots(
+            swa_slots,
+            swa_row,
+            tile + 2,
+            swa_bound,
+            swa_width,
+            swa_capacity,
+            TILE_K,
+            swa_row_layout,
+        )
+        _, nn_score = _tile_slots(
+            swa_slots,
+            swa_row,
+            tile + 2,
+            swa_bound,
+            swa_width,
+            swa_capacity,
+            TILE_K,
+            score_row_layout,
+        )
+        n_values, n_scales = _load_swa_rows(
+            swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
+        )
+        kv = _dequant_swa_rows(s_values, s_scales)
+        max_value, denominator, acc0, acc1, acc2, acc3 = _attend_tile_all_heads(
+            kv,
+            kv_shared,
+            s_score,
+            q0,
+            q1,
+            q2,
+            q3,
+            valid_heads,
+            softmax_scale,
+            max_value,
+            denominator,
+            acc0,
+            acc1,
+            acc2,
+            acc3,
+            BLOCK_M,
+            TILE_K,
+            DIM_CHUNK,
+            mfma,
+        )
+        s_values, s_scales, s_score = n_values, n_scales, n_score
+        n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
+    if HAS_GLOBAL:
+        n_slot, n_valid = _tile_slots(
+            global_slots,
+            global_row,
+            global_first + 1,
+            global_bound,
+            global_width,
+            global_capacity,
+            TILE_K,
+            global_row_layout,
+        )
+        _, n_score = _tile_slots(
+            global_slots,
+            global_row,
+            global_first + 1,
+            global_bound,
+            global_width,
+            global_capacity,
+            TILE_K,
+            score_row_layout,
+        )
+        for tile in range(global_first, global_stop):
+            nn_slot, nn_valid = _tile_slots(
+                global_slots,
+                global_row,
+                tile + 2,
+                global_bound,
+                global_width,
+                global_capacity,
+                TILE_K,
+                global_row_layout,
+            )
+            _, nn_score = _tile_slots(
+                global_slots,
+                global_row,
+                tile + 2,
+                global_bound,
+                global_width,
+                global_capacity,
+                TILE_K,
+                score_row_layout,
+            )
+            n_values, n_scales = _load_global_rows(
+                global_cache,
+                n_slot,
+                n_valid,
+                global_page_stride,
+                global_raw_layout,
+            )
+            kv = _dequant_global_rows(g_values, g_scales)
+            max_value, denominator, acc0, acc1, acc2, acc3 = _attend_tile_all_heads(
+                kv,
+                kv_shared,
+                g_score,
+                q0,
+                q1,
+                q2,
+                q3,
+                valid_heads,
+                softmax_scale,
+                max_value,
+                denominator,
+                acc0,
+                acc1,
+                acc2,
+                acc3,
+                BLOCK_M,
+                TILE_K,
+                DIM_CHUNK,
+                mfma,
+            )
+            g_values, g_scales, g_score = n_values, n_scales, n_score
+            n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
+
+    out_heads = head_base + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, out_layout))
+    out_base = out + token_idx.to(tl.int64) * stride_o_t
+    scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
+    if not single:
+        stats = part_stats + (part_row * num_heads + score_heads) * 2
+        gl.store(stats, max_value, mask=valid_heads)
+        gl.store(stats + 1, denominator, mask=valid_heads)
+    _store_all_heads_chunk(
+        acc0,
+        scale,
+        0,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        DIM_CHUNK,
+        ROPE_DIM,
+        out_layout,
+    )
+    _store_all_heads_chunk(
+        acc1,
+        scale,
+        DIM_CHUNK,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        DIM_CHUNK,
+        ROPE_DIM,
+        out_layout,
+    )
+    _store_all_heads_chunk(
+        acc2,
+        scale,
+        2 * DIM_CHUNK,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        DIM_CHUNK,
+        ROPE_DIM,
+        out_layout,
+    )
+    _store_all_heads_chunk(
+        acc3,
+        scale,
+        3 * DIM_CHUNK,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        DIM_CHUNK,
+        ROPE_DIM,
+        out_layout,
+    )
 
 
 def _selected_attention_metadata(grid, kernel, args):
@@ -434,213 +933,201 @@ def gluon_dsv41_selected_attention_gfx950(
         )
     # Partial rows are [token, split, head] ([token, split] for row sums).
     part_row = (token_idx * num_splits + split_idx).to(tl.int64)
-    row_sum = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma)
-    row_count = 0
+    # All four head groups real: one pass over the tiles serves all 64 heads.
+    # Otherwise each active group (and group 0 for the row sum) takes a pass.
+    one_pass = (active_groups == (1 << HEAD_GROUPS) - 1) & (HEAD_GROUPS == 4)
+    if one_pass:
+        _all_heads_pass(
+            q,
+            swa_cache,
+            swa_slots,
+            global_cache,
+            global_slots,
+            attn_sink,
+            out,
+            part_stats,
+            part_acc,
+            stride_q_t,
+            stride_q_h,
+            swa_page_stride,
+            swa_width,
+            global_page_stride,
+            global_width,
+            stride_o_t,
+            stride_o_h,
+            softmax_scale,
+            swa_capacity,
+            global_capacity,
+            num_heads,
+            stride_rope,
+            token_idx,
+            head_base,
+            single,
+            swa_row,
+            swa_first,
+            swa_stop,
+            swa_bound,
+            global_row,
+            global_first,
+            global_stop,
+            global_bound,
+            part_row,
+            rope_row,
+            kv_shared,
+            HAS_GLOBAL,
+            HEAD_GROUPS * BLOCK_H,
+            TILE_K,
+            HEAD_DIM,
+            ROPE_DIM,
+        )
+    else:
+        row_sum = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma)
+        row_count = 0
 
-    for group in range(HEAD_GROUPS):
-        active = ((active_groups >> group) & 1) != 0
-        if active or group == 0:
-            with_row_sum = need_row_sum and group == 0
-            heads = head_base + group * BLOCK_H + q_heads
-            dot_heads = (
-                head_base
-                + group * BLOCK_H
-                + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_dot_layout))
-            )
-            dot_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_dot_layout))
-            q_dot = gl.load(
-                q
-                + token_idx.to(tl.int64) * stride_q_t
-                + dot_heads[:, None].to(tl.int64) * stride_q_h
-                + dot_dims[None, :],
-                mask=(dot_heads < num_heads)[:, None],
-                other=0.0,
-            )
-            score_heads = (
-                head_base + group * BLOCK_H + gl.arange(0, BLOCK_H, layout=head_layout)
-            )
-            valid_heads = score_heads < num_heads
-            # One split starts from the sink (logit sink, weight 1); split
-            # partials start empty and the reduce kernel adds the sink once.
-            sink = gl.load(attn_sink + score_heads, mask=valid_heads, other=0.0).to(
-                gl.float32
-            )
-            max_value = gl.where(single, sink, -float("inf"))
-            denominator = gl.where(single, 1.0, 0.0) + gl.zeros(
-                [BLOCK_H], dtype=gl.float32, layout=head_layout
-            )
-            accumulator = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma)
+        for group in range(HEAD_GROUPS):
+            active = ((active_groups >> group) & 1) != 0
+            if active or group == 0:
+                with_row_sum = need_row_sum and group == 0
+                heads = head_base + group * BLOCK_H + q_heads
+                dot_heads = (
+                    head_base
+                    + group * BLOCK_H
+                    + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_dot_layout))
+                )
+                dot_dims = gl.arange(
+                    0, HEAD_DIM, layout=gl.SliceLayout(0, q_dot_layout)
+                )
+                q_dot = gl.load(
+                    q
+                    + token_idx.to(tl.int64) * stride_q_t
+                    + dot_heads[:, None].to(tl.int64) * stride_q_h
+                    + dot_dims[None, :],
+                    mask=(dot_heads < num_heads)[:, None],
+                    other=0.0,
+                )
+                score_heads = (
+                    head_base
+                    + group * BLOCK_H
+                    + gl.arange(0, BLOCK_H, layout=head_layout)
+                )
+                valid_heads = score_heads < num_heads
+                # One split starts from the sink (logit sink, weight 1); split
+                # partials start empty and the reduce kernel adds the sink once.
+                sink = gl.load(attn_sink + score_heads, mask=valid_heads, other=0.0).to(
+                    gl.float32
+                )
+                max_value = gl.where(single, sink, -float("inf"))
+                denominator = gl.where(single, 1.0, 0.0) + gl.zeros(
+                    [BLOCK_H], dtype=gl.float32, layout=head_layout
+                )
+                accumulator = gl.zeros(
+                    [BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma
+                )
 
-            # Software pipeline: slots are fetched two tiles ahead and rows one
-            # tile ahead of the tile being dequantized and attended. Both
-            # segments' first tiles are issued before the SWA loop.
-            if HAS_GLOBAL:
-                g_slot, g_valid = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first,
-                    global_bound,
-                    global_width,
-                    global_capacity,
-                    TILE_K,
-                    global_row_layout,
-                )
-                _, g_score = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first,
-                    global_bound,
-                    global_width,
-                    global_capacity,
-                    TILE_K,
-                    score_row_layout,
-                )
-                g_values, g_scales = _load_global_rows(
-                    global_cache, g_slot, g_valid, global_page_stride, global_raw_layout
-                )
-            s_slot, s_valid = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first,
-                swa_bound,
-                swa_width,
-                swa_capacity,
-                TILE_K,
-                swa_row_layout,
-            )
-            _, s_score = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first,
-                swa_bound,
-                swa_width,
-                swa_capacity,
-                TILE_K,
-                score_row_layout,
-            )
-            s_values, s_scales = _load_swa_rows(
-                swa_cache, s_slot, s_valid, swa_page_stride, swa_raw_layout
-            )
-            n_slot, n_valid = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first + 1,
-                swa_bound,
-                swa_width,
-                swa_capacity,
-                TILE_K,
-                swa_row_layout,
-            )
-            _, n_score = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first + 1,
-                swa_bound,
-                swa_width,
-                swa_capacity,
-                TILE_K,
-                score_row_layout,
-            )
-            for tile in range(swa_first, swa_stop):
-                nn_slot, nn_valid = _tile_slots(
-                    swa_slots,
-                    swa_row,
-                    tile + 2,
-                    swa_bound,
-                    swa_width,
-                    swa_capacity,
-                    TILE_K,
-                    swa_row_layout,
-                )
-                _, nn_score = _tile_slots(
-                    swa_slots,
-                    swa_row,
-                    tile + 2,
-                    swa_bound,
-                    swa_width,
-                    swa_capacity,
-                    TILE_K,
-                    score_row_layout,
-                )
-                n_values, n_scales = _load_swa_rows(
-                    swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
-                )
-                kv = _dequant_swa_rows(s_values, s_scales)
-                max_value, denominator, accumulator, row_sum, row_count = _attend_tile(
-                    kv,
-                    kv_shared,
-                    s_score,
-                    q_dot,
-                    valid_heads,
-                    softmax_scale,
-                    max_value,
-                    denominator,
-                    accumulator,
-                    row_sum,
-                    row_count,
-                    active,
-                    with_row_sum,
-                    BLOCK_H,
-                    TILE_K,
-                    mfma,
-                )
-                s_values, s_scales, s_score = n_values, n_scales, n_score
-                n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
-            if HAS_GLOBAL:
-                n_slot, n_valid = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first + 1,
-                    global_bound,
-                    global_width,
-                    global_capacity,
-                    TILE_K,
-                    global_row_layout,
-                )
-                _, n_score = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first + 1,
-                    global_bound,
-                    global_width,
-                    global_capacity,
-                    TILE_K,
-                    score_row_layout,
-                )
-                for tile in range(global_first, global_stop):
-                    nn_slot, nn_valid = _tile_slots(
+                # Software pipeline: slots are fetched two tiles ahead and rows one
+                # tile ahead of the tile being dequantized and attended. Both
+                # segments' first tiles are issued before the SWA loop.
+                if HAS_GLOBAL:
+                    g_slot, g_valid = _tile_slots(
                         global_slots,
                         global_row,
-                        tile + 2,
+                        global_first,
                         global_bound,
                         global_width,
                         global_capacity,
                         TILE_K,
                         global_row_layout,
                     )
-                    _, nn_score = _tile_slots(
+                    _, g_score = _tile_slots(
                         global_slots,
                         global_row,
-                        tile + 2,
+                        global_first,
                         global_bound,
                         global_width,
                         global_capacity,
                         TILE_K,
                         score_row_layout,
                     )
-                    n_values, n_scales = _load_global_rows(
+                    g_values, g_scales = _load_global_rows(
                         global_cache,
-                        n_slot,
-                        n_valid,
+                        g_slot,
+                        g_valid,
                         global_page_stride,
                         global_raw_layout,
                     )
-                    kv = _dequant_global_rows(g_values, g_scales)
+                s_slot, s_valid = _tile_slots(
+                    swa_slots,
+                    swa_row,
+                    swa_first,
+                    swa_bound,
+                    swa_width,
+                    swa_capacity,
+                    TILE_K,
+                    swa_row_layout,
+                )
+                _, s_score = _tile_slots(
+                    swa_slots,
+                    swa_row,
+                    swa_first,
+                    swa_bound,
+                    swa_width,
+                    swa_capacity,
+                    TILE_K,
+                    score_row_layout,
+                )
+                s_values, s_scales = _load_swa_rows(
+                    swa_cache, s_slot, s_valid, swa_page_stride, swa_raw_layout
+                )
+                n_slot, n_valid = _tile_slots(
+                    swa_slots,
+                    swa_row,
+                    swa_first + 1,
+                    swa_bound,
+                    swa_width,
+                    swa_capacity,
+                    TILE_K,
+                    swa_row_layout,
+                )
+                _, n_score = _tile_slots(
+                    swa_slots,
+                    swa_row,
+                    swa_first + 1,
+                    swa_bound,
+                    swa_width,
+                    swa_capacity,
+                    TILE_K,
+                    score_row_layout,
+                )
+                for tile in range(swa_first, swa_stop):
+                    nn_slot, nn_valid = _tile_slots(
+                        swa_slots,
+                        swa_row,
+                        tile + 2,
+                        swa_bound,
+                        swa_width,
+                        swa_capacity,
+                        TILE_K,
+                        swa_row_layout,
+                    )
+                    _, nn_score = _tile_slots(
+                        swa_slots,
+                        swa_row,
+                        tile + 2,
+                        swa_bound,
+                        swa_width,
+                        swa_capacity,
+                        TILE_K,
+                        score_row_layout,
+                    )
+                    n_values, n_scales = _load_swa_rows(
+                        swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
+                    )
+                    kv = _dequant_swa_rows(s_values, s_scales)
                     max_value, denominator, accumulator, row_sum, row_count = (
                         _attend_tile(
                             kv,
                             kv_shared,
-                            g_score,
+                            s_score,
                             q_dot,
                             valid_heads,
                             softmax_scale,
@@ -656,81 +1143,153 @@ def gluon_dsv41_selected_attention_gfx950(
                             mfma,
                         )
                     )
-                    g_values, g_scales, g_score = n_values, n_scales, n_score
+                    s_values, s_scales, s_score = n_values, n_scales, n_score
                     n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
-
-            if active:
-                if single:
-                    scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
-                    result = gl.convert_layout(
-                        (accumulator * scale[:, None]).to(gl.bfloat16), q_layout
+                if HAS_GLOBAL:
+                    n_slot, n_valid = _tile_slots(
+                        global_slots,
+                        global_row,
+                        global_first + 1,
+                        global_bound,
+                        global_width,
+                        global_capacity,
+                        TILE_K,
+                        global_row_layout,
                     )
-                    if ROPE_DIM > 0:
-                        result = _inverse_rope(
-                            result, q_dims, heads, rope_row, 0, ROPE_DIM
+                    _, n_score = _tile_slots(
+                        global_slots,
+                        global_row,
+                        global_first + 1,
+                        global_bound,
+                        global_width,
+                        global_capacity,
+                        TILE_K,
+                        score_row_layout,
+                    )
+                    for tile in range(global_first, global_stop):
+                        nn_slot, nn_valid = _tile_slots(
+                            global_slots,
+                            global_row,
+                            tile + 2,
+                            global_bound,
+                            global_width,
+                            global_capacity,
+                            TILE_K,
+                            global_row_layout,
                         )
-                    gl.store(
-                        out_base + heads[:, None].to(tl.int64) * stride_o_h,
-                        result,
-                        mask=(heads < num_heads)[:, None],
-                    )
-                else:
-                    stats = part_stats + (part_row * num_heads + score_heads) * 2
-                    gl.store(stats, max_value, mask=valid_heads)
-                    gl.store(stats + 1, denominator, mask=valid_heads)
-                    gl.store(
-                        part_acc
-                        + (part_row * num_heads + heads[:, None]) * HEAD_DIM
-                        + q_dims[None, :],
-                        gl.convert_layout(accumulator, q_layout),
-                        mask=(heads < num_heads)[:, None],
-                    )
-
-    if need_row_sum:
-        if single:
-            # A zero query scores exactly zero on every valid row, so its output
-            # is row_sum * e^-m / (count * e^-m + e^(sink - m)), m = max(sink, 0).
-            count = row_count.to(gl.float32)
-            for group in range(HEAD_GROUPS):
-                if ((active_groups >> group) & 1) == 0:
-                    score_heads = (
-                        head_base
-                        + group * BLOCK_H
-                        + gl.arange(0, BLOCK_H, layout=head_layout)
-                    )
-                    sink = gl.load(
-                        attn_sink + score_heads,
-                        mask=score_heads < num_heads,
-                        other=0.0,
-                    ).to(gl.float32)
-                    frame = gl.maximum(sink, 0.0)
-                    weight = gl.exp(-frame)
-                    total = count * weight + gl.exp(sink - frame)
-                    coefficient = gl.where(total > 0.0, weight / total, 0.0)
-                    heads = head_base + group * BLOCK_H + q_heads
-                    result = gl.convert_layout(
-                        (row_sum * coefficient[:, None]).to(gl.bfloat16), q_layout
-                    )
-                    if ROPE_DIM > 0:
-                        result = _inverse_rope(
-                            result, q_dims, heads, rope_row, 0, ROPE_DIM
+                        _, nn_score = _tile_slots(
+                            global_slots,
+                            global_row,
+                            tile + 2,
+                            global_bound,
+                            global_width,
+                            global_capacity,
+                            TILE_K,
+                            score_row_layout,
                         )
-                    gl.store(
-                        out_base + heads[:, None].to(tl.int64) * stride_o_h,
-                        result,
-                        mask=(heads < num_heads)[:, None],
-                    )
-        else:
-            # Every row of row_sum holds the same sum; head row 0 is stored.
-            gl.store(
-                part_row_sum
-                + part_row * HEAD_DIM
-                + q_dims[None, :]
-                + q_heads[:, None] * 0,
-                gl.convert_layout(row_sum, q_layout),
-                mask=(q_heads == 0)[:, None],
-            )
-            gl.store(part_count + part_row, row_count)
+                        n_values, n_scales = _load_global_rows(
+                            global_cache,
+                            n_slot,
+                            n_valid,
+                            global_page_stride,
+                            global_raw_layout,
+                        )
+                        kv = _dequant_global_rows(g_values, g_scales)
+                        max_value, denominator, accumulator, row_sum, row_count = (
+                            _attend_tile(
+                                kv,
+                                kv_shared,
+                                g_score,
+                                q_dot,
+                                valid_heads,
+                                softmax_scale,
+                                max_value,
+                                denominator,
+                                accumulator,
+                                row_sum,
+                                row_count,
+                                active,
+                                with_row_sum,
+                                BLOCK_H,
+                                TILE_K,
+                                mfma,
+                            )
+                        )
+                        g_values, g_scales, g_score = n_values, n_scales, n_score
+                        n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
+
+                if active:
+                    if single:
+                        scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
+                        result = gl.convert_layout(
+                            (accumulator * scale[:, None]).to(gl.bfloat16), q_layout
+                        )
+                        if ROPE_DIM > 0:
+                            result = _inverse_rope(
+                                result, q_dims, heads, rope_row, 0, ROPE_DIM
+                            )
+                        gl.store(
+                            out_base + heads[:, None].to(tl.int64) * stride_o_h,
+                            result,
+                            mask=(heads < num_heads)[:, None],
+                        )
+                    else:
+                        stats = part_stats + (part_row * num_heads + score_heads) * 2
+                        gl.store(stats, max_value, mask=valid_heads)
+                        gl.store(stats + 1, denominator, mask=valid_heads)
+                        gl.store(
+                            part_acc
+                            + (part_row * num_heads + heads[:, None]) * HEAD_DIM
+                            + q_dims[None, :],
+                            gl.convert_layout(accumulator, q_layout),
+                            mask=(heads < num_heads)[:, None],
+                        )
+
+        if need_row_sum:
+            if single:
+                # A zero query scores exactly zero on every valid row, so its output
+                # is row_sum * e^-m / (count * e^-m + e^(sink - m)), m = max(sink, 0).
+                count = row_count.to(gl.float32)
+                for group in range(HEAD_GROUPS):
+                    if ((active_groups >> group) & 1) == 0:
+                        score_heads = (
+                            head_base
+                            + group * BLOCK_H
+                            + gl.arange(0, BLOCK_H, layout=head_layout)
+                        )
+                        sink = gl.load(
+                            attn_sink + score_heads,
+                            mask=score_heads < num_heads,
+                            other=0.0,
+                        ).to(gl.float32)
+                        frame = gl.maximum(sink, 0.0)
+                        weight = gl.exp(-frame)
+                        total = count * weight + gl.exp(sink - frame)
+                        coefficient = gl.where(total > 0.0, weight / total, 0.0)
+                        heads = head_base + group * BLOCK_H + q_heads
+                        result = gl.convert_layout(
+                            (row_sum * coefficient[:, None]).to(gl.bfloat16), q_layout
+                        )
+                        if ROPE_DIM > 0:
+                            result = _inverse_rope(
+                                result, q_dims, heads, rope_row, 0, ROPE_DIM
+                            )
+                        gl.store(
+                            out_base + heads[:, None].to(tl.int64) * stride_o_h,
+                            result,
+                            mask=(heads < num_heads)[:, None],
+                        )
+            else:
+                # Every row of row_sum holds the same sum; head row 0 is stored.
+                gl.store(
+                    part_row_sum
+                    + part_row * HEAD_DIM
+                    + q_dims[None, :]
+                    + q_heads[:, None] * 0,
+                    gl.convert_layout(row_sum, q_layout),
+                    mask=(q_heads == 0)[:, None],
+                )
+                gl.store(part_count + part_row, row_count)
     if not single:
         if split_idx == 0:
             gl.store(
