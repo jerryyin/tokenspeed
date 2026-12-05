@@ -310,6 +310,76 @@ def test_petit_shared_parallelism(petit_args, attn_tp, dense_tp) -> None:
         ServerArgs.validate_petit_moe_options(petit_args)
 
 
+@pytest.mark.parametrize("routes_physical_experts", [False, True])
+def test_petit_layer_serves_a_placement_only_for_a_placement_router(
+    petit_args, routes_physical_experts
+) -> None:
+    from tokenspeed.runtime.moe.expert_location import (
+        ExpertLocationMetadata,
+        set_global_expert_location_metadata,
+    )
+
+    # 128 experts over EP8, every layer's experts in reverse order.
+    placement = ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.arange(127, -1, -1).repeat(2, 1),
+        128,
+        ep_size=8,
+        ep_rank=0,
+        ep_rank_nodes=(0,) * 8,
+    )
+    set_global_expert_location_metadata(placement)
+    try:
+        with (
+            mock.patch.dict(
+                expert_module.global_server_args_dict,
+                mapping=petit_args.mapping,
+                enable_eplb=False,
+                ep_num_redundant_experts=0,
+                init_expert_location="placement.pt",
+                moe_mxfp4_fp8_activation=False,
+            ),
+            mock.patch.object(
+                expert_module,
+                "current_platform",
+                return_value=SimpleNamespace(is_cdna4=True),
+            ),
+            mock.patch.object(
+                expert_module,
+                "get_all2all_backend",
+                return_value=All2AllBackend.GLUON_PETIT,
+            ),
+            mock.patch.object(
+                expert_module, "get_moe_backend", return_value=MoeBackend.GLUON_PETIT
+            ),
+            mock.patch.object(
+                expert_module, "kernel_moe_plan", return_value={"solution": "gluon"}
+            ),
+            mock.patch.object(expert_module, "create_layer_weights"),
+        ):
+            args = dict(
+                top_k=4,
+                num_experts=128,
+                hidden_size=2880,
+                intermediate_size=3072,
+                quant_config=Mxfp4Config(
+                    ignored_layers=[], is_checkpoint_mxfp4_serialized=True
+                ),
+                layer_index=0,
+                tp_rank=0,
+                tp_size=1,
+                ep_rank=0,
+                ep_size=8,
+                routes_physical_experts=routes_physical_experts,
+            )
+            if routes_physical_experts:
+                assert MoELayer(**args).num_experts == 128
+            else:
+                with pytest.raises(ValueError, match="routes logical ids"):
+                    MoELayer(**args)
+    finally:
+        set_global_expert_location_metadata(None)
+
+
 @pytest.mark.parametrize(
     "mapping_overrides,moe_overrides,options,layer_overrides,is_cdna4,error",
     [
@@ -385,16 +455,11 @@ def test_petit_shared_parallelism(petit_args, attn_tp, dense_tp) -> None:
         ({}, {"tp_size": 2}, {}, {}, True, "MoE tensor parallel size 1"),
         ({}, {}, {}, {"ep_size": 4}, True, "world_size=ep_size in"),
         ({}, {}, {}, {"ep_size": 1, "tp_size": 2}, True, "MoE tensor parallel size 1"),
-        ({}, {}, {"enable_eplb": True}, {}, True, "trivial expert placement"),
-        ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, "trivial expert placement"),
-        (
-            {},
-            {},
-            {"init_expert_location": "custom"},
-            {},
-            True,
-            "trivial expert placement",
-        ),
+        ({}, {}, {"enable_eplb": True}, {}, True, "neither online EPLB"),
+        ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, "nor redundant experts"),
+        # The layer judges the installed placement, not the flag: a draft
+        # is built with the target's placement hidden.
+        ({}, {}, {"init_expert_location": "custom"}, {}, True, None),
         ({}, {}, {}, {"quant_config": None}, True, "serialized MXFP4 expert weights"),
         ({}, {}, {}, {"activation_alpha": 1.5}, True, "nonstandard SiLU alpha"),
     ],

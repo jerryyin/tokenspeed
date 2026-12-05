@@ -38,14 +38,21 @@ from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
+    ExpertLocationDispatchInfo,
     StandardTopKOutput,
     TopK,
     TopKOutput,
+    record_expert_load,
     simulated_router_logits,
+    topk_ids_logical_to_physical,
 )
 from tokenspeed.runtime.layers.moe.utils import RoutingMethodType, get_moe_backend
 from tokenspeed.runtime.layers.quantization import Fp8Config, Mxfp4Config
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.moe.expert_location import (
+    ExpertLocationMetadata,
+    get_global_expert_location_metadata,
+)
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -68,6 +75,62 @@ def _deepseek_v4_mega_moe_max_num_tokens() -> int:
         global_server_args_dict.get("max_num_seqs", 0),
     ]
     return max([int(value or 0) for value in candidates] + [1])
+
+
+def check_deepseek_v4_expert_placement(
+    placement: ExpertLocationMetadata,
+    config: PretrainedConfig,
+    mapping: Mapping,
+    layer_index: int,
+    *,
+    use_gluon_petit: bool,
+) -> None:
+    """Refuse an expert placement this DeepSeek V4 MoE layer cannot serve.
+
+    Gluon Petit takes the router's expert ids as global ids and gives every
+    rank the contiguous shard of ``n_routed_experts / ep_size`` slots, so a
+    placement that permutes the experts of each layer over those slots fits
+    it unchanged: the router maps its logical ids to the slots and each slot
+    holds its logical expert's weights. Replicas would need more slots per
+    rank than Petit holds.
+    """
+    if not use_gluon_petit:
+        raise ValueError(
+            "DeepSeek V4 serves an expert placement (--init-expert-location, "
+            "--expert-distribution-recorder-mode) only under --moe-backend "
+            "gluon_petit, whose exchange takes the router's slot ids"
+        )
+    if placement.num_logical_experts != config.n_routed_experts:
+        raise ValueError(
+            f"expert placement has {placement.num_logical_experts} logical "
+            f"experts, DeepSeek V4 routes {config.n_routed_experts}"
+        )
+    if not 0 <= layer_index < placement.num_layers:
+        raise ValueError(
+            f"DeepSeek V4 MoE layer {layer_index} is outside the placement's "
+            f"{placement.num_layers} layers"
+        )
+    if placement.ep_size != mapping.moe.ep_size:
+        raise ValueError(
+            f"expert placement spans ep_size={placement.ep_size}, the MoE mapping "
+            f"has ep_size={mapping.moe.ep_size}"
+        )
+    if placement.num_physical_experts != placement.num_logical_experts:
+        raise ValueError(
+            "DeepSeek V4 under Gluon Petit serves a permutation of its "
+            f"{placement.num_logical_experts} experts over EP{placement.ep_size} "
+            f"({placement.num_logical_experts // placement.ep_size} slots per "
+            f"rank); {placement.num_physical_experts - placement.num_logical_experts}"
+            " redundant experts (--ep-num-redundant-experts) would need Petit to "
+            "hold more slots per rank"
+        )
+    algorithm = global_server_args_dict["ep_dispatch_algorithm"]
+    if algorithm != "static":
+        raise ValueError(
+            "DeepSeek V4 expert placement needs --ep-dispatch-algorithm static: "
+            "the router maps ids through this rank's static slot map, not "
+            f"{algorithm}"
+        )
 
 
 def _random_expert_ids(
@@ -223,16 +286,24 @@ class DeepseekV4MoE(nn.Module):
         if mapping.moe.ep_size > 1:
             if global_server_args_dict.get("enable_eplb", False):
                 raise ValueError(
-                    "DeepSeek V4 EP does not support EPLB with precomputed routing."
+                    "DeepSeek V4 EP does not support online EPLB (--enable-eplb): "
+                    "its routed expert weights do not move while serving; serve "
+                    "a static placement with --init-expert-location instead."
                 )
-            if global_server_args_dict.get("init_expert_location", "trivial") not in (
-                None,
-                "trivial",
-            ):
-                raise ValueError(
-                    "DeepSeek V4 EP requires trivial expert placement with "
-                    "precomputed routing."
-                )
+        # The target's expert placement, None for drafts and trivial serving
+        # (model_runner hides it while a draft is built): the router's logical
+        # ids are mapped to its slots before the routed experts.
+        self.expert_placement: ExpertLocationMetadata | None = (
+            get_global_expert_location_metadata()
+        )
+        if self.expert_placement is not None:
+            check_deepseek_v4_expert_placement(
+                self.expert_placement,
+                config,
+                mapping,
+                layer_index,
+                use_gluon_petit=self.use_gluon_petit,
+            )
         if self.use_mega_moe:
             if mapping.moe.ep_size <= 1:
                 raise ValueError("DeepSeek V4 MegaMoE requires expert parallelism.")
@@ -332,6 +403,7 @@ class DeepseekV4MoE(nn.Module):
             persistent_max_num_tokens_per_gpu=(
                 _deepseek_v4_mega_moe_max_num_tokens() if self.use_mega_moe else None
             ),
+            routes_physical_experts=self.expert_placement is not None,
         )
         self.topk = DeepseekV4TopK(
             top_k=config.num_experts_per_tok,
@@ -341,6 +413,19 @@ class DeepseekV4MoE(nn.Module):
             hash_routing=self.gate.tid2eid is not None,
             weights_dtype=self.experts.topk_weights_dtype,
         )
+        # This layer's view of the placement: the static logical-to-slot map
+        # and, when recording, its route counters.
+        self.expert_dispatch_info: ExpertLocationDispatchInfo | None = None
+        if self.expert_placement is not None:
+            self.expert_dispatch_info = ExpertLocationDispatchInfo.init_new(
+                layer_id=layer_index,
+                ep_dispatch_algorithm=global_server_args_dict["ep_dispatch_algorithm"],
+                expert_location_metadata=self.expert_placement,
+                # Attention DP: each rank routes only its own tokens and
+                # Gluon Petit moves them to the ranks holding their slots.
+                all_to_all_ep=True,
+                local_rows=True,
+            )
 
     def process_weights_after_loading(self, module: nn.Module) -> None:
         # Loaders call this once per module. The sharded-state loader calls it
@@ -451,11 +536,26 @@ class DeepseekV4MoE(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.experts(
             hidden_states=hidden_states,
-            topk_output=topk_output,
+            topk_output=self._placed_routes(topk_output),
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
         )
+
+    def _placed_routes(self, topk_output: TopKOutput) -> TopKOutput:
+        """Map the router's logical expert ids to the placement's slots.
+
+        Without a placement the ids are the slots. With one, each id becomes
+        the slot holding that expert (a permutation per layer), the route
+        weights stay with their routes, and the routes are counted when load
+        recording is on.
+        """
+        info = self.expert_dispatch_info
+        if info is None:
+            return topk_output
+        topk_ids = topk_ids_logical_to_physical(topk_output.topk_ids, info)
+        record_expert_load(info.load, topk_ids)
+        return topk_output._replace(topk_ids=topk_ids)
 
     def _forward_shared_experts(
         self,
