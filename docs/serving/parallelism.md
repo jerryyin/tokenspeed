@@ -608,7 +608,11 @@ the routed experts: Kimi-K3's 896 experts run at EP20 with
    to a few percent above the mean, the exchanges bring it to the mean or
    to the hottest expert's own bound). The merged record's per-layer
    *balancedness* (mean rank load over the busiest rank's load) is what to
-   compare between placements.
+   compare between placements. `tokenspeed expert-placement --records
+   /tmp/expert-load --algorithm deepseek_refined` prints it per layer for
+   the recorded placement and the derived one (with the least a
+   permutation can reach), and `--out plan.pt` writes the derived map for
+   `--init-expert-location` to pin.
 
 3. **Route**. The router emits physical ids. Zero experts (LongCat) stay
    `-1` and never enter the tables. How a route picks among an expert's
