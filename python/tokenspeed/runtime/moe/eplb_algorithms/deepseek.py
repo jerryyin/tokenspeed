@@ -76,6 +76,77 @@ def balanced_packing(
     return pack_index, rank_in_pack
 
 
+def refine_packing(
+    weight: torch.Tensor,
+    pack_index: torch.Tensor,
+    rank_in_pack: torch.Tensor,
+    num_packs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Lower the heaviest pack of a balanced packing by pairwise exchanges.
+
+    The greedy packing places the lightest items last, so it cannot undo an
+    early choice; with a fixed count per pack the busiest pack is often left
+    a few percent above the mean. Each step takes the heaviest pack (the
+    lowest index on ties) and, over every other pack and every pair of
+    items, the exchange whose larger new load is the smallest, provided it
+    is below the heaviest pack's load; ties resolve in (pack, item) order.
+    The two packs' loads move closer, so their sum of squares falls and the
+    search ends; the maximum never rises. Counts per pack are unchanged.
+
+    Parameters:
+        weight: [X, n], the weight of each item
+        pack_index: [X, n], ``balanced_packing``'s pack of each item
+        rank_in_pack: [X, n], its position in that pack
+        num_packs: number of packs
+
+    Returns:
+        pack_index: [X, n], the refined pack of each item
+        rank_in_pack: [X, n], its position in that pack
+    """
+    num_layers, num_items = weight.shape
+    items_per_pack = num_items // num_packs
+    weight = weight.double().cpu()
+    pack_index = pack_index.cpu().clone()
+    rank_in_pack = rank_in_pack.cpu().clone()
+    # Every exchange strictly lowers the two packs' sum of squares; the bound
+    # only guards against a malformed input.
+    max_exchanges = 4 * num_items
+    for i in range(num_layers):
+        # members[p, r]: the item at position r of pack p.
+        members = torch.empty(num_packs, items_per_pack, dtype=torch.int64)
+        members[pack_index[i], rank_in_pack[i]] = torch.arange(num_items)
+        member_weight = weight[i][members]
+        loads = member_weight.sum(-1)
+        for _ in range(max_exchanges):
+            heavy = int(torch.argmax(loads))
+            # delta[p, a, b]: weight moved from the heavy pack when its item
+            # a and pack p's item b change places.
+            delta = member_weight[heavy][None, :, None] - member_weight[:, None, :]
+            larger = torch.maximum(loads[heavy] - delta, loads[:, None, None] + delta)
+            larger[heavy] = float("inf")
+            larger[~(larger < loads[heavy])] = float("inf")
+            best = int(torch.argmin(larger))
+            if larger.view(-1)[best] == float("inf"):
+                break
+            other, rest = divmod(best, items_per_pack * items_per_pack)
+            a, b = divmod(rest, items_per_pack)
+            moved = delta[other, a, b]
+            loads[heavy] -= moved
+            loads[other] += moved
+            members[heavy, a], members[other, b] = (
+                members[other, b].clone(),
+                members[heavy, a].clone(),
+            )
+            member_weight[heavy, a], member_weight[other, b] = (
+                member_weight[other, b].clone(),
+                member_weight[heavy, a].clone(),
+            )
+        pack_index[i, members] = torch.arange(num_packs)[:, None].expand_as(members)
+        rank_in_pack[i, members] = torch.arange(items_per_pack).expand_as(members)
+    return pack_index, rank_in_pack
+
+
 def replicate_experts(
     weight: torch.Tensor, num_phy: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -116,6 +187,7 @@ def rebalance_experts_hierarchical(
     num_groups: int,
     num_nodes: int,
     num_gpus: int,
+    refine: bool,
 ):
     """
     Parameters:
@@ -124,6 +196,8 @@ def rebalance_experts_hierarchical(
         num_groups: number of expert groups
         num_nodes: number of server nodes, where the intra-node network (e.g, NVLink) is faster
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
+        refine: whether pairwise exchanges (``refine_packing``) lower each
+            node's busiest GPU after the greedy packing of physical experts
 
     Returns:
         physical_to_logical_map: [num_moe_layers, num_physical_experts]
@@ -186,6 +260,10 @@ def rebalance_experts_hierarchical(
     # [num_layers * num_nodes, num_physical_experts // num_nodes]
     tokens_per_phy = (tokens_per_mlog / mlogcnt).gather(-1, phy2mlog)
     pack_index, rank_in_pack = balanced_packing(tokens_per_phy, num_gpus // num_nodes)
+    if refine:
+        pack_index, rank_in_pack = refine_packing(
+            tokens_per_phy, pack_index, rank_in_pack, num_gpus // num_nodes
+        )
     phy2pphy = pack_index * phy_experts_per_gpu + rank_in_pack
     pphy2phy = inverse(phy2pphy)
 
@@ -214,6 +292,7 @@ def rebalance_experts(
     num_nodes: int,
     num_gpus: int,
     enable_hierarchical: bool,
+    refine: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Entry point for expert-parallelism load balancer.
@@ -224,6 +303,8 @@ def rebalance_experts(
         num_groups: number of expert groups
         num_nodes: number of server nodes, where the intra-node network (e.g, NVLink) is faster
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
+        enable_hierarchical: pack expert groups to nodes first
+        refine: refine each GPU packing by pairwise exchanges (``refine_packing``)
 
     Returns:
         physical_to_logical_map: [layers, num_replicas], the expert index of each replica
@@ -238,12 +319,12 @@ def rebalance_experts(
     if enable_hierarchical:
         # use hierarchical load-balance policy
         phy2log, phyrank, logcnt = rebalance_experts_hierarchical(
-            weight, num_replicas, num_groups, num_nodes, num_gpus
+            weight, num_replicas, num_groups, num_nodes, num_gpus, refine
         )
     else:
         # use global load-balance policy
         phy2log, phyrank, logcnt = rebalance_experts_hierarchical(
-            weight, num_replicas, 1, 1, num_gpus
+            weight, num_replicas, 1, 1, num_gpus, refine
         )
     maxlogcnt = logcnt.max().item()
     log2phy: torch.Tensor = torch.full(

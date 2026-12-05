@@ -28,6 +28,9 @@ from tokenspeed.runtime.moe.eplb_algorithms import deepseek
 class EplbAlgorithm(Enum):
     deepseek = auto()
     deepseek_hierarchical = auto()
+    # ``deepseek`` followed by pairwise exchanges between each layer's
+    # busiest GPU and the others (``deepseek.refine_packing``).
+    deepseek_refined = auto()
 
 
 def rebalance_experts(
@@ -38,7 +41,11 @@ def rebalance_experts(
     num_nodes: int,
     algorithm: EplbAlgorithm,
 ):
-    if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
+    if algorithm in [
+        EplbAlgorithm.deepseek,
+        EplbAlgorithm.deepseek_hierarchical,
+        EplbAlgorithm.deepseek_refined,
+    ]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),
             num_replicas=num_physical_experts,
@@ -46,6 +53,7 @@ def rebalance_experts(
             num_nodes=num_nodes,
             num_gpus=num_physical_experts // num_local_physical_experts,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_hierarchical,
+            refine=algorithm == EplbAlgorithm.deepseek_refined,
         )
 
     raise NotImplementedError
