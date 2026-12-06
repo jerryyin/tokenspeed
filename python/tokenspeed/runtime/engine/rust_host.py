@@ -190,6 +190,7 @@ from tokenspeed.runtime.utils.network import (
     join_host_port,
     wildcard_host_for,
 )
+from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.process import set_parent_death_signal
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 from tokenspeed.runtime.utils.startup_timing import startup_phase
@@ -867,6 +868,7 @@ class HostDataPlane:
                 request.replay_slot = None
         return slots
 
+    @nvtx_range("round_execute", color="orange")
     def execute(
         self,
         plan,
@@ -1021,6 +1023,7 @@ class HostDataPlane:
             ),
         )
 
+    @nvtx_range("round_complete", color="green")
     def complete(self, dispatched: _Dispatched) -> tuple:
         """Wait for a forward's host copies to land (the control thread: the
         event wait releases the interpreter lock), and return its sampled

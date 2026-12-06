@@ -1102,6 +1102,7 @@ class DeepseekV41DSpark(BaseDrafter):
             _PendingVerifyFeedback(event, host, contexts, snapshot)
         )
 
+    @nvtx_range("dspark_draft_rows", color="purple")
     def _draft_decode_rows(
         self,
         base_ctx: ForwardContext,
