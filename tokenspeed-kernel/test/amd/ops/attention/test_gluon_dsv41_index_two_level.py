@@ -361,7 +361,9 @@ def _decode_rows(requests, per_request, pages, seed, case="gaussian"):
 
 
 def _decode_metadata(table, visible, per_request):
-    requests = (torch.arange(table.shape[0]) // per_request).to(torch.int32)
+    requests = (torch.arange(table.shape[0], device=table.device) // per_request).to(
+        torch.int32
+    )
     return dsv41.new_index_metadata(table, visible, requests, history_rows=None)
 
 
@@ -547,7 +549,8 @@ def test_block_scores_equal_logits_block_maxima(rows_per_cta, per_request, holes
     k.dsv41_index_logits_gfx950(
         values, scales, folded, cache_2d, table, visible, None, logits, 256
     )
-    want, counts = gi.block_maxima_torch(logits.nan_to_num(nan=-torch.inf), visible)
+    # NaN (unwritten) and columns past the visible count are unscored.
+    want, counts = gi.block_maxima_torch(logits, visible)
     block_max = torch.full((q.shape[0], capacity // 8), torch.nan, device=device)
     block_count = torch.full((q.shape[0],), -7, dtype=torch.int32, device=device)
     k.dsv41_index_block_scores_gfx950(
