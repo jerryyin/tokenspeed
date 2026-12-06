@@ -220,6 +220,58 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 20.0
       }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_index_topk/mix-prefill-full-csa2-q2038-c131k-shared",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_index_topk",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 2038,
+          "context_length": 131072,
+          "compress_ratio": 2,
+          "selection": "full",
+          "table_pages": 1024,
+          "query_chunk_size": 256,
+          "shared_table": true,
+          "index_two_level": "all"
+        },
+        "registration": "gluon_dsv41_index_topk_gfx950",
+        "cold_cache": true,
+        "seed": 7104
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_index_topk/mix-prefill-full-csa2-q2038-c131k-shared-one-level",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_index_topk",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 2038,
+          "context_length": 131072,
+          "compress_ratio": 2,
+          "selection": "full",
+          "table_pages": 1024,
+          "query_chunk_size": 256,
+          "shared_table": true,
+          "index_two_level": "off"
+        },
+        "registration": "gluon_dsv41_index_topk_gfx950",
+        "cold_cache": true,
+        "seed": 7104
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
     }
   ]
 }
