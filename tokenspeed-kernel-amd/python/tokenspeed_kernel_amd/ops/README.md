@@ -1823,9 +1823,11 @@ formats, queries stay BF16, there is no warp specialization (Gluon's
 `warp_specialize` lowers on CDNA5 only) and the online softmax is the
 four-wave kernel's.
 
-- Eight waves, two a SIMD (237 registers, no spill): wave `(g, k)` owns heads
+- Eight waves, two a SIMD (239 registers, no spill): wave `(g, k)` owns heads
   `16g..16g+15`; QK splits a tile's keys over `k`, PV the 512 value dims
-  (16x16x32 BF16 MFMA, `warps_per_cta=[4, 2]`).
+  (16x16x32 BF16 MFMA, `warps_per_cta=[4, 2]`). A pair's two tile maxima meet in
+  a 512-byte LDS buffer; each wave sums the probabilities of its own keys and
+  the pair's sums add once after the loop.
 - Ring slot: values `[64, 2, 256]` and scales `[64, 32]` bytes. A SWA row fills
   both 256-byte halves and 16 scale bytes; a global row fills half 0 and 32
   scale bytes, and repeats its own bytes in the rest. Each tile so issues the
@@ -1836,9 +1838,10 @@ four-wave kernel's.
 - Per tile: wait for its group, barrier, dequantize the slot into the BF16 tile
   (the four-wave kernel's conversions; rows not selected read as zero, their
   scales as 1.0), barrier, issue the tile two ahead into the freed slot, then QK,
-  softmax and PV from the BF16 tile.
-- LDS: 147,968 bytes (two ring slots, the BF16 tile, slot lists), one workgroup a
-  CU. A row with no selected key loads no query and issues no copy.
+  softmax and PV from the BF16 tile: four barriers a tile (these two, the
+  maxima's and the P operand's exchange).
+- LDS: 148,480 bytes (two ring slots, the BF16 tile, slot lists, maxima), one
+  workgroup a CU. A row with no selected key loads no query and issues no copy.
 
 ### gfx1250 DeepSeek V4.1 selected attention
 
