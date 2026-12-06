@@ -675,7 +675,14 @@ forwarded rounds, a count that is the same on every rank, so the ranks
 collect in the same round and each collection walks only what serving keeps
 alive. An EPD encode rank does the same and counts its vision-tower batches,
 which every rank of its attention-TP group forms alike. The young
-generations still collect automatically.
+generations still collect automatically, on whichever thread allocates past
+CPython's generation-0 threshold, at a moment of each rank's own. Opt-in,
+`TOKENSPEED_GC_YOUNG_INTERVAL=N` aligns them too: `GcHooks` collects
+generations 0 and 1 every N forwarded rounds (a round due for a full
+collection runs only that), and `freeze_startup_heap` raises the generation-0
+threshold to a backstop (`TOKENSPEED_GC_GEN0_THRESHOLD`, 100,000 unless set)
+so CPython rarely starts one by itself. `TOKENSPEED_GC_GEN0_THRESHOLD` alone
+raises the threshold and leaves the collections automatic.
 
 Graph capture runs before that mark and collects for its own reason: a
 collection inside a capture would run CUDA graph destructors on a capturing
