@@ -34,6 +34,30 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-graph-b83-g128-t6-rope-waves",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 83,
+          "graph_batch": 128,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "waves"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7001
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-b83-t6-plain",
       "comparison_epoch": 1,
       "definition": {
@@ -44,6 +68,28 @@
           "q_len_per_req": 6,
           "context_length": 196608,
           "compress_ratio": [0, 1, 2]
+        },
+        "registration": "gluon_dsv41_selected_attention_gfx950",
+        "cold_cache": true,
+        "seed": 7002
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-b83-t6-plain-waves",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 83,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "selected_kernel": "waves"
         },
         "registration": "gluon_dsv41_selected_attention_gfx950",
         "cold_cache": true,
@@ -77,6 +123,29 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-csa2-t6-rope-waves",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": [42, 43, 85, 86, 87, 128],
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": 2,
+          "output_rope": true,
+          "selected_kernel": "waves"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7003
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/context-b83-g128-csa2-t6-rope",
       "comparison_epoch": 1,
       "definition": {
@@ -89,6 +158,30 @@
           "context_length": [131072, 262144],
           "compress_ratio": 2,
           "output_rope": true
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7004
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/context-b83-g128-csa2-t6-rope-waves",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 83,
+          "graph_batch": 128,
+          "q_len_per_req": 6,
+          "context_length": [131072, 262144],
+          "compress_ratio": 2,
+          "output_rope": true,
+          "selected_kernel": "waves"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
         "cold_cache": true,
