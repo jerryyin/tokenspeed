@@ -1598,6 +1598,22 @@ tokenspeed serve deepseek-ai/DeepSeek-V4.1-Flash \
   --port 8000
 ```
 
+On gfx950 under attention DP with Gluon Petit expert parallelism
+(`--moe-backend gluon_petit --all2all-backend gluon_petit`), Petit's per-rank
+token capacity bounds `--chunked-prefill-size` and `--max-prefill-tokens`
+(2624 tokens at EP8, where its symmetric heap reaches 32-bit offsets).
+`--gluon-petit-sub-batch-tokens N` lifts that bound: each MoE layer splits its
+Petit call into calls of at most N tokens per rank, every rank issuing as many
+calls as the rank with the most tokens needs (from the DP token counts the
+event loop gathers before each forward; a rank with fewer tokens, or none,
+sends smaller or empty calls), and Petit's heap is sized for N instead of the
+chunk. Attention, the indexer and the dense layers still run the whole chunk.
+N must hold a whole decode step (`max_num_seqs / dp_size` times the verify
+width), so decode stays one call and its CUDA graphs are unchanged; prefill
+graphs are refused (`--disable-prefill-graph`). For example, 8192-token chunks
+over 2560-token Petit calls at DP8/EP8: `--chunked-prefill-size 8192
+--max-prefill-tokens 8192 --gluon-petit-sub-batch-tokens 2560`.
+
 On Hopper the routed MXFP4 experts run on FlashInfer's CUTLASS mixed-input
 grouped GEMM (`flashinfer_cutlass_mxfp4_w4a16_moe_apply`), which `auto`
 selects over Marlin. Marlin dequantizes in registers and scales linearly with

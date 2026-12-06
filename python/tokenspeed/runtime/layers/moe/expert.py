@@ -151,6 +151,12 @@ class MoELayer(torch.nn.Module):
         # Petit). A kernel with fixed contiguous shards then serves the
         # placement as is; otherwise it refuses one.
         routes_physical_experts: bool = False,
+        # Whether the caller's max_num_tokens_per_gpu is the same on every EP
+        # rank (the maximum of the event loop's gathered DP counts, as DeepSeek
+        # V4.1 passes it). Gluon Petit sub-batches (--gluon-petit-sub-batch-
+        # tokens) derive every rank's number of calls from it, so only such
+        # callers may serve them.
+        agreed_max_num_tokens_per_gpu: bool = False,
     ):
         super().__init__()
         self.layer_index = layer_index
@@ -613,6 +619,17 @@ class MoELayer(torch.nn.Module):
             self.plan["gluon_petit_max_tokens_per_rank"] = global_server_args_dict.get(
                 "gluon_petit_max_tokens_per_rank"
             )
+            # Rows per rank of one Petit call; 0 keeps one call per forward.
+            sub_batch_tokens = int(
+                global_server_args_dict.get("gluon_petit_sub_batch_tokens") or 0
+            )
+            if sub_batch_tokens and not agreed_max_num_tokens_per_gpu:
+                raise ValueError(
+                    "--gluon-petit-sub-batch-tokens needs an MoE caller whose "
+                    "max_num_tokens_per_gpu is the same on every rank (DeepSeek "
+                    f"V4.1); {prefix or f'layer {layer_index}'} does not pass one"
+                )
+            self.plan["gluon_petit_sub_batch_tokens"] = sub_batch_tokens
         if precision_policy == "bf16_route_accum_fp32":
             if self.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
                 raise ValueError(

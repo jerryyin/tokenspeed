@@ -99,6 +99,7 @@ def _validation_args(
         dtype=dtype,
         chunked_prefill_size=chunked_prefill_size,
         max_prefill_tokens=1024,
+        gluon_petit_sub_batch_tokens=0,
     )
 
 
@@ -636,6 +637,161 @@ def test_petit_ep8_prefill_capacity(petit_args, overrides, error, capacity) -> N
         ServerArgs.validate_petit_moe_options(petit_args)
     if capacity is not None:
         assert ServerArgs.gluon_petit_max_tokens_per_rank(petit_args) == capacity
+
+
+def _dep8_dspark(petit_args: SimpleNamespace, **overrides) -> SimpleNamespace:
+    """The campaign's DEP8 Petit server: 1344 requests over DP8 (168 a rank)
+    at 6 DSpark verify rows, so decode sends 1008 rows a rank."""
+    vars(petit_args).update(
+        speculative_algorithm="DSPARK",
+        draft_moe_backend="gluon_petit",
+        speculative_num_draft_tokens=6,
+        max_num_seqs=1344,
+        disable_prefill_graph=True,
+    )
+    vars(petit_args).update(overrides)
+    return petit_args
+
+
+@pytest.mark.parametrize(
+    "overrides,error,capacity",
+    [
+        # Sub-batches admit chunks above the 2624-row capacity; Petit is
+        # sized for the sub-batch, not the chunk.
+        ({"chunked_prefill_size": 4096, "max_prefill_tokens": 4096}, None, 2560),
+        ({"chunked_prefill_size": 8192, "max_prefill_tokens": 8192}, None, 2560),
+        ({"chunked_prefill_size": 16384, "max_prefill_tokens": 16384}, None, 2560),
+        ({"chunked_prefill_size": 2560, "max_prefill_tokens": 2560}, None, 2560),
+        (
+            {"gluon_petit_sub_batch_tokens": 2624, "chunked_prefill_size": 8192},
+            None,
+            2624,
+        ),
+        # A sub-batch of one decode step keeps the default 1024-row heap.
+        (
+            {"gluon_petit_sub_batch_tokens": 1008, "chunked_prefill_size": 8192},
+            None,
+            1024,
+        ),
+        (
+            {"gluon_petit_sub_batch_tokens": 2625, "chunked_prefill_size": 8192},
+            "between 1 and 2624",
+            None,
+        ),
+        (
+            {"gluon_petit_sub_batch_tokens": -1, "chunked_prefill_size": 8192},
+            "between 1 and 2624",
+            None,
+        ),
+        # Decode must stay one call (its captured graphs unchanged).
+        (
+            {"gluon_petit_sub_batch_tokens": 1000, "chunked_prefill_size": 8192},
+            "below the 1008 decode tokens per rank",
+            None,
+        ),
+        (
+            {"disable_prefill_graph": False, "chunked_prefill_size": 8192},
+            "requires --disable-prefill-graph",
+            None,
+        ),
+        ({"chunked_prefill_size": 0}, "positive --chunked-prefill-size", None),
+        # Off, the chunk is bounded by the capacity as before.
+        (
+            {
+                "gluon_petit_sub_batch_tokens": 0,
+                "chunked_prefill_size": 8192,
+                "max_prefill_tokens": 8192,
+            },
+            "2624 prefill tokens per rank at EP8",
+            None,
+        ),
+    ],
+)
+def test_petit_ep8_sub_batches_admit_chunks_above_capacity(
+    petit_args, overrides, error, capacity
+) -> None:
+    args = _dep8_dspark(petit_args, gluon_petit_sub_batch_tokens=2560)
+    vars(args).update(overrides)
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        ServerArgs.validate_petit_moe_options(args)
+    if capacity is not None:
+        assert ServerArgs.gluon_petit_max_tokens_per_rank(args) == capacity
+
+
+def test_petit_sub_batches_need_petit(petit_args) -> None:
+    vars(petit_args).update(
+        moe_backend="triton",
+        all2all_backend="none",
+        gluon_petit_sub_batch_tokens=2560,
+    )
+    with pytest.raises(ValueError, match="needs --moe-backend gluon_petit"):
+        ServerArgs.validate_petit_moe_options(petit_args)
+
+
+def test_petit_sub_batch_cli_flag() -> None:
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    assert parser.parse_args([]).gluon_petit_sub_batch_tokens == 0
+    args = parser.parse_args(["--gluon-petit-sub-batch-tokens", "2560"])
+    assert args.gluon_petit_sub_batch_tokens == 2560
+
+
+@pytest.mark.parametrize("agreed", (True, False))
+def test_petit_sub_batches_need_a_caller_with_agreed_counts(petit_args, agreed) -> None:
+    """MoELayer hands the sub-batch to Petit's plan only for callers whose
+    max_num_tokens_per_gpu every rank shares (DeepSeek V4.1); any other
+    Petit layer refuses the switch instead of letting ranks disagree."""
+    with (
+        mock.patch.dict(
+            expert_module.global_server_args_dict,
+            mapping=petit_args.mapping,
+            enable_eplb=False,
+            ep_num_redundant_experts=0,
+            init_expert_location="trivial",
+            moe_mxfp4_fp8_activation=False,
+            gluon_petit_max_tokens_per_rank=2560,
+            gluon_petit_sub_batch_tokens=2560,
+        ),
+        mock.patch.object(
+            expert_module,
+            "current_platform",
+            return_value=SimpleNamespace(is_cdna4=True),
+        ),
+        mock.patch.object(
+            expert_module,
+            "get_all2all_backend",
+            return_value=All2AllBackend.GLUON_PETIT,
+        ),
+        mock.patch.object(
+            expert_module, "get_moe_backend", return_value=MoeBackend.GLUON_PETIT
+        ),
+        mock.patch.object(
+            expert_module, "kernel_moe_plan", return_value={"solution": "gluon"}
+        ),
+        mock.patch.object(expert_module, "create_layer_weights"),
+    ):
+        args = dict(
+            top_k=4,
+            num_experts=128,
+            hidden_size=2880,
+            intermediate_size=3072,
+            quant_config=Mxfp4Config(
+                ignored_layers=[], is_checkpoint_mxfp4_serialized=True
+            ),
+            layer_index=3,
+            tp_rank=0,
+            tp_size=1,
+            ep_rank=0,
+            ep_size=8,
+            agreed_max_num_tokens_per_gpu=agreed,
+        )
+        if agreed:
+            plan = MoELayer(**args).plan
+            assert plan["gluon_petit_sub_batch_tokens"] == 2560
+            assert plan["gluon_petit_max_tokens_per_rank"] == 2560
+        else:
+            with pytest.raises(ValueError, match="layer 3 does not pass one"):
+                MoELayer(**args)
 
 
 def test_petit_capacity_is_none_without_petit(petit_args) -> None:

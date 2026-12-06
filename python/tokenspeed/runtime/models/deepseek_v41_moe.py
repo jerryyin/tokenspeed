@@ -470,6 +470,10 @@ class DeepseekV4MoE(nn.Module):
                 _deepseek_v4_mega_moe_max_num_tokens() if self.use_mega_moe else None
             ),
             routes_physical_experts=self.expert_placement is not None,
+            # forward's max_num_tokens_per_gpu is the maximum of the gathered
+            # DP counts (DeepseekV41DecoderLayer._forward_ffn), the same on
+            # every rank, so Petit may split a call into sub-batches.
+            agreed_max_num_tokens_per_gpu=True,
         )
         self.topk = DeepseekV4TopK(
             top_k=config.num_experts_per_tok,

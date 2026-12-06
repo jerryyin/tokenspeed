@@ -113,6 +113,7 @@ global_server_args_dict: dict = {
     "all2all_backend": ServerArgs.all2all_backend,
     "deepep_mode": ServerArgs.deepep_mode,
     "gluon_petit_max_tokens_per_rank": None,
+    "gluon_petit_sub_batch_tokens": ServerArgs.gluon_petit_sub_batch_tokens,
 }
 
 
@@ -209,6 +210,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "gluon_petit_max_tokens_per_rank": (
                 server_args.gluon_petit_max_tokens_per_rank()
             ),
+            "gluon_petit_sub_batch_tokens": server_args.gluon_petit_sub_batch_tokens,
         }
     )
 
