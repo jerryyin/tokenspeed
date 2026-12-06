@@ -118,6 +118,8 @@ class LayerBalance:
         busiest_before: The busiest rank under the counted placement (the
             rank whose experts' rows end an EP collective last; lowest on ties).
         busiest_after: The busiest rank under the derived placement.
+        routes: The layer's routed rows counted (top-k per token): equal in
+            every layer of one record set, top_k x the tokens forwarded.
     """
 
     layer: int
@@ -127,6 +129,7 @@ class LayerBalance:
     hottest_share: float
     busiest_before: int = 0
     busiest_after: int = 0
+    routes: int = 0
 
 
 def rank_loads(
@@ -174,9 +177,12 @@ def balance(
     )
     total = logical_count.double().sum(-1).clamp_min(1e-30)
     hottest = logical_count.double().max(-1).values / total
+    routes = logical_count.sum(-1).tolist()
     return [
-        LayerBalance(layer, float(b), float(a), float(lb), float(h), int(rb), int(ra))
-        for layer, (b, a, lb, h, rb, ra) in enumerate(
+        LayerBalance(
+            layer, float(b), float(a), float(lb), float(h), int(rb), int(ra), int(n)
+        )
+        for layer, (b, a, lb, h, rb, ra, n) in enumerate(
             zip(
                 before_ratio.tolist(),
                 after_ratio.tolist(),
@@ -184,6 +190,7 @@ def balance(
                 hottest.tolist(),
                 before_rank.tolist(),
                 after_rank.tolist(),
+                routes,
             )
         )
     ]
@@ -201,6 +208,8 @@ def summarize(rows: list[LayerBalance]) -> dict[str, float]:
         "max_before": max(row.before for row in rows),
         "max_after": max(row.after for row in rows),
         "excess_removed": 1 - after / before if before > 0 else 0.0,
+        "routes_min": min(row.routes for row in rows),
+        "routes_max": max(row.routes for row in rows),
     }
 
 
@@ -284,6 +293,7 @@ def run(args: argparse.Namespace) -> int:
         f"{summary['max_after']:.4f}); excess removed "
         f"{summary['excess_removed']:.4f}; planned in {seconds:.2f} s"
     )
+    print(f"routes per layer: min {summary['routes_min']} max {summary['routes_max']}")
     if args.out is not None:
         print(f"wrote {args.out}: pass it to --init-expert-location")
     return 0
