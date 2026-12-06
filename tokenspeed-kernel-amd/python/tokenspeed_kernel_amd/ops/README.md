@@ -1763,6 +1763,48 @@ them in a fixed order and adds the sink once; each of its workgroups owns one
 token, 16 heads and a 64-dim slice, so the merge of a small batch still spreads
 over many CUs.
 
+#### Eight-wave DMA-ring kernel (opt-in)
+
+`gluon_dsv41_selected_attention_waves_gfx950` (`selected_waves.py`) runs when
+the launcher gets `waves=True`, or `waves=None` with
+`TOKENSPEED_DSV41_SELECTED_WAVES=1` at import (`use_selected_waves(...)`
+overrides that default in a block). It is off by default until a GPU run has
+measured it. `selected_waves_plan` admits whole 64-head blocks with at most 256
+SWA and 1024 global slots a row; other shapes keep the kernel above. Split
+rule, partials and reduce kernel are the four-wave kernel's (every 16-head
+group is marked active).
+
+The decomposition follows the 64-head sparse MLA decode of the Apache-2.0
+amd-kernels package (`attention/sparse_mla_decode_fp8kv_h64_d512_rot64`,
+commit `528ec21d5faf626ed3eef76f130d473b9a237875`), which vLLM's DeepSeek
+V4.1 ROCm backend calls; no code is taken from it. As there, one workgroup
+serves all 64 heads of a row in one pass, the row's slot list is staged once in
+LDS, and 64-row tiles are gathered by global -> LDS DMA into a ring two tiles
+ahead of the tile being attended. Unlike it, the cache keeps TokenSpeed's
+formats, queries stay BF16, there is no warp specialization (Gluon's
+`warp_specialize` lowers on CDNA5 only) and the online softmax is the
+four-wave kernel's.
+
+- Eight waves, two a SIMD (239 registers, no spill): wave `(g, k)` owns heads
+  `16g..16g+15`; QK splits a tile's keys over `k`, PV the 512 value dims
+  (16x16x32 BF16 MFMA, `warps_per_cta=[4, 2]`). A pair's two tile maxima meet in
+  a 512-byte LDS buffer; each wave sums the probabilities of its own keys and
+  the pair's sums add once after the loop.
+- Ring slot: values `[64, 2, 256]` and scales `[64, 32]` bytes. A SWA row fills
+  both 256-byte halves and 16 scale bytes; a global row fills half 0 and 32
+  scale bytes, and repeats its own bytes in the rest. Each tile so issues the
+  same five unmasked copies a lane (a row not selected copies slot 0, a tile
+  past the split repeats the last one): a masked copy becomes a branch, and a
+  group of copies whose size depends on the path makes `wait_group(1)` wait for
+  everything.
+- Per tile: wait for its group, barrier, dequantize the slot into the BF16 tile
+  (the four-wave kernel's conversions; rows not selected read as zero, their
+  scales as 1.0), barrier, issue the tile two ahead into the freed slot, then QK,
+  softmax and PV from the BF16 tile: four barriers a tile (these two, the
+  maxima's and the P operand's exchange).
+- LDS: 148,480 bytes (two ring slots, the BF16 tile, slot lists, maxima), one
+  workgroup a CU. A row with no selected key loads no query and issues no copy.
+
 ### gfx1250 DeepSeek V4.1 selected attention
 
 `gluon_dsv41_selected_attention_gfx1250` and its reduce kernel follow the
