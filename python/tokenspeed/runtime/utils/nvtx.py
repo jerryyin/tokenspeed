@@ -31,6 +31,13 @@ Off by default. Enable via `--enable-nvtx` or `TOKENSPEED_NVTX=1`.
 
 The `_enabled` check is re-read at each call, so a decorator applied at
 import time still arms once the CLI flag flips the flag at runtime.
+
+On NVIDIA the ranges go to the `nvtx` package (nsys). On AMD (ROCm) they go
+to ROCTx through PyTorch's ROCm build of `torch.cuda.nvtx` (`torch._C._nvtx`
+calls roctxRangePushA / roctxRangePop), which `rocprofv3 --marker-trace`
+records on the host timeline beside the HIP API calls (`--hip-runtime-trace`)
+and the kernels (`--kernel-trace`). ROCTx has no colors or domains, so a
+range is its name alone. Without either backend the switch stays off.
 """
 
 from __future__ import annotations
@@ -55,13 +62,52 @@ NVTX_DOMAIN: str = "tokenspeed"
 # rather than crashing the server.
 _VALID_COLORS = frozenset(c for c in _NVTX_COLORS if c is not None)
 
-_nvtx_available = nvtx is not None
+
+def _load_roctx():
+    """PyTorch's ROCTx binding on a ROCm build, else None.
+
+    ``torch._C._nvtx`` is the binding ``torch.cuda.nvtx`` wraps; a ROCm
+    build compiles it against ROCTx. Loading it touches no device.
+    """
+    if nvtx is not None:
+        return None
+    try:
+        import torch
+    except ImportError:
+        return None
+    if getattr(torch.version, "hip", None) is None:
+        return None
+    binding = getattr(torch._C, "_nvtx", None)
+    if binding is None or not callable(getattr(binding, "rangePushA", None)):
+        return None
+    return binding
+
+
+_roctx = _load_roctx()
+
+_nvtx_available = nvtx is not None or _roctx is not None
 _enabled: bool = _nvtx_available and envs.TOKENSPEED_NVTX.get()
 
 
 def set_nvtx_enabled(enabled: bool) -> None:
     global _enabled
     _enabled = _nvtx_available and enabled
+
+
+def _push(name: str, color: str, category: str | None) -> None:
+    if nvtx is not None:
+        nvtx.push_range(
+            message=name, color=color, domain=NVTX_DOMAIN, category=category
+        )
+    else:
+        _roctx.rangePushA(name)
+
+
+def _pop() -> None:
+    if nvtx is not None:
+        nvtx.pop_range(domain=NVTX_DOMAIN)
+    else:
+        _roctx.rangePop()
 
 
 class _Range:
@@ -79,17 +125,12 @@ class _Range:
 
     def __enter__(self):
         if _enabled:
-            nvtx.push_range(
-                message=self.name,
-                color=self.color,
-                domain=NVTX_DOMAIN,
-                category=self.category,
-            )
+            _push(self.name, self.color, self.category)
         return self
 
     def __exit__(self, *exc):
         if _enabled:
-            nvtx.pop_range(domain=NVTX_DOMAIN)
+            _pop()
         return False
 
     def __call__(self, func):
@@ -99,13 +140,11 @@ class _Range:
         def wrapper(*args, **kwargs):
             if not _enabled:
                 return func(*args, **kwargs)
-            nvtx.push_range(
-                message=name, color=color, domain=NVTX_DOMAIN, category=category
-            )
+            _push(name, color, category)
             try:
                 return func(*args, **kwargs)
             finally:
-                nvtx.pop_range(domain=NVTX_DOMAIN)
+                _pop()
 
         return wrapper
 
