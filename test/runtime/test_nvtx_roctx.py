@@ -24,6 +24,7 @@ Device-free: a recorder stands in for ``torch._C._nvtx`` (roctxRangePushA /
 roctxRangePop on a ROCm build) and logs each push and pop.
 """
 
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -52,7 +53,11 @@ def roctx(monkeypatch):
     monkeypatch.setattr(nvtx_mod, "_roctx", binding)
     monkeypatch.setattr(nvtx_mod, "_nvtx_available", True)
     monkeypatch.setattr(nvtx_mod, "_enabled", False)
-    return binding
+    # gc.callbacks is the collector's own list (replacing the module attribute
+    # hides a hook from it), so the hook enabling installs is removed in place.
+    callbacks = list(gc.callbacks)
+    yield binding
+    gc.callbacks[:] = callbacks
 
 
 def test_off_by_default_makes_no_call(roctx):
@@ -117,10 +122,7 @@ def test_load_roctx_only_on_a_rocm_build(monkeypatch, hip, binding, expected):
     assert (loaded is fake) if expected else (loaded is None)
 
 
-def test_garbage_collections_are_ranges_while_enabled(roctx, monkeypatch):
-    import gc
-
-    monkeypatch.setattr(gc, "callbacks", list(gc.callbacks))
+def test_garbage_collections_are_ranges_while_enabled(roctx):
     gc.collect(0)
     assert roctx.calls == []
     nvtx_mod.set_nvtx_enabled(True)
@@ -158,6 +160,7 @@ def test_round_boundary_ranges_wrap_the_host_loop_calls(roctx):
     dispatched = SimpleNamespace(results=SimpleNamespace(sync=_raise_stop))
     with pytest.raises(_Stop):
         HostDataPlane.complete(plane, dispatched)
+
     class _Plan:
         forward = property(_raise_stop)
 
