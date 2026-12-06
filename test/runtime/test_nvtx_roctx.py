@@ -117,6 +117,29 @@ def test_load_roctx_only_on_a_rocm_build(monkeypatch, hip, binding, expected):
     assert (loaded is fake) if expected else (loaded is None)
 
 
+def test_garbage_collections_are_ranges_while_enabled(roctx, monkeypatch):
+    import gc
+
+    monkeypatch.setattr(gc, "callbacks", list(gc.callbacks))
+    gc.collect(0)
+    assert roctx.calls == []
+    nvtx_mod.set_nvtx_enabled(True)
+    assert nvtx_mod._gc_range in gc.callbacks
+    nvtx_mod.set_nvtx_enabled(True)
+    assert gc.callbacks.count(nvtx_mod._gc_range) == 1
+    gc.collect(1)
+    assert roctx.calls == [("push", "gc gen1"), ("pop",)]
+    roctx.calls.clear()
+    nvtx_mod.set_nvtx_enabled(False)
+    gc.collect(0)
+    assert roctx.calls == []
+    # a collection that began while off is not popped when the switch flips mid-way
+    nvtx_mod._gc_range("start", {"generation": 0})
+    nvtx_mod.set_nvtx_enabled(True)
+    nvtx_mod._gc_range("stop", {"generation": 0})
+    assert roctx.calls == []
+
+
 class _Stop(Exception):
     pass
 
