@@ -519,7 +519,12 @@ from the placement and loading every placed slot — LongCat-Flash does, and
 Inkling2 does for static placements (it does not expose its expert weights to
 `--enable-eplb`), and so does Kimi-K3 with attention DP and EP-only MoE
 (MegaMoE, or the all-to-all / all-gather dispatch to the local MoE; static
-dispatch, no load recording or online rebalancing).
+dispatch, no load recording or online rebalancing). DeepSeek V4.1 does under
+Gluon Petit (`--moe-backend gluon_petit`, attention DP with EP): Petit gives
+every rank a fixed shard of `n_routed_experts / ep_size` slots, so the
+placement is a permutation of each layer's experts over the ranks
+(`--ep-num-redundant-experts 0`), with static dispatch and load recording;
+online rebalancing and other MoE backends are refused.
 TokenSpeed refuses the placement flags for any other model, so it
 never installs a placement only to ignore it.
 `--ep-num-redundant-experts` also needs expert parallelism (`ep_size > 1`):
@@ -578,7 +583,17 @@ the routed experts: Kimi-K3's 896 experts run at EP20 with
    ```
 
    `P` must divide over the EP size (LongCat 2.0: 768 + 128 = 896 slots at
-   EP128, 7 per rank). The loader fills every local slot from the logical
+   EP128, 7 per rank). Without redundant slots the placement permutes each
+   layer's experts across the ranks, which is all DeepSeek V4.1 under Gluon
+   Petit takes (384 experts, 48 per rank at EP8):
+
+   ```bash
+   --init-expert-location /tmp/expert-load \
+   --eplb-algorithm deepseek_refined \
+   --ep-dispatch-algorithm static
+   ```
+
+   The loader fills every local slot from the logical
    expert the placement assigns it — one checkpoint tensor lands in each of
    its replicas, and RL weight sync through the same path does too.
    `--init-expert-location` also accepts a single record file (its

@@ -271,11 +271,14 @@ class TestDeepseekV4Config:
             "_renormalize_routing_weights",
             "_compute_topk_output",
             "_forward_routed_experts",
+            "_placed_routes",
             "_forward_shared_experts",
             "forward_mega_moe",
             "forward_normal",
         ):
             setattr(moe, name, MethodType(getattr(DeepseekV4MoE, name), moe))
+        # Trivial placement: the router's ids are the slots.
+        moe.expert_dispatch_info = None
         return moe
 
     def _make_fake_deepseek_v4_moe(
