@@ -241,6 +241,34 @@ def _dequant_tile(
             kv_shared.store(_dequant_global_rows(words, scale_g))
 
 
+@gluon.constexpr_function
+def _pair_layout(row_layout):
+    """[heads, 2] from a linear [heads] layout: both columns in every lane
+    that holds the head (a wave pair's two per-wave values, replicated)."""
+    return gl.DistributedLinearLayout(
+        [[x[0], 0] for x in row_layout.reg_bases] + [[0, 1]],
+        [[x[0], 0] for x in row_layout.lane_bases],
+        [[x[0], 0] for x in row_layout.warp_bases],
+        [],
+        [row_layout.shape[0], 2],
+    )
+
+
+@gluon.jit
+def _wave_key_maxima(x, BLOCK_M: gl.constexpr, TILE_K: gl.constexpr):
+    """[BLOCK_M, 2]: the maxima of x over the keys each wave of a pair holds."""
+    parts = gl.reshape(x, [BLOCK_M, TILE_K // 32, 2, 16])
+    return gl.max(gl.max(parts, axis=3), axis=1)
+
+
+@gluon.jit
+def _wave_key_sums(x, BLOCK_M: gl.constexpr, TILE_K: gl.constexpr):
+    """[BLOCK_M, 2]: the sums of x [BLOCK_M, TILE_K] over the keys each wave
+    of a pair holds (key = 32 rep + 16 wave + lane column)."""
+    parts = gl.reshape(x, [BLOCK_M, TILE_K // 32, 2, 16])
+    return gl.sum(gl.sum(parts, axis=3), axis=1)
+
+
 @gluon.jit
 def _attend_bf16_tile(
     kv_shared,
@@ -256,10 +284,12 @@ def _attend_bf16_tile(
     acc1,
     acc2,
     acc3,
+    max_shared,
     BLOCK_M: gl.constexpr,
     TILE_K: gl.constexpr,
     DIM_CHUNK: gl.constexpr,
     MFMA_LAYOUT: gl.constexpr,
+    PAIR_LAYOUT: gl.constexpr,
 ):
     """Fold the BF16 tile in LDS into the online softmax of all 64 heads:
     the four-wave pass's ``_attend_tile_all_heads`` arithmetic, on eight
@@ -286,12 +316,23 @@ def _attend_bf16_tile(
     )
     scores = scores * softmax_scale
     scores = gl.where(valid_rows[None, :], scores, -float("inf"))
-    tile_max = gl.max(scores, axis=1)
+    # The pair's maxima meet in LDS (one barrier); the pair's next write
+    # comes after the tile loop's barriers.
+    max_shared.store(_wave_key_maxima(scores, BLOCK_M, TILE_K))
+    gl.barrier()
+    tile_max = gl.convert_layout(
+        gl.max(max_shared.load(PAIR_LAYOUT), axis=1), gl.SliceLayout(1, MFMA_LAYOUT)
+    )
     next_max = gl.maximum(max_value, tile_max)
     safe_next_max = gl.where(next_max > -float("inf"), next_max, 0.0)
     previous_scale = gl.exp(max_value - safe_next_max)
     probabilities = gl.exp(scores - safe_next_max[:, None])
-    denominator = previous_scale * denominator + gl.sum(probabilities, axis=1)
+    # Each wave of a pair sums its own keys (key bit 4 is the wave bit of
+    # the [4, 2]-warp 16x16 MFMA layout); the pair's sums add after the loop,
+    # so no tile reduces the sum across waves.
+    denominator = gl.convert_layout(
+        previous_scale, gl.SliceLayout(1, denominator.type.layout)
+    )[:, None] * denominator + _wave_key_sums(probabilities, BLOCK_M, TILE_K)
     p_dot = gl.convert_layout(probabilities.to(gl.bfloat16), p_dot_layout)
     acc0 = gl.amd.cdna4.mfma(
         p_dot,
@@ -390,6 +431,9 @@ def gluon_dsv41_selected_attention_waves_gfx950(
         operand_index=0, parent=mfma, k_width=8
     )
     head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
+    pair_layout: gl.constexpr = _pair_layout(
+        gl.to_linear_layout(head_layout, [BLOCK_M])
+    )
     score_row_layout: gl.constexpr = gl.SliceLayout(0, mfma)
     out_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [8, 1], [1, 0])
     ids_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
@@ -449,6 +493,9 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     kv_shared = gl.allocate_shared_memory(
         gl.bfloat16, [TILE_K, HEAD_DIM], layout=kv_shared_layout
     )
+    max_shared = gl.allocate_shared_memory(
+        gl.float32, [BLOCK_M, 2], gl.SwizzledSharedLayout(1, 1, 1, order=[0, 1])
+    )
     swa_ids = _stage_ids(
         swa_slots, swa_row, swa_bound, swa_width, swa_capacity, SWA_TILES, ids_layout
     )
@@ -488,9 +535,13 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     q2 = gl.load(q_rows + 2 * DIM_CHUNK, mask=q_mask, other=0.0)
     q3 = gl.load(q_rows + 3 * DIM_CHUNK, mask=q_mask, other=0.0)
     max_value = gl.where(single, sink, -float("inf"))
-    denominator = gl.where(single, 1.0, 0.0) + gl.zeros(
-        [BLOCK_M], dtype=gl.float32, layout=head_layout
+    # Per head and wave of a pair (see _wave_key_sums); one split starts the
+    # sum at the sink's weight 1.
+    denominator = _wave_key_sums(
+        gl.zeros([BLOCK_M, TILE_K], dtype=gl.float32, layout=mfma), BLOCK_M, TILE_K
     )
+    first_wave = gl.arange(0, 2, layout=gl.SliceLayout(0, denominator.type.layout)) == 0
+    denominator += gl.where(single & first_wave, 1.0, 0.0)[None, :]
     acc0 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
     acc1 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
     acc2 = gl.zeros([BLOCK_M, DIM_CHUNK], dtype=gl.float32, layout=mfma)
@@ -612,10 +663,12 @@ def gluon_dsv41_selected_attention_waves_gfx950(
                 acc1,
                 acc2,
                 acc3,
+                max_shared,
                 BLOCK_M,
                 TILE_K,
                 DIM_CHUNK,
                 mfma,
+                pair_layout,
             )
         gl.amd.cdna4.async_copy.wait_group(0)
 
@@ -628,6 +681,7 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     part_row = (token_idx * num_splits + split_idx).to(tl.int64)
     out_heads = head_base + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, out_layout))
     out_base = out + token_idx.to(tl.int64) * stride_o_t
+    denominator = gl.convert_layout(gl.sum(denominator, axis=1), head_layout)
     scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
     if not single:
         stats = part_stats + (part_row * num_heads + score_heads) * 2
