@@ -449,6 +449,10 @@ class Envs:
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
     TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
+    # AMD: pin each rank's threads to its GPU's NUMA-local CPUs, before the
+    # model and its host tables are built (utils/common.py
+    # _set_rocm_numa_cpu_affinity). Off by default; NVIDIA ignores it.
+    TOKENSPEED_ROCM_NUMA_AFFINITY = EnvBool(False)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen4-Exp QSA
