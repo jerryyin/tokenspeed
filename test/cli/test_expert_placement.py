@@ -68,6 +68,8 @@ def test_synthetic_load_reports_the_trivial_and_planned_balance(capsys):
         assert row["before"] == pytest.approx(float(loads.max() / loads.mean()))
         assert row["busiest_before"] == int(loads.argmax())
         assert row["bound"] - 1e-9 <= row["after"] <= row["before"]
+    assert [row["routes"] for row in rows] == load.sum(-1).tolist()
+    assert summary["routes_min"] == int(load.sum(-1).min())
     # 8 experts a rank leave little room; most of the excess still goes.
     assert summary["excess_removed"] > 0.75
 
