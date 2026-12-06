@@ -1545,12 +1545,14 @@ def test_distributed_petit_sub_batches_equal_one_call(profile_name):
         dist.barrier()
         return out, routes
 
+    # Every collective runs before any check, so a rank that fails cannot
+    # leave its peers inside a Petit call.
     whole = outputs(0, max(counts))
+    splits = [outputs(256, max(counts)), outputs(256, 2048)]
 
     def check():
         _assert_reference(whole[0], x, ids, weights, case.profile)
-        for sub_batch, max_rows in ((256, max(counts)), (256, 2048)):
-            split = outputs(sub_batch, max_rows)
+        for split in splits:
             torch.testing.assert_close(split[0], whole[0], atol=0, rtol=0)
             torch.testing.assert_close(split[1], whole[1], atol=0, rtol=0)
 
@@ -1569,15 +1571,19 @@ def test_distributed_petit_sub_batches_serve_chunks_above_capacity():
     count = counts[case.rank]
     x, ids, weights = _fusion_inputs(case, count)
 
+    # Every collective runs before any check, so a rank that fails cannot
+    # leave its peers inside a Petit call.
+    at_capacity = case.call(x, ids, weights, counts, 2560, max(counts)).clone()
+    smaller = case.call(x, ids, weights, counts, 1024, max(counts)).clone()
+    torch.cuda.synchronize()
+    dist.barrier()
+
     def check():
-        at_capacity = case.call(x, ids, weights, counts, 2560, max(counts)).clone()
-        smaller = case.call(x, ids, weights, counts, 1024, max(counts)).clone()
-        torch.cuda.synchronize()
         _assert_reference(at_capacity, x, ids, weights, case.profile)
         torch.testing.assert_close(at_capacity, smaller, atol=0, rtol=0)
-        # Without sub-batches the same call is refused before any launch.
+        # Without sub-batches every rank refuses the same call before any
+        # launch.
         with pytest.raises(ValueError, match="2560-token capacity"):
             case.call(x, ids, weights, counts, 0, max(counts))
 
     _collective_check(case.device, check)
-    dist.barrier()
