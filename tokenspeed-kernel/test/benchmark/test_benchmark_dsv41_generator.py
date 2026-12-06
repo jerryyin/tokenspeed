@@ -179,6 +179,7 @@ def test_dsv41_generator_selection_traits_match_operation_api(
         ({"compress_ratio": 0}, "compress their history"),
         ({"table_pages": 63}, "table_pages must cover"),
         ({"selection": "unknown"}, "Implemented DSV4.1 selection"),
+        ({"index_two_level": "on"}, "Implemented DSV4.1 index_two_level"),
     ],
 )
 def test_dsv41_index_topk_rejects_inconsistent_cases(
