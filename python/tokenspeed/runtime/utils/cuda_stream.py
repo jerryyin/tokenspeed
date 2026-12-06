@@ -51,22 +51,27 @@ class StreamFork:
         self._joined = True
 
     @contextmanager
-    def scope(self, *, enable: bool, overlap: bool = True):
+    def scope(self, *, enable: bool, overlap: bool = True, hip_graph: bool = False):
         """Configure auxiliary-stream execution for work in this scope.
 
         Under a HIP graph capture, branches stay on the current stream (see
-        ``_hip_graph_capture``).
+        ``_hip_graph_capture``) unless ``hip_graph`` is set.
 
         Args:
             enable: Whether calls to ``branch()`` use the auxiliary stream.
             overlap: Whether the main stream may overlap with auxiliary-stream
                 work. If false, the main stream waits after each branch.
+            hip_graph: Keep the auxiliary stream under a HIP graph capture
+                too, for a branch long enough to repay the cross-queue
+                synchronization it adds to every replay.
 
         Yields:
             This stream fork, ready to create branches with ``branch()``.
         """
         self._active = (
-            enable and self.aux_stream is not None and not _hip_graph_capture()
+            enable
+            and self.aux_stream is not None
+            and (hip_graph or not _hip_graph_capture())
         )
         self._overlap = overlap
         if self._active:

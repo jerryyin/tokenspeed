@@ -1,0 +1,285 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Stream order of the DeepSeek V4/V4.1 MoE shared expert under Gluon Petit.
+
+Device-free: a recorder stands in for CUDA streams and events and logs every
+event record and wait, every stream switch and the stream each step runs on.
+With TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM on, the shared expert forks
+onto the auxiliary stream before Petit, in eager forwards and in captured
+graphs (HIP included), and main joins it once, after Petit and before the
+sum. Off, Petit keeps one stream; other backends keep the capture-only fork,
+which a HIP graph capture folds onto the capturing stream.
+"""
+
+from contextlib import contextmanager
+from types import MethodType, SimpleNamespace
+
+import pytest
+import torch
+
+from tokenspeed.runtime.models import deepseek_v41_moe
+from tokenspeed.runtime.models.deepseek_v41_moe import (
+    DeepseekV4MoE,
+    shared_expert_stream,
+)
+from tokenspeed.runtime.utils import cuda_stream
+from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+_SWITCH = "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM"
+_EVENTS = ("fork", "join", "checkpoint")  # StreamFork's creation order
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    """Fake streams and events; ``calls`` logs what each stream would run."""
+    calls = []
+    current = ["main"]
+    events = []
+
+    class Event:
+        def __init__(self):
+            self.name = _EVENTS[len(events)]
+            events.append(self)
+
+        def record(self, stream):
+            calls.append(("record", self.name, stream))
+
+        def wait(self, stream):
+            calls.append(("wait", self.name, stream))
+
+    @contextmanager
+    def stream(s):
+        current.append(s)
+        calls.append(("enter", s))
+        try:
+            yield
+        finally:
+            current.pop()
+            calls.append(("exit", s))
+
+    def capture(hip, capturing):
+        monkeypatch.setattr(cuda_stream.torch.version, "hip", hip)
+        monkeypatch.setattr(
+            cuda_stream.torch.cuda, "is_current_stream_capturing", lambda: capturing
+        )
+        monkeypatch.setattr(deepseek_v41_moe, "get_is_capture_mode", lambda: capturing)
+
+    def new_fork(aux):
+        events.clear()
+        return StreamFork(aux)
+
+    monkeypatch.setattr(cuda_stream.torch.cuda, "Event", Event)
+    monkeypatch.setattr(cuda_stream.torch.cuda, "current_stream", lambda: current[-1])
+    monkeypatch.setattr(cuda_stream.torch.cuda, "stream", stream)
+    real_add = torch.add
+
+    def add(*args, **kwargs):
+        calls.append(("sum", current[-1]))
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(deepseek_v41_moe.torch, "add", add)
+    capture(None, False)
+    return SimpleNamespace(
+        calls=calls, current=current, capture=capture, new_fork=new_fork
+    )
+
+
+def _moe(rec, stream_fork, *, use_gluon_petit):
+    """DeepseekV4MoE.forward_normal over fakes that log their stream."""
+    calls = rec.calls
+
+    def topk(hidden_states, input_ids):
+        calls.append(("topk", rec.current[-1]))
+        return object()
+
+    def routed(hidden_states, topk_output, num_global, max_per_gpu, do_finalize):
+        calls.append(("petit", rec.current[-1]))
+        return hidden_states + 1
+
+    def shared_experts(hidden_states):
+        calls.append(("shared", rec.current[-1]))
+        return hidden_states + 3
+
+    moe = SimpleNamespace(
+        use_mega_moe=False,
+        use_gluon_petit=use_gluon_petit,
+        shared_experts=shared_experts,
+        stream_fork=stream_fork,
+        experts=SimpleNamespace(supports_deferred_cuda_finalize=False),
+        _compute_topk_output=topk,
+        _forward_routed_experts=routed,
+    )
+    for name in ("_forward_shared_experts", "forward_normal"):
+        setattr(moe, name, MethodType(getattr(DeepseekV4MoE, name), moe))
+    return moe
+
+
+def _run(moe, rows=2):
+    hidden_states = torch.ones(rows, 3, dtype=torch.float32)
+    out = moe.forward_normal(hidden_states, torch.arange(rows), rows, rows)
+    return hidden_states, out
+
+
+# The fork recorded on main before Petit, the shared expert on aux, Petit on
+# main, then one join wait on main after Petit and before the sum.
+_FORKED = [
+    ("topk", "main"),
+    ("record", "fork", "main"),
+    ("enter", "aux"),
+    ("wait", "fork", "aux"),
+    ("shared", "aux"),
+    ("record", "join", "aux"),
+    ("exit", "aux"),
+    ("petit", "main"),
+    ("wait", "join", "main"),
+    ("sum", "main"),
+]
+_SERIAL = [("topk", "main"), ("petit", "main"), ("shared", "main"), ("sum", "main")]
+
+
+@pytest.mark.parametrize(
+    "hip, capturing",
+    [(None, False), ("7.0", False), (None, True), ("7.0", True)],
+    ids=["eager", "eager-hip", "cuda-graph", "hip-graph"],
+)
+def test_switch_on_forks_before_petit_joins_before_sum(
+    recorder, monkeypatch, hip, capturing
+):
+    monkeypatch.setenv(_SWITCH, "1")
+    recorder.capture(hip, capturing)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    hidden_states, out = _run(_moe(recorder, fork, use_gluon_petit=True))
+    calls = recorder.calls
+    assert calls == _FORKED
+    # No join before Petit: main's only wait is the join, after Petit.
+    main_waits = [c for c in calls if c[0] == "wait" and c[2] == "main"]
+    assert main_waits == [("wait", "join", "main")]
+    assert calls.index(("petit", "main")) < calls.index(("wait", "join", "main"))
+    torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+    assert not fork._active
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+@pytest.mark.parametrize("hip, capturing", [(None, False), ("7.0", True)])
+def test_switch_off_keeps_petit_on_one_stream(
+    recorder, monkeypatch, value, hip, capturing
+):
+    if value is None:
+        monkeypatch.delenv(_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SWITCH, value)
+    recorder.capture(hip, capturing)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    hidden_states, out = _run(_moe(recorder, fork, use_gluon_petit=True))
+    assert recorder.calls == _SERIAL
+    torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+def test_switch_on_zero_rows_forks_an_empty_branch(recorder, monkeypatch):
+    """An idle DP rank still enters Petit; its empty branch adds no kernel."""
+    monkeypatch.setenv(_SWITCH, "1")
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    hidden_states, out = _run(_moe(recorder, fork, use_gluon_petit=True), rows=0)
+    assert ("shared", "aux") not in recorder.calls
+    assert recorder.calls[-2:] == [("petit", "main"), ("wait", "join", "main")]
+    assert out.shape == (0, 3)
+
+
+@pytest.mark.parametrize("value", [None, "1"])
+def test_other_backends_keep_the_capture_only_fork(recorder, monkeypatch, value):
+    """The switch leaves other backends alone: no eager fork, the branch after
+    the routed experts under a CUDA graph capture, folded under a HIP one."""
+    if value is None:
+        monkeypatch.delenv(_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SWITCH, value)
+    aux = shared_expert_stream("aux", use_gluon_petit=False)
+    assert aux == "aux"
+
+    _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
+    assert recorder.calls == _SERIAL
+
+    recorder.calls.clear()
+    recorder.capture(None, True)
+    _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
+    assert recorder.calls == [
+        ("topk", "main"),
+        ("record", "fork", "main"),
+        ("petit", "main"),
+        ("enter", "aux"),
+        ("wait", "fork", "aux"),
+        ("shared", "aux"),
+        ("record", "join", "aux"),
+        ("exit", "aux"),
+        ("wait", "join", "main"),
+        ("sum", "main"),
+    ]
+
+    recorder.calls.clear()
+    recorder.capture("7.0", True)
+    _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
+    assert recorder.calls == _SERIAL
+
+
+@pytest.mark.parametrize("hip_graph", [False, True])
+def test_scope_hip_graph_keeps_the_aux_stream_under_hip_capture(recorder, hip_graph):
+    recorder.capture("7.0", True)
+    fork = recorder.new_fork("aux")
+    with fork.scope(enable=True, hip_graph=hip_graph):
+        with fork.branch():
+            recorder.calls.append(("branch", recorder.current[-1]))
+    expected_stream = "aux" if hip_graph else "main"
+    assert ("branch", expected_stream) in recorder.calls
+    # Outside a HIP capture the flag changes nothing.
+    recorder.calls.clear()
+    recorder.capture(None, True)
+    fork = recorder.new_fork("aux")
+    with fork.scope(enable=True, hip_graph=hip_graph):
+        with fork.branch():
+            recorder.calls.append(("branch", recorder.current[-1]))
+    assert ("branch", "aux") in recorder.calls
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_scope_hip_graph_branch_replays_on_the_aux_stream():
+    """On a GPU: with hip_graph the captured branch is on the auxiliary
+    stream on every platform, and the graph replays in order."""
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.zeros(16, device="cuda")
+    y = torch.zeros(16, device="cuda")
+    fork = StreamFork(aux)
+    branch_streams = []
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=main):
+        with fork.scope(enable=True, hip_graph=True):
+            with fork.branch():
+                branch_streams.append(torch.cuda.current_stream())
+                x.add_(1)
+            y.add_(2)
+        y.add_(x)
+    assert branch_streams == [aux]
+    for replays in (1, 2):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(x, torch.full_like(x, replays))
+        assert torch.equal(
+            y, torch.full_like(y, replays * (replays + 1) / 2 + 2 * replays)
+        )
