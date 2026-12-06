@@ -1257,6 +1257,10 @@ def test_cuda_host_sharded_table_matches_device_shard_and_graph_replay(
             host_embed(ids, query_shard=None), expected, rtol=0, atol=0
         )
         graph = torch.cuda.CUDAGraph()
+        # The previous rank's tables are cyclic garbage whose finalizers
+        # unregister host memory; collect them now, since an unregister
+        # inside the capture would invalidate it.
+        gc.collect()
         with torch.cuda.graph(graph):
             captured = host_embed(ids, query_shard=None)
         graph.replay()
