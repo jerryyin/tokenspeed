@@ -770,13 +770,14 @@ class DeepseekV4MoE(nn.Module):
     ) -> torch.Tensor:
         """C3 (TOKENSPEED_PETIT_FUSE_POST), DP4: routed + shared in Petit's combine.
 
-        The shared expert is issued first (on the aux stream when capturing)
-        and the combine waits for it, then writes
+        The shared expert is issued first (on the aux stream with
+        TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM, eager and captured, HIP
+        graphs included) and the combine waits for it, then writes
         ``bf16(((shared + r0) + ...) + r5)`` into ``out``: no ``torch.add``.
         """
         from tokenspeed_kernel.ops.moe.gluon import petit_combine_post
 
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        with self.stream_fork.scope(enable=True, hip_graph=True) as fork:
             with fork.branch():
                 shared = self._forward_shared_experts(hidden_states)
             ready = fork.join_event if getattr(fork, "_active", False) else None
