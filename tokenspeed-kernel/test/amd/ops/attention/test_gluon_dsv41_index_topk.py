@@ -189,8 +189,6 @@ def test_index_topk_gluon_graph_one_tile_equals_tiled(
     # The eager budget tiles a 1M-column capacity at 8 rows, as before the
     # 1 GiB eager budget; a captured step takes the graph budget.
     monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 32 << 20)
-    # The one-level tiles under any TOKENSPEED_DSV41_INDEX_TWO_LEVEL mode.
-    monkeypatch.setattr(gluon_indexer, "_TWO_LEVEL_MODE", "off")
 
     def run(out):
         return dsv41.index_topk(

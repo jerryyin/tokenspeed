@@ -57,9 +57,6 @@ __all__ = [
 _IMPLEMENTED_MODEL_PROFILES = frozenset({"dsv41_flash_tp4"})
 _IMPLEMENTED_COMPRESS_RATIOS = frozenset({0, 1, 2})
 _IMPLEMENTED_SELECTIONS = frozenset({"full", "full_candidates", "reindex"})
-# The AMD indexer's two-level selection mode (TOKENSPEED_DSV41_INDEX_TWO_LEVEL)
-# a case may pin; absent, the process's mode applies.
-_IMPLEMENTED_TWO_LEVEL = frozenset({"decode", "all", "off"})
 _HEAD_DIM = 512
 _INDEX_HEAD_DIM = 128
 _PAGE_ROWS = 64
@@ -533,11 +530,7 @@ def prepare_dsv41_index_topk(
     ``candidate_topk_blocks`` 8-row blocks. Every query reads its request's
     page table of ``table_pages`` columns; decode tables are sized by the
     serving context capacity rather than by the live history, and the scored
-    width follows the table. Like the runtime, a decode case passes index
-    metadata with per-row request ids and no prefill history runs, and a
-    ``shared_table`` case one history run. ``index_two_level`` (optional:
-    ``decode``, ``all`` or ``off``) pins the AMD indexer's two-level mode for
-    the call, so one suite compares the block-maxima chain with one level.
+    width follows the table.
     """
 
     config = _resolve_config(request)
@@ -555,11 +548,6 @@ def prepare_dsv41_index_topk(
     )
     table_pages = _positive(parameters, "table_pages")
     query_chunk_size = _positive(parameters, "query_chunk_size")
-    two_level = parameters.get("index_two_level")
-    if two_level is not None:
-        two_level = _implemented_value(
-            "index_two_level", two_level, _IMPLEMENTED_TWO_LEVEL
-        )
     history_pages = math.ceil(context_length // ratio / _PAGE_ROWS)
     if table_pages < history_pages:
         raise _invalid("DSV4.1 table_pages must cover the compressed history")
@@ -624,30 +612,15 @@ def prepare_dsv41_index_topk(
         torch.empty((tokens,), dtype=torch.int32, device="cuda"),
     )
 
-    request_ids = requests.to(torch.int32).contiguous()
-
     def invoke() -> object:
         from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
 
-        # Shared tables are one prefill request (dense); others are the
-        # served decode/verify geometry: request ids, no history runs.
+        # Shared tables are one prefill request (dense); others score paged.
         metadata = (
             new_index_metadata(page_table, visible, None, history_rows=(tokens,))
             if parameters.get("shared_table", False)
-            else new_index_metadata(page_table, visible, request_ids, history_rows=None)
+            else None
         )
-        if two_level is None:
-            return call(metadata)
-        from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer
-
-        saved = indexer._TWO_LEVEL_MODE
-        indexer._TWO_LEVEL_MODE = two_level
-        try:
-            return call(metadata)
-        finally:
-            indexer._TWO_LEVEL_MODE = saved
-
-    def call(metadata) -> object:
         return kernel(
             index_q,
             weights,
@@ -680,7 +653,6 @@ def prepare_dsv41_index_topk(
             "query_chunk_size": query_chunk_size,
             "score_chunk_size": _SCORE_CHUNK_SIZE,
             "candidate_topk": candidate_topk,
-            **({} if two_level is None else {"index_two_level": two_level}),
         },
         validation=None,
     )
