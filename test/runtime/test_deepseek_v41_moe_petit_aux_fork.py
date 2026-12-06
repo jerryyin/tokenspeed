@@ -53,6 +53,8 @@ _EVENTS = ("fork", "join", "checkpoint")  # StreamFork's creation order
 @pytest.fixture
 def recorder(monkeypatch):
     """Fake streams and events; ``calls`` logs what each stream would run."""
+    # The capture-only switch is off unless a test sets it.
+    monkeypatch.delenv(_CAPTURE_ONLY, raising=False)
     calls = []
     current = ["main"]
     events = []
