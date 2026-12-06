@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+    launch_gfx950_block_scores,
     launch_gfx950_logits,
     launch_gfx1250_logits,
     run_dsv41_csa2_index_topk,
     select_blocks_gfx950,
+    select_blocks_maxima_gfx950,
     select_rows_gfx950,
     select_rows_gfx1250,
 )
@@ -139,6 +141,8 @@ if current_platform().is_amd:
             launch_logits=launch_gfx950_logits,
             select_rows=select_rows_gfx950,
             select_blocks=select_blocks_gfx950,
+            launch_block_scores=launch_gfx950_block_scores,
+            select_blocks_from_maxima=select_blocks_maxima_gfx950,
         )
 
     @register_kernel(
