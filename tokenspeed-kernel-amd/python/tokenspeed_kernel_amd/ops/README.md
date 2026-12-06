@@ -1591,44 +1591,6 @@ calls the split launcher, which keeps one launch unless
 `split_select_slices_gfx950` cuts the rows; the block selector's step over
 block maxima stays on one launch.
 
-#### Two-level selection (gfx950 decode)
-
-A decode or verify step scores every row's whole history: 6 verify rows a
-request each read the request's index K, and each row's FP32 logits
-(page-table capacity wide) are written and read back by its select. gfx950
-instead selects decode Full rows in two levels, after amd_kernels'
-`indexer_mxfp4_h32_d128_top512` (Apache-2.0), in TokenSpeed's own kernels:
-
-1. `gluon_dsv41_index_block_scores_gfx950` walks the history once per
-   window of 8 request-major rows: each 32-column key tile is loaded once for
-   the rows on its page (the window's first and last rows' pages are in
-   flight; a third request's rows load their own), scored per row with the
-   same `_qtile_score` as `gluon_dsv41_index_topk_gfx950`, and reduced to
-   8-row block maxima in the selector's order (the maximum is one of the
-   block's logits bit for bit; -0.0 ranks below +0.0, NaN is unscored). It
-   writes [rows, capacity / 8] maxima and block counts, not logits.
-2. The row selector picks each row's 512 best blocks (ties to the lowest
-   block).
-3. `gluon_dsv41_index_topk_gfx950` rescores those blocks' rows as 4,096
-   candidate columns, with the same arithmetic and the visible-count mask.
-4. The row selector picks the 512 best of them (ties to the lowest column,
-   so to the lowest position: candidate blocks are ascending).
-5. A candidate source pins each row's newest block in the same maxima
-   (`gluon_dsv41_index_pin_newest_block_gfx950`) and selects its 2,048
-   candidate blocks (`launch_gluon_dsv41_index_block_select_maxima_gfx950`).
-
-The ids equal the one-level path's: a block's best row is its first row of
-maximal logit, so ordering blocks by (maximum descending, block ascending)
-orders their best rows, and a row outside the 512 best blocks has 512 better
-rows ahead of it (`select_rows_two_level_torch`). The adapter
-(`_two_level_applies`) takes the chain for Full calls with index metadata
-whose rows each address their own history (decode and verify, including a
-mixed round's decode rows), at most top-512 and at least 32,768 columns;
-prefill (shared tables, history runs), Reindex and gfx1250 keep one level.
-`TOKENSPEED_DSV41_INDEX_TWO_LEVEL` = `decode` (default), `all` (every Full
-call) or `off` (one level everywhere) is read at import
-(`test_gluon_dsv41_index_two_level.py`).
-
 #### Contract
 
 Visible lengths are bounded by the block table's row capacity in each consumer,
