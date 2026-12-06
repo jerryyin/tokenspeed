@@ -38,6 +38,17 @@ start full collections by itself while the data plane runs its own.
 forwarded rounds. That count is the same on every rank, so all ranks collect
 in the same round, and each collection walks only the objects serving keeps
 alive. The young generations keep their automatic collections.
+
+Opt-in, the young generations can be collected the same way
+(``TOKENSPEED_GC_YOUNG_INTERVAL=N``, default off): ``GcHooks`` then collects
+generations 0 and 1 every N forwarded rounds, in the same round on every
+rank, and ``freeze_startup_heap`` raises the generation-0 threshold so far
+(``TOKENSPEED_GC_GEN0_THRESHOLD``, by default ``_ALIGNED_GEN0_THRESHOLD``
+with the interval on) that CPython rarely starts one by itself. An automatic
+young collection runs on whichever thread allocates past the threshold, at a
+moment of its own on each rank; under attention-DP or expert parallelism the
+other ranks wait for that rank's late launch. ``TOKENSPEED_GC_GEN0_THRESHOLD``
+alone raises the threshold and leaves the collections automatic.
 """
 
 from __future__ import annotations
@@ -45,7 +56,15 @@ from __future__ import annotations
 import gc
 import logging
 
-__all__ = ["FULL_COLLECTION_INTERVAL", "GcHooks", "freeze_startup_heap"]
+from tokenspeed.runtime.utils.env import envs
+
+__all__ = [
+    "FULL_COLLECTION_INTERVAL",
+    "GcHooks",
+    "freeze_startup_heap",
+    "serving_gen0_threshold",
+    "serving_young_interval",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -63,27 +82,68 @@ FULL_COLLECTION_INTERVAL = 1024
 # matters for a process that keeps allocating without forwarding.
 _SERVING_GEN2_THRESHOLD = 10_000
 
+# The generation-0 threshold while serving with aligned young collections
+# (TOKENSPEED_GC_YOUNG_INTERVAL > 0) unless TOKENSPEED_GC_GEN0_THRESHOLD names
+# one: a backstop, not a schedule. CPython counts tracked container
+# allocations less deallocations (700 by default); the aligned collections
+# reset that count every N rounds, so it is reached only by a process that
+# keeps allocating without forwarding.
+_ALIGNED_GEN0_THRESHOLD = 100_000
+
+
+def serving_young_interval() -> int:
+    """Forwarded rounds between aligned young collections; 0 is off."""
+    interval = envs.TOKENSPEED_GC_YOUNG_INTERVAL.get()
+    if interval < 0:
+        raise ValueError(
+            f"TOKENSPEED_GC_YOUNG_INTERVAL must be 0 (off) or positive, got {interval}"
+        )
+    return interval
+
+
+def serving_gen0_threshold() -> int:
+    """The generation-0 threshold to serve with; 0 keeps CPython's."""
+    threshold = envs.TOKENSPEED_GC_GEN0_THRESHOLD.get()
+    if threshold < 0:
+        raise ValueError(
+            f"TOKENSPEED_GC_GEN0_THRESHOLD must be 0 (CPython's) or positive, "
+            f"got {threshold}"
+        )
+    if threshold == 0 and serving_young_interval() > 0:
+        return _ALIGNED_GEN0_THRESHOLD
+    return threshold
+
 
 def freeze_startup_heap() -> None:
     """End startup for the garbage collector; call once, before serving.
 
     Collects first, so that no startup garbage is frozen, then freezes what
-    is left and leaves full collections to ``GcHooks``.
+    is left and leaves full collections to ``GcHooks``; with
+    ``TOKENSPEED_GC_YOUNG_INTERVAL`` or ``TOKENSPEED_GC_GEN0_THRESHOLD`` set,
+    also raises the generation-0 threshold (see the module docstring).
     """
     gc.collect()
     gc.freeze()
     threshold0, threshold1, _ = gc.get_threshold()
+    gen0 = serving_gen0_threshold()
+    if gen0:
+        threshold0 = gen0
     gc.set_threshold(threshold0, threshold1, _SERVING_GEN2_THRESHOLD)
+    young = serving_young_interval()
     logger.info(
         f"Froze {gc.get_freeze_count():d} startup objects out of garbage "
         "collection; full collections now run between rounds"
+        + (f", young ones every {young:d} rounds" if young else "")
+        + (f" (generation-0 threshold {threshold0:d})" if gen0 else "")
     )
 
 
 class GcHooks:
-    """Runs a full garbage collection every N forwarded rounds.
+    """Runs a full garbage collection every N forwarded rounds, and opt-in a
+    young one (generations 0 and 1) every M.
 
-    Self-contained: it depends only on its interval. The data plane calls
+    Self-contained: it depends only on its intervals (M from
+    ``TOKENSPEED_GC_YOUNG_INTERVAL`` unless given; 0 is off). The data plane calls
     ``note_round`` on the forward thread with a flag that is the same on
     every rank, so every rank collects in the same round: a language-model
     rank after it launches each round's forward (a real or a DP-idle one, as
@@ -91,19 +151,42 @@ class GcHooks:
     batch, which every rank of its group forms alike.
     """
 
-    def __init__(self, *, full_collection_interval: int) -> None:
+    def __init__(
+        self,
+        *,
+        full_collection_interval: int,
+        young_collection_interval: int | None = None,
+    ) -> None:
         if full_collection_interval < 1:
             raise ValueError(
                 f"full_collection_interval must be positive, got "
                 f"{full_collection_interval:d}"
             )
+        if young_collection_interval is None:
+            young_collection_interval = serving_young_interval()
+        if young_collection_interval < 0:
+            raise ValueError(
+                f"young_collection_interval must be 0 (off) or positive, got "
+                f"{young_collection_interval:d}"
+            )
         self._full_collection_interval = full_collection_interval
+        # 0: the young generations keep CPython's automatic collections.
+        self._young_collection_interval = young_collection_interval
         self._forwarded_rounds = 0
 
     def note_round(self, *, forwarded: bool) -> None:
-        """Count a round that forwarded; collect when the count is due."""
+        """Count a round that forwarded; collect when the count is due.
+
+        A full collection covers the young generations, so a round due for
+        both runs only the full one.
+        """
         if not forwarded:
             return
         self._forwarded_rounds += 1
         if self._forwarded_rounds % self._full_collection_interval == 0:
             gc.collect()
+        elif (
+            self._young_collection_interval
+            and self._forwarded_rounds % self._young_collection_interval == 0
+        ):
+            gc.collect(1)

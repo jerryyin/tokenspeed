@@ -48,6 +48,16 @@ from tokenspeed.runtime.engine.gc_hooks import (  # noqa: E402
     GcHooks,
     freeze_startup_heap,
 )
+from tokenspeed.runtime.utils import nvtx as nvtx_mod  # noqa: E402
+
+_SWITCHES = ("TOKENSPEED_GC_YOUNG_INTERVAL", "TOKENSPEED_GC_GEN0_THRESHOLD")
+
+
+@pytest.fixture(autouse=True)
+def _serving_gc_switches_off(monkeypatch):
+    """Every test starts from the defaults; the ones that need a switch set it."""
+    for name in _SWITCHES:
+        monkeypatch.delenv(name, raising=False)
 
 
 class _Cycle:
@@ -146,6 +156,173 @@ def test_without_the_hooks_cycles_stay_until_a_manual_collection(
     # ...and a manual full collection still does.
     assert gc.collect() >= 8
     assert len(live) == 0
+
+
+@pytest.fixture
+def no_automatic_collections():
+    """Only the hooks' collections run: CPython starts none while the test
+    counts them."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    yield
+    if was_enabled:
+        gc.enable()
+
+
+def _collections_by_round(hooks: GcHooks, forwarded_by_round: list[bool]):
+    collections: list[tuple[int, int]] = []
+    round_index = 0
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "stop":
+            collections.append((round_index, info["generation"]))
+
+    gc.callbacks.append(record)
+    try:
+        for round_index, forwarded in enumerate(forwarded_by_round, start=1):
+            hooks.note_round(forwarded=forwarded)
+    finally:
+        gc.callbacks.remove(record)
+    return collections
+
+
+def test_young_collections_are_off_by_default(
+    serving_collector, no_automatic_collections
+) -> None:
+    hooks = GcHooks(full_collection_interval=4)
+    assert hooks._young_collection_interval == 0
+    assert _collections_by_round(hooks, [True] * 8) == [(4, 2), (8, 2)]
+
+
+def test_young_collections_run_every_interval_and_yield_to_full_ones(
+    serving_collector, no_automatic_collections
+) -> None:
+    hooks = GcHooks(full_collection_interval=6, young_collection_interval=2)
+    forwarded_by_round = [True, False, True, True, True, True, True] + [True] * 6
+    # Forwarded rounds 2, 4, 8 and 10 collect the young generations; 6 and 12
+    # collect everything, which covers them. Rounds without a forward do not
+    # count.
+    assert _collections_by_round(hooks, forwarded_by_round) == [
+        (3, 1),
+        (5, 1),
+        (7, 2),
+        (9, 1),
+        (11, 1),
+        (13, 2),
+    ]
+
+
+def test_the_interval_comes_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("TOKENSPEED_GC_YOUNG_INTERVAL", "3")
+    assert GcHooks(full_collection_interval=1024)._young_collection_interval == 3
+    # an explicit interval wins
+    assert (
+        GcHooks(
+            full_collection_interval=1024, young_collection_interval=0
+        )._young_collection_interval
+        == 0
+    )
+    monkeypatch.setenv("TOKENSPEED_GC_YOUNG_INTERVAL", "-1")
+    with pytest.raises(ValueError, match="TOKENSPEED_GC_YOUNG_INTERVAL"):
+        GcHooks(full_collection_interval=1024)
+    monkeypatch.setenv("TOKENSPEED_GC_YOUNG_INTERVAL", "0")
+    monkeypatch.setenv("TOKENSPEED_GC_GEN0_THRESHOLD", "-5")
+    with pytest.raises(ValueError, match="TOKENSPEED_GC_GEN0_THRESHOLD"):
+        gc_hooks.serving_gen0_threshold()
+
+
+@pytest.mark.parametrize(
+    "interval, gen0, expected",
+    [
+        ("4", None, gc_hooks._ALIGNED_GEN0_THRESHOLD),
+        ("4", "50000", 50_000),
+        (None, "20000", 20_000),
+        (None, None, None),  # CPython's
+    ],
+    ids=["interval", "interval+threshold", "threshold-only", "neither"],
+)
+def test_freeze_sets_the_serving_gen0_threshold(
+    monkeypatch, interval, gen0, expected
+) -> None:
+    for name, value in zip(_SWITCHES, (interval, gen0)):
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    thresholds = gc.get_threshold()
+    try:
+        freeze_startup_heap()
+        threshold0, threshold1, threshold2 = gc.get_threshold()
+        assert threshold0 == (thresholds[0] if expected is None else expected)
+        assert threshold1 == thresholds[1]
+        assert threshold2 == gc_hooks._SERVING_GEN2_THRESHOLD
+        assert gc.get_freeze_count() > 0
+    finally:
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)
+        gc.collect()
+
+
+def test_young_cycles_are_freed_by_the_aligned_collections(monkeypatch) -> None:
+    """With the raised threshold CPython leaves young garbage alone; the
+    hooks' young collection frees it every interval."""
+    monkeypatch.setenv("TOKENSPEED_GC_YOUNG_INTERVAL", "3")
+    thresholds = gc.get_threshold()
+    try:
+        freeze_startup_heap()
+        hooks = GcHooks(full_collection_interval=1024)
+        live: weakref.WeakSet = weakref.WeakSet()
+        for round_index in range(1, 10):
+            request = _Cycle()
+            live.add(request)
+            del request
+            hooks.note_round(forwarded=True)
+            assert len(live) == round_index % 3
+    finally:
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)
+        gc.collect()
+
+
+class _Roctx:
+    def __init__(self):
+        self.calls = []
+
+    def rangePushA(self, name):  # noqa: N802 - the binding's name
+        self.calls.append(("push", name))
+        return 0
+
+    def rangePop(self):  # noqa: N802 - the binding's name
+        self.calls.append(("pop",))
+        return 0
+
+
+def test_aligned_young_collections_are_gc_ranges(
+    monkeypatch, serving_collector, no_automatic_collections
+) -> None:
+    """The marker trace still counts every pass: an aligned young collection
+    is a "gc gen1" range, a full one "gc gen2" (utils/nvtx.py's gc hook)."""
+    if not hasattr(nvtx_mod, "_gc_range"):
+        pytest.skip("this tree's nvtx_range has no garbage-collection range")
+    binding = _Roctx()
+    monkeypatch.setattr(nvtx_mod, "nvtx", None)
+    monkeypatch.setattr(nvtx_mod, "_roctx", binding)
+    monkeypatch.setattr(nvtx_mod, "_nvtx_available", True)
+    monkeypatch.setattr(nvtx_mod, "_enabled", False)
+    # gc.callbacks is the collector's own list: replacing the module attribute
+    # would hide the hook from it, so the list is restored in place.
+    callbacks = list(gc.callbacks)
+    try:
+        nvtx_mod.set_nvtx_enabled(True)
+        hooks = GcHooks(full_collection_interval=4, young_collection_interval=2)
+        for _ in range(4):
+            hooks.note_round(forwarded=True)
+    finally:
+        gc.callbacks[:] = callbacks
+    assert binding.calls == [
+        ("push", "gc gen1"),
+        ("pop",),
+        ("push", "gc gen2"),
+        ("pop",),
+    ]
 
 
 if __name__ == "__main__":

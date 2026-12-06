@@ -353,6 +353,12 @@ class Envs:
     # in-flight step drains and defeats overlap scheduling.
     TOKENSPEED_DATA_PLANE_SYNC_DEBUG = EnvStr("warn")
     TOKENSPEED_STARTUP_TIMING = EnvBool(False)
+    # Serving garbage collection (engine/gc_hooks.py), both off by default:
+    # forwarded rounds between young collections run in the same round on
+    # every rank (0: CPython's automatic ones), and the generation-0
+    # threshold while serving (0: CPython's 700, or 100,000 with the interval).
+    TOKENSPEED_GC_YOUNG_INTERVAL = EnvInt(0)
+    TOKENSPEED_GC_GEN0_THRESHOLD = EnvInt(0)
     # Triton and CuTe DSL compilations once serving starts: "warn" logs each
     # one with what changed and names a compile-time kernel parameter that
     # keeps taking new values (a per-batch constexpr, one JIT compile on the
