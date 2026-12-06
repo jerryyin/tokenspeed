@@ -2901,6 +2901,7 @@ class ModelExecutor:
             )
         return rows
 
+    @nvtx_range("execute_forward_op", color="blue")
     def execute_forward_op(
         self,
         forward_op,
