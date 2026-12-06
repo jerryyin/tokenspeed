@@ -1131,6 +1131,51 @@ def test_autotune_covers_the_draft_experts_once_per_geometry(monkeypatch):
         assert all(len(set(row.tolist())) == 3 for row in ids)
 
 
+@pytest.mark.parametrize("sub_batch", [0, 2560])
+def test_autotune_draft_experts_gives_petit_sub_batches_the_agreed_count(
+    monkeypatch, sub_batch
+):
+    """Under --gluon-petit-sub-batch-tokens a Gluon Petit draft layer needs the
+    forward's largest per-rank count: every rank warms the same count, so the
+    warmup passes it. Without sub-batches the call is unchanged."""
+    from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+    layer = MoELayer.__new__(MoELayer)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "draft.petit"
+    layer.hidden_size, layer.intermediate_size = 64, 32
+    layer.num_experts, layer.top_k = 128, 3
+    layer.input_dtype = torch.bfloat16
+    layer.plan = {
+        "apply_kernel_name": "gluon_petit_mxfp4_megamoe_apply",
+        "a2a_backend": "gluon_petit",
+        "solution": "gluon_petit",
+        "support_routing": False,
+        "supports_precomputed_topk": True,
+        "gluon_petit_sub_batch_tokens": sub_batch,
+    }
+    calls = []
+
+    def fake_apply(plan, x, layer, router_logits, **kwargs):
+        calls.append(kwargs)
+        return x
+
+    monkeypatch.setattr(model_executor, "kernel_moe_apply", fake_apply)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = torch.device("cpu")
+    executor.drafter = SimpleNamespace(
+        draft_model_runner=SimpleNamespace(model=torch.nn.Sequential(layer))
+    )
+
+    executor._autotune_draft_experts(4096)
+
+    assert len(calls) == 1 and calls[0]["num_tokens_global"] == 4096
+    if sub_batch:
+        assert calls[0]["max_num_tokens_per_gpu"] == 4096
+    else:
+        assert "max_num_tokens_per_gpu" not in calls[0]
+
+
 @pytest.mark.parametrize("staged", [False, True])
 def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeypatch):
     ib, runtime = buffers

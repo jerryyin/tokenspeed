@@ -5048,6 +5048,51 @@ def test_unbatched_indexer_reserves_one_history(monkeypatch):
     assert batched - single == 255 * (1 << 20) * 68
 
 
+def test_prefill_chunk_grows_the_workspace_by_a_fixed_cost_per_query_row(
+    monkeypatch,
+):
+    """The DEP8 rank's reserve (64 local heads, a 1M-token context, 168
+    requests, gfx950's prefill KV row bound): every further chunk row reserves
+    the same bytes, while the paged scores, the indexer scratch and the batched
+    prefill KV workspace stay at their caps. Petit sub-batches leave the chunk
+    free above Petit's capacity; this is what the attention backend reserves
+    for it out of the KV budget."""
+    import tokenspeed_kernel.ops.attention.dsv4 as dsv4_ops
+
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(dsv4_ops, "dsv4_prefill_max_kv_rows", lambda: (1 << 21) - 1)
+
+    def workspace(chunk: int) -> int:
+        recipe = _index_scratch_recipe(
+            max_query_tokens=chunk,
+            num_attention_heads=64,
+            candidate_topk=2048,
+            index_topk=512,
+        )
+        recipe.attn_config = replace(
+            recipe.attn_config,
+            max_bs=168,
+            max_resident_requests=168,
+            context_len=1 << 20,
+        )
+        return recipe.workspace_bytes()
+
+    per_row = (
+        2 * (64 + 128 * 4 + 4)  # metadata
+        + (2048 + 2 * 512 + 128) * 8
+        + 528  # selections and the packed SWA row
+        + 512 * 4  # compressor output
+        + 2 * 64 * 512 * 2  # native attention output and the layer output
+        + 512 * 2
+        + (128 + 512) * 4  # compact SWA row and indices
+        + 32 * (128 * 2 + 68)  # packed index queries
+    )
+    assert per_row == 174_360
+    base = workspace(2560)
+    for chunk in (4096, 8192, 16384):
+        assert workspace(chunk) - base == (chunk - 2560) * per_row
+
+
 def test_prefill_indexer_batching_without_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not dsv41.prefill_indexer_batching_supported(68)

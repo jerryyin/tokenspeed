@@ -691,6 +691,10 @@ class ServerArgs:
     # W4A8 on Hopper). Off keeps the checkpoint's BF16 activation contract.
     moe_mxfp4_fp8_activation: bool = False
     all2all_backend: str = "none"
+    # Rows per rank of one Gluon Petit call; 0 keeps one call per MoE layer
+    # (the prefill chunk then fits Petit's capacity). See
+    # validate_petit_moe_options.
+    gluon_petit_sub_batch_tokens: int = 0
     deepep_mode: Literal["auto", "normal", "low_latency"] = "auto"
     disable_flashinfer_cutlass_moe_fp4_allgather: bool = False
 
@@ -3567,6 +3571,11 @@ class ServerArgs:
                 f"for the active {', '.join(gluon_petit_roles)} MoE backend"
             )
 
+        if self.gluon_petit_sub_batch_tokens and not gluon_petit_roles:
+            raise ValueError(
+                "--gluon-petit-sub-batch-tokens splits Gluon Petit MoE calls; "
+                "it needs --moe-backend gluon_petit"
+            )
         if gluon_petit_roles:
             if self.dtype != "bfloat16":
                 raise ValueError(
@@ -3596,6 +3605,9 @@ class ServerArgs:
 
             world_size = self.mapping.moe.ep_size
             largest = gluon_petit_largest_max_tokens_per_rank(world_size)
+            if self.gluon_petit_sub_batch_tokens:
+                _validate_gluon_petit_sub_batches(self, largest, decode_tokens_per_rank)
+                return
             if (
                 self.chunked_prefill_size <= 0
                 or self.chunked_prefill_size > largest
@@ -3618,22 +3630,23 @@ class ServerArgs:
     def gluon_petit_max_tokens_per_rank(self) -> int | None:
         """Petit's per-rank token capacity for this server, or None without Petit.
 
-        The largest per-rank batch (prefill chunk, prefill budget or decode
-        tokens) rounded up to 32 rows with a floor of 1024, so servers with at
-        most 1024 tokens per rank keep today's buffers.
+        The largest per-rank batch of one Petit call (prefill chunk, prefill
+        budget or decode tokens; with --gluon-petit-sub-batch-tokens the
+        sub-batch or decode tokens) rounded up to 32 rows with a floor of
+        1024, so servers with at most 1024 tokens per rank keep today's
+        buffers.
         """
         if self.all2all_backend != "gluon_petit":
             return None
         from tokenspeed_kernel.ops.moe.gluon import gluon_petit_max_tokens_per_rank
 
-        return gluon_petit_max_tokens_per_rank(
-            self.mapping.moe.ep_size,
-            max(
-                self.chunked_prefill_size,
-                self.max_prefill_tokens,
-                _gluon_petit_decode_tokens_per_rank(self),
-            ),
+        decode_tokens = _gluon_petit_decode_tokens_per_rank(self)
+        rows_per_call = (
+            max(self.gluon_petit_sub_batch_tokens, decode_tokens)
+            if self.gluon_petit_sub_batch_tokens
+            else max(self.chunked_prefill_size, self.max_prefill_tokens, decode_tokens)
         )
+        return gluon_petit_max_tokens_per_rank(self.mapping.moe.ep_size, rows_per_call)
 
     def validate_rank_emulation(self):
         """Reject layouts ``--emulate-rank-zero`` cannot stand in for.
@@ -5153,6 +5166,20 @@ class ServerArgs:
             help="MoE communication backend. agrs and flashinfer explicitly select "
             "the Kimi-K3 attention-DP transport; gluon_petit selects the fused "
             "Petit MegaMoE transport; none preserves existing behavior.",
+        )
+        parser.add_argument(
+            "--gluon-petit-sub-batch-tokens",
+            type=int,
+            default=ServerArgs.gluon_petit_sub_batch_tokens,
+            help="With --all2all-backend gluon_petit, split each MoE layer's "
+            "Petit call into calls of at most this many tokens per rank, every "
+            "rank issuing as many calls as the rank with the most tokens needs, "
+            "so --chunked-prefill-size and --max-prefill-tokens may exceed "
+            "Petit's per-rank capacity (2624 at EP8 for DeepSeek V4.1 Flash). "
+            "Petit's capacity is then sized for this value instead of the "
+            "chunk. At least the decode tokens per rank, so decode stays one "
+            "call; DeepSeek V4.1 only; needs --disable-prefill-graph. 0 "
+            "(default) keeps one call, bounded by the capacity.",
         )
         parser.add_argument(
             "--deepep-mode",
@@ -6899,6 +6926,44 @@ class PortArgs:
             rpc_ipc_name=f"tcp://{join_host_port(dist_init_host, rpc_port)}",
             metrics_ipc_name=f"tcp://{join_host_port(dist_init_host, metrics_ipc_port)}",
             tokenizer_worker_ipc_name=None,
+        )
+
+
+def _validate_gluon_petit_sub_batches(
+    args, largest: int, decode_tokens_per_rank: int
+) -> None:
+    """Check --gluon-petit-sub-batch-tokens against Petit and the chunk.
+
+    Each MoE layer splits its Petit call into calls of at most this many
+    rows per rank (gluon.gluon_petit_sub_batch_rows), so the prefill chunk
+    and budget need not fit Petit's capacity, which is sized for the
+    sub-batch instead. The sub-batch must fit the largest capacity, and
+    hold a whole decode step so decode stays one call (its CUDA graphs
+    unchanged). Prefill graphs would bake each capture's call count in, so
+    they are refused.
+    """
+    sub_batch = args.gluon_petit_sub_batch_tokens
+    world_size = args.mapping.moe.ep_size
+    if sub_batch < 0 or sub_batch > largest:
+        raise ValueError(
+            f"--gluon-petit-sub-batch-tokens must be between 1 and {largest}, "
+            f"Petit's largest per-rank capacity at EP{world_size}; got "
+            f"{sub_batch}"
+        )
+    if sub_batch < decode_tokens_per_rank:
+        raise ValueError(
+            f"--gluon-petit-sub-batch-tokens {sub_batch} is below the "
+            f"{decode_tokens_per_rank} decode tokens per rank; decode must "
+            "stay one Petit call"
+        )
+    if not args.disable_prefill_graph:
+        raise ValueError(
+            "--gluon-petit-sub-batch-tokens requires --disable-prefill-graph"
+        )
+    if args.chunked_prefill_size <= 0:
+        raise ValueError(
+            "--gluon-petit-sub-batch-tokens requires a positive "
+            "--chunked-prefill-size"
         )
 
 
