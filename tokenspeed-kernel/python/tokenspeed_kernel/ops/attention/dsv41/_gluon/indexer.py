@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
@@ -52,6 +54,27 @@ _LOGITS_BUDGET_BYTES = 1 << 30
 # selected by the same kernels.
 _GRAPH_LOGITS_BUDGET_BYTES = 1 << 30
 _FP32_BYTES = 4
+_BLOCK_ROWS = 8
+
+# Two-level selection (scorers that provide block maxima, gfx950): a walk
+# keeps each 8-row block's maximum logit instead of the [rows, columns]
+# logits. A row's top-k rows lie in its top-k blocks
+# (``select_rows_two_level_torch``), so the selector picks those blocks, the
+# candidate scorer rescores their rows with the same arithmetic and the
+# selector picks the rows exactly.
+# The design follows amd_kernels' indexer_mxfp4_h32_d128_top512 (Apache-2.0).
+# ``decode`` (default) takes it for decode/verify Full calls (index metadata
+# without prefill history runs), ``all`` for every Full call, ``off`` never.
+_TWO_LEVEL_MODES = ("decode", "all", "off")
+_TWO_LEVEL_MODE = os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "decode")
+if _TWO_LEVEL_MODE not in _TWO_LEVEL_MODES:
+    raise ValueError(
+        f"TOKENSPEED_DSV41_INDEX_TWO_LEVEL must be one of {_TWO_LEVEL_MODES}, "
+        f"got {_TWO_LEVEL_MODE!r}"
+    )
+# Rows of at most this many columns (page-table capacity) keep one level:
+# rescoring a row's top-k blocks costs 8 x topk columns.
+_TWO_LEVEL_MIN_COLUMNS = 32768
 
 
 def _logits_budget_bytes() -> int:
@@ -189,6 +212,188 @@ def _write_selected_rows(values_topk, columns, candidates, row_out, row_lens):
     row_lens.copy_((values_topk > -torch.inf).sum(dim=1).to(row_lens.dtype))
 
 
+def block_maxima_torch(logits, live_widths):
+    """Row q's 8-column block maxima over its first ``live_widths[q]`` columns.
+
+    Returns FP32 [Q, width // 8] maxima (-inf for a block with no finite
+    logit or past the live width) and int32 [Q] block counts
+    ``min(ceil(live / 8), width // 8)``. The maximum is taken in the
+    selector's order (``_order_keys``): -0.0 ranks below +0.0, NaN is
+    unscored, so the maximum is one of the block's logits bit for bit.
+    """
+    queries, width = logits.shape
+    blocks = width // _BLOCK_ROWS
+    columns = torch.arange(blocks * _BLOCK_ROWS, device=logits.device)
+    live = live_widths.to(torch.int64).clamp(0, blocks * _BLOCK_ROWS)
+    values = logits[:, : blocks * _BLOCK_ROWS]
+    values = values.masked_fill(
+        (columns[None, :] >= live[:, None]) | ~(values > -torch.inf), -torch.inf
+    )
+    keys = _order_keys(values).view(queries, blocks, _BLOCK_ROWS).amax(dim=2)
+    counts = ((live + _BLOCK_ROWS - 1) // _BLOCK_ROWS).clamp(max=blocks)
+    return _order_values(keys), counts.to(torch.int32)
+
+
+def _order_keys(values):
+    # The selector's monotone FP32 -> integer map, in int64.
+    bits = values.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(bits >= 1 << 31, bits ^ 0xFFFFFFFF, bits ^ (1 << 31))
+
+
+def _order_values(keys):
+    bits = torch.where(keys >= 1 << 31, keys ^ (1 << 31), keys ^ 0xFFFFFFFF)
+    return (
+        torch.where(bits >= 1 << 31, bits - (1 << 32), bits)
+        .to(torch.int32)
+        .view(torch.float32)
+    )
+
+
+def select_rows_ordered_torch(values, candidates, live_widths, topk, row_out, row_lens):
+    """``select_rows_torch`` with the gfx950 selector's order: larger order
+    key first, then the lower column (equal logits keep the lowest columns)."""
+    queries, width = values.shape
+    values = values.clone()
+    if live_widths is not None:
+        live = live_widths.to(torch.int64).clamp(0, width)
+        columns = torch.arange(width, device=values.device)
+        values.masked_fill_(columns[None, :] >= live[:, None], -torch.inf)
+    values.masked_fill_(~(values > -torch.inf), -torch.inf)
+    take = min(int(topk), width)
+    order = torch.sort(_order_keys(values), dim=1, descending=True, stable=True)
+    columns = order.indices[:, :take]
+    _write_selected_rows(
+        values.gather(1, columns), columns, candidates, row_out, row_lens
+    )
+
+
+def select_rows_two_level_torch(logits, live_widths, topk, row_out, row_lens):
+    """The two-level chain over full logits; the same ids as one level.
+
+    Selects each row's ``topk`` best 8-column blocks by block maximum, then
+    its ``topk`` best columns among those blocks' columns, both with
+    ``select_rows_ordered_torch``. Exact: order columns by (order key
+    descending, column ascending). A block's best column is its first column
+    of maximal key, so ordering blocks by (maximum descending, block
+    ascending) orders their best columns. A column whose block is not among
+    the top ``topk`` blocks has the ``topk`` better blocks' best columns
+    ahead of it, so it is not among the top ``topk`` columns; every top
+    column is rescored. Rows with fewer than ``topk`` finite blocks keep them
+    all. The ids, their order, the boundary ties and the lengths equal
+    ``select_rows_ordered_torch`` over the whole row.
+    """
+    queries = logits.shape[0]
+    if live_widths is None:
+        live_widths = torch.full((queries,), logits.shape[1], device=logits.device)
+    block_max, counts = block_maxima_torch(logits, live_widths)
+    keep = min(int(topk), block_max.shape[1])
+    block_ids = torch.empty((queries, keep), dtype=torch.int32, device=logits.device)
+    block_lens = torch.empty((queries,), dtype=torch.int32, device=logits.device)
+    select_rows_ordered_torch(block_max, None, counts, keep, block_ids, block_lens)
+    rescored = _candidate_logits_torch(logits, live_widths, block_ids)
+    select_rows_ordered_torch(rescored, block_ids, None, topk, row_out, row_lens)
+
+
+def _candidate_logits_torch(logits, live_widths, block_ids):
+    # Column c of a row's candidates is logits column block_ids[c // 8] * 8 +
+    # c % 8; -inf for a -1 block or a column past the live width, as the
+    # candidate scorer writes it.
+    lane = torch.arange(_BLOCK_ROWS, device=logits.device)
+    columns = block_ids.to(torch.int64)[:, :, None] * _BLOCK_ROWS + lane
+    columns = columns.flatten(1)
+    values = logits.gather(1, columns.clamp(0, logits.shape[1] - 1))
+    live = live_widths.to(torch.int64).clamp(0, logits.shape[1])
+    return values.masked_fill(
+        (block_ids.to(torch.int64).repeat_interleave(_BLOCK_ROWS, dim=1) < 0)
+        | (columns >= live[:, None]),
+        -torch.inf,
+    )
+
+
+def _two_level_applies(
+    mode, candidate_blocks, need, topk, index_metadata, launch_block_scores
+):
+    """Whether a Full call selects its rows from block maxima (two levels)."""
+    if launch_block_scores is None or mode == "off" or candidate_blocks is not None:
+        return False
+    if need < _TWO_LEVEL_MIN_COLUMNS or need % _BLOCK_ROWS or int(topk) > 512:
+        return False
+    if mode == "all":
+        return True
+    # Decode and verify windows carry index metadata whose rows may each
+    # address their own history (no prefill history runs).
+    return index_metadata is not None and (
+        getattr(index_metadata, "history_rows", ()) is None
+    )
+
+
+def _select_two_level(
+    values,
+    scales,
+    folded,
+    cache_2d,
+    table,
+    visible,
+    topk,
+    candidate_topk,
+    row_out,
+    row_lens,
+    block_out,
+    block_lens,
+    score_chunk_size,
+    launch_block_scores,
+    launch_logits,
+    select_rows,
+    select_blocks_from_maxima,
+):
+    """One query tile of the two-level chain (``select_rows_two_level_torch``).
+
+    ``launch_block_scores`` writes the tile's 8-row block maxima and counts;
+    ``select_rows`` picks each row's ``topk`` best blocks; ``launch_logits``
+    rescores their rows as candidate columns and ``select_rows`` picks the
+    rows. A candidate source then pins each row's newest block and selects
+    ``candidate_topk`` blocks from the same maxima
+    (``select_blocks_from_maxima``, the ``index_block_select`` contract).
+    """
+    queries = values.shape[0]
+    device = values.device
+    blocks = int(table.shape[1]) * _PAGE_SIZE // _BLOCK_ROWS
+    keep = min(topk, blocks)
+    block_max = torch.empty((queries, blocks), dtype=torch.float32, device=device)
+    block_count = torch.empty((queries,), dtype=torch.int32, device=device)
+    launch_block_scores(
+        values, scales, folded, cache_2d, table, visible, block_max, block_count
+    )
+    block_ids = torch.empty((queries, keep), dtype=torch.int32, device=device)
+    kept = torch.empty((queries,), dtype=torch.int32, device=device)
+    select_rows(block_max, None, block_count, keep, block_ids, kept)
+    logits = torch.empty(
+        (queries, keep * _BLOCK_ROWS), dtype=torch.float32, device=device
+    )
+    launch_logits(
+        values,
+        scales,
+        folded,
+        cache_2d,
+        table,
+        visible,
+        block_ids,
+        logits,
+        score_chunk_size,
+    )
+    select_rows(logits, block_ids, None, topk, row_out, row_lens)
+    if candidate_topk:
+        select_blocks_from_maxima(
+            block_max,
+            block_count,
+            visible,
+            candidate_topk,
+            block_out,
+            block_lens,
+            visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+        )
+
+
 def run_dsv41_csa2_index_topk(
     index_q,
     weights,
@@ -207,6 +412,8 @@ def run_dsv41_csa2_index_topk(
     launch_logits,
     select_rows,
     select_blocks,
+    launch_block_scores=None,
+    select_blocks_from_maxima=None,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -214,8 +421,12 @@ def run_dsv41_csa2_index_topk(
     writes every column the selections read (-inf where nothing is scored);
     ``select_rows`` has the ``select_rows_torch`` contract and
     ``select_blocks`` the ``index_block_select`` contract.
+    ``launch_block_scores`` (None: one level only) writes a tile's 8-row
+    block maxima and counts (``block_maxima_torch`` of the logits
+    ``launch_logits`` would write) and ``select_blocks_from_maxima`` selects
+    candidate blocks from them; ``_two_level_applies`` picks the two-level
+    chain (``_select_two_level``), which selects the same ids.
     """
-    del index_metadata
     out = _index_topk_outputs(
         index_q,
         weights,
@@ -266,6 +477,15 @@ def run_dsv41_csa2_index_topk(
     q, w, _shards = _index_gather_heads(index_q, weights, process_group)
     values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
     budget = _logits_budget_bytes()
+    two_level = _two_level_applies(
+        _TWO_LEVEL_MODE,
+        candidate_blocks,
+        need,
+        topk,
+        index_metadata,
+        launch_block_scores,
+    )
+    del index_metadata
 
     for start in range(0, tokens, query_chunk_size):
         end = min(start + query_chunk_size, tokens)
@@ -281,6 +501,32 @@ def run_dsv41_csa2_index_topk(
             else candidate_blocks[start:end].contiguous()
         )
         queries = end - start
+        if two_level:
+            # Scratch per row: block maxima plus the rescored candidate rows.
+            tile_width = need // _BLOCK_ROWS + min(int(topk), need // _BLOCK_ROWS) * 8
+            tile = _score_query_tile(queries, tile_width, budget)
+            for begin in range(start, end, tile):
+                stop = min(begin + tile, end)
+                _select_two_level(
+                    values[begin:stop],
+                    scales[begin:stop],
+                    folded[begin:stop],
+                    cache_2d,
+                    table[begin - start : stop - start],
+                    visible[begin - start : stop - start],
+                    int(topk),
+                    int(candidate_topk),
+                    row_out[begin:stop],
+                    row_lens[begin:stop],
+                    block_out[begin:stop],
+                    block_lens[begin:stop],
+                    score_chunk_size,
+                    launch_block_scores,
+                    launch_logits,
+                    select_rows,
+                    select_blocks_from_maxima,
+                )
+            continue
         width = need
         score_query_tile = _score_query_tile(queries, width, budget)
         for query_begin in range(0, queries, score_query_tile):
@@ -349,6 +595,18 @@ def launch_gfx950_logits(
     )
 
 
+def launch_gfx950_block_scores(
+    values, scales, w, cache_2d, table, visible, block_max, block_count
+):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        dsv41_index_block_scores_gfx950,
+    )
+
+    dsv41_index_block_scores_gfx950(
+        values, scales, w, cache_2d, table, visible, block_max, block_count
+    )
+
+
 def launch_gfx1250_logits(
     values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
 ):
@@ -391,6 +649,31 @@ def select_blocks_gfx950(
 
     launch_gluon_dsv41_index_block_select_gfx950(
         logits, visible, candidate_topk, block_out, block_lens, visible_capacity
+    )
+
+
+def select_blocks_maxima_gfx950(
+    block_max,
+    block_count,
+    visible,
+    candidate_topk,
+    block_out,
+    block_lens,
+    *,
+    visible_capacity,
+):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_index_block_select_maxima_gfx950,
+    )
+
+    launch_gluon_dsv41_index_block_select_maxima_gfx950(
+        block_max,
+        block_count,
+        visible,
+        candidate_topk,
+        block_out,
+        block_lens,
+        visible_capacity,
     )
 
 
