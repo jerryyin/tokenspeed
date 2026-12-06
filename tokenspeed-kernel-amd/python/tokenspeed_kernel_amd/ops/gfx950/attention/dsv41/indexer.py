@@ -1084,6 +1084,35 @@ def _walk_pages(table_rows, tile_start, table_width, ROWS: gl.constexpr):
 
 
 @gluon.jit
+def _walk_page_keys(
+    cache,
+    page,
+    tile_start,
+    end,
+    page_stride_bytes,
+    num_pages,
+    dot_b_layout: gl.constexpr,
+    b_scale_layout: gl.constexpr,
+):
+    """``_load_page_keys`` that reads nothing for an invalid page.
+
+    A window row past its request's history (or a padding row) addresses
+    page -1 there; its columns score -inf, so its tile is not loaded.
+    """
+    valid = (page >= 0) & (page < num_pages)
+    return _load_page_keys(
+        cache,
+        page,
+        tile_start,
+        gl.where(valid, end, 0),
+        page_stride_bytes,
+        num_pages,
+        dot_b_layout,
+        b_scale_layout,
+    )
+
+
+@gluon.jit
 def _walk_keys(
     cache,
     pages,
@@ -1099,10 +1128,12 @@ def _walk_keys(
 
     Rows are request-major, so a window of up to ``ROWS`` rows spans one or
     two requests when a request has at least ``ROWS - 1`` rows: both tiles
-    are in flight before the scores that use them. The last row's tile is
-    loaded only when its page differs from the first row's.
+    are in flight before the scores that use them. The last row's tile reads
+    nothing (its loads are masked off) when its page is the first row's.
+    Both loads are unconditional: a key tile chosen by a branch would be
+    carried through a phi of its bytes, which the compiler unpacks.
     """
-    key_a, scales_a, ok_a = _load_page_keys(
+    key_a, scales_a, ok_a = _walk_page_keys(
         cache,
         pages[0],
         tile_start,
@@ -1112,20 +1143,16 @@ def _walk_keys(
         dot_b_layout,
         b_scale_layout,
     )
-    key_b = key_a
-    scales_b = scales_a
-    ok_b = ok_a
-    if pages[ROWS - 1] != pages[0]:
-        key_b, scales_b, ok_b = _load_page_keys(
-            cache,
-            pages[ROWS - 1],
-            tile_start,
-            end,
-            page_stride_bytes,
-            num_pages,
-            dot_b_layout,
-            b_scale_layout,
-        )
+    key_b, scales_b, ok_b = _walk_page_keys(
+        cache,
+        pages[ROWS - 1],
+        tile_start,
+        gl.where(pages[ROWS - 1] != pages[0], end, 0),
+        page_stride_bytes,
+        num_pages,
+        dot_b_layout,
+        b_scale_layout,
+    )
     return key_a, scales_a, ok_a, key_b, scales_b, ok_b
 
 
@@ -1150,42 +1177,64 @@ def _walk_tile(
     b_scale_layout: gl.constexpr,
     block_layout: gl.constexpr,
 ):
-    """Score one 32-column tile for every window row; store its 4 block maxima."""
+    """Score one 32-column tile for every window row; store its 4 block maxima.
+
+    A row scores the first row's tile when it shares its page, else the last
+    row's, else (a third request in the window) its own, unprefetched tile.
+    The branches choose scores, not key bytes.
+    """
     key_a, scales_a, ok_a, key_b, scales_b, ok_b = keys
     columns = tile_start + gl.arange(0, _BLOCK_N, layout=gl.SliceLayout(0, mfma_layout))
     for r in gl.static_range(ROWS):
-        key = key_a
-        key_scales = scales_a
-        page_ok = ok_a
-        if r > 0:
-            if pages[r] != pages[0]:
-                key = key_b
-                key_scales = scales_b
-                page_ok = ok_b
-                if pages[r] != pages[ROWS - 1]:
-                    # A third request in the window: its own, unprefetched tile.
-                    key, key_scales, page_ok = _load_page_keys(
-                        cache,
-                        pages[r],
-                        tile_start,
-                        end,
-                        page_stride_bytes,
-                        num_pages,
-                        dot_b_layout,
-                        b_scale_layout,
-                    )
         query_0, query_scale_0, weight_0, query_1, query_scale_1, weight_1 = queries[r]
-        scores = _qtile_score(
-            query_0,
-            query_scale_0,
-            weight_0,
-            query_1,
-            query_scale_1,
-            weight_1,
-            key,
-            key_scales,
-            mfma_layout,
-        )
+        if pages[r] == pages[0]:
+            scores = _qtile_score(
+                query_0,
+                query_scale_0,
+                weight_0,
+                query_1,
+                query_scale_1,
+                weight_1,
+                key_a,
+                scales_a,
+                mfma_layout,
+            )
+            page_ok = ok_a
+        elif pages[r] == pages[ROWS - 1]:
+            scores = _qtile_score(
+                query_0,
+                query_scale_0,
+                weight_0,
+                query_1,
+                query_scale_1,
+                weight_1,
+                key_b,
+                scales_b,
+                mfma_layout,
+            )
+            page_ok = ok_b
+        else:
+            key, key_scales, page_ok = _walk_page_keys(
+                cache,
+                pages[r],
+                tile_start,
+                end,
+                page_stride_bytes,
+                num_pages,
+                dot_b_layout,
+                b_scale_layout,
+            )
+            scores = _qtile_score(
+                query_0,
+                query_scale_0,
+                weight_0,
+                query_1,
+                query_scale_1,
+                weight_1,
+                key,
+                key_scales,
+                mfma_layout,
+            )
         # Columns the row cannot see, invalid pages and NaN are -inf, as the
         # selector, which counts only logits > -inf, treats them.
         live = (columns < seen[r]) & page_ok & (scores > -float("inf"))
@@ -1315,12 +1364,14 @@ def gluon_dsv41_index_block_scores_gfx950(
             dot_b_layout,
             b_scale_layout,
         )
+        next_pages = _walk_pages(table_rows, chunk_start + _BLOCK_N, table_width, ROWS)
+        # Pages are loaded two tiles ahead and keys one tile ahead, so neither
+        # the page lookups nor the key loads wait in front of a tile's MFMAs
+        # (loads past the chunk are masked off).
         for tile_offset in range(0, CHUNK_N, _BLOCK_N):
             tile_start = chunk_start + tile_offset
-            # The next tile's pages and keys are in flight during this
-            # tile's MFMAs (none past the chunk: its loads are masked).
-            next_pages = _walk_pages(
-                table_rows, tile_start + _BLOCK_N, table_width, ROWS
+            later_pages = _walk_pages(
+                table_rows, tile_start + 2 * _BLOCK_N, table_width, ROWS
             )
             next_keys = _walk_keys(
                 index_k_cache,
@@ -1355,6 +1406,7 @@ def gluon_dsv41_index_block_scores_gfx950(
             )
             pages = next_pages
             keys = next_keys
+            next_pages = later_pages
 
 
 def block_scores_grid_gfx950(queries, width, rows_per_cta=_WALK_ROWS):
