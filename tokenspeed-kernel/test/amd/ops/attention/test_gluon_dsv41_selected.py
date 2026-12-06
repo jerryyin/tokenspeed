@@ -379,3 +379,350 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
         for tokens in rows:
             run(tokens)
     torch.cuda.synchronize()
+
+
+# The opt-in eight-wave kernel (selected_waves.py): device-free checks of its
+# plan, switch, dispatch and compiled resources, then GPU checks against the
+# torch reference and the four-wave kernel.
+
+
+def _gfx950_selected():
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 eight-wave selected attention")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        selected,
+        selected_waves,
+    )
+
+    return selected, selected_waves
+
+
+@pytest.mark.parametrize(
+    ("heads", "swa_width", "global_width", "plan"),
+    [
+        (64, 128, 512, (2, 8)),  # served ratio-1/2 layers
+        (64, 128, 0, (2, 1)),  # SWA-only layers
+        (128, 128, 512, (2, 8)),  # two 64-head blocks
+        (64, 4, 3, (1, 1)),
+        (64, 256, 1024, (4, 16)),
+        (64, 129, 513, (4, 16)),  # 3 and 9 tiles round up to powers of two
+        (16, 128, 512, None),  # padded TP>1 layouts keep the four-wave kernel
+        (48, 128, 512, None),
+        (96, 128, 512, None),
+        (64, 257, 512, None),  # slot lists past the LDS staging
+        (64, 128, 1025, None),
+        (64, 0, 512, None),
+    ],
+)
+def test_selected_waves_plan(heads, swa_width, global_width, plan):
+    selected, _ = _gfx950_selected()
+    assert selected.selected_waves_plan(heads, swa_width, global_width) == plan
+
+
+def test_selected_waves_switch_is_off_by_default():
+    selected, _ = _gfx950_selected()
+    import os
+
+    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_WAVES", "0") == "1"
+    assert selected._waves_default is expected
+    with selected.use_selected_waves(True):
+        assert selected._waves_default is True
+        with selected.use_selected_waves(False):
+            assert selected._waves_default is False
+        assert selected._waves_default is True
+    assert selected._waves_default is expected
+
+
+class _HostTensor(torch.Tensor):
+    """A CPU tensor the launcher's device check accepts (no kernel runs)."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+def _host(t):
+    return None if t is None else t.as_subclass(_HostTensor)
+
+
+def _host_decode_args(rows, heads, with_global, with_rope):
+    q = torch.zeros((rows, heads, 512), dtype=torch.bfloat16)
+    args = [
+        q,
+        torch.zeros((16, 64, 528), dtype=torch.uint8),
+        torch.zeros((rows, 128), dtype=torch.int32),
+        torch.zeros((rows,), dtype=torch.int32),
+        torch.zeros((16, 64, 288), dtype=torch.uint8) if with_global else None,
+        torch.zeros((rows, 512), dtype=torch.int32) if with_global else None,
+        torch.zeros((rows,), dtype=torch.int32) if with_global else None,
+        torch.zeros((heads,), dtype=torch.float32),
+        512**-0.5,
+        None,
+        256,
+        None,
+        None,
+        None,
+    ]
+    rope = {}
+    if with_rope:
+        rope = {
+            "rope_positions": _host(torch.zeros((rows,), dtype=torch.int64)),
+            "rope_cos_sin": _host(torch.zeros((4096, 64), dtype=torch.float32)),
+        }
+    return [_host(a) if isinstance(a, torch.Tensor) else a for a in args], rope
+
+
+class _Record:
+    """kernel[grid](...) records the launch, or compiles it with
+    ``warmup`` (no device: the platform stand-in's Triton driver)."""
+
+    def __init__(self, name, launches, kernel=None):
+        self.name, self.launches, self.kernel = name, launches, kernel
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            compiled = None
+            if self.kernel is not None:
+                compiled = self.kernel.warmup(*args, grid=grid, **kwargs)
+            self.launches.append((self.name, grid, kwargs, compiled))
+
+        return launch
+
+
+def _record_launches(monkeypatch, selected, selected_waves, compile_kernels=False):
+    launches = []
+    for module, name in (
+        (selected, "gluon_dsv41_selected_attention_gfx950"),
+        (selected, "gluon_dsv41_selected_attention_reduce_gfx950"),
+        (selected_waves, "gluon_dsv41_selected_attention_waves_gfx950"),
+    ):
+        kernel = getattr(module, name)
+        monkeypatch.setattr(
+            module,
+            name,
+            _Record(name, launches, kernel if compile_kernels else None),
+        )
+    return launches
+
+
+@pytest.mark.parametrize(
+    ("rows", "heads", "with_global", "waves", "expected"),
+    [
+        # Graph bucket 768 rows: one split, no reduce.
+        (768, 64, True, True, [("waves", (768, 1, 1))]),
+        (768, 64, False, True, [("waves", (768, 1, 1))]),
+        (522, 64, True, True, [("waves", (522, 1, 1))]),  # a Mix round's rows
+        (252, 64, True, True, [("waves", (252, 1, 1))]),
+        # Few rows split over workgroups: the four-wave reduce merges them.
+        (6, 64, True, True, [("waves", (6, 10, 1)), ("reduce", (6, 4, 8))]),
+        (6, 64, False, True, [("waves", (6, 2, 1)), ("reduce", (6, 4, 8))]),
+        (24, 128, True, True, [("waves", (24, 5, 2)), ("reduce", (24, 8, 8))]),
+        # Switch off, or a shape the plan refuses: the four-wave kernel.
+        (768, 64, True, False, [("four", (768, 1, 1))]),
+        (768, 16, True, True, [("four", (768, 1, 1))]),
+        (6, 48, True, True, [("four", (6, 10, 1)), ("reduce", (6, 3, 8))]),
+    ],
+)
+def test_selected_waves_dispatch(
+    monkeypatch, rows, heads, with_global, waves, expected
+):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(rows, heads, with_global, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, waves=waves)
+    short = {
+        "gluon_dsv41_selected_attention_waves_gfx950": "waves",
+        "gluon_dsv41_selected_attention_gfx950": "four",
+        "gluon_dsv41_selected_attention_reduce_gfx950": "reduce",
+    }
+    assert [(short[name], tuple(grid)) for name, grid, _, _ in launches] == expected
+    for name, _, kwargs, _ in launches:
+        if short[name] == "waves":
+            assert kwargs["num_warps"] == 8
+            assert (kwargs["SWA_TILES"], kwargs["GLOBAL_TILES"]) == (
+                (2, 8) if with_global else (2, 1)
+            )
+            assert kwargs["HAS_GLOBAL"] is with_global
+            assert kwargs["ROPE_DIM"] == 64
+        if short[name] == "reduce" and short[launches[0][0]] == "waves":
+            # Every 16-head group of a 64-head block is active.
+            assert kwargs["HEAD_GROUPS"] == 4
+
+
+def test_selected_waves_switch_selects_kernel(monkeypatch):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(768, 64, True, True)
+    with selected.use_selected_waves(True):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope)
+    with selected.use_selected_waves(False):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope)
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, waves=True)
+    assert [name for name, _, _, _ in launches] == [
+        "gluon_dsv41_selected_attention_waves_gfx950",
+        "gluon_dsv41_selected_attention_gfx950",
+        "gluon_dsv41_selected_attention_waves_gfx950",
+    ]
+
+
+def _amdhsa(asm, field):
+    import re
+
+    match = re.search(rf"^\s*{re.escape(field)}\s+(\d+)", asm, re.MULTILINE)
+    assert match, field
+    return int(match.group(1))
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope"),
+    [(768, True, True), (768, False, True), (768, True, False), (6, True, True)],
+)
+def test_selected_waves_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope
+):
+    """Compiled for gfx950 without a device: at most 256 registers a wave (8
+    waves fill 2 a SIMD), no spill or scratch, LDS within 160 KiB, and the
+    tile loop waits for one tile's 5 copies a lane (vmcnt(5)), not for every
+    copy in flight."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope = _host_decode_args(rows, 64, with_global, with_rope)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, waves=True)
+    name, _, _, compiled = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    asm = compiled.asm["amdgcn"]
+    registers = _amdhsa(asm, ".amdhsa_next_free_vgpr")
+    assert registers <= 256
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "s_waitcnt vmcnt(5)" in asm
+
+
+def _launch_selected(q, sink, segments, waves, rope=None):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    (swa, swa_slots, swa_lens, _), *rest = segments
+    if rest:
+        (glob, global_slots, global_lens, _) = rest[0]
+    else:
+        glob = global_slots = global_lens = None
+    return selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        swa,
+        swa_slots,
+        swa_lens,
+        glob,
+        global_slots,
+        global_lens,
+        sink,
+        512**-0.5,
+        None,
+        256,
+        None,
+        None,
+        None,
+        **(rope or {}),
+        waves=waves,
+    )
+
+
+def _waves_shape(tokens, heads, with_global, with_rope, live=None):
+    return pytest.param(
+        tokens,
+        heads,
+        with_global,
+        with_rope,
+        live,
+        id=f"{tokens}-{heads}-{'global' if with_global else 'swa'}"
+        f"-{'rope' if with_rope else 'plain'}" + (f"-live{live}" if live else ""),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "with_rope", "live"),
+    [
+        _waves_shape(6, 64, True, True),  # split over 10 workgroups + reduce
+        _waves_shape(24, 64, True, False),
+        _waves_shape(48, 64, False, True),  # SWA-only layers, split
+        _waves_shape(192, 64, True, True),  # one split
+        _waves_shape(6, 128, True, True),  # two 64-head blocks
+        _waves_shape(252, 64, True, True),
+        _waves_shape(522, 64, True, True),  # a Mix round's eager rows
+        _waves_shape(768, 64, True, True, 498),  # decode graph bucket, padded
+        _waves_shape(768, 64, False, True, 498),
+    ],
+)
+def test_selected_waves_matches_reference_and_four_wave(
+    tokens, heads, with_global, with_rope, live
+):
+    """GPU only: the eight-wave kernel against the gathered torch softmax and
+    against the four-wave kernel (same dequant, BF16 P and FP32 softmax, so
+    within one BF16 rounding of it)."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 17)
+    if not with_global:
+        segments = segments[:1]
+    if live is not None:
+        # Graph rows past the live batch select nothing.
+        for _, slots, lens, _ in segments:
+            slots[live:] = -1
+            lens[live:] = 0
+    q, sink = _padded_query(tokens, heads, heads, device, 19)
+    rope = None
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        angles = torch.randn((tokens + 5, 32), dtype=torch.float32, device=device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
+    expected = _gather_softmax(q, sink, segments).bfloat16()
+    if with_rope:
+        expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
+    four = _launch_selected(q, sink, segments, False, rope)
+    out = _launch_selected(q, sink, segments, True, rope)
+    torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
+    torch.testing.assert_close(out, four, rtol=0.008, atol=0.001)
+    if live is not None:
+        assert torch.count_nonzero(out[live:]).item() == 0
+
+
+def test_selected_waves_no_recompile_across_rows():
+    """GPU only: row counts (split or not, padded or not) reuse one compiled
+    eight-wave kernel and one reduce."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, selected_waves = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(768, device, 23)
+    q, sink = _padded_query(768, 64, 64, device, 29)
+    positions = torch.arange(768, dtype=torch.int64, device=device)
+    angles = torch.randn((768, 32), dtype=torch.float32, device=device)
+    rope = {
+        "rope_positions": positions,
+        "rope_cos_sin": torch.cat((angles.cos(), -angles.sin()), dim=1),
+    }
+
+    def run(rows):
+        cut = [(c, s[:rows], n[:rows], f) for c, s, n, f in segments]
+        _launch_selected(
+            q[:rows],
+            sink,
+            cut,
+            True,
+            {k: (v[:rows] if k == "rope_positions" else v) for k, v in rope.items()},
+        )
+
+    for rows in (6, 768):
+        run(rows)
+    with assert_no_triton_compile(
+        selected_waves.gluon_dsv41_selected_attention_waves_gfx950,
+        selected.gluon_dsv41_selected_attention_reduce_gfx950,
+    ):
+        for rows in (1, 5, 17, 24, 96, 252, 258, 498, 510, 516, 522):
+            run(rows)
+    torch.cuda.synchronize()
