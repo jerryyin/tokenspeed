@@ -39,12 +39,18 @@ See the "DeepSeek V4.1 selected attention" section of ``ops/README.md``.
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
-__all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
+__all__ = [
+    "launch_gluon_dsv41_selected_attention_gfx950",
+    "selected_waves_plan",
+    "use_selected_waves",
+]
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
@@ -61,6 +67,38 @@ _MAX_SPLITS = 16
 _REDUCE_DIM_BLOCK = 64
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
+# The opt-in eight-wave kernel (selected_waves.py) stages a row's slot list in
+# LDS: at most 256 SWA and 1024 global slots a row.
+_WAVES_ENV = "TOKENSPEED_DSV41_SELECTED_WAVES"
+_WAVES_MAX_SWA_TILES = 4
+_WAVES_MAX_GLOBAL_TILES = 16
+_waves_default = os.environ.get(_WAVES_ENV, "0") == "1"
+
+
+def selected_waves_plan(heads, swa_width, global_width):
+    """The eight-wave kernel's (SWA_TILES, GLOBAL_TILES) LDS slot-list tiles
+    (powers of two) for these shapes, or None when it does not apply: it
+    needs whole 64-head blocks and at most 256 SWA / 1024 global slots."""
+    if heads < 64 or heads % 64 != 0 or swa_width < 1 or global_width < 0:
+        return None
+    swa_tiles = triton.next_power_of_2(triton.cdiv(swa_width, _TILE_K))
+    global_tiles = triton.next_power_of_2(max(1, triton.cdiv(global_width, _TILE_K)))
+    if swa_tiles > _WAVES_MAX_SWA_TILES or global_tiles > _WAVES_MAX_GLOBAL_TILES:
+        return None
+    return swa_tiles, global_tiles
+
+
+@contextlib.contextmanager
+def use_selected_waves(enabled):
+    """Make launches that pass no ``waves`` take (or not) the eight-wave
+    kernel inside the block; the default is ``TOKENSPEED_DSV41_SELECTED_WAVES``
+    at import (off unless "1")."""
+    global _waves_default
+    saved, _waves_default = _waves_default, bool(enabled)
+    try:
+        yield
+    finally:
+        _waves_default = saved
 
 
 @gluon.jit
@@ -1495,12 +1533,19 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     prefill_indices,
     rope_positions=None,
     rope_cos_sin=None,
+    *,
+    waves=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
     With ``rope_positions`` [tokens] and an FP32 ``rope_cos_sin`` table
     [positions, rope_dim] (inverse signs), the output tail is also rotated, as
     ``rope_inplace`` would do afterwards. Paged decode inputs only.
+
+    ``waves=True`` (or ``None`` with ``TOKENSPEED_DSV41_SELECTED_WAVES=1`` /
+    ``use_selected_waves(True)``) runs the eight-wave DMA-ring kernel of
+    ``selected_waves.py`` where ``selected_waves_plan`` allows it; it uses the
+    same split rule and reduce kernel.
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
@@ -1610,6 +1655,32 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         global_page_stride = 0
         global_slot_stride = 0
 
+    plan = None
+    if _waves_default if waves is None else waves:
+        plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
+    if plan is not None:
+        return _launch_waves(
+            q,
+            swa_cache,
+            swa_slots_i,
+            swa_lens_i,
+            global_cache_u8,
+            global_slots_i,
+            global_lens_i,
+            global_width,
+            global_capacity,
+            global_page_stride,
+            global_slot_stride,
+            has_global,
+            sink,
+            scale,
+            out,
+            rope,
+            rope_positions,
+            rope_cos_sin,
+            plan,
+        )
+
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
     head_blocks = triton.cdiv(q.shape[1], head_groups * _BLOCK_H)
     tokens = q.shape[0]
@@ -1618,14 +1689,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     max_tiles = triton.cdiv(swa_slots_i.shape[1], _TILE_K) + triton.cdiv(
         global_width, _TILE_K
     )
-    splits = max(
-        1,
-        min(
-            _MAX_SPLITS,
-            max_tiles,
-            _TARGET_CTAS // (tokens * head_blocks),
-        ),
-    )
+    splits = _splits(tokens, head_blocks, max_tiles)
     if splits > 1:
         heads = q.shape[1]
         part_stats = torch.empty(
@@ -1706,6 +1770,127 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_cos_sin.stride(0) if rope else 0,
             BLOCK_H=_BLOCK_H,
             HEAD_GROUPS=head_groups,
+            MAX_SPLITS=_MAX_SPLITS,
+            HEAD_DIM=_HEAD_DIM,
+            DIM_BLOCK=_REDUCE_DIM_BLOCK,
+            ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+            num_warps=4,
+        )
+    return out
+
+
+def _splits(tokens, head_blocks, max_tiles):
+    """Workgroups a row's selected tiles split over: enough to fill the 256
+    CUs once, from shapes only (never lengths)."""
+    return max(1, min(_MAX_SPLITS, max_tiles, _TARGET_CTAS // (tokens * head_blocks)))
+
+
+def _launch_waves(
+    q,
+    swa_cache,
+    swa_slots_i,
+    swa_lens_i,
+    global_cache_u8,
+    global_slots_i,
+    global_lens_i,
+    global_width,
+    global_capacity,
+    global_page_stride,
+    global_slot_stride,
+    has_global,
+    sink,
+    scale,
+    out,
+    rope,
+    rope_positions,
+    rope_cos_sin,
+    plan,
+):
+    """Launch the eight-wave kernel (and the reduce for split rows)."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
+        WAVES_NUM_WARPS,
+        gluon_dsv41_selected_attention_waves_gfx950,
+    )
+
+    tokens, heads = q.shape[0], q.shape[1]
+    head_blocks = heads // 64
+    max_tiles = triton.cdiv(swa_slots_i.shape[1], _TILE_K) + triton.cdiv(
+        global_width, _TILE_K
+    )
+    splits = _splits(tokens, head_blocks, max_tiles)
+    if splits > 1:
+        part_stats = torch.empty(
+            (tokens, splits, heads, 2), dtype=torch.float32, device=q.device
+        )
+        part_acc = torch.empty(
+            (tokens, splits, heads, _HEAD_DIM), dtype=torch.float32, device=q.device
+        )
+        part_active = torch.empty(
+            (tokens, head_blocks), dtype=torch.int32, device=q.device
+        )
+    else:
+        part_stats = part_acc = sink
+        part_active = swa_lens_i
+    swa_tiles, global_tiles = plan
+    gluon_dsv41_selected_attention_waves_gfx950[(tokens, splits, head_blocks)](
+        q,
+        swa_cache,
+        swa_slots_i,
+        swa_lens_i,
+        global_cache_u8,
+        global_slots_i,
+        global_lens_i,
+        sink,
+        out,
+        part_stats,
+        part_acc,
+        part_active,
+        q.stride(0),
+        q.stride(1),
+        swa_cache.stride(0),
+        swa_slots_i.stride(0),
+        swa_slots_i.shape[1],
+        global_page_stride,
+        global_slot_stride,
+        global_width,
+        out.stride(0),
+        out.stride(1),
+        scale,
+        swa_cache.shape[0] * _PAGE_ROWS,
+        global_capacity,
+        heads,
+        rope_positions if rope else swa_lens_i,
+        rope_cos_sin if rope else sink,
+        rope_cos_sin.stride(0) if rope else 0,
+        HAS_GLOBAL=has_global,
+        SWA_TILES=swa_tiles,
+        GLOBAL_TILES=global_tiles,
+        ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        num_warps=WAVES_NUM_WARPS,
+        num_stages=1,
+    )
+    if splits > 1:
+        # Every 16-head group is active, so the row-sum inputs are not read.
+        gluon_dsv41_selected_attention_reduce_gfx950[
+            (tokens, triton.cdiv(heads, _BLOCK_H), _HEAD_DIM // _REDUCE_DIM_BLOCK)
+        ](
+            part_stats,
+            part_acc,
+            sink,
+            swa_lens_i,
+            part_active,
+            sink,
+            out,
+            out.stride(0),
+            out.stride(1),
+            heads,
+            splits,
+            head_blocks,
+            rope_positions if rope else swa_lens_i,
+            rope_cos_sin if rope else sink,
+            rope_cos_sin.stride(0) if rope else 0,
+            BLOCK_H=_BLOCK_H,
+            HEAD_GROUPS=_HEAD_GROUPS_PER_CTA,
             MAX_SPLITS=_MAX_SPLITS,
             HEAD_DIM=_HEAD_DIM,
             DIM_BLOCK=_REDUCE_DIM_BLOCK,
