@@ -413,6 +413,10 @@ class Envs:
     # captures (HIP graphs included), joined before the routed + shared sum
     # (off: they stay on the main stream, serial with the Petit collective).
     TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM = EnvBool(False)
+    # With the switch above on, fork only in captured forwards (decode
+    # graphs); eager forwards keep the shared expert on the main stream after
+    # Petit and add no fork/join events or stream switches per MoE layer.
+    TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY = EnvBool(False)
     # InfiniBand traffic class for NVSHMEM (DeepEP all-to-all). Read in every
     # inference process entry so the value reaches NVSHMEM regardless of how
     # the process was spawned; unset leaves NVSHMEM's own default in place.
