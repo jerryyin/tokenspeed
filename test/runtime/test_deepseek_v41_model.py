@@ -920,6 +920,70 @@ def test_decoder_counts_preserve_decode_and_fused_ep_boundaries(
     assert model.decoder_collective_counts(ctx, 3) is None
 
 
+def test_petit_sub_batches_exchange_the_narrowed_decoder_counts(monkeypatch):
+    """Under Gluon Petit, fused EP exchanges no host counts, except with
+    --gluon-petit-sub-batch-tokens: the narrowed CED stage then sizes its
+    Petit calls from its own rows (a decoder layer stays one call) instead of
+    the forward's full counts; decode keeps the scheduler's counts."""
+    from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
+
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=2,
+        attn_tp_size=1,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=2,
+    )
+    manager = ProcessGroupManager()
+    created = []
+    monkeypatch.setattr(
+        manager,
+        "init_process_group",
+        lambda group, backend=None, *, name=None: created.append(
+            (group, backend, name)
+        ),
+    )
+    monkeypatch.setattr(v41, "pg_manager", manager)
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.GLUON_PETIT)
+    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+
+    def build(sub_batch_tokens):
+        monkeypatch.setitem(
+            global_server_args_dict, "gluon_petit_sub_batch_tokens", sub_batch_tokens
+        )
+        model = DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
+        # Under Gluon Petit the MoE owns the expert-parallel exchange.
+        model.layers[model.ced_decoder_start].ffn.owns_ep_communication = True
+        return model
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("this forward must not exchange host counts")
+
+    def exchange(counts, local, *, group):
+        assert group is manager.get_process_group(
+            "gloo", (0, 1), name="v41_decoder_counts"
+        )
+        counts[:] = [local, 2]
+
+    ctx = _ctx(None, 3, ForwardMode.EXTEND)
+    ctx.global_num_tokens = [9, 7]
+    monkeypatch.setattr(torch.distributed, "all_gather_object", forbidden)
+    assert build(0).decoder_collective_counts(ctx, 3) is None
+    assert created == []
+
+    model = build(2560)
+    assert created == [((0, 1), "gloo", "v41_decoder_counts")]
+    manager.register_process_group("gloo", (0, 1), object(), name="v41_decoder_counts")
+    monkeypatch.setattr(torch.distributed, "all_gather_object", exchange)
+    assert model.decoder_collective_counts(ctx, 3) == [3, 2]
+    assert ctx.global_num_tokens == [9, 7]
+    monkeypatch.setattr(torch.distributed, "all_gather_object", forbidden)
+    ctx.all_decode_or_idle = True
+    assert model.decoder_collective_counts(ctx, 3) is ctx.global_num_tokens
+
+
 def test_ordinary_dp_prefill_rejects_capture(monkeypatch, ordinary_dp_model):
     ctx = _ctx(None, 3, ForwardMode.EXTEND)
     ctx.global_num_tokens = [9, 7]
