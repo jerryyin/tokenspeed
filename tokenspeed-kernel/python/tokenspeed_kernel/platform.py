@@ -937,8 +937,9 @@ def _get_hip_runtime():
 # above that many bytes are registered in chunks of it, so an invalidation
 # re-validates one chunk. Off by default (0: one registration per tensor):
 # on MI355X one invalidated page of a 101.38 GB table cost the same KFD
-# eviction registered whole or in 1 GiB chunks (about 5 ms a GPU, THP on and
-# off; test_host_register_chunks.py --microcheck).
+# eviction registered whole or in 1 GiB chunks: about 6 ms a GPU backed by
+# transparent huge pages, about 73 ms a GPU with 4 KiB pages
+# (test_host_register_chunks.py --microcheck).
 HOST_REGISTER_CHUNK_BYTES = 0
 _HOST_REGISTER_CHUNK_ENV = "TOKENSPEED_HOST_REGISTER_CHUNK_BYTES"
 _HOST_REGISTER_ALIGN = 2 << 20
