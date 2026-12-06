@@ -229,7 +229,7 @@ def test_gpu_chunks_continue_one_device_base_and_gather_across_boundaries(
 #   python3 test_host_register_chunks.py --microcheck [--table-gib 101.38] \
 #       [--chunk-bytes 0 --chunk-bytes 1073741824] [--flips 20] [--interval 5] [--out FILE]
 
-_PROT_READ, _PROT_WRITE, _MADV_HUGEPAGE = 0x1, 0x2, 14
+_PROT_READ, _PROT_WRITE, _MADV_HUGEPAGE, _MADV_NOHUGEPAGE = 0x1, 0x2, 14, 15
 
 
 _KFD_PROC = "/sys/class/kfd/kfd/proc"
@@ -277,6 +277,15 @@ def _evicted_ms() -> dict[str, int]:
     return out
 
 
+def _anon_huge_bytes() -> int:
+    """This process's anonymous memory in transparent huge pages."""
+    with open("/proc/self/smaps_rollup") as handle:
+        for line in handle:
+            if line.startswith("AnonHugePages:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
 def _invalidate_page(libc, address: int) -> None:
     page = address & ~(mmap.PAGESIZE - 1)
     for prot in (_PROT_READ, _PROT_READ | _PROT_WRITE):
@@ -297,7 +306,9 @@ def microcheck(args) -> dict:
     t0 = time.monotonic()
     buffer = np.empty(nbytes, dtype=np.uint8)
     libc.madvise(
-        ctypes.c_void_p(buffer.ctypes.data), ctypes.c_size_t(nbytes), _MADV_HUGEPAGE
+        ctypes.c_void_p(buffer.ctypes.data),
+        ctypes.c_size_t(nbytes),
+        _MADV_HUGEPAGE if args.thp == "on" else _MADV_NOHUGEPAGE,
     )
     buffer.fill(0)
     table = torch.from_numpy(buffer).view(-1, width)
@@ -341,6 +352,8 @@ def microcheck(args) -> dict:
 
     report = {
         "table_bytes": nbytes,
+        "thp": args.thp,
+        "anon_huge_bytes": _anon_huge_bytes(),
         "fill_s": round(fill_s, 2),
         "pid": os.getpid(),
         "kfd_dir": _KFD_DIR[0],
@@ -430,6 +443,13 @@ if __name__ == "__main__":
     )
     parser.add_argument("--gathers", type=int, default=50, help="gathers in a batch")
     parser.add_argument("--gather-rows", type=int, default=1 << 16)
+    parser.add_argument(
+        "--thp",
+        choices=("on", "off"),
+        default="on",
+        help="advise the table MADV_HUGEPAGE (on, as the Engram host shards) or "
+        "MADV_NOHUGEPAGE (off: 4 KiB pages)",
+    )
     parser.add_argument("--out", help="write the whole report as JSON here")
     args = parser.parse_args()
     args.chunk_bytes = args.chunk_bytes or [0, 1 << 30]
