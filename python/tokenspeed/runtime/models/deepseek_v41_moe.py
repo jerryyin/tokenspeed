@@ -258,13 +258,14 @@ def _deepseek_v4_routed_expert_quant_config(
 def shared_expert_stream(
     aux_stream: object | None, *, use_gluon_petit: bool
 ) -> object | None:
-    """Return the stream a MoE layer's shared expert forks onto under capture.
+    """Return the stream a MoE layer's shared expert forks onto.
 
     Petit's VMM-backed collective and auxiliary-stream shared experts were
     kept apart on the assumption that they do not replay safely together, so
     under Gluon Petit both branches stay on the main stream (None) unless
-    TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM opts in to the overlap every
-    other backend gets. Every other backend uses ``aux_stream``.
+    TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM opts in. Then the fork runs in
+    every forward, eager and captured (see ``DeepseekV4MoE.forward_normal``).
+    Every other backend uses ``aux_stream`` under capture.
     """
     if use_gluon_petit and not envs.TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM.get():
         return None
@@ -651,7 +652,19 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        # Gluon Petit with its opt-in aux stream (shared_expert_stream): the
+        # shared expert forks in every forward, eager mixed rounds and
+        # captured graphs alike (HIP graphs included), and is issued before
+        # Petit, so it runs while this rank waits for its peers in Stage1 and
+        # Combine. The scope joins after Petit, before the sum. Every other
+        # case forks under capture only, after the routed experts.
+        petit_fork = self.stream_fork.aux_stream is not None and self.use_gluon_petit
+        with self.stream_fork.scope(
+            enable=petit_fork or get_is_capture_mode(), hip_graph=petit_fork
+        ) as fork:
+            if petit_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(hidden_states)
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,
@@ -660,8 +673,9 @@ class DeepseekV4MoE(nn.Module):
                     max_num_tokens_per_gpu,
                     do_finalize=not deferred_finalize,
                 )
-            with fork.branch():
-                shared = self._forward_shared_experts(hidden_states)
+            if not petit_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(hidden_states)
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed
