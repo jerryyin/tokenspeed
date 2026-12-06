@@ -256,3 +256,30 @@ def test_scope_hip_graph_keeps_the_aux_stream_under_hip_capture(recorder, hip_gr
         with fork.branch():
             recorder.calls.append(("branch", recorder.current[-1]))
     assert ("branch", "aux") in recorder.calls
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_scope_hip_graph_branch_replays_on_the_aux_stream():
+    """On a GPU: with hip_graph the captured branch is on the auxiliary
+    stream on every platform, and the graph replays in order."""
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.zeros(16, device="cuda")
+    y = torch.zeros(16, device="cuda")
+    fork = StreamFork(aux)
+    branch_streams = []
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=main):
+        with fork.scope(enable=True, hip_graph=True):
+            with fork.branch():
+                branch_streams.append(torch.cuda.current_stream())
+                x.add_(1)
+            y.add_(2)
+        y.add_(x)
+    assert branch_streams == [aux]
+    for replays in (1, 2):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(x, torch.full_like(x, replays))
+        assert torch.equal(
+            y, torch.full_like(y, replays * (replays + 1) / 2 + 2 * replays)
+        )
