@@ -236,7 +236,8 @@ class PlatformInfo:
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
         """Register host memory that GPU kernels will directly dereference.
 
-        On AMD a tensor larger than ``host_register_chunk_bytes()`` is
+        On AMD, with ``host_register_chunk_bytes()`` set (it is 0, off, by
+        default), a tensor larger than it is
         registered in chunks (see there) when the chunks' device addresses
         continue each other, so ``device_visible_data_ptr`` still gives one
         base for the whole tensor; otherwise it is registered whole.
@@ -930,12 +931,15 @@ def _get_hip_runtime():
 # ROCm. When the kernel invalidates any page of it (page migration by
 # compaction or NUMA balancing, a THP collapse, a fork's copy-on-write), KFD
 # evicts every queue of the process until its restore worker has re-faulted
-# and re-validated the whole buffer object, so the GPU stall grows with the
-# registration (up to seconds for a 100 GB Engram host table). Tensors above
-# this many bytes are registered in chunks of it, so an invalidation
-# re-validates one chunk. TOKENSPEED_HOST_REGISTER_CHUNK_BYTES overrides it
-# (a multiple of 2 MiB, or 0 for one registration per tensor).
-HOST_REGISTER_CHUNK_BYTES = 1 << 30
+# and re-validated the invalidated buffer object. If that re-validation grew
+# with the registration, chunks would bound it: with
+# TOKENSPEED_HOST_REGISTER_CHUNK_BYTES set (a multiple of 2 MiB), tensors
+# above that many bytes are registered in chunks of it, so an invalidation
+# re-validates one chunk. Off by default (0: one registration per tensor):
+# on MI355X one invalidated page of a 101.38 GB table cost the same KFD
+# eviction registered whole or in 1 GiB chunks (about 5 ms a GPU, THP on and
+# off; test_host_register_chunks.py --microcheck).
+HOST_REGISTER_CHUNK_BYTES = 0
 _HOST_REGISTER_CHUNK_ENV = "TOKENSPEED_HOST_REGISTER_CHUNK_BYTES"
 _HOST_REGISTER_ALIGN = 2 << 20
 # Registered tensors' base pointer -> the pointers registered for it.

@@ -146,6 +146,8 @@ def test_small_tensor_and_zero_chunk_register_whole(fake, monkeypatch) -> None:
 
 def test_chunk_setting_is_validated(monkeypatch) -> None:
     monkeypatch.delenv("TOKENSPEED_HOST_REGISTER_CHUNK_BYTES", raising=False)
+    assert platform_mod.host_register_chunk_bytes() == 0  # off by default
+    monkeypatch.setenv("TOKENSPEED_HOST_REGISTER_CHUNK_BYTES", str(1 << 30))
     assert platform_mod.host_register_chunk_bytes() == 1 << 30
     monkeypatch.setenv("TOKENSPEED_HOST_REGISTER_CHUNK_BYTES", str(3 << 20))
     with pytest.raises(ValueError, match="multiple of"):
