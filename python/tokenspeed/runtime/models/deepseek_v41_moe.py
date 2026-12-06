@@ -255,6 +255,20 @@ def _deepseek_v4_routed_expert_quant_config(
     )
 
 
+def petit_shared_expert_eager_fork() -> bool:
+    """Whether the opt-in Gluon Petit shared-expert fork runs in eager forwards.
+
+    With TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM on, the fork runs in every
+    forward by default. TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY keeps
+    it to captured forwards (the decode graphs): an eager forward (a mixed or
+    prefill round) then runs the shared expert on the main stream after
+    Petit, as with the switch off, and records no fork or join events and
+    switches no stream in any of its MoE layers. The shared expert computes
+    the same rows either way.
+    """
+    return not envs.TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY.get()
+
+
 def shared_expert_stream(
     aux_stream: object | None, *, use_gluon_petit: bool
 ) -> object | None:
@@ -297,6 +311,8 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = moe_backend.is_mega_moe()
         self.use_gluon_petit = moe_backend.is_gluon_petit()
         self.owns_ep_communication = self.use_mega_moe or self.use_gluon_petit
+        # Read once, like the stream: whether the Petit fork also runs eagerly.
+        self.petit_fork_eager = petit_shared_expert_eager_fork()
         self.stream_fork = StreamFork(
             shared_expert_stream(aux_stream, use_gluon_petit=self.use_gluon_petit)
         )
@@ -657,8 +673,14 @@ class DeepseekV4MoE(nn.Module):
         # captured graphs alike (HIP graphs included), and is issued before
         # Petit, so it runs while this rank waits for its peers in Stage1 and
         # Combine. The scope joins after Petit, before the sum. Every other
-        # case forks under capture only, after the routed experts.
-        petit_fork = self.stream_fork.aux_stream is not None and self.use_gluon_petit
+        # case forks under capture only, after the routed experts. With
+        # TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY (petit_fork_eager
+        # false) an eager Petit forward takes that serial order on main too.
+        petit_fork = (
+            self.stream_fork.aux_stream is not None
+            and self.use_gluon_petit
+            and (self.petit_fork_eager or get_is_capture_mode())
+        )
         with self.stream_fork.scope(
             enable=petit_fork or get_is_capture_mode(), hip_graph=petit_fork
         ) as fork:

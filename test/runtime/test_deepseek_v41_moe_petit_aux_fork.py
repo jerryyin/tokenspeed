@@ -26,7 +26,9 @@ With TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM on, the shared expert forks
 onto the auxiliary stream before Petit, in eager forwards and in captured
 graphs (HIP included), and main joins it once, after Petit and before the
 sum. Off, Petit keeps one stream; other backends keep the capture-only fork,
-which a HIP graph capture folds onto the capturing stream.
+which a HIP graph capture folds onto the capturing stream. With
+TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY also on, only captured
+forwards fork; an eager forward records no event and switches no stream.
 """
 
 from contextlib import contextmanager
@@ -44,12 +46,15 @@ from tokenspeed.runtime.utils import cuda_stream
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 _SWITCH = "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM"
+_CAPTURE_ONLY = "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY"
 _EVENTS = ("fork", "join", "checkpoint")  # StreamFork's creation order
 
 
 @pytest.fixture
 def recorder(monkeypatch):
     """Fake streams and events; ``calls`` logs what each stream would run."""
+    # The capture-only switch is off unless a test sets it.
+    monkeypatch.delenv(_CAPTURE_ONLY, raising=False)
     calls = []
     current = ["main"]
     events = []
@@ -121,6 +126,7 @@ def _moe(rec, stream_fork, *, use_gluon_petit):
     moe = SimpleNamespace(
         use_mega_moe=False,
         use_gluon_petit=use_gluon_petit,
+        petit_fork_eager=deepseek_v41_moe.petit_shared_expert_eager_fork(),
         shared_experts=shared_experts,
         stream_fork=stream_fork,
         experts=SimpleNamespace(supports_deferred_cuda_finalize=False),
@@ -256,6 +262,89 @@ def test_scope_hip_graph_keeps_the_aux_stream_under_hip_capture(recorder, hip_gr
         with fork.branch():
             recorder.calls.append(("branch", recorder.current[-1]))
     assert ("branch", "aux") in recorder.calls
+
+
+def _host_stream_ops(calls):
+    """The fork's host-side stream operations: event records, stream waits
+    and stream switches (entering and leaving the auxiliary stream)."""
+    return {
+        kind: sum(1 for call in calls if call[0] == kind)
+        for kind in ("record", "wait", "enter", "exit")
+    }
+
+
+@pytest.mark.parametrize("capture_only", [None, "0", "1"])
+@pytest.mark.parametrize(
+    "hip, capturing",
+    [(None, False), ("7.0", False), (None, True), ("7.0", True)],
+    ids=["eager", "eager-hip", "cuda-graph", "hip-graph"],
+)
+def test_capture_only_keeps_eager_petit_forwards_on_main(
+    recorder, monkeypatch, capture_only, hip, capturing
+):
+    """Captured forwards fork as before; with the capture-only switch an
+    eager forward runs the shared expert on main after Petit, the switch-off
+    order, and computes the same sum."""
+    monkeypatch.setenv(_SWITCH, "1")
+    if capture_only is None:
+        monkeypatch.delenv(_CAPTURE_ONLY, raising=False)
+    else:
+        monkeypatch.setenv(_CAPTURE_ONLY, capture_only)
+    recorder.capture(hip, capturing)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    hidden_states, out = _run(_moe(recorder, fork, use_gluon_petit=True))
+    eager_on_main = capture_only == "1" and not capturing
+    assert recorder.calls == (_SERIAL if eager_on_main else _FORKED)
+    torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+    assert not fork._active
+
+
+@pytest.mark.parametrize("capture_only", [None, "1"])
+def test_fork_host_operations_per_eager_layer(recorder, monkeypatch, capture_only):
+    """What the fork adds to one eager MoE layer's host launches: two event
+    records (fork on main, join on aux), two stream waits (aux on the fork,
+    main on the join) and two stream switches; no kernel of its own. The
+    capture-only switch removes all six."""
+    monkeypatch.setenv(_SWITCH, "1")
+    if capture_only is None:
+        monkeypatch.delenv(_CAPTURE_ONLY, raising=False)
+    else:
+        monkeypatch.setenv(_CAPTURE_ONLY, capture_only)
+    recorder.capture("7.0", False)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    _run(_moe(recorder, fork, use_gluon_petit=True))
+    ops = _host_stream_ops(recorder.calls)
+    if capture_only is None:
+        assert ops == {"record": 2, "wait": 2, "enter": 1, "exit": 1}
+    else:
+        assert ops == {"record": 0, "wait": 0, "enter": 0, "exit": 0}
+    # The same compute steps run either way.
+    steps = [c for c in recorder.calls if c[0] in ("topk", "petit", "shared", "sum")]
+    assert sorted(c[0] for c in steps) == ["petit", "shared", "sum", "topk"]
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_capture_only_without_the_aux_switch_stays_serial(
+    recorder, monkeypatch, capturing
+):
+    monkeypatch.delenv(_SWITCH, raising=False)
+    monkeypatch.setenv(_CAPTURE_ONLY, "1")
+    recorder.capture("7.0", capturing)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    _run(_moe(recorder, fork, use_gluon_petit=True))
+    assert recorder.calls == _SERIAL
+
+
+def test_capture_only_leaves_other_backends_alone(recorder, monkeypatch):
+    monkeypatch.setenv(_SWITCH, "1")
+    monkeypatch.setenv(_CAPTURE_ONLY, "1")
+    aux = shared_expert_stream("aux", use_gluon_petit=False)
+    _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
+    assert recorder.calls == _SERIAL
+    recorder.calls.clear()
+    recorder.capture(None, True)
+    _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
+    assert recorder.calls[2:4] == [("petit", "main"), ("enter", "aux")]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
