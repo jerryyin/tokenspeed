@@ -2623,6 +2623,21 @@ class DeepseekV41Model(nn.Module):
                 "V4.1 requires attention TP == MoE TPxEP, or attention/dense TP1 "
                 "with MoE EP (or attention DP over an MoE TPxEP group of every rank)"
             )
+        # Gluon Petit sub-batches (--gluon-petit-sub-batch-tokens) split a
+        # call by the forward's largest per-rank row count; the narrowed CED
+        # decoder stage exchanges its own counts (decoder_collective_counts)
+        # so its layers keep one call when the narrowed rows fit.
+        self.petit_sub_batch_counts = bool(
+            mapping.attn.has_dp
+            and get_moe_backend().is_gluon_petit()
+            and global_server_args_dict.get("gluon_petit_sub_batch_tokens")
+        )
+        if self.petit_sub_batch_counts:
+            pg_manager.init_process_group(
+                tuple(range(mapping.world_size)),
+                backend="gloo",
+                name="v41_decoder_counts",
+            )
         if mapping.attn.has_dp and not (
             get_moe_backend().is_gluon_petit() or get_moe_backend().is_mega_moe()
         ):
@@ -2992,11 +3007,18 @@ class DeepseekV41Model(nn.Module):
 
         Decode does not narrow and uses the scheduler's graph-compatible
         counts. Eager prefill exchanges host shape metadata, not CUDA data.
+        Fused EP sizes its own exchange and needs none, but Gluon Petit
+        sub-batches take their number of calls from the largest per-rank
+        count: the narrowed rows' counts keep a decoder layer one call where
+        the forward's full counts would split it.
         """
         if (
             not self.mapping.attn.has_dp
             or self.ced_decoder_start >= len(self.layers)
-            or self.layers[self.ced_decoder_start].ffn.owns_ep_communication
+            or (
+                self.layers[self.ced_decoder_start].ffn.owns_ep_communication
+                and not self.petit_sub_batch_counts
+            )
         ):
             return None
         if ctx.global_num_tokens is None or ctx.all_decode_or_idle:
