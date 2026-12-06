@@ -115,6 +115,9 @@ class LayerBalance:
         bound: The least any permutation can reach: the mean, or the hottest
             expert sharing its rank with the coldest; 1.0 with replicas.
         hottest_share: The hottest expert's share of the layer's routes.
+        busiest_before: The busiest rank under the counted placement (the
+            rank whose experts' rows end an EP collective last; lowest on ties).
+        busiest_after: The busiest rank under the derived placement.
     """
 
     layer: int
@@ -122,6 +125,8 @@ class LayerBalance:
     after: float
     bound: float
     hottest_share: float
+    busiest_before: int = 0
+    busiest_after: int = 0
 
 
 def rank_loads(
@@ -155,7 +160,11 @@ def balance(
 
     def busiest_over_mean(physical_to_logical):
         loads = rank_loads(logical_count, physical_to_logical, ep_size)
-        return loads.max(-1).values / loads.mean(-1).clamp_min(1e-30)
+        top = loads.max(-1)
+        return top.values / loads.mean(-1).clamp_min(1e-30), top.indices
+
+    before_ratio, before_rank = busiest_over_mean(before)
+    after_ratio, after_rank = busiest_over_mean(after)
 
     permutes = after.shape[1] == logical_count.shape[1]
     bound = (
@@ -166,13 +175,15 @@ def balance(
     total = logical_count.double().sum(-1).clamp_min(1e-30)
     hottest = logical_count.double().max(-1).values / total
     return [
-        LayerBalance(layer, float(b), float(a), float(lb), float(h))
-        for layer, (b, a, lb, h) in enumerate(
+        LayerBalance(layer, float(b), float(a), float(lb), float(h), int(rb), int(ra))
+        for layer, (b, a, lb, h, rb, ra) in enumerate(
             zip(
-                busiest_over_mean(before).tolist(),
-                busiest_over_mean(after).tolist(),
+                before_ratio.tolist(),
+                after_ratio.tolist(),
                 bound.tolist(),
                 hottest.tolist(),
+                before_rank.tolist(),
+                after_rank.tolist(),
             )
         )
     ]
@@ -260,11 +271,11 @@ def run(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"rows": [asdict(row) for row in rows], "summary": summary}))
         return 0
-    print("layer  before   after   bound  hottest")
+    print("layer  before   after   bound  hottest  busiest rank before/after")
     for row in rows:
         print(
             f"{row.layer:5d}  {row.before:6.4f}  {row.after:6.4f}  {row.bound:6.4f}"
-            f"  {row.hottest_share:7.4f}"
+            f"  {row.hottest_share:7.4f}  {row.busiest_before:d}/{row.busiest_after:d}"
         )
     print(
         f"busiest/mean rank load, mean over {summary['layers']} layers: "

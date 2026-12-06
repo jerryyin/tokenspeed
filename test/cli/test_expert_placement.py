@@ -66,6 +66,7 @@ def test_synthetic_load_reports_the_trivial_and_planned_balance(capsys):
     trivial = load.double().view(4, 8, 8).sum(-1)
     for row, loads in zip(rows, trivial):
         assert row["before"] == pytest.approx(float(loads.max() / loads.mean()))
+        assert row["busiest_before"] == int(loads.argmax())
         assert row["bound"] - 1e-9 <= row["after"] <= row["before"]
     # 8 experts a rank leave little room; most of the excess still goes.
     assert summary["excess_removed"] > 0.75
@@ -121,6 +122,8 @@ def test_records_are_merged_planned_and_pinned(tmp_path, capsys):
         merged, torch.arange(8).repeat(2, 1), pinned, ep_size=2
     )
     assert all(row.after < row.before for row in rows)
+    # the hot experts sit on rank 0 under the trivial placement
+    assert [row.busiest_before for row in rows] == [0, 0]
 
 
 def test_a_synthetic_load_needs_its_shape(capsys):
