@@ -307,11 +307,12 @@ def microcheck(args) -> dict:
     nbytes = int(args.table_gib * 1e9) // width * width
     t0 = time.monotonic()
     buffer = np.empty(nbytes, dtype=np.uint8)
-    libc.madvise(
-        ctypes.c_void_p(buffer.ctypes.data),
-        ctypes.c_size_t(nbytes),
-        _MADV_HUGEPAGE if args.thp == "on" else _MADV_NOHUGEPAGE,
-    )
+    # madvise takes a page-aligned range; numpy's data pointer is not aligned.
+    start = -(-buffer.ctypes.data // mmap.PAGESIZE) * mmap.PAGESIZE
+    end = (buffer.ctypes.data + nbytes) // mmap.PAGESIZE * mmap.PAGESIZE
+    advice = _MADV_HUGEPAGE if args.thp == "on" else _MADV_NOHUGEPAGE
+    if libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(end - start), advice):
+        raise OSError(ctypes.get_errno(), f"madvise({advice})")
     buffer.fill(0)
     table = torch.from_numpy(buffer).view(-1, width)
     rows_total = table.shape[0]
