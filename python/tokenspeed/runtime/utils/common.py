@@ -111,14 +111,20 @@ def maybe_inference_mode():
 def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     """Pin the current process to ``device_id``'s NUMA-local CPU set.
 
-    NVIDIA-only optimization. No-op if the env var is False, the platform is not
-    NVIDIA, or the process already has a constrained affinity (e.g., taskset).
+    On by default on NVIDIA. On AMD only with ``TOKENSPEED_ROCM_NUMA_AFFINITY=1``
+    (``_set_rocm_numa_cpu_affinity``). No-op if
+    ``TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY`` is False, on any other platform,
+    or when the process already has a constrained affinity (e.g., taskset).
     """
     from tokenspeed.runtime.utils.env import envs
 
     if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
         return
     platform = current_platform()
+    if platform.is_amd:
+        if envs.TOKENSPEED_ROCM_NUMA_AFFINITY.get():
+            _set_rocm_numa_cpu_affinity(device_id)
+        return
     if not platform.is_nvidia:
         return
 
@@ -137,6 +143,106 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     logger.info(
         f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
         f"for device {device_id!s}.",
+    )
+
+
+# sysfs roots the AMD affinity reads; tests point them at a fake tree.
+_PCI_DEVICES_ROOT = "/sys/bus/pci/devices"
+_TASK_ROOT = "/proc/self/task"
+
+
+def parse_cpulist(text: str) -> tuple[int, ...]:
+    """Parse a kernel CPU list (``0-63,128-191``) into sorted CPU IDs."""
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return tuple(sorted(cpus))
+
+
+def pci_numa_local_cpus(
+    pci_bus_id: str, pci_root: str = _PCI_DEVICES_ROOT
+) -> tuple[int | None, tuple[int, ...]]:
+    """The host NUMA node and NUMA-local CPUs of a PCI device, from sysfs.
+
+    Reads ``<pci_root>/<pci_bus_id>/numa_node`` and ``local_cpulist`` (the CPU
+    set NVML's ``nvmlDeviceGetCpuAffinity`` reports on NVIDIA). The node is
+    None when the device is missing or the platform reports no node (-1).
+    """
+    device = os.path.join(pci_root, pci_bus_id.lower())
+    try:
+        with open(os.path.join(device, "numa_node")) as f:
+            node = int(f.read().strip())
+        with open(os.path.join(device, "local_cpulist")) as f:
+            cpus = parse_cpulist(f.read())
+    except (OSError, ValueError):
+        return None, ()
+    return (node if node >= 0 else None), cpus
+
+
+def _rocm_device_pci_bus_id(device_id: int) -> str:
+    """``dddd:bb:dd.0`` of the visible device ``device_id``.
+
+    The runtime numbers visible devices after ``HIP_VISIBLE_DEVICES`` /
+    ``CUDA_VISIBLE_DEVICES``, so the properties name the physical GPU this
+    rank drives.
+    """
+    props = torch.cuda.get_device_properties(device_id)
+    return (
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+        f"{props.pci_device_id:02x}.0"
+    )
+
+
+def _set_rocm_numa_cpu_affinity(device_id: int) -> None:
+    """Pin every thread of this rank to its GPU's NUMA-local CPUs (AMD).
+
+    Default off (``TOKENSPEED_ROCM_NUMA_AFFINITY``). As on NVIDIA, the rank
+    takes its node's whole CPU set (ranks on one node share it), and a process
+    whose affinity is already constrained is left alone. Unlike NVIDIA, every
+    thread alive now is pinned, not only the main one: the HIP runtime starts
+    its threads at ``set_device``, before this runs. Threads started later
+    inherit the mask.
+
+    ``DistributedInitializer.initialize`` calls this before the model is
+    built. That order matters on ROCm: an Engram host table (``mmap``/anonymous
+    memory, ``models/deepseek_v41_engram.py``; the NUMA-placed cuMem tables are
+    NVIDIA-only) gets its pages when ``hipHostRegister`` faults them in, on the
+    thread building the model, and Linux's default local policy puts each page
+    on the node of the CPU that thread runs on. Pinned first, the tables land
+    on the GPU's node while it has free memory.
+    """
+    all_cpus = set(range(os.cpu_count() or 0))
+    if os.sched_getaffinity(0) != all_cpus:
+        logger.info("CPU affinity already constrained; NUMA pinning skipped")
+        return
+    try:
+        pci_bus_id = _rocm_device_pci_bus_id(device_id)
+    except Exception as exc:
+        logger.warning(
+            f"NUMA pinning skipped: no PCI address for device {device_id}: {exc}"
+        )
+        return
+    node, cpus = pci_numa_local_cpus(pci_bus_id, _PCI_DEVICES_ROOT)
+    if node is None or not cpus or set(cpus) >= all_cpus:
+        logger.warning(
+            f"NUMA pinning skipped: GPU {pci_bus_id} (device {device_id}) has "
+            f"no NUMA-local CPU subset (node {node}, {len(cpus)} CPUs)"
+        )
+        return
+    pinned = 0
+    for tid in sorted(os.listdir(_TASK_ROOT), key=int):
+        try:
+            os.sched_setaffinity(int(tid), cpus)
+        except ProcessLookupError:
+            continue  # the thread exited
+        pinned += 1
+    logger.info(
+        f"Rank process {os.getpid()} pinned to {len(cpus)} CPUs of NUMA node "
+        f"{node} (GPU {pci_bus_id}, device {device_id}): {pinned} threads"
     )
 
 
