@@ -38,11 +38,17 @@ calls roctxRangePushA / roctxRangePop), which `rocprofv3 --marker-trace`
 records on the host timeline beside the HIP API calls (`--hip-runtime-trace`)
 and the kernels (`--kernel-trace`). ROCTx has no colors or domains, so a
 range is its name alone. Without either backend the switch stays off.
+
+While enabled, every Python garbage collection is a range too ("gc genN", from
+``gc.callbacks`` on the collecting thread), so a trace shows a collection that
+stalls a rank's launches.
 """
 
 from __future__ import annotations
 
 import functools
+import gc
+import threading
 
 from tokenspeed_kernel.platform import current_platform
 
@@ -92,6 +98,28 @@ _enabled: bool = _nvtx_available and envs.TOKENSPEED_NVTX.get()
 def set_nvtx_enabled(enabled: bool) -> None:
     global _enabled
     _enabled = _nvtx_available and enabled
+    if _enabled:
+        _hook_gc()
+
+
+_gc_open = threading.local()
+
+
+def _gc_range(phase: str, info: dict) -> None:
+    """gc.callbacks hook: a range per collection, pushed and popped on the
+    collecting thread; a collection that started while off is not popped."""
+    if phase == "start":
+        _gc_open.pushed = _enabled
+        if _enabled:
+            _push(f"gc gen{info.get('generation', '?')}", "red", None)
+    elif getattr(_gc_open, "pushed", False):
+        _gc_open.pushed = False
+        _pop()
+
+
+def _hook_gc() -> None:
+    if _gc_range not in gc.callbacks:
+        gc.callbacks.append(_gc_range)
 
 
 def _push(name: str, color: str, category: str | None) -> None:
@@ -158,3 +186,7 @@ def nvtx_range(
     if color not in _VALID_COLORS:
         color = "blue"
     return _Range(name, color, category)
+
+
+if _enabled:
+    _hook_gc()
