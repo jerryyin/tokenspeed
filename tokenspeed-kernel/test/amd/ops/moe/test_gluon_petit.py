@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.moe.gluon import (
     gluon_petit_max_tokens_per_rank,
     gluon_petit_mxfp4_megamoe_apply,
     gluon_petit_mxfp4_megamoe_weights,
+    gluon_petit_sub_batch_rows,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.selection import NoKernelFoundError
@@ -887,6 +888,240 @@ def test_raised_capacity_is_carried_into_state_and_apply() -> None:
                 overlap_fn=None,
                 **kwargs,
             )
+
+
+@pytest.mark.parametrize(
+    "num_rows,max_rows,sub_batch,expected",
+    [
+        # A call that fits the sub-batch stays one call: decode steps (at most
+        # 168 requests x 6 verify rows = 1008 rows a rank) and today's chunk.
+        (1008, 1008, 2560, (1008,)),
+        (2560, 2560, 2560, (2560,)),
+        (0, 2560, 2560, (0,)),
+        # One row over splits into two near-equal calls, the larger first.
+        (2561, 2561, 2560, (1281, 1280)),
+        # An 8192-token chunk: four calls of 2048 on the full rank, the same
+        # four calls (some rows each, or none) on every other rank.
+        (8192, 8192, 2560, (2048, 2048, 2048, 2048)),
+        (5000, 8192, 2560, (1250, 1250, 1250, 1250)),
+        (7, 8192, 2560, (2, 2, 2, 1)),
+        (0, 8192, 2560, (0, 0, 0, 0)),
+        # 16384 tokens: seven calls of at most 2341 rows.
+        (16384, 16384, 2560, (2341,) * 4 + (2340,) * 3),
+        (4096, 4096, 2560, (2048, 2048)),
+    ],
+)
+def test_sub_batch_rows_split_evenly_into_the_agreed_calls(
+    num_rows, max_rows, sub_batch, expected
+) -> None:
+    rows = gluon_petit_sub_batch_rows(num_rows, max_rows, sub_batch)
+    assert rows == expected
+    assert sum(rows) == num_rows
+    assert max(rows) <= sub_batch
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        [8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192],
+        # A Mix round: full chunks, partial last chunks, an idle rank.
+        [8192, 7784, 1500, 0, 8192, 6, 2561, 8000],
+        [2560, 1024, 0, 0, 1, 2559, 2560, 7],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+)
+def test_sub_batch_counts_agree_on_every_rank(counts) -> None:
+    """Every rank derives the same number of Petit calls from the gathered
+    counts, and no call sends more than the sub-batch from any rank."""
+    sub_batch = 2560
+    plans = [gluon_petit_sub_batch_rows(n, max(counts), sub_batch) for n in counts]
+    assert len({len(plan) for plan in plans}) == 1
+    for call in zip(*plans):
+        assert max(call) <= sub_batch
+    assert [sum(plan) for plan in plans] == counts
+    # A later stage that narrows a rank's rows (V4.1's decoder layers) keeps
+    # the forward's count of calls, since it sizes them from the same maximum.
+    narrowed = [
+        gluon_petit_sub_batch_rows(n // 3, max(counts), sub_batch) for n in counts
+    ]
+    assert {len(plan) for plan in narrowed} == {len(plans[0])}
+
+
+@pytest.mark.parametrize(
+    "num_rows,max_rows,sub_batch,error",
+    [
+        (8193, 8192, 2560, "outside the forward's largest per-rank count 8192"),
+        (-1, 8192, 2560, "outside the forward's largest"),
+        (16, 16, 0, "positive row count"),
+    ],
+)
+def test_sub_batch_rows_refuse_counts_the_ranks_did_not_agree_on(
+    num_rows, max_rows, sub_batch, error
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        gluon_petit_sub_batch_rows(num_rows, max_rows, sub_batch)
+
+
+class _RowwisePetit:
+    """CPU stand-in for Petit's launches over the heap input views.
+
+    Petit computes every row from that row's activations and routes alone;
+    this stand-in keeps that property with a cheap function of them, and
+    records each call's per-rank row count and C5 global row count.
+    """
+
+    def __init__(self, top_k: int) -> None:
+        self.top_k = top_k
+        self.calls: list[int] = []
+        self.global_rows: list[int] = []
+
+    def quantize(self, x, *, out):
+        out.tokens[: x.shape[0]].copy_(x)
+
+    def stage1_n128_for_global_rows(self, rows):
+        self.global_rows.append(rows)
+        return None
+
+    def _rows(self, inputs, num_tokens):
+        tokens = inputs.tokens[:num_tokens].float()
+        ids = inputs.expert_ids[:num_tokens].float()
+        weights = inputs.expert_weights[:num_tokens]
+        # [rows, top_k, dim]: each route's output from its row and expert.
+        return (tokens[:, None, :] * (ids[:, :, None] + 1)) * weights[:, :, None]
+
+    def run(self, heap, w13, w2, w13_scale, w2_scale, num_tokens, **kwargs):
+        out, inputs = kwargs["out"], kwargs["inputs"]
+        self.calls.append(num_tokens)
+        rows = self._rows(inputs, num_tokens).sum(dim=1)
+        if "residual" in kwargs:
+            rows = rows + kwargs["residual"].float()
+        out.copy_(rows.to(out.dtype))
+        return out
+
+    def run_routes(self, heap, w13, w2, w13_scale, w2_scale, num_tokens, **kwargs):
+        self.calls.append(num_tokens)
+        return self._rows(kwargs["inputs"], num_tokens).to(torch.bfloat16)
+
+
+def _rowwise_apply(rows, max_rows, sub_batch, *, do_finalize, capacity=64):
+    profile = _test_profile(num_experts=8, top_k=2)
+    petit = _RowwisePetit(top_k=2)
+    heap_inputs = SimpleNamespace(
+        tokens=torch.zeros((capacity, profile.model_dim), dtype=torch.bfloat16),
+        scales=None,
+        expert_ids=torch.zeros((capacity, 2), dtype=torch.int32),
+        expert_weights=torch.zeros((capacity, 2), dtype=torch.float32),
+    )
+    workspace = SimpleNamespace(config=petit, heap=object(), inputs=heap_inputs)
+    layer = SimpleNamespace(
+        _moe_backend_state=_test_state(profile, max_tokens_per_rank=capacity)
+    )
+    generator = torch.Generator().manual_seed(rows)
+    x = torch.randint(-8, 8, (rows, profile.model_dim), generator=generator).to(
+        torch.bfloat16
+    )
+    ids = torch.randint(0, 8, (rows, 2), generator=generator, dtype=torch.int32)
+    weights = torch.rand((rows, 2), generator=generator)
+    overlap = mock.Mock()
+    with mock.patch(
+        "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
+    ):
+        output = gluon_petit_mxfp4_megamoe_apply(
+            plan={"gluon_petit_sub_batch_tokens": sub_batch},
+            x=x,
+            w=layer,
+            router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=8 * max_rows,
+            max_num_tokens_per_gpu=max_rows,
+            do_finalize=do_finalize,
+            enable_pdl=False,
+            low_latency=None,
+            overlap_fn=overlap,
+        )
+    overlap.assert_called_once_with()
+    return output, petit
+
+
+@pytest.mark.parametrize("do_finalize", (True, False))
+@pytest.mark.parametrize(
+    "rows,max_rows,calls",
+    [
+        (32, 32, [16, 16]),
+        (40, 40, [14, 13, 13]),
+        (33, 64, [9, 8, 8, 8]),
+        (0, 50, [0, 0, 0, 0]),
+        (16, 16, [16]),
+    ],
+)
+def test_apply_splits_a_call_into_sub_batches_with_the_rows_of_one_call(
+    rows, max_rows, calls, do_finalize
+) -> None:
+    """Sub-batches of 16 rows give each row what one call gives it, in place."""
+    split, petit = _rowwise_apply(rows, max_rows, 16, do_finalize=do_finalize)
+    whole, one = _rowwise_apply(rows, max_rows, 0, do_finalize=do_finalize)
+    assert petit.calls == calls
+    assert one.calls == [rows]
+    # C5's call-wide row count is shared alike by the calls on every rank.
+    assert petit.global_rows == [-(-8 * max_rows // len(calls))]
+    if do_finalize:
+        assert split.shape == (rows, 64)
+        torch.testing.assert_close(split, whole, atol=0, rtol=0)
+    else:
+        assert split[0].shape == (rows, 2, 64)
+        torch.testing.assert_close(split[0], whole[0], atol=0, rtol=0)
+        assert torch.equal(split[1], whole[1])
+
+
+def test_apply_refuses_sub_batches_above_capacity_or_without_agreed_count() -> None:
+    profile = _test_profile(num_experts=8, top_k=1)
+    layer = SimpleNamespace(
+        _moe_backend_state=_test_state(profile, max_tokens_per_rank=1024)
+    )
+    x = torch.empty((4096, profile.model_dim), dtype=torch.bfloat16)
+    for sub_batch, max_rows, error in (
+        (1056, 4096, "sub-batches of 1056 rows exceed its 1024-token capacity"),
+        (1024, None, "largest per-rank token count"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            gluon_petit_mxfp4_megamoe_apply(
+                plan={"gluon_petit_sub_batch_tokens": sub_batch},
+                x=x,
+                w=layer,
+                router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+                topk_weights=torch.empty((4096, 1), dtype=torch.float32),
+                topk_ids=torch.empty((4096, 1), dtype=torch.int32),
+                num_tokens_global=4096,
+                max_num_tokens_per_gpu=max_rows,
+                do_finalize=True,
+                enable_pdl=False,
+                low_latency=None,
+                overlap_fn=None,
+            )
+
+
+@pytest.mark.parametrize(
+    "profile,heap",
+    [
+        # Logged by the r10-confirm server (chunk 2560): heap_reserved_bytes /
+        # heap_physical_bytes of each EP8 workspace.
+        (_DSV41_FLASH_PROFILE, (4158500864, 678350848)),
+        (_DSV41_FLASH_DSPARK_PROFILE, (2076508160, 340791296)),
+    ],
+)
+def test_sub_batch_capacity_keeps_the_ep8_heap_whatever_the_chunk(
+    profile, heap
+) -> None:
+    """With sub-batches of 2560 rows the heap is the 2560-row one at any
+    chunk, below 2**32 reserved; only one rank's 8192-row call would need it
+    sized for 8192 rows, which 32-bit offsets refuse."""
+    petit_kernel = _import_petit_kernel()
+    assert gluon_petit_max_tokens_per_rank(8, 2560) == 2560
+    assert _megamoe_config(petit_kernel, profile, 8, 2560).heap_bytes() == heap
+    assert heap[0] < 1 << 32
+    with pytest.raises(ValueError, match="at most 2624 tokens per rank"):
+        gluon_petit_max_tokens_per_rank(8, 8192)
 
 
 def test_workspace_logs_profile_capacity_and_heap(caplog) -> None:

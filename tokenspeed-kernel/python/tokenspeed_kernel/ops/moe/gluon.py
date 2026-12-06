@@ -3498,6 +3498,54 @@ def gluon_petit_max_tokens_per_rank(
     return capacity
 
 
+def gluon_petit_sub_batch_rows(
+    num_rows: int, max_rows_per_rank: int, sub_batch_rows: int
+) -> tuple[int, ...]:
+    """Split one rank's rows of a Petit MoE call into the calls every rank issues.
+
+    Petit is a collective: each call on one rank meets the same call on every
+    other EP rank, so every rank must issue the same number of calls. That
+    number is ``ceil(max_rows_per_rank / sub_batch_rows)`` (at least one),
+    computed from the forward's largest per-rank row count, the maximum of the
+    DP counts the event loop gathered before the forward and therefore the same
+    on every rank. This rank's ``num_rows`` are split as evenly as that number
+    allows (sizes differ by at most one row, the larger first), so a rank with
+    fewer rows, an idle rank included, issues empty calls rather than fewer.
+
+    Args:
+        num_rows: This rank's rows in the call.
+        max_rows_per_rank: The largest per-rank row count of the forward, the
+            same on every rank of the collective.
+        sub_batch_rows: The most rows one rank sends in one Petit call.
+
+    Returns:
+        Each call's row count on this rank, in order: they sum to ``num_rows``
+        and none exceeds ``sub_batch_rows``. A call whose largest per-rank count
+        fits ``sub_batch_rows`` stays one call of ``num_rows``.
+
+    Raises:
+        ValueError: if ``sub_batch_rows`` is not positive, or ``num_rows`` is
+            negative or above ``max_rows_per_rank`` (the count the ranks agree
+            on would not cover this rank's rows).
+    """
+    num_rows = int(num_rows)
+    max_rows_per_rank = int(max_rows_per_rank)
+    sub_batch_rows = int(sub_batch_rows)
+    if sub_batch_rows <= 0:
+        raise ValueError(
+            f"Gluon Petit sub-batches need a positive row count; got {sub_batch_rows}"
+        )
+    if num_rows < 0 or num_rows > max_rows_per_rank:
+        raise ValueError(
+            f"Gluon Petit received {num_rows} rows on one rank, outside the "
+            f"forward's largest per-rank count {max_rows_per_rank} that sets "
+            "every rank's number of sub-batches"
+        )
+    calls = max(1, -(-max_rows_per_rank // sub_batch_rows))
+    base, extra = divmod(num_rows, calls)
+    return tuple(base + (1 if call < extra else 0) for call in range(calls))
+
+
 def _release_parameter(module: torch.nn.Module, name: str) -> None:
     if name in module._parameters:
         module.register_parameter(name, None)
@@ -3960,6 +4008,11 @@ def gluon_petit_mxfp4_megamoe_apply(
             received-experts selector it picks the stage-1 tile for every
             rank alike; otherwise unused.
         max_num_tokens_per_gpu: Largest local token count in this collective.
+            With sub-batches (``plan["gluon_petit_sub_batch_tokens"]``, set by
+            MoELayer from --gluon-petit-sub-batch-tokens for callers that pass
+            the gathered DP counts' maximum, the same on every rank) it sets
+            how many Petit calls every rank issues
+            (``gluon_petit_sub_batch_rows``).
         do_finalize: Whether to produce the combined output. If ``False``,
             every local token's routes return to this rank unweighted and
             unsummed.
@@ -3974,28 +4027,127 @@ def gluon_petit_mxfp4_megamoe_apply(
         ``[local_tokens, top_k, model_dim]`` in ``topk_ids`` order, so no
         permute map is returned.
     """
-    del plan, router_logits, enable_pdl, low_latency
+    del router_logits, enable_pdl, low_latency
     if topk_weights is None or topk_ids is None:
         raise ValueError(
             "Gluon Petit MegaMoE requires precomputed top-k ids and weights"
         )
     state = w._moe_backend_state
     capacity = state.max_tokens_per_rank
-    if max_num_tokens_per_gpu is not None and max_num_tokens_per_gpu > capacity:
-        raise ValueError(
-            "Gluon Petit MegaMoE per-rank token count exceeds its "
-            f"{capacity}-token capacity"
-        )
     num_tokens = int(x.shape[0])
-    if num_tokens > capacity:
-        raise ValueError(
-            f"Gluon Petit MegaMoE received more than {capacity} tokens on one rank"
+    # --gluon-petit-sub-batch-tokens (MoELayer sets it for callers whose
+    # max_num_tokens_per_gpu is the same on every rank); absent or 0 keeps one
+    # call, bounded by the capacity.
+    sub_batch_rows = int(plan.get("gluon_petit_sub_batch_tokens") or 0)
+    if sub_batch_rows:
+        if sub_batch_rows > capacity:
+            raise ValueError(
+                f"Gluon Petit sub-batches of {sub_batch_rows} rows exceed its "
+                f"{capacity}-token capacity"
+            )
+        if max_num_tokens_per_gpu is None:
+            raise ValueError(
+                "Gluon Petit sub-batches need the forward's largest per-rank "
+                "token count (max_num_tokens_per_gpu)"
+            )
+        rows = gluon_petit_sub_batch_rows(
+            num_tokens, max_num_tokens_per_gpu, sub_batch_rows
         )
+    else:
+        if max_num_tokens_per_gpu is not None and max_num_tokens_per_gpu > capacity:
+            raise ValueError(
+                "Gluon Petit MegaMoE per-rank token count exceeds its "
+                f"{capacity}-token capacity"
+            )
+        if num_tokens > capacity:
+            raise ValueError(
+                f"Gluon Petit MegaMoE received more than {capacity} tokens on one rank"
+            )
+        rows = (num_tokens,)
 
     profile = state.profile
     workspace = _get_workspace(x.device, profile, capacity)
     if is_warming_up() and not torch.cuda.is_current_stream_capturing():
         _compile_variants(x.device, state, workspace)
+    # C5's received-experts selector (opt-in): one call-wide tile choice from
+    # the collective's row count, the same on every rank; None keeps the
+    # per-rank row rule. Sub-batches each take the same share of it.
+    stage1_n128 = (
+        None
+        if num_tokens_global is None
+        else workspace.config.stage1_n128_for_global_rows(
+            -(-int(num_tokens_global) // len(rows))
+        )
+    )
+    post = _PETIT_COMBINE_POST[-1] if _PETIT_COMBINE_POST else None
+    output = None
+    if do_finalize:
+        output = (
+            x.new_empty((num_tokens, profile.model_dim))
+            if post is None or post[1] is None
+            else post[1]
+        )
+    routes = []
+    start = 0
+    for call, call_rows in enumerate(rows):
+        end = start + call_rows
+
+        def rows_of(tensor: torch.Tensor | None) -> torch.Tensor | None:
+            # One call takes the caller's tensors themselves, as without
+            # sub-batches; each sub-batch takes its rows of them.
+            if tensor is None or len(rows) == 1:
+                return tensor
+            return tensor[start:end]
+
+        # Calls run in stream order on this rank, and Petit's own protocol
+        # orders consecutive calls across ranks as it orders consecutive
+        # layers, so each call may rewrite the heap's input views.
+        result = _petit_call(
+            workspace,
+            state,
+            rows_of(x),
+            rows_of(topk_ids),
+            rows_of(topk_weights),
+            do_finalize=do_finalize,
+            out=rows_of(output),
+            residual=None if post is None else rows_of(post[0]),
+            residual_ready=None if post is None else post[2],
+            stage1_n128=stage1_n128,
+            overlap_fn=overlap_fn if call == 0 else None,
+        )
+        if not do_finalize:
+            routes.append(result)
+        start = end
+    if do_finalize:
+        return output
+    return (
+        (routes[0] if len(routes) == 1 else torch.cat(routes, dim=0)),
+        topk_weights,
+        None,
+    )
+
+
+def _petit_call(
+    workspace: _Workspace,
+    state: _GluonPetitState,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    do_finalize: bool,
+    out: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    residual_ready: object,
+    stage1_n128: bool | None,
+    overlap_fn: Callable[[], None] | None,
+) -> torch.Tensor:
+    """Run one Petit collective call over ``x``'s rows on this rank.
+
+    Quantizes the rows into the heap's input views and copies their routes,
+    then runs Petit: into ``out`` (with the C3 ``residual`` when given), or,
+    without ``do_finalize``, returning each row's unsummed routes.
+    """
+    num_tokens = int(x.shape[0])
     inputs = _slice_inputs(workspace.inputs, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
@@ -4025,14 +4177,6 @@ def gluon_petit_mxfp4_megamoe_apply(
                 # Unit weights keep each route unscaled; the caller applies
                 # topk_weights after its per-route norm.
                 inputs.expert_weights.fill_(1.0)
-    # C5's received-experts selector (opt-in): one call-wide tile choice from
-    # the collective's row count, the same on every rank; None keeps the
-    # per-rank row rule.
-    stage1_n128 = (
-        None
-        if num_tokens_global is None
-        else workspace.config.stage1_n128_for_global_rows(num_tokens_global)
-    )
     if overlap_fn is not None:
         overlap_fn()
     if not do_finalize:
@@ -4048,14 +4192,12 @@ def gluon_petit_mxfp4_megamoe_apply(
             inputs=inputs,
             stage1_n128=stage1_n128,
         )
-        return routes, topk_weights, None
-    post = {}
-    if _PETIT_COMBINE_POST:
-        residual, out, ready = _PETIT_COMBINE_POST[-1]
-        post = {"residual": residual, "residual_ready": ready}
-        output = x.new_empty((num_tokens, profile.model_dim)) if out is None else out
-    else:
-        output = x.new_empty((num_tokens, profile.model_dim))
+        return routes
+    post = (
+        {}
+        if residual is None
+        else {"residual": residual, "residual_ready": residual_ready}
+    )
     return workspace.config.run(
         workspace.heap,
         state.w13_weight,
@@ -4065,7 +4207,7 @@ def gluon_petit_mxfp4_megamoe_apply(
         num_tokens,
         w13_bias=state.w13_bias,
         w2_bias=state.w2_bias,
-        out=output,
+        out=out,
         inputs=inputs,
         stage1_n128=stage1_n128,
         **post,

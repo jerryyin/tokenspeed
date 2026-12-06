@@ -1469,3 +1469,115 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         del graph
         torch.cuda.synchronize()
         dist.barrier()
+
+
+def _sub_batch_case(profile_name: str, capacity: int) -> SimpleNamespace:
+    """One rank's Petit layer at ``capacity`` rows for the sub-batch tests.
+
+    Returns it with ``call(x, ids, weights, counts, sub_batch, max_rows,
+    do_finalize)``: the Petit apply with ``plan["gluon_petit_sub_batch_tokens"]
+    = sub_batch`` (0 for one call), the gathered per-rank row ``counts`` and the
+    forward's agreed largest count ``max_rows``, as MoELayer passes them.
+    """
+    profile = _PROFILES[profile_name]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    ws = _WORLD_SIZE
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    if capacity != 1024:
+        # The runtime passes ServerArgs.gluon_petit_max_tokens_per_rank here.
+        plan["gluon_petit_max_tokens_per_rank"] = capacity
+    kernel_moe_process_weights(plan, layer)
+    assert layer._moe_backend_state.max_tokens_per_rank == capacity
+
+    def call(x, ids, weights, counts, sub_batch, max_rows, do_finalize=True):
+        plan["gluon_petit_sub_batch_tokens"] = sub_batch
+        return kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((x.shape[0], 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max_rows,
+            do_finalize=do_finalize,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+        )
+
+    return SimpleNamespace(
+        profile=profile, rank=rank, device=device, ws=ws, layer=layer, call=call
+    )
+
+
+@_REQUIRES_EP4_OR_EP8
+@_FUSION_PROFILES
+def test_distributed_petit_sub_batches_equal_one_call(profile_name):
+    """--gluon-petit-sub-batch-tokens: Petit calls split into sub-batches give
+    every row what one call gives it, bit for bit, at counts one call can run
+    (each rank at most the 1024-row capacity, an idle rank among them). The
+    split is 256-row sub-batches (4 calls), and 8 calls when the agreed count
+    exceeds every rank's rows (V4.1's narrowed decoder layers)."""
+    case = _sub_batch_case(profile_name, 1024)
+    counts = {
+        8: [1024, 640, 0, 1, 1000, 512, 333, 1024],
+        4: [1024, 0, 513, 1000],
+    }[case.ws]
+    count = counts[case.rank]
+    x, ids, weights = _fusion_inputs(case, count)
+
+    def outputs(sub_batch, max_rows):
+        out = case.call(x, ids, weights, counts, sub_batch, max_rows).clone()
+        routes = case.call(
+            x, ids, weights, counts, sub_batch, max_rows, do_finalize=False
+        )[0].clone()
+        torch.cuda.synchronize()
+        dist.barrier()
+        return out, routes
+
+    whole = outputs(0, max(counts))
+
+    def check():
+        _assert_reference(whole[0], x, ids, weights, case.profile)
+        for sub_batch, max_rows in ((256, max(counts)), (256, 2048)):
+            split = outputs(sub_batch, max_rows)
+            torch.testing.assert_close(split[0], whole[0], atol=0, rtol=0)
+            torch.testing.assert_close(split[1], whole[1], atol=0, rtol=0)
+
+    _collective_check(case.device, check)
+
+
+@_REQUIRES_EP8
+def test_distributed_petit_sub_batches_serve_chunks_above_capacity():
+    """EP8, DSv4.1 Flash at the 2560-row capacity the campaign serves: a Mix
+    round of up to 8192 rows a rank (full chunks, partial chunks, an idle
+    rank) runs as sub-batches of 2560 rows (4 calls), matches the FP32
+    reference, and equals the same rows split into 1024-row sub-batches
+    (8 calls) bit for bit."""
+    case = _sub_batch_case("dsv41_flash", 2560)
+    counts = [8192, 7784, 1500, 0, 8192, 6, 2561, 8000]
+    count = counts[case.rank]
+    x, ids, weights = _fusion_inputs(case, count)
+
+    def check():
+        at_capacity = case.call(x, ids, weights, counts, 2560, max(counts)).clone()
+        smaller = case.call(x, ids, weights, counts, 1024, max(counts)).clone()
+        torch.cuda.synchronize()
+        _assert_reference(at_capacity, x, ids, weights, case.profile)
+        torch.testing.assert_close(at_capacity, smaller, atol=0, rtol=0)
+        # Without sub-batches the same call is refused before any launch.
+        with pytest.raises(ValueError, match="2560-token capacity"):
+            case.call(x, ids, weights, counts, 0, max(counts))
+
+    _collective_check(case.device, check)
+    dist.barrier()
