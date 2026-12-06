@@ -297,8 +297,14 @@ def _quantized_reference(
     return (levels[closest] * blocks.sign() * scale).reshape(shape)
 
 
-def _weights(layer, profile, rank: int, world_size: int) -> None:
-    """Sparse nonzero weights give an independent, inexpensive exact matmul oracle."""
+def _weights(layer, profile, rank: int, world_size: int, slot_experts=None) -> None:
+    """Sparse nonzero weights give an independent, inexpensive exact matmul oracle.
+
+    ``slot_experts`` (a placement: the logical expert each of the
+    ``profile.experts`` slots holds, rank-major) fills local slot ``s`` of
+    ``rank`` with expert ``slot_experts[rank * local_experts + s]``; without it
+    the slot holds the expert of its own index (the trivial placement).
+    """
     device = layer.w13_weight.device
     inter = profile.logical_intermediate
     hidden = profile.hidden
@@ -308,6 +314,8 @@ def _weights(layer, profile, rank: int, world_size: int) -> None:
     cols = (channel * 7 + torch.where(gate, 0, 3)) % hidden
     for local in range(profile.experts // world_size):
         expert = rank * (profile.experts // world_size) + local
+        if slot_experts is not None:
+            expert = int(slot_experts[expert])
         codes = torch.where(gate, 2 + expert % 3, 2 + (expert + 1) % 3).to(torch.uint8)
         layer.w13_weight[local, rows, cols // 2] = (codes << ((cols % 2) * 4)).to(
             torch.uint8
@@ -683,4 +691,142 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
         sums.zero_()
         graph.replay()
         torch.testing.assert_close(sums, expected, atol=0, rtol=0)
+        dist.barrier()
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
+    """A static expert permutation changes no output bit.
+
+    DeepSeek V4.1 serves a per-layer expert permutation under Petit
+    (``--init-expert-location``): slot ``p`` holds logical expert ``perm[p]``,
+    the loader fills each rank's slots from the experts the placement assigns
+    them, and the router's logical ids are mapped to their slots before Petit
+    (``DeepseekV4MoE._placed_routes``). Petit's per-row results do not depend
+    on the tile's other rows and its Combine sums a token's routes in top-k
+    order, so the placed layer's output equals the trivial layer's bit for bit
+    (eager, and on CUDA graph replay with refreshed routes, including routes
+    concentrated on one rank's logical experts that the permutation spreads)
+    and passes the reference on the logical ids.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    local_experts = profile.experts // ws
+    # The same permutation on every rank (a seeded CPU generator).
+    perm = torch.randperm(
+        profile.experts, generator=torch.Generator().manual_seed(20261206)
+    ).to(torch.int32)
+    assert (perm != torch.arange(profile.experts, dtype=torch.int32)).any()
+    slot_of = torch.empty_like(perm)
+    slot_of[perm.long()] = torch.arange(profile.experts, dtype=torch.int32)
+    slot_of = slot_of.to(device)
+    layers, plans = {}, {}
+    for name, slot_experts in (("trivial", None), ("placed", perm)):
+        layers[name] = _TestMoeLayer(profile, ws, device)
+        _weights(layers[name], profile, rank, ws, slot_experts=slot_experts)
+        plans[name] = _make_plan(profile, ws)
+        kernel_moe_process_weights(plans[name], layers[name])
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    for case, counts in (
+        ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
+        ("balanced", [256] * ws),
+        ("stage1_m64_w4", [640] * ws),
+        ("one_busy", [1024] + [0] * (ws - 1)),
+    ):
+        count = counts[rank]
+        x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(count, rank, profile, ws, device)
+        slots = torch.empty_like(ids)
+
+        def refresh(step):
+            values = torch.arange(x.numel(), device=device).reshape(x.shape)
+            x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
+            new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
+            if step:
+                # Every route on one rank's logical experts (trivially one
+                # destination; the permutation spreads them).
+                new_ids = (new_ids % local_experts) + (step % ws) * local_experts
+            ids.copy_(new_ids)
+            weights.copy_(new_weights)
+            slots.copy_(slot_of[ids.long()])
+
+        def run(name, topk_ids):
+            return kernel_moe_apply(
+                plans[name],
+                x,
+                layers[name],
+                x.new_empty((count, 0)),
+                topk_weights=weights,
+                topk_ids=topk_ids,
+                num_tokens_global=sum(counts),
+                max_num_tokens_per_gpu=max(counts),
+                do_finalize=True,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+            )
+
+        refresh(0)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run("placed", slots)
+        for step in (0, 1, 2):
+            refresh(step)
+            trivial = run("trivial", ids).clone()
+            placed = run("placed", slots).clone()
+            graph.replay()
+            replayed = captured.clone()
+            torch.cuda.synchronize()
+            moved = int((slots // local_experts != ids // local_experts).sum())
+            diff = (
+                (placed.float() - trivial.float()).abs().max().item() if count else 0.0
+            )
+            print(
+                f"[placement] rank {rank} {profile_name} {case} step {step} "
+                f"rows {count} routes moved {moved} max|placed-trivial| {diff}"
+            )
+
+            def check():
+                torch.testing.assert_close(placed, trivial, atol=0, rtol=0)
+                torch.testing.assert_close(replayed, trivial, atol=0, rtol=0)
+                if count:
+                    torch.testing.assert_close(
+                        placed,
+                        _reference(x, ids, weights, profile),
+                        atol=2e-6,
+                        rtol=8e-3,
+                    )
+
+            all_ranks(check)
+            dist.barrier()
+        del graph
+        torch.cuda.synchronize()
         dist.barrier()
