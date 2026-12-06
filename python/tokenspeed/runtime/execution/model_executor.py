@@ -1595,6 +1595,14 @@ class ModelExecutor:
             scores = torch.rand(num_tokens, layer.num_experts, device=self.device)
             topk_weights, topk_ids = torch.topk(scores, layer.top_k, dim=-1)
             topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+            # Gluon Petit sub-batches split a call by the forward's largest
+            # per-rank count, which every rank must agree on: every rank warms
+            # the same num_tokens here, so that count is num_tokens.
+            agreed = (
+                {"max_num_tokens_per_gpu": num_tokens}
+                if layer.plan.get("gluon_petit_sub_batch_tokens")
+                else {}
+            )
             if layer.supports_precomputed_topk:
                 kernel_moe_apply(
                     layer.plan,
@@ -1604,6 +1612,7 @@ class ModelExecutor:
                     topk_weights=topk_weights,
                     topk_ids=topk_ids.to(torch.int32),
                     num_tokens_global=num_tokens,
+                    **agreed,
                 )
             else:
                 kernel_moe_apply(
@@ -1612,6 +1621,7 @@ class ModelExecutor:
                     layer,
                     scores.to(torch.float32),
                     num_tokens_global=num_tokens,
+                    **agreed,
                 )
             logger.info(
                 f"Kernel warmup covered draft experts {layer.prefix!s} "
