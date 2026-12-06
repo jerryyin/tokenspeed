@@ -194,7 +194,8 @@ def test_gpu_chunks_continue_one_device_base_and_gather_across_boundaries(
     platform = _gpu_platform()
     monkeypatch.setenv("TOKENSPEED_HOST_REGISTER_CHUNK_BYTES", str(CHUNK))
     width = 1000  # rows straddle the chunk boundaries
-    storage = torch.randint(0, 256, (5 * CHUNK + 3 * width + 16,), dtype=torch.uint8)
+    rows = 5 * CHUNK // width + 3
+    storage = torch.randint(0, 256, (rows * width + 16,), dtype=torch.uint8)
     table = storage[16:].view(-1, width)  # an unaligned base, as numpy gives
     base, nbytes = table.data_ptr(), table.numel()
     platform.register_host_tensor_for_gpu_access(table)
@@ -231,10 +232,46 @@ def test_gpu_chunks_continue_one_device_base_and_gather_across_boundaries(
 _PROT_READ, _PROT_WRITE, _MADV_HUGEPAGE = 0x1, 0x2, 14
 
 
+_KFD_PROC = "/sys/class/kfd/kfd/proc"
+
+
+def _own_kfd_process() -> str:
+    """This process's KFD directory. KFD names it by the host PID, which a
+    container's PID namespace does not show, so it is the one that appears when
+    this process first opens the GPU; a 1 GiB allocation must then grow its
+    vram_<gpu_id>."""
+    before = set(os.listdir(_KFD_PROC))
+    torch.zeros(1, device="cuda")
+    torch.cuda.synchronize()
+    new = set(os.listdir(_KFD_PROC)) - before
+    if str(os.getpid()) in os.listdir(_KFD_PROC):
+        new = {str(os.getpid())}
+    if len(new) != 1:
+        raise RuntimeError(
+            f"cannot tell this process's KFD directory: new {sorted(new)}"
+        )
+    path = f"{_KFD_PROC}/{new.pop()}"
+
+    def vram() -> int:
+        return sum(int(open(v).read().split()[0]) for v in glob.glob(f"{path}/vram_*"))
+
+    first = vram()
+    probe = torch.empty(1 << 30, dtype=torch.uint8, device="cuda")
+    torch.cuda.synchronize()
+    grown = vram() - first
+    del probe
+    if grown < (1 << 29):
+        raise RuntimeError(f"{path}: vram grew {grown} B for a 1 GiB allocation")
+    return path
+
+
+_KFD_DIR: list[str] = []
+
+
 def _evicted_ms() -> dict[str, int]:
     """This process's KFD evicted_ms per GPU id."""
     out = {}
-    for path in glob.glob(f"/sys/class/kfd/kfd/proc/{os.getpid()}/stats_*/evicted_ms"):
+    for path in glob.glob(f"{_KFD_DIR[0]}/stats_*/evicted_ms"):
         with open(path) as handle:
             out[path.split("/")[-2][len("stats_") :]] = int(handle.read().split()[0])
     return out
@@ -250,6 +287,9 @@ def _invalidate_page(libc, address: int) -> None:
 def microcheck(args) -> dict:
     import numpy as np
 
+    _KFD_DIR[:] = [_own_kfd_process()]
+    if not _evicted_ms():
+        raise RuntimeError(f"{_KFD_DIR[0]}: no stats_*/evicted_ms")
     platform = platform_mod.current_platform()
     libc = ctypes.CDLL(None, use_errno=True)
     width = 512
@@ -303,6 +343,8 @@ def microcheck(args) -> dict:
         "table_bytes": nbytes,
         "fill_s": round(fill_s, 2),
         "pid": os.getpid(),
+        "kfd_dir": _KFD_DIR[0],
+        "evicted_ms_start": _evicted_ms(),
         "hip_visible_devices": os.environ.get("HIP_VISIBLE_DEVICES"),
         "modes": [],
     }
