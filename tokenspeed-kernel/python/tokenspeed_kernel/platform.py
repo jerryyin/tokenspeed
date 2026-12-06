@@ -234,22 +234,39 @@ class PlatformInfo:
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
-        """Register host memory that GPU kernels will directly dereference."""
+        """Register host memory that GPU kernels will directly dereference.
+
+        On AMD a tensor larger than ``host_register_chunk_bytes()`` is
+        registered in chunks (see there) when the chunks' device addresses
+        continue each other, so ``device_visible_data_ptr`` still gives one
+        base for the whole tensor; otherwise it is registered whole.
+        """
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
-        status = torch.cuda.cudart().cudaHostRegister(
-            tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0
-        )
+        base = tensor.data_ptr()
+        nbytes = tensor.numel() * tensor.element_size()
+        cudart = torch.cuda.cudart()
+        chunk = host_register_chunk_bytes() if self.is_amd else 0
+        if chunk and nbytes > chunk:
+            spans = host_register_spans(base, nbytes, chunk)
+            if _register_host_spans(cudart, base, spans):
+                _HOST_REGISTRATIONS[base] = tuple(ptr for ptr, _ in spans)
+                return
+        status = cudart.cudaHostRegister(base, nbytes, 0)
         if int(status) != 0:
             raise RuntimeError(f"cudaHostRegister failed with {status!s}")
+        _HOST_REGISTRATIONS[base] = (base,)
 
     def unregister_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
         """Release a host registration while its backing tensor is still alive."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
-        status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
-        if int(status) != 0:
-            raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
+        base = tensor.data_ptr()
+        cudart = torch.cuda.cudart()
+        for ptr in _HOST_REGISTRATIONS.pop(base, (base,)):
+            status = cudart.cudaHostUnregister(ptr)
+            if int(status) != 0:
+                raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
 
     def device_visible_data_ptr(self, tensor: torch.Tensor) -> int:
         """Return a pointer value that is valid to dereference from GPU kernels."""
@@ -907,6 +924,81 @@ def _get_hip_runtime():
             last_error = exc
 
     raise RuntimeError(f"Failed to load {lib_name}") from last_error
+
+
+# Registered host memory is one userptr buffer object per registration on
+# ROCm. When the kernel invalidates any page of it (page migration by
+# compaction or NUMA balancing, a THP collapse, a fork's copy-on-write), KFD
+# evicts every queue of the process until its restore worker has re-faulted
+# and re-validated the whole buffer object, so the GPU stall grows with the
+# registration (up to seconds for a 100 GB Engram host table). Tensors above
+# this many bytes are registered in chunks of it, so an invalidation
+# re-validates one chunk. TOKENSPEED_HOST_REGISTER_CHUNK_BYTES overrides it
+# (a multiple of 2 MiB, or 0 for one registration per tensor).
+HOST_REGISTER_CHUNK_BYTES = 1 << 30
+_HOST_REGISTER_CHUNK_ENV = "TOKENSPEED_HOST_REGISTER_CHUNK_BYTES"
+_HOST_REGISTER_ALIGN = 2 << 20
+# Registered tensors' base pointer -> the pointers registered for it.
+_HOST_REGISTRATIONS: dict[int, tuple[int, ...]] = {}
+
+
+def host_register_chunk_bytes() -> int:
+    """The chunk size of host registrations (0: one registration per tensor)."""
+    text = os.environ.get(_HOST_REGISTER_CHUNK_ENV, "").strip()
+    if not text:
+        return HOST_REGISTER_CHUNK_BYTES
+    value = int(text)
+    if value < 0 or value % _HOST_REGISTER_ALIGN:
+        raise ValueError(
+            f"{_HOST_REGISTER_CHUNK_ENV}={text}: expected 0 or a multiple of "
+            f"{_HOST_REGISTER_ALIGN} bytes"
+        )
+    return value
+
+
+def host_register_spans(
+    base: int, nbytes: int, chunk: int
+) -> list[tuple[int, int]]:
+    """``(pointer, bytes)`` spans covering ``[base, base + nbytes)``, cut at the
+    multiples of ``chunk`` (themselves page aligned), so no page is in two."""
+    spans, start, end = [], base, base + nbytes
+    while start < end:
+        stop = min(end, (start // chunk + 1) * chunk)
+        spans.append((start, stop - start))
+        start = stop
+    return spans
+
+
+def _register_host_spans(cudart, base: int, spans: list[tuple[int, int]]) -> bool:
+    """Register every span; keep them only if each span's device address is
+    the first span's plus its host offset (one device base serves the whole
+    tensor). Otherwise undo them and return False."""
+    done: list[int] = []
+    try:
+        for ptr, size in spans:
+            status = cudart.cudaHostRegister(ptr, size, 0)
+            if int(status) != 0:
+                raise RuntimeError(f"cudaHostRegister failed with {status!s}")
+            done.append(ptr)
+        device_base = _hip_host_get_device_pointer(base)
+        if all(
+            _hip_host_get_device_pointer(ptr) == device_base + (ptr - base)
+            for ptr, _ in spans
+        ):
+            return True
+        reason = "the chunks' device addresses do not continue each other"
+    except RuntimeError as error:
+        reason = str(error)
+    for ptr in done:
+        cudart.cudaHostUnregister(ptr)
+    logger.warning(
+        "registering %d bytes of host memory in %d chunks failed (%s); "
+        "registering it whole",
+        sum(size for _, size in spans),
+        len(spans),
+        reason,
+    )
+    return False
 
 
 def _hip_host_get_device_pointer(host_ptr: int) -> int:
