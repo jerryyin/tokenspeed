@@ -713,6 +713,11 @@ overlap. A scope passes `hip_graph=True` to keep its branch on the auxiliary
 stream under a HIP capture too. Only the DeepSeek V4 MoE's opt-in Gluon Petit
 shared expert (`TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM`) does, since its
 branch runs while the rank waits for its peers inside the Petit collective.
+That fork also runs in eager forwards, where it adds two event records, two
+stream waits and two stream switches to the host's launches of every MoE
+layer; `TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY` keeps it to captured
+forwards and runs an eager forward's shared expert on the main stream after
+Petit.
 
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
