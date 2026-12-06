@@ -262,6 +262,32 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
+_SELECTED_KERNELS = ("default", "waves")
+
+
+def _with_selected_waves(registration: str, invoke):
+    """``invoke`` with the gfx950 selected attention's eight-wave kernel on.
+
+    Only the gfx950 registrations have that kernel; any other registration is
+    not applicable. The switch is held while the call launches, so an eager
+    warmup and a graph capture both record the eight-wave kernel.
+    """
+    if not registration.endswith("_gfx950"):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"selected_kernel 'waves' needs a gfx950 registration, not {registration}",
+        )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+        use_selected_waves,
+    )
+
+    def invoke_waves() -> object:
+        with use_selected_waves(True):
+            return invoke()
+
+    return invoke_waves
+
+
 def prepare_dsv41_selected_attention(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -278,7 +304,9 @@ def prepare_dsv41_selected_attention(
     which also applies the inverse RoPE to the output (CDNA4 decode does);
     ``graph_batch`` (default ``batch``) pads the query rows to a captured
     graph bucket of that many requests, whose rows past ``batch`` select
-    nothing.
+    nothing. ``selected_kernel`` (default ``"default"``) set to ``"waves"``
+    runs the gfx950 registration with its opt-in eight-wave DMA-ring kernel
+    (``use_selected_waves``), so one suite times both kernels on one call.
     """
 
     config = _resolve_config(request)
@@ -299,6 +327,11 @@ def prepare_dsv41_selected_attention(
         or graph_batch < batch
     ):
         raise _invalid("DSV4.1 graph_batch must be an integer >= batch")
+    selected_kernel = parameters.get("selected_kernel", "default")
+    if selected_kernel not in _SELECTED_KERNELS:
+        raise _invalid(
+            f"DSV4.1 selected_kernel must be one of {', '.join(_SELECTED_KERNELS)}"
+        )
     spec, kernel = _select(
         request,
         platform,
@@ -394,9 +427,13 @@ def prepare_dsv41_selected_attention(
             None,
         )
 
+    chosen = invoke_rope if output_rope else invoke
+    if selected_kernel == "waves":
+        chosen = _with_selected_waves(spec.name, chosen)
+
     return PreparedBenchmark(
         registration=spec,
-        invocation=PreparedInvocation(invoke=invoke_rope if output_rope else invoke),
+        invocation=PreparedInvocation(invoke=chosen),
         parameters={
             **_common_parameters(config),
             "batch": batch,
@@ -405,6 +442,7 @@ def prepare_dsv41_selected_attention(
             "compress_ratio": ratio,
             "output_rope": output_rope,
             "graph_batch": graph_batch,
+            "selected_kernel": selected_kernel,
             "query_rows": query_rows,
             "swa_ring_rows_per_request": ring_rows,
             "global_rows_per_request": global_rows,

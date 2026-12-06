@@ -208,6 +208,7 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
         ({"graph_batch": 82}, "graph_batch must be an integer >= batch"),
         ({"graph_batch": True}, "graph_batch must be an integer >= batch"),
         ({"output_rope": 1}, "output_rope must be a boolean"),
+        ({"selected_kernel": "fast"}, "selected_kernel must be one of"),
     ],
 )
 def test_dsv41_selected_attention_rejects_inconsistent_serving_options(
@@ -241,3 +242,26 @@ def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
 
     with pytest.raises(BenchmarkCaseError, match="model_profile"):
         dsv41_generator.prepare_dsv4_prefill(request, None)
+
+
+def test_dsv41_selected_waves_needs_a_gfx950_registration() -> None:
+    with pytest.raises(BenchmarkCaseError, match="needs a gfx950 registration"):
+        dsv41_generator._with_selected_waves(
+            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None
+        )
+
+
+def test_dsv41_selected_waves_holds_the_switch_while_invoking() -> None:
+    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    before = selected._waves_default
+    seen = []
+    invoke = dsv41_generator._with_selected_waves(
+        "gluon_dsv41_selected_attention_rope_gfx950",
+        lambda: seen.append(selected._waves_default) or "out",
+    )
+    assert invoke() == "out"
+    assert invoke() == "out"
+    assert seen == [True, True]
+    assert selected._waves_default is before
