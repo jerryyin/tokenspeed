@@ -31,7 +31,12 @@ critical path. ``--out`` writes the derived ``physical_to_logical_map``,
 which ``--init-expert-location`` then pins exactly.
 
 ``--synthetic-lognormal SIGMA`` plans a lognormal per-expert load instead, to
-size a placement's effect before any load is recorded.
+size a placement's effect before any load is recorded. ``--evaluate PLAN.pt``
+weighs a given placement (an ``--out`` file, e.g. one planned from another
+load) on the load instead of deriving one. ``--compare-records DIR`` sets a
+second record set beside the first: per layer whether both name the same
+busiest rank under the placements they were counted with, and the correlation
+of their rank loads (how well one load stands for the other).
 
     ts expert-placement --records /tmp/expert-load --algorithm deepseek_refined \\
         --out /tmp/plan.pt
@@ -71,9 +76,24 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--algorithm",
-        required=True,
         choices=[algorithm.name for algorithm in EplbAlgorithm],
-        help="The EPLB algorithm (--eplb-algorithm) deriving the placement.",
+        help="The EPLB algorithm (--eplb-algorithm) deriving the placement; "
+        "required unless --evaluate gives one.",
+    )
+    parser.add_argument(
+        "--evaluate",
+        type=Path,
+        metavar="PLAN.pt",
+        help="Weigh this physical_to_logical_map (an --out file) on the load "
+        "instead of deriving one with --algorithm.",
+    )
+    parser.add_argument(
+        "--compare-records",
+        nargs="+",
+        metavar="RECORD",
+        help="A second record set (files or directories) of the same layers "
+        "and ranks: per layer, the same busiest rank or not and the correlation "
+        "of the two sets' rank loads.",
     )
     parser.add_argument(
         "--redundant-experts",
@@ -241,8 +261,57 @@ def _records(paths: list[str]) -> dict:
     return merge_expert_load_records(files)
 
 
+@dataclass(frozen=True)
+class LayerAgreement:
+    """One layer of two record sets, each under the placement it was counted with.
+
+    Attributes:
+        layer: The MoE layer.
+        busiest: The busiest rank of the first set and of the second.
+        same_busiest: Whether they are one rank.
+        correlation: Pearson's r of the two sets' rank loads (0 when either
+            is flat).
+    """
+
+    layer: int
+    busiest: tuple[int, int]
+    same_busiest: bool
+    correlation: float
+
+
+def agreement(first: dict, second: dict) -> list[LayerAgreement]:
+    """Per-layer busiest-rank agreement and rank-load correlation of two merged record sets."""
+    if (
+        first["ep_size"] != second["ep_size"]
+        or first["logical_count"].shape != second["logical_count"].shape
+    ):
+        raise SystemExit(
+            "--compare-records: the record sets differ in ranks, layers or experts"
+        )
+    ep_size = first["ep_size"]
+    loads = [
+        rank_loads(m["logical_count"], m["physical_to_logical_map"], ep_size)
+        for m in (first, second)
+    ]
+    rows = []
+    for layer in range(loads[0].shape[0]):
+        a, b = loads[0][layer], loads[1][layer]
+        da, db = a - a.mean(), b - b.mean()
+        norm = float(da.norm() * db.norm())
+        r = float((da * db).sum()) / norm if norm > 0 else 0.0
+        busiest = (int(a.argmax()), int(b.argmax()))
+        rows.append(LayerAgreement(layer, busiest, busiest[0] == busiest[1], r))
+    return rows
+
+
 def run(args: argparse.Namespace) -> int:
-    """Derive the placement, print its balance and write it with ``--out``."""
+    """Derive (or take) the placement, print its balance and write it with ``--out``."""
+    if (args.algorithm is None) == (args.evaluate is None):
+        raise SystemExit(
+            "give --algorithm to derive a placement or --evaluate PLAN.pt to weigh one"
+        )
+    if args.compare_records is not None and args.records is None:
+        raise SystemExit("--compare-records sets a record set beside --records")
     if args.records is not None:
         if any(v is not None for v in (args.layers, args.experts, args.seed)):
             raise SystemExit("--layers, --experts and --seed describe a synthetic load")
@@ -264,21 +333,40 @@ def run(args: argparse.Namespace) -> int:
         before = torch.arange(args.experts).repeat(args.layers, 1)
     num_physical = logical_count.shape[1] + args.redundant_experts
     start = time.perf_counter()
-    after, _ = compute_placement_maps(
-        logical_count,
-        num_physical_experts=num_physical,
-        ep_size=ep_size,
-        num_groups=None,
-        num_nodes=1,
-        algorithm=EplbAlgorithm[args.algorithm],
-    )
+    if args.evaluate is not None:
+        after = torch.load(args.evaluate, weights_only=True)["physical_to_logical_map"]
+        if after.shape[0] != logical_count.shape[0] or after.shape[1] % ep_size:
+            raise SystemExit(
+                f"{args.evaluate}: a [{after.shape[0]}, {after.shape[1]}] map does not fit "
+                f"{logical_count.shape[0]} layers on {ep_size} ranks"
+            )
+    else:
+        after, _ = compute_placement_maps(
+            logical_count,
+            num_physical_experts=num_physical,
+            ep_size=ep_size,
+            num_groups=None,
+            num_nodes=1,
+            algorithm=EplbAlgorithm[args.algorithm],
+        )
     seconds = time.perf_counter() - start
     rows = balance(logical_count, before, after, ep_size)
     summary = summarize(rows) | {"plan_seconds": seconds}
+    agreeing = None
+    if args.compare_records is not None:
+        agreeing = agreement(merged, _records(args.compare_records))
+        correlations = sorted(row.correlation for row in agreeing)
+        summary |= {
+            "same_busiest_layers": sum(row.same_busiest for row in agreeing),
+            "correlation_median": correlations[len(correlations) // 2],
+        }
     if args.out is not None:
         torch.save({"physical_to_logical_map": after.to(torch.int64)}, args.out)
     if args.json:
-        print(json.dumps({"rows": [asdict(row) for row in rows], "summary": summary}))
+        doc = {"rows": [asdict(row) for row in rows], "summary": summary}
+        if agreeing is not None:
+            doc["agreement"] = [asdict(row) for row in agreeing]
+        print(json.dumps(doc))
         return 0
     print("layer  before   after   bound  hottest  busiest rank before/after")
     for row in rows:
@@ -294,6 +382,12 @@ def run(args: argparse.Namespace) -> int:
         f"{summary['excess_removed']:.4f}; planned in {seconds:.2f} s"
     )
     print(f"routes per layer: min {summary['routes_min']} max {summary['routes_max']}")
+    if agreeing is not None:
+        print(
+            f"against --compare-records: same busiest rank in "
+            f"{summary['same_busiest_layers']}/{len(agreeing)} layers; rank-load "
+            f"correlation median {summary['correlation_median']:.3f}"
+        )
     if args.out is not None:
         print(f"wrote {args.out}: pass it to --init-expert-location")
     return 0
