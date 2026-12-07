@@ -63,10 +63,12 @@ _BLOCK_ROWS = 8
 # candidate scorer rescores their rows with the same arithmetic and the
 # selector picks the rows exactly.
 # The design follows amd_kernels' indexer_mxfp4_h32_d128_top512 (Apache-2.0).
-# ``decode`` (default) takes it for decode/verify Full calls (index metadata
-# without prefill history runs), ``all`` for every Full call, ``off`` never.
+# ``decode`` takes it for decode/verify Full calls (index metadata without
+# prefill history runs), ``all`` for every Full call, ``off`` (default) never:
+# served at DEP8 C=1024 its walk took 1,265 us against the 425 us expected
+# and the step proxy read x0.978, so the campaign branch reverted it.
 _TWO_LEVEL_MODES = ("decode", "all", "off")
-_TWO_LEVEL_MODE = os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "decode")
+_TWO_LEVEL_MODE = os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "off")
 if _TWO_LEVEL_MODE not in _TWO_LEVEL_MODES:
     raise ValueError(
         f"TOKENSPEED_DSV41_INDEX_TWO_LEVEL must be one of {_TWO_LEVEL_MODES}, "
