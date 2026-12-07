@@ -56,7 +56,7 @@ class _SpyFork:
         self._active = False
 
     @contextmanager
-    def scope(self, *, enable: bool, overlap: bool = True):
+    def scope(self, *, enable: bool, fork_in_hip_graph: bool, overlap: bool = True):
         self.calls.append({"enable": enable, "overlap": overlap})
         self.events.append("fork")
         self.inside_scope = True
