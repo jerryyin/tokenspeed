@@ -1617,8 +1617,93 @@ def split_select_slices_gfx950(queries, width):
     return max(1, min(by_width, by_ctas, _SPLIT_MAX_SLICES))
 
 
+# Balanced selection (opt-in): rows that each read their own request's history
+# (decode and verify rows) have live widths that follow their requests'
+# contexts, which in one 256-row tile spread over an order of magnitude. The
+# select runs one CTA a row and, at 16 waves of 95 VGPRs, one CTA a CU, so a
+# launch of up to 256 rows lasts as long as its widest row, not its mean one.
+# The balanced choice cuts every row's live width into enough slices for about
+# _BALANCED_TARGET_CTAS CTAs (four a CU), so the CUs drain the slices of all
+# rows and the widest row costs a quarter of a pass or less. The second launch
+# merges slices x topk survivors a row. Ids, order, ties and lengths are the
+# split select's, which equal the one-launch select's.
+_BALANCED_SELECT_ENV = "TOKENSPEED_DSV41_INDEX_BALANCED_SELECT"
+_BALANCED_TARGET_CTAS = 1024
+
+
+def _env_switch(name):
+    import os
+
+    return os.environ.get(name, "0") == "1"
+
+
+_balanced_select_default = _env_switch(_BALANCED_SELECT_ENV)
+
+
+def balanced_select_enabled_gfx950():
+    """Whether own-history rows take the balanced slice count: the
+    ``TOKENSPEED_DSV41_INDEX_BALANCED_SELECT`` switch at import (off unless
+    "1"), or ``use_balanced_select``'s value inside its block."""
+    return _balanced_select_default
+
+
+def use_balanced_select(enabled):
+    """A context manager: own-history selections take (or not) the balanced
+    slice count inside its block."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def scope():
+        global _balanced_select_default
+        saved, _balanced_select_default = _balanced_select_default, bool(enabled)
+        try:
+            yield
+        finally:
+            _balanced_select_default = saved
+
+    return scope()
+
+
+def balanced_select_slices_gfx950(queries, width):
+    """Column slices per row for rows of unequal live widths; 1 runs one launch.
+
+    About ``_BALANCED_TARGET_CTAS`` CTAs a launch (``ceil(1024 / queries)``
+    slices), at most ``_SPLIT_MAX_SLICES`` and, like
+    ``split_select_slices_gfx950``, at most one slice per ``_SPLIT_MIN_COLS``
+    columns of row capacity. Never fewer than ``split_select_slices_gfx950``.
+    """
+    if queries < 1:
+        return 1
+    by_width = triton.cdiv(int(width), _SPLIT_MIN_COLS)
+    by_ctas = triton.cdiv(_BALANCED_TARGET_CTAS, int(queries))
+    return max(
+        split_select_slices_gfx950(queries, width),
+        min(by_width, by_ctas, _SPLIT_MAX_SLICES),
+    )
+
+
+def split_slices_gfx950(queries, width, own_history=False, limited=False):
+    """The split launcher's default slice count.
+
+    ``balanced_select_slices_gfx950`` for own-history rows with live widths
+    (``limited``) while the balanced switch is on; otherwise
+    ``split_select_slices_gfx950``, as without the switch.
+    """
+    if own_history and limited and balanced_select_enabled_gfx950():
+        return balanced_select_slices_gfx950(queries, width)
+    return split_select_slices_gfx950(queries, width)
+
+
 def launch_gluon_dsv41_index_topk_select_split_gfx950(
-    logits, candidates, live_widths, topk, row_out, row_lens, take=None, slices=None
+    logits,
+    candidates,
+    live_widths,
+    topk,
+    row_out,
+    row_lens,
+    take=None,
+    slices=None,
+    own_history=False,
 ):
     """``launch_gluon_dsv41_index_topk_select_gfx950`` in two launches.
 
@@ -1632,8 +1717,12 @@ def launch_gluon_dsv41_index_topk_select_split_gfx950(
     as one launch, the same boundary ties and the same output order.
 
     Args:
-        slices: None for ``split_select_slices_gfx950(Q, width)``; 1 runs the
-            one-launch select.
+        slices: None for ``split_slices_gfx950(Q, width, own_history,
+            live_widths is not None)``; 1 runs the one-launch select.
+        own_history: the rows each read their own request's history (decode
+            and verify rows), so their live widths differ; with live widths
+            and the balanced switch on (``balanced_select_enabled_gfx950``)
+            the default slice count is ``balanced_select_slices_gfx950``.
     """
     queries, width = logits.shape
     if not queries:
@@ -1642,7 +1731,9 @@ def launch_gluon_dsv41_index_topk_select_split_gfx950(
         logits, candidates, live_widths, topk, row_out, row_lens, take
     )
     slices = (
-        split_select_slices_gfx950(queries, width) if slices is None else int(slices)
+        split_slices_gfx950(queries, width, own_history, live_widths is not None)
+        if slices is None
+        else int(slices)
     )
     if slices < 1:
         raise ValueError(f"split select slices must be >= 1, got {slices}")
