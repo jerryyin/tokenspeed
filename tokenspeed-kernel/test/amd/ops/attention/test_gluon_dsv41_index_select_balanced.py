@@ -144,7 +144,7 @@ def test_index_topk_balanced_equals_default(requests, candidate_topk):
     """A Mix round's decode window (6 verify rows a request, own page tables,
     unequal visible lengths, 256-row chunks) selects the same rows and
     candidate blocks with the switch on and off."""
-    q, weights, cache, table, visible = _index_fixture(requests, 40)
+    q, weights, cache, table, visible = _index_fixture(requests, 400)
 
     def run():
         return dsv41.index_topk(
