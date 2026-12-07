@@ -178,11 +178,15 @@ def test_balanced_scoring_writes_the_same_logits(requests, ctas):
     """The per-row scorer over a decode window with more CTAs writes the
     default launch's logits bit for bit (every column below each row's
     block-rounded visible width)."""
-    q, weights, cache, table, visible = _index_fixture(requests, 40)
+    q, weights, cache, table, visible = _index_fixture(requests, 400)
     from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import _pack_index_q
 
     values, scales, folded = _pack_index_q(q, weights.float())
     width = table.shape[1] * 64
+    # The launcher's split cap binds: the balanced grid has more CTAs a row.
+    rows = q.shape[0]
+    chunks = -(-width // (64 if rows <= 64 else 128))
+    assert min(chunks, max(16, 16384 // rows)) < min(chunks, max(16, ctas // rows))
 
     def run():
         logits = torch.full((q.shape[0], width), 7.0, device=DEVICE)
@@ -200,7 +204,7 @@ def test_balanced_scoring_writes_the_same_logits(requests, ctas):
 
 @pytest.mark.parametrize("candidate_topk", [0, 64])
 def test_index_topk_balanced_select_and_score_equal_default(candidate_topk):
-    q, weights, cache, table, visible = _index_fixture(50, 40)
+    q, weights, cache, table, visible = _index_fixture(50, 400)
 
     def run():
         return dsv41.index_topk(
