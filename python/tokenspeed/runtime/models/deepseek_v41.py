@@ -1938,7 +1938,9 @@ class DeepseekV41Attention(nn.Module):
         )
         if overlap:
             hidden.record_stream(aux)
-        with self.stream_fork.scope(enable=overlap, overlap=True) as fork:
+        with self.stream_fork.scope(
+            enable=overlap, overlap=True, fork_in_hip_graph=False
+        ) as fork:
             with fork.branch():
                 weights = None
                 if indexer is not None:
@@ -2152,7 +2154,9 @@ class DeepseekV41Attention(nn.Module):
                 for tensor in (index_q_input, index_q_scale):
                     tensor.record_stream(self.stream_fork.aux_stream)
         index_q, index_weights, index_group, prepared = None, None, None, None
-        with self.stream_fork.scope(enable=overlap, overlap=True) as fork:
+        with self.stream_fork.scope(
+            enable=overlap, overlap=True, fork_in_hip_graph=False
+        ) as fork:
             # Submit the longer compressor/index branch first. Serial eager and
             # captured decode execute these identical operations and dependency joins.
             with fork.branch():
@@ -2975,7 +2979,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         if ffn_overlap:
             residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=ffn_overlap, overlap=True) as fork:
+        with self.hc_stream_fork.scope(
+            enable=ffn_overlap, overlap=True, fork_in_hip_graph=False
+        ) as fork:
             # Submit independent coefficients before the sublayer, also in eager.
             with fork.branch():
                 if ffn_mixes is None:
@@ -3100,7 +3106,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         consumer = torch.cuda.current_stream() if can_overlap else None
         if overlap:
             residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
+        with self.hc_stream_fork.scope(
+            enable=overlap, overlap=True, fork_in_hip_graph=False
+        ) as fork:
             # Submit independent coefficients before the sublayer, also in eager.
             with fork.branch():
                 if attn_mixes is None:
