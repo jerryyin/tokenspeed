@@ -144,3 +144,66 @@ def test_the_ts_entry_point_forwards_the_arguments(monkeypatch, capsys):
         main()
     assert exit_info.value.code == 0
     assert "busiest/mean rank load" in capsys.readouterr().out
+
+
+def test_a_given_plan_is_weighed_and_two_record_sets_compared(tmp_path, capsys):
+    torch.manual_seed(0)
+    counts = [torch.randint(0, 50, (2, 8)) for _ in range(2)]
+    counts[0][:, :2] += 400
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _write_records(first, counts, 2)
+    _write_records(second, [c.flip(-1) for c in counts], 2)
+    plan = tmp_path / "plan.pt"
+    derived = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(first),
+            "--algorithm",
+            "deepseek",
+            "--out",
+            str(plan),
+            "--json",
+        )
+    )
+    weighed = json.loads(
+        _run(capsys, "--records", str(first), "--evaluate", str(plan), "--json")
+    )
+    # the plan weighed on its own load is the plan derived from it
+    assert [r["after"] for r in weighed["rows"]] == [
+        r["after"] for r in derived["rows"]
+    ]
+    same = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(first),
+            "--evaluate",
+            str(plan),
+            "--compare-records",
+            str(first),
+            "--json",
+        )
+    )
+    assert same["summary"]["same_busiest_layers"] == 2
+    assert all(abs(r["correlation"] - 1) < 1e-9 for r in same["agreement"])
+    # the flipped load puts its hot experts on rank 1 under the trivial placement
+    other = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(first),
+            "--evaluate",
+            str(plan),
+            "--compare-records",
+            str(second),
+            "--json",
+        )
+    )
+    assert other["summary"]["same_busiest_layers"] == 0
+    assert [r["busiest"] for r in other["agreement"]] == [[0, 1], [0, 1]]
+    for argv in ([], ["--algorithm", "deepseek", "--evaluate", str(plan)]):
+        with pytest.raises(SystemExit, match="--algorithm to derive"):
+            expert_placement.main(["--records", str(first), *argv])
