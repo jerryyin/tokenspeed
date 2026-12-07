@@ -1768,9 +1768,9 @@ over many CUs.
 `gluon_dsv41_selected_attention_waves_gfx950` (`selected_waves.py`) runs when
 the launcher gets `waves=True`, or `waves=None` with
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` at import (`use_selected_waves(...)`
-overrides that default in a block). It is off by default until a GPU run has
-measured it. `selected_waves_plan` admits whole 64-head blocks with at most 256
-SWA and 1024 global slots a row; other shapes keep the kernel above. Split
+overrides that default in a block). It is off by default.
+`selected_waves_plan` admits whole 64-head blocks with at most 256 SWA and
+1024 global slots a row; other shapes keep the kernel above. Split
 rule, partials and reduce kernel are the four-wave kernel's (every 16-head
 group is marked active).
 

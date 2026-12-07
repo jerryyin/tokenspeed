@@ -1561,7 +1561,7 @@ def test_distributed_petit_sub_batches_equal_one_call(profile_name):
 
 @_REQUIRES_EP8
 def test_distributed_petit_sub_batches_serve_chunks_above_capacity():
-    """EP8, DSv4.1 Flash at the 2560-row capacity the campaign serves: a Mix
+    """EP8, DSv4.1 Flash at a 2560-row capacity: a Mix
     round of up to 8192 rows a rank (full chunks, partial chunks, an idle
     rank) runs as sub-batches of 2560 rows (4 calls), matches the FP32
     reference, and equals the same rows split into 1024-row sub-batches

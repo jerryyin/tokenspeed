@@ -640,7 +640,7 @@ def test_petit_ep8_prefill_capacity(petit_args, overrides, error, capacity) -> N
 
 
 def _dep8_dspark(petit_args: SimpleNamespace, **overrides) -> SimpleNamespace:
-    """The campaign's DEP8 Petit server: 1344 requests over DP8 (168 a rank)
+    """A DEP8 Petit server: 1344 requests over DP8 (168 a rank)
     at 6 DSpark verify rows, so decode sends 1008 rows a rank."""
     vars(petit_args).update(
         speculative_algorithm="DSPARK",

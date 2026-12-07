@@ -894,7 +894,7 @@ def test_raised_capacity_is_carried_into_state_and_apply() -> None:
     "num_rows,max_rows,sub_batch,expected",
     [
         # A call that fits the sub-batch stays one call: decode steps (at most
-        # 168 requests x 6 verify rows = 1008 rows a rank) and today's chunk.
+        # 168 requests x 6 verify rows = 1008 rows a rank) and a 2560-row chunk.
         (1008, 1008, 2560, (1008,)),
         (2560, 2560, 2560, (2560,)),
         (0, 2560, 2560, (0,)),
@@ -1104,7 +1104,7 @@ def test_apply_refuses_sub_batches_above_capacity_or_without_agreed_count() -> N
 @pytest.mark.parametrize(
     "profile,heap",
     [
-        # Logged by the r10-confirm server (chunk 2560): heap_reserved_bytes /
+        # Logged by a DSv4.1 Flash EP8 server (chunk 2560): heap_reserved_bytes /
         # heap_physical_bytes of each EP8 workspace.
         (_DSV41_FLASH_PROFILE, (4158500864, 678350848)),
         (_DSV41_FLASH_DSPARK_PROFILE, (2076508160, 340791296)),

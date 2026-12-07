@@ -51,8 +51,8 @@ What differs from ``selected.py``'s all-heads pass:
   kernel only for 64-head blocks.
 - A row with no selected key loads no query and no key and stores zeros.
 
-GPU-unmeasured: ``launch_gluon_dsv41_selected_attention_gfx950`` takes it
-only with ``waves=True`` or ``TOKENSPEED_DSV41_SELECTED_WAVES=1``.
+Opt-in: ``launch_gluon_dsv41_selected_attention_gfx950`` takes it only
+with ``waves=True`` or ``TOKENSPEED_DSV41_SELECTED_WAVES=1``.
 """
 
 from __future__ import annotations
