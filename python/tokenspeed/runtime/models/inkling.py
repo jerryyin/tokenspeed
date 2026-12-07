@@ -666,6 +666,7 @@ class InklingAttention(nn.Module):
         with self.stream_fork.scope(
             enable=get_is_cuda_graph_phase(),
             overlap=get_is_capture_mode(),
+            fork_in_hip_graph=False,
         ) as fork:
             with fork.branch():
                 rel_logits = self.rel_logits_proj(
@@ -1010,7 +1011,9 @@ class InklingSparseMoeBlock(nn.Module):
             # Warm this branch serially on the aux stream, then overlap it with
             # the gate during capture.
             with self.stream_fork.scope(
-                enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
+                enable=get_is_cuda_graph_phase(),
+                overlap=get_is_capture_mode(),
+                fork_in_hip_graph=False,
             ) as fork:
                 with fork.branch():
                     shared_out = self.shared_experts(x, do_finalize=False)
@@ -1054,7 +1057,9 @@ class InklingSparseMoeBlock(nn.Module):
                     router_logits=router_logits,
                 )
                 with self.stream_fork.scope(
-                    enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
+                    enable=get_is_cuda_graph_phase(),
+                    overlap=get_is_capture_mode(),
+                    fork_in_hip_graph=False,
                 ) as fork:
                     routed_out = self.experts(
                         hidden_states=x,
