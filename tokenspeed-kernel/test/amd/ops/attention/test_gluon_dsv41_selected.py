@@ -641,6 +641,28 @@ def _waves_shape(tokens, heads, with_global, with_rope, live=None):
     )
 
 
+def _assert_rope_pairs_close(actual, expected, rope_dim, rtol, atol):
+    """The RoPE tail compared as the (even, odd) pairs it rotates.
+
+    RoPE rotates each pair, so an elementwise check after the rotation does not
+    hold the same error budget as before it: a pair of large values that
+    rotates to one small value keeps the pair's absolute error (one BF16 ulp of
+    the large values, which the elementwise check before the rotation allows)
+    against the small value's tolerance. Every pair's error norm is held to the
+    bound an elementwise |error| <= atol + rtol * |value| before the rotation
+    gives after it: sqrt(2) * atol + rtol * |pair|.
+    """
+    a = actual[..., -rope_dim:].float()
+    e = expected[..., -rope_dim:].float()
+    err = torch.hypot(a[..., 0::2] - e[..., 0::2], a[..., 1::2] - e[..., 1::2])
+    bound = atol * 2**0.5 + rtol * torch.hypot(e[..., 0::2], e[..., 1::2])
+    bad = err > bound
+    assert not bool(bad.any()), (
+        f"{int(bad.sum())} of {bad.numel()} RoPE pairs outside sqrt(2)*{atol} + "
+        f"{rtol}*|pair|; worst excess {float((err - bound).max())}"
+    )
+
+
 @pytest.mark.parametrize(
     ("tokens", "heads", "with_global", "with_rope", "live"),
     [
@@ -660,7 +682,13 @@ def test_selected_waves_matches_reference_and_four_wave(
 ):
     """GPU only: the eight-wave kernel against the gathered torch softmax and
     against the four-wave kernel (same dequant, BF16 P and FP32 softmax, so
-    within one BF16 rounding of it)."""
+    within one BF16 rounding of it).
+
+    With RoPE the launcher rotates its BF16 output tail as rope_inplace would
+    afterwards (the launcher's documented semantics), so the attention is
+    checked elementwise on the plain launch, the RoPE launch against
+    rope_inplace of that plain output, and the rotated tail against the rotated
+    reference pair by pair (_assert_rope_pairs_close)."""
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     _gfx950_selected()
@@ -674,19 +702,34 @@ def test_selected_waves_matches_reference_and_four_wave(
             slots[live:] = -1
             lens[live:] = 0
     q, sink = _padded_query(tokens, heads, heads, device, 19)
-    rope = None
-    if with_rope:
-        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
-        angles = torch.randn((tokens + 5, 32), dtype=torch.float32, device=device)
-        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
-        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
     expected = _gather_softmax(q, sink, segments).bfloat16()
-    if with_rope:
-        expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
-    four = _launch_selected(q, sink, segments, False, rope)
-    out = _launch_selected(q, sink, segments, True, rope)
+    out = _launch_selected(q, sink, segments, True, None)
+    four = _launch_selected(q, sink, segments, False, None)
     torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
     torch.testing.assert_close(out, four, rtol=0.008, atol=0.001)
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        angles = torch.randn(
+            (tokens + 5, 32), dtype=torch.float32, generator=generator
+        ).to(device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
+        rotated = _launch_selected(q, sink, segments, True, rope)
+        rotated_four = _launch_selected(q, sink, segments, False, rope)
+        # The launch rotates its own BF16 output: unrotated dims bit-equal to
+        # the plain launch, the tail as rope_inplace of it.
+        torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
+        torch.testing.assert_close(
+            rotated[..., -64:],
+            dsv41.rope_inplace(out.clone(), positions, cos_sin, None)[..., -64:],
+            rtol=0.008,
+            atol=0.0005,
+        )
+        expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
+        _assert_rope_pairs_close(rotated, expected, 64, rtol=0.008, atol=0.004)
+        _assert_rope_pairs_close(rotated, rotated_four, 64, rtol=0.008, atol=0.001)
+        out = rotated
     if live is not None:
         assert torch.count_nonzero(out[live:]).item() == 0
 
