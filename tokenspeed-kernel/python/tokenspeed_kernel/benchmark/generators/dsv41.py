@@ -255,14 +255,95 @@ def pad_query_rows(x: torch.Tensor, rows: int, fill: int | float) -> torch.Tenso
 
 
 def _query_positions(
-    batch: int, q_len_per_req: int, context_length: int
+    batch: int, q_len_per_req: int, context_length: int, contexts=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if context_length < q_len_per_req:
         raise _invalid("DSV4.1 context_length must cover the query tokens")
     offsets = torch.arange(q_len_per_req, dtype=torch.int64, device="cuda")
-    positions = (context_length - q_len_per_req + offsets).repeat(batch)
+    if contexts is None:
+        positions = (context_length - q_len_per_req + offsets).repeat(batch)
+    else:
+        # One context per request: each request's rows end at its context.
+        ends = torch.tensor(contexts, dtype=torch.int64, device="cuda")
+        positions = (ends[:, None] - q_len_per_req + offsets[None, :]).flatten()
     requests = torch.arange(batch, dtype=torch.int64, device="cuda")
     return positions, requests.repeat_interleave(q_len_per_req)
+
+
+# Per-request context profiles of an indexer case: ``uniform`` gives every
+# request ``context_length``; ``spread16`` cycles requests through 16 shares
+# of ``context_length`` (the longest request's context), so one request in 16
+# holds the longest context and the shares' mean is 0.244 of it (the longest
+# is 4.1x the mean). It stands for a DEP8 rank's decode batch, whose requests'
+# contexts span an order of magnitude (agentic sessions of 3k to 470k prompt
+# tokens): at context_length 655,360 the mean context is 160k, the gate-off
+# Mix kinds' 160-167k decode context.
+_CONTEXT_PROFILES = {
+    "uniform": (1.0,),
+    "spread16": (
+        1.0,
+        0.45,
+        0.35,
+        0.3,
+        0.27,
+        0.24,
+        0.22,
+        0.2,
+        0.18,
+        0.16,
+        0.14,
+        0.12,
+        0.1,
+        0.08,
+        0.06,
+        0.04,
+    ),
+}
+
+
+def request_contexts(
+    batch: int, q_len_per_req: int, context_length: int, profile: str
+) -> list[int]:
+    """Each request's context under ``profile``: request i takes share
+    ``i % len(shares)`` of ``context_length``, rounded down, at least
+    ``q_len_per_req``."""
+    shares = _CONTEXT_PROFILES[
+        _implemented_value("context_profile", profile, frozenset(_CONTEXT_PROFILES))
+    ]
+    return [
+        max(q_len_per_req, int(context_length * shares[i % len(shares)]))
+        for i in range(batch)
+    ]
+
+
+_INDEX_SELECTS = ("default", "balanced")
+
+
+def _with_index_select(registration: str, choice: str, invoke):
+    """``invoke`` with the gfx950 CSA2 row selector's balanced slices on
+    (``index_select`` ``balanced``) or as the process has them (``default``).
+
+    Only the gfx950 registration has the balanced choice; another
+    registration is not applicable. The switch is held while the call
+    launches, so an eager warmup and a graph capture both record it.
+    """
+    choice = _implemented_value("index_select", choice, frozenset(_INDEX_SELECTS))
+    if choice == "default":
+        return invoke
+    if not registration.endswith("_gfx950"):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"index_select 'balanced' needs a gfx950 registration, not {registration}",
+        )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        use_balanced_select,
+    )
+
+    def invoke_balanced() -> object:
+        with use_balanced_select(True):
+            return invoke()
+
+    return invoke_balanced
 
 
 _SELECTED_KERNELS = ("default", "waves")
@@ -615,7 +696,15 @@ def prepare_dsv41_index_topk(
     )
 
     generator = _generator(request.seed)
-    positions, requests = _query_positions(batch, q_len_per_req, context_length)
+    # context_length is the longest request's context; context_profile
+    # (default uniform) spreads the others below it.
+    context_profile = parameters.get("context_profile", "uniform")
+    positions, requests = _query_positions(
+        batch,
+        q_len_per_req,
+        context_length,
+        request_contexts(batch, q_len_per_req, context_length, context_profile),
+    )
     tokens = positions.numel()
     index_q = _randn((tokens, config.index_heads, _INDEX_HEAD_DIM), generator=generator)
     weights = _randn((tokens, config.index_heads), generator=generator).mul_(
@@ -705,12 +794,18 @@ def prepare_dsv41_index_topk(
 
     return PreparedBenchmark(
         registration=spec,
-        invocation=PreparedInvocation(invoke=invoke),
+        invocation=PreparedInvocation(
+            invoke=_with_index_select(
+                spec.name, parameters.get("index_select", "default"), invoke
+            )
+        ),
         parameters={
             **_common_parameters(config),
             "batch": batch,
             "q_len_per_req": q_len_per_req,
             "context_length": context_length,
+            "context_profile": context_profile,
+            "index_select": parameters.get("index_select", "default"),
             "compress_ratio": ratio,
             "selection": selection,
             "table_pages": table_pages,
