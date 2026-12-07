@@ -427,7 +427,9 @@ class Envs:
     TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM = EnvBool(False)
     # With the switch above on, fork only in captured forwards (decode
     # graphs); eager forwards keep the shared expert on the main stream after
-    # Petit and add no fork/join events or stream switches per MoE layer.
+    # Petit and add no fork/join events or stream switches per MoE layer. The
+    # C3 fused-post path (TOKENSPEED_PETIT_FUSE_POST) ignores it and forks in
+    # every forward.
     TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY = EnvBool(False)
     # InfiniBand traffic class for NVSHMEM (DeepEP all-to-all). Read in every
     # inference process entry so the value reaches NVSHMEM regardless of how

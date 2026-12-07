@@ -271,8 +271,11 @@ def petit_shared_expert_eager_fork() -> bool:
     it to captured forwards (the decode graphs): an eager forward (a mixed or
     prefill round) then runs the shared expert on the main stream after
     Petit, as with the switch off, and records no fork or join events and
-    switches no stream in any of its MoE layers. The shared expert computes
-    the same rows either way.
+    switches no stream in its ``forward_normal`` MoE layers. The C3
+    fused-post path (TOKENSPEED_PETIT_FUSE_POST,
+    ``DeepseekV4MoE._forward_petit_fused_post``) does not read this switch:
+    it forks in every forward while the aux switch is on. The shared expert
+    computes the same rows either way.
     """
     return not envs.TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY.get()
 
@@ -286,7 +289,8 @@ def shared_expert_stream(
     kept apart on the assumption that they do not replay safely together, so
     under Gluon Petit both branches stay on the main stream (None) unless
     TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM opts in. Then the fork runs in
-    every forward, eager and captured (see ``DeepseekV4MoE.forward_normal``).
+    every forward, eager and captured (see ``DeepseekV4MoE.forward_normal``;
+    ``petit_shared_expert_eager_fork`` keeps it to captured forwards there).
     Every other backend uses ``aux_stream`` under capture.
     """
     if use_gluon_petit and not envs.TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM.get():
@@ -794,7 +798,8 @@ class DeepseekV4MoE(nn.Module):
 
         The shared expert is issued first (on the aux stream with
         TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM, eager and captured, HIP
-        graphs included) and the combine waits for it, then writes
+        graphs included, whatever TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY
+        says) and the combine waits for it, then writes
         ``bf16(((shared + r0) + ...) + r5)`` into ``out``: no ``torch.add``.
         """
         from tokenspeed_kernel.ops.moe.gluon import petit_combine_post

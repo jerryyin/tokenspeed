@@ -28,7 +28,9 @@ graphs (HIP included), and main joins it once, after Petit and before the
 sum. Off, Petit keeps one stream; other backends keep the capture-only fork,
 which a HIP graph capture folds onto the capturing stream. With
 TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY also on, only captured
-forwards fork; an eager forward records no event and switches no stream.
+forwards fork; an eager forward records no event and switches no stream. The
+C3 fused-post path (TOKENSPEED_PETIT_FUSE_POST) forks whenever the aux switch
+is on, capture-only or not.
 """
 
 from contextlib import contextmanager
@@ -345,6 +347,72 @@ def test_capture_only_leaves_other_backends_alone(recorder, monkeypatch):
     recorder.capture(None, True)
     _run(_moe(recorder, recorder.new_fork(aux), use_gluon_petit=False))
     assert recorder.calls[2:4] == [("petit", "main"), ("enter", "aux")]
+
+
+def _c3_moe(rec, stream_fork, monkeypatch):
+    """``_moe`` taking the C3 fused-post path (TOKENSPEED_PETIT_FUSE_POST),
+    with Petit's combine-post scope logging the event it is told to wait for."""
+    from tokenspeed_kernel.ops.moe import gluon
+
+    @contextmanager
+    def combine_post(residual, out=None, ready=None):
+        rec.calls.append(("combine", ready and ready.name, rec.current[-1]))
+        yield
+
+    monkeypatch.setattr(deepseek_v41_moe, "_PETIT_FUSE_POST", True)
+    monkeypatch.setattr(gluon, "petit_combine_post", combine_post)
+    moe = _moe(rec, stream_fork, use_gluon_petit=True)
+    moe._forward_petit_fused_post = MethodType(
+        DeepseekV4MoE._forward_petit_fused_post, moe
+    )
+    return moe
+
+
+# The C3 path: the shared expert forks before Petit and the combine waits for
+# its join event; main waits for it once more when the scope closes.
+_C3_FORKED = [
+    ("topk", "main"),
+    ("record", "fork", "main"),
+    ("enter", "aux"),
+    ("wait", "fork", "aux"),
+    ("shared", "aux"),
+    ("record", "join", "aux"),
+    ("exit", "aux"),
+    ("combine", "join", "main"),
+    ("petit", "main"),
+    ("wait", "join", "main"),
+]
+_C3_SERIAL = [
+    ("topk", "main"),
+    ("shared", "main"),
+    ("combine", None, "main"),
+    ("petit", "main"),
+]
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+@pytest.mark.parametrize("capture_only", [None, "1"])
+@pytest.mark.parametrize(
+    "hip, capturing",
+    [(None, False), ("7.0", False), (None, True), ("7.0", True)],
+    ids=["eager", "eager-hip", "cuda-graph", "hip-graph"],
+)
+def test_c3_fused_post_forks_whenever_the_aux_switch_is_on(
+    recorder, monkeypatch, switch, capture_only, hip, capturing
+):
+    """C3 forks the shared expert in every forward with the aux switch on,
+    eager and captured (HIP graphs included); the capture-only switch does
+    not apply to it. Off, it runs the shared expert on main before Petit."""
+    for name, value in ((_SWITCH, switch), (_CAPTURE_ONLY, capture_only)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    recorder.capture(hip, capturing)
+    fork = recorder.new_fork(shared_expert_stream("aux", use_gluon_petit=True))
+    _run(_c3_moe(recorder, fork, monkeypatch))
+    assert recorder.calls == (_C3_FORKED if switch else _C3_SERIAL)
+    assert not fork._active
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
