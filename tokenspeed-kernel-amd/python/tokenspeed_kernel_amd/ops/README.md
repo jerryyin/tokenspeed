@@ -1666,16 +1666,17 @@ model-fixed selection capacities retain the existing launch policy.
 - Optional block selection keeps the best 8-row blocks by their maximum logit.
   A valid newest visible block remains eligible regardless of its score.
 - Selection scores the configured page-table or candidate capacity without
-  reading device lengths on the host. In an eager call the query tile
-  shrinks with that width to keep FP32 logits within 32 MiB (at most 256
-  queries at 32K rows, 64 at 128K, and 8 at 1M). A captured call (decode and
-  verify graphs) has a 1 GiB budget, so it scores and selects every row of
-  its chunk (at most 256) in one tile at a 1M-row capacity; that tile is a
-  graph-pool allocation the startup CUDA-graph probe charges against the KV
-  pool (4 B x rows x capacity: 805 MB at 192 rows x 1M). Tiles only
-  partition rows, so ids and lengths do not depend on them. Score CTAs honor the caller's row-chunk bound up to the
-  256-row tuned maximum. The gfx950 per-query scorer uses at most 64 columns
-  per chunk (64 or fewer queries) or 128; in Full mode the chunk is a
+  reading device lengths on the host. Eager and captured calls (decode and
+  verify graphs) both keep FP32 logits within a 1 GiB budget, so a chunk's
+  rows (at most 256) are scored and selected in one tile up to a 1M-row
+  capacity, and wider tables tile within the bound. A captured call's tile
+  is a graph-pool allocation the startup CUDA-graph probe charges against
+  the KV pool (4 B x rows x capacity: 805 MB at 192 rows x 1M); the DeepSeek
+  V4.1 KV recipe's workspace reserves the eager one. Tiles only partition
+  rows, so ids and lengths do not depend on them. Score CTAs honor the
+  caller's row-chunk bound up to the 256-row tuned maximum. The gfx950
+  per-query scorer uses at most 64 columns per chunk (64 or fewer queries)
+  or 128; in Full mode the chunk is a
   multiple of 32 or a divisor of 64, so a chunk never straddles a 64-row
   page. Its grid is bounded, and each CTA strides over the chunks of a
   capacity-wide row. The gfx1250 Full scorer rounds the chunk down to whole
