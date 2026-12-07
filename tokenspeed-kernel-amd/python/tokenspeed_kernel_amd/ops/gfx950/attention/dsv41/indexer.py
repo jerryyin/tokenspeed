@@ -967,8 +967,12 @@ def dsv41_index_logits_gfx950(
         )
     chunk_n = triton.cdiv(score_chunk_size, _BLOCK_N) * _BLOCK_N
     # Capacity-wide rows (decode tables) would launch mostly idle CTAs; cap
-    # the grid and let each CTA stride over chunks.
-    splits = min(triton.cdiv(width, score_chunk_size), max(16, 16384 // queries))
+    # the grid and let each CTA stride over chunks (balanced_score_ctas_gfx950:
+    # more CTAs for Full rows with the balanced scoring switch on).
+    splits = min(
+        triton.cdiv(width, score_chunk_size),
+        max(16, balanced_score_ctas_gfx950(candidates is None) // queries),
+    )
     grid = (queries, splits)
     gluon_dsv41_index_topk_gfx950[grid](
         values,
@@ -1660,6 +1664,58 @@ def use_balanced_select(enabled):
             yield
         finally:
             _balanced_select_default = saved
+
+    return scope()
+
+
+# Balanced scoring (opt-in, TOKENSPEED_DSV41_INDEX_BALANCED_SCORE=1 at import,
+# use_balanced_score() in a block). The per-row Full scorer (rows with their
+# own page-table rows: decode and verify) runs ``splits`` CTAs a row, each
+# striding over the row's live columns, in about 16,384 CTAs a launch: eight
+# rounds of the 2,048 CTAs that fit at once. CTAs are dispatched row-fastest,
+# so the widest row's last CTAs start in the last round and run as many times
+# longer than the others as the row is wider than the mean: in a tile whose
+# widths span an order of magnitude the launch waits most of a round more.
+# Balanced scoring sizes the grid for _BALANCED_SCORE_CTAS CTAs instead (twice
+# the rounds, half the tail). Every column is still scored by one CTA with
+# the same instructions, so the logits are the same bits.
+_BALANCED_SCORE_ENV = "TOKENSPEED_DSV41_INDEX_BALANCED_SCORE"
+_SCORE_CTAS = 16384
+_BALANCED_SCORE_CTAS = 32768
+_balanced_score_ctas = (
+    _BALANCED_SCORE_CTAS if _env_switch(_BALANCED_SCORE_ENV) else None
+)
+
+
+def balanced_score_ctas_gfx950(full=True):
+    """The per-row scorer's CTA budget a launch: ``_SCORE_CTAS``, or for Full
+    rows (``full``: no candidate columns) the balanced budget while the
+    ``TOKENSPEED_DSV41_INDEX_BALANCED_SCORE`` switch is on (or inside
+    ``use_balanced_score``)."""
+    if full and _balanced_score_ctas is not None:
+        return _balanced_score_ctas
+    return _SCORE_CTAS
+
+
+def use_balanced_score(enabled, ctas=None):
+    """A context manager: Full per-row scoring takes the balanced CTA budget
+    (``ctas``, default ``_BALANCED_SCORE_CTAS``) inside its block, or the
+    default budget when not ``enabled``."""
+    import contextlib
+
+    budget = int(ctas) if ctas is not None else _BALANCED_SCORE_CTAS
+    if budget < _SCORE_CTAS:
+        raise ValueError(f"balanced score CTAs must be >= {_SCORE_CTAS}, got {budget}")
+
+    @contextlib.contextmanager
+    def scope():
+        global _balanced_score_ctas
+        saved = _balanced_score_ctas
+        _balanced_score_ctas = budget if enabled else None
+        try:
+            yield
+        finally:
+            _balanced_score_ctas = saved
 
     return scope()
 
