@@ -402,3 +402,105 @@ def test_balanced_slices_keep_the_one_launch_selection(kind, queries, capacity):
         _model_select(logits, None, live, topk, rows, lens, slices=slices)
         assert torch.equal(lens, ref_lens), slices
         assert torch.equal(rows, ref_rows), slices
+
+
+# ------------------------------------------------------------ balanced scoring
+
+
+def test_score_switch_is_off_by_default_and_overridable():
+    assert gfx950._BALANCED_SCORE_ENV == "TOKENSPEED_DSV41_INDEX_BALANCED_SCORE"
+    before = gfx950.balanced_score_ctas_gfx950()
+    with gfx950.use_balanced_score(False):
+        assert gfx950.balanced_score_ctas_gfx950() == gfx950._SCORE_CTAS == 16384
+    with gfx950.use_balanced_score(True):
+        assert gfx950.balanced_score_ctas_gfx950() == 32768
+        assert gfx950.balanced_score_ctas_gfx950(full=False) == 16384
+        with gfx950.use_balanced_score(True, 65536):
+            assert gfx950.balanced_score_ctas_gfx950() == 65536
+        assert gfx950.balanced_score_ctas_gfx950() == 32768
+    assert gfx950.balanced_score_ctas_gfx950() == before
+    with pytest.raises(ValueError):
+        gfx950.use_balanced_score(True, 8192)
+
+
+class _Launch:
+    """Stands in for a Gluon kernel: records the grid of ``kernel[grid](...)``."""
+
+    def __init__(self):
+        self.grids = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.grids.append(grid)
+
+        return launch
+
+
+def _logits_grid(monkeypatch, queries, width, candidates=None, shared=False):
+    topk_kernel, qtile_kernel = _Launch(), _Launch()
+    monkeypatch.setattr(gfx950, "gluon_dsv41_index_topk_gfx950", topk_kernel)
+    monkeypatch.setattr(gfx950, "gluon_dsv41_index_qtile_gfx950", qtile_kernel)
+    pages = width // 64
+    table = torch.zeros((1 if shared else queries, pages), dtype=torch.int32)
+    if shared:
+        table = table.expand(queries, -1)
+    gfx950.dsv41_index_logits_gfx950(
+        torch.zeros((queries, 32, 64), dtype=torch.uint8),
+        torch.zeros((queries, 32), dtype=torch.int32),
+        torch.zeros((queries, 32), dtype=torch.float32),
+        torch.zeros((4, 64 * 68), dtype=torch.uint8),
+        table,
+        torch.zeros(queries, dtype=torch.int32),
+        candidates,
+        torch.empty((queries, width if candidates is None else 2048 * 8)),
+        256,
+    )
+    return topk_kernel.grids, qtile_kernel.grids
+
+
+@pytest.mark.parametrize(
+    ("queries", "default", "balanced"),
+    [(256, 64, 128), (190, 86, 172), (58, 282, 564), (1, 8192, 8192)],
+)
+def test_balanced_scoring_doubles_a_decode_tiles_ctas(
+    monkeypatch, queries, default, balanced
+):
+    with gfx950.use_balanced_score(False):
+        grids, _ = _logits_grid(monkeypatch, queries, RATIO2)
+    assert grids == [(queries, default)]
+    with gfx950.use_balanced_score(True):
+        grids, _ = _logits_grid(monkeypatch, queries, RATIO2)
+    assert grids == [(queries, balanced)]
+
+
+def test_balanced_scoring_leaves_candidates_and_shared_tables(monkeypatch):
+    candidates = torch.zeros((256, 2048), dtype=torch.int32)
+    with gfx950.use_balanced_score(False):
+        reindex, _ = _logits_grid(monkeypatch, 256, RATIO1, candidates)
+        _, shared = _logits_grid(monkeypatch, 256, 1280 * 64, shared=True)
+    with gfx950.use_balanced_score(True):
+        assert _logits_grid(monkeypatch, 256, RATIO1, candidates)[0] == reindex
+        assert _logits_grid(monkeypatch, 256, 1280 * 64, shared=True)[1] == shared
+    assert reindex == [(256, 64)]
+    assert shared == [(64, 320)]
+
+
+@pytest.mark.parametrize("chunk", [64, 128])
+@pytest.mark.parametrize("live", [0, 1, 127, 128, 129, 8191, 83_700, 330_000])
+def test_any_split_count_scores_each_chunk_once_at_the_same_columns(chunk, live):
+    """The scorer's CTA ``split`` of a row scores chunks ``split, split +
+    splits, ...`` of ``chunk`` columns below the row's scored end: for any
+    split count every chunk is scored once, with the same column bounds, so
+    the logits do not depend on the grid."""
+    end = (live + 7) // 8 * 8
+
+    def chunks(splits):
+        seen = []
+        for split in range(splits):
+            for start in range(split * chunk, end, splits * chunk):
+                seen.append((start, min(end, start + chunk)))
+        return sorted(seen)
+
+    expected = [(s, min(end, s + chunk)) for s in range(0, end, chunk)]
+    for splits in (16, 64, 128, 256, 564, 8192):
+        assert chunks(splits) == expected
