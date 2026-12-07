@@ -93,6 +93,25 @@ def _score_query_tile(queries: int, width: int, budget: int | None = None) -> in
     )
 
 
+def _own_history_hint(select_rows, candidates, table):
+    """Keyword arguments telling ``select_rows`` its Full tile's rows each read
+    their own request's history.
+
+    A tile whose page table is one broadcast row (a prefill window: stride 0)
+    or that selects candidate columns passes nothing, nor does a selector
+    without the ``balances_own_history`` attribute; the hint only lets a
+    selector choose how it splits rows of unequal live widths (the ids are
+    the same).
+    """
+    if (
+        candidates is not None
+        or table.stride(0) == 0
+        or not getattr(select_rows, "balances_own_history", False)
+    ):
+        return {}
+    return {"own_history": True}
+
+
 @triton.jit(
     do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1"],
 )
@@ -562,6 +581,7 @@ def run_dsv41_csa2_index_topk(
                 int(topk),
                 row_out[output_begin:output_end],
                 row_lens[output_begin:output_end],
+                **_own_history_hint(select_rows, tile_candidates, table),
             )
             if make_blocks:
                 select_blocks(
@@ -627,17 +647,30 @@ def launch_gfx1250_logits(
     )
 
 
-def select_rows_gfx950(logits, candidates, live_widths, topk, row_out, row_lens):
+def select_rows_gfx950(
+    logits, candidates, live_widths, topk, row_out, row_lens, *, own_history=False
+):
     # Splits long rows over column slices when few rows would leave most
     # compute units idle (split_select_slices_gfx950); otherwise one launch.
-    # Both give the same ids, order and lengths.
+    # Own-history rows (decode and verify) of unequal live widths take the
+    # balanced slice count under TOKENSPEED_DSV41_INDEX_BALANCED_SELECT=1
+    # (balanced_select_slices_gfx950). All give the same ids, order and lengths.
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_topk_select_split_gfx950,
     )
 
     launch_gluon_dsv41_index_topk_select_split_gfx950(
-        logits, candidates, live_widths, topk, row_out, row_lens
+        logits,
+        candidates,
+        live_widths,
+        topk,
+        row_out,
+        row_lens,
+        own_history=own_history,
     )
+
+
+select_rows_gfx950.balances_own_history = True
 
 
 def select_blocks_gfx950(
