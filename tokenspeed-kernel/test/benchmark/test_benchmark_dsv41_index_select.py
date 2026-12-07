@@ -89,7 +89,44 @@ def test_index_select_balanced_holds_the_switch_while_invoking() -> None:
     assert indexer.balanced_select_enabled_gfx950() is before
 
 
-def test_mix_index_suite_pairs_each_case_with_its_balanced_twin() -> None:
+def test_index_score_wraps_only_a_gfx950_balanced_choice() -> None:
+    invoke = lambda: "out"  # noqa: E731
+    name = "gluon_dsv41_index_topk_gfx950"
+    assert dsv41_generator._with_index_score(name, "default", invoke) is invoke
+    with pytest.raises(BenchmarkCaseError):
+        dsv41_generator._with_index_score("triton_dsv41_index_topk", "balanced", invoke)
+    with pytest.raises(BenchmarkCaseError):
+        dsv41_generator._with_index_score(name, "fast", invoke)
+
+
+@pytest.mark.parametrize(
+    ("choice", "ctas"), [("balanced", 32768), ("balanced-64k", 65536)]
+)
+def test_index_score_holds_the_budget_while_invoking(choice, ctas) -> None:
+    indexer = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer"
+    )
+    before = indexer.balanced_score_ctas_gfx950()
+    seen = []
+    invoke = dsv41_generator._with_index_score(
+        "gluon_dsv41_index_topk_gfx950",
+        choice,
+        lambda: seen.append(indexer.balanced_score_ctas_gfx950()) or "out",
+    )
+    assert invoke() == "out"
+    assert seen == [ctas]
+    assert indexer.balanced_score_ctas_gfx950() == before
+
+
+_TWINS = {
+    "-balanced": {"index_select": "balanced"},
+    "-balanced-score": {"index_score": "balanced"},
+    "-balanced-both": {"index_select": "balanced", "index_score": "balanced"},
+    "-balanced-score-64k": {"index_score": "balanced-64k"},
+}
+
+
+def test_mix_index_suite_pairs_each_case_with_its_balanced_twins() -> None:
     from pathlib import Path
 
     from tokenspeed_kernel.benchmark.ci import load_suite
@@ -101,14 +138,25 @@ def test_mix_index_suite_pairs_each_case_with_its_balanced_twin() -> None:
         / "gfx950-dsv41-dep8-mix-index.json"
     )
     cases = {case.id: case.request for case in suite.cases}
-    defaults = [name for name in cases if not name.endswith("-balanced")]
-    assert len(cases) == 2 * len(defaults) == 12
+    assert len(cases) == 26
+    defaults = [name for name in cases if not any(name.endswith(t) for t in _TWINS)]
+    assert len(defaults) == 6
+    twins = 0
     for name in defaults:
         default = dict(cases[name].parameters)
-        balanced = dict(cases[name + "-balanced"].parameters)
         assert default.get("index_select", "default") == "default"
-        assert balanced.pop("index_select") == "balanced"
-        assert balanced == default
-        assert cases[name].seed == cases[name + "-balanced"].seed
+        assert default.get("index_score", "default") == "default"
+        for suffix, pins in _TWINS.items():
+            twin = cases.get(name + suffix)
+            if twin is None:
+                assert suffix == "-balanced-score-64k"
+                continue
+            twins += 1
+            params = dict(twin.parameters)
+            for key, value in pins.items():
+                assert params.pop(key) == value
+            assert params == default
+            assert twin.seed == cases[name].seed
         if "-spread" in name:
             assert default["context_profile"] == "spread16"
+    assert twins == 20
