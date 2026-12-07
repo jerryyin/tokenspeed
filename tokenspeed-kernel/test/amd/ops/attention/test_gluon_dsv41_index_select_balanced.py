@@ -39,9 +39,11 @@ if not (torch.cuda.is_available() and is_cdna4()):
 from tokenspeed_kernel.ops.attention import dsv41  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (  # noqa: E402
     balanced_select_slices_gfx950,
+    dsv41_index_logits_gfx950,
     launch_gluon_dsv41_index_topk_select_gfx950,
     launch_gluon_dsv41_index_topk_select_split_gfx950,
     split_select_slices_gfx950,
+    use_balanced_score,
     use_balanced_select,
 )
 
@@ -165,6 +167,62 @@ def test_index_topk_balanced_equals_default(requests, candidate_topk):
     with use_balanced_select(False):
         default = run()
     with use_balanced_select(True):
+        balanced = run()
+    for a, b in zip(default, balanced, strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("ctas", [32768, 65536])
+@pytest.mark.parametrize("requests", [50, 9])
+def test_balanced_scoring_writes_the_same_logits(requests, ctas):
+    """The per-row scorer over a decode window with more CTAs writes the
+    default launch's logits bit for bit (every column below each row's
+    block-rounded visible width)."""
+    q, weights, cache, table, visible = _index_fixture(requests, 40)
+    from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import _pack_index_q
+
+    values, scales, folded = _pack_index_q(q, weights.float())
+    width = table.shape[1] * 64
+
+    def run():
+        logits = torch.full((q.shape[0], width), 7.0, device=DEVICE)
+        dsv41_index_logits_gfx950(
+            values, scales, folded, cache.flatten(1), table, visible, None, logits, 256
+        )
+        return logits
+
+    with use_balanced_score(False):
+        default = run()
+    with use_balanced_score(True, ctas):
+        balanced = run()
+    assert torch.equal(default.view(torch.int32), balanced.view(torch.int32))
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 64])
+def test_index_topk_balanced_select_and_score_equal_default(candidate_topk):
+    q, weights, cache, table, visible = _index_fixture(50, 40)
+
+    def run():
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            512,
+            candidate_topk,
+            8,
+            256,
+            256,
+            None,
+            None,
+            None,
+        )
+
+    with use_balanced_select(False), use_balanced_score(False):
+        default = run()
+    with use_balanced_select(True), use_balanced_score(True):
         balanced = run()
     for a, b in zip(default, balanced, strict=True):
         assert torch.equal(a, b)
