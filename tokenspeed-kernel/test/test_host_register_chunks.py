@@ -95,9 +95,7 @@ def test_large_table_registered_in_chunks_and_released(fake, monkeypatch) -> Non
     identity_device_pointer(monkeypatch)
     table = torch.empty(3 * CHUNK + 1000, dtype=torch.uint8)
     platform.register_host_tensor_for_gpu_access(table)
-    spans = platform_mod.host_register_spans(
-        table.data_ptr(), table.numel(), CHUNK
-    )
+    spans = platform_mod.host_register_spans(table.data_ptr(), table.numel(), CHUNK)
     assert len(spans) >= 4
     assert cudart.registered == dict(spans)
     platform.unregister_host_tensor_for_gpu_access(table)

@@ -961,9 +961,7 @@ def host_register_chunk_bytes() -> int:
     return value
 
 
-def host_register_spans(
-    base: int, nbytes: int, chunk: int
-) -> list[tuple[int, int]]:
+def host_register_spans(base: int, nbytes: int, chunk: int) -> list[tuple[int, int]]:
     """``(pointer, bytes)`` spans covering ``[base, base + nbytes)``, cut at the
     multiples of ``chunk`` (themselves page aligned), so no page is in two."""
     spans, start, end = [], base, base + nbytes

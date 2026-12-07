@@ -606,7 +606,7 @@ def _launch_selected(q, sink, segments, waves, rope=None):
 
     (swa, swa_slots, swa_lens, _), *rest = segments
     if rest:
-        (glob, global_slots, global_lens, _) = rest[0]
+        glob, global_slots, global_lens, _ = rest[0]
     else:
         glob = global_slots = global_lens = None
     return selected.launch_gluon_dsv41_selected_attention_gfx950(

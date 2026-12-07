@@ -116,7 +116,9 @@ def test_gluon_index_topk_graph_budget_scores_decode_in_one_tile():
 
 @pytest.mark.parametrize("graph_tiles", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_index_scan_graph_oracle_gluon(device, dtype, graph_tiles, require, monkeypatch):
+def test_index_scan_graph_oracle_gluon(
+    device, dtype, graph_tiles, require, monkeypatch
+):
     # Force multiple score-query tiles in eager steps; graph replay covers the
     # bounded path (graph_tiles) or the captured one-tile path.
     monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 256)
@@ -136,25 +138,21 @@ def _decode_capacity_inputs(device, rows, width, capacity, seed):
     """
     generator = torch.Generator(device=device).manual_seed(seed)
     live_pages = (width + 63) // 64
-    keys = torch.randn(
-        (live_pages * 64, 128), device=device, generator=generator
-    ).to(torch.bfloat16)
+    keys = torch.randn((live_pages * 64, 128), device=device, generator=generator).to(
+        torch.bfloat16
+    )
     cache = torch.zeros((live_pages, 64, 68), dtype=torch.uint8, device=device)
     dsv41.cache_scatter(
         keys, cache, torch.arange(live_pages * 64, device=device), "index"
     )
     requests = rows // 6
-    table = torch.zeros(
-        (requests, capacity // 64), dtype=torch.int32, device=device
-    )
+    table = torch.zeros((requests, capacity // 64), dtype=torch.int32, device=device)
     for request in range(requests):
         table[request, :live_pages] = torch.randperm(
             live_pages, device=device, generator=generator
         ).to(torch.int32)
     table = table.repeat_interleave(6, dim=0).contiguous()
-    visible = (
-        width - 5 + torch.arange(rows, device=device) % 6
-    ).to(torch.int32)
+    visible = (width - 5 + torch.arange(rows, device=device) % 6).to(torch.int32)
     q = torch.randn((rows, 32, 128), device=device, generator=generator).to(
         torch.bfloat16
     )
@@ -230,7 +228,9 @@ def test_index_topk_gluon_graph_one_tile_equals_tiled(
     assert int(expected[1].min()) == 512
     if candidate_topk:
         assert int(expected[3].min()) > 0
-    for name, want, have in zip(("rows", "lens", "blocks", "block_lens"), expected, got):
+    for name, want, have in zip(
+        ("rows", "lens", "blocks", "block_lens"), expected, got
+    ):
         assert torch.equal(want, have), name
 
 
