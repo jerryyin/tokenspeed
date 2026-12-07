@@ -369,6 +369,37 @@ def _with_selected_waves(registration: str, invoke):
     return invoke_waves
 
 
+_INDEX_SCORES = {"default": None, "balanced": 32768, "balanced-64k": 65536}
+
+
+def _with_index_score(registration: str, choice: str, invoke):
+    """``invoke`` with the gfx950 per-row CSA2 scorer's balanced CTA budget on
+    (``index_score`` ``balanced``: 32,768 CTAs a launch, ``balanced-64k``:
+    65,536) or as the process has it (``default``).
+
+    Only the gfx950 registration has the balanced budget; another
+    registration is not applicable. The switch is held while the call
+    launches, so an eager warmup and a graph capture both record it.
+    """
+    choice = _implemented_value("index_score", choice, frozenset(_INDEX_SCORES))
+    if choice == "default":
+        return invoke
+    if not registration.endswith("_gfx950"):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"index_score {choice!r} needs a gfx950 registration, not {registration}",
+        )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        use_balanced_score,
+    )
+
+    def invoke_balanced() -> object:
+        with use_balanced_score(True, _INDEX_SCORES[choice]):
+            return invoke()
+
+    return invoke_balanced
+
+
 def prepare_dsv41_selected_attention(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -768,8 +799,12 @@ def prepare_dsv41_index_topk(
     return PreparedBenchmark(
         registration=spec,
         invocation=PreparedInvocation(
-            invoke=_with_index_select(
-                spec.name, parameters.get("index_select", "default"), invoke
+            invoke=_with_index_score(
+                spec.name,
+                parameters.get("index_score", "default"),
+                _with_index_select(
+                    spec.name, parameters.get("index_select", "default"), invoke
+                ),
             )
         ),
         parameters={
@@ -779,6 +814,7 @@ def prepare_dsv41_index_topk(
             "context_length": context_length,
             "context_profile": context_profile,
             "index_select": parameters.get("index_select", "default"),
+            "index_score": parameters.get("index_score", "default"),
             "compress_ratio": ratio,
             "selection": selection,
             "table_pages": table_pages,
