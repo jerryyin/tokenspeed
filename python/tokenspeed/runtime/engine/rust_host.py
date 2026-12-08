@@ -126,6 +126,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.execution import torch_memory_cap
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -733,6 +734,10 @@ class HostDataPlane:
     and touch no stream.
     """
 
+    #: ``--torch-memory-reserve-gib``'s allocator cap, set when serving
+    #: begins (``HostBootstrap.enter_serving``); None when off.
+    allocator_cap: torch_memory_cap.TorchMemoryCap | None = None
+
     def __init__(
         self,
         handle,
@@ -793,6 +798,13 @@ class HostDataPlane:
     def finish_startup(self) -> None:
         """End the startup requests: the forwards from here on serve."""
         self._starting = False
+
+    def _torch_memory_cap_lifted(self, reason: str) -> AbstractContextManager[None]:
+        """Lift the allocator cap around an operation that may grow the
+        allocator legitimately (a weight update, a forward reload's graph
+        recapture, a memory resume), and derive it again after."""
+        cap = self.allocator_cap
+        return nullcontext() if cap is None else cap.lifted(reason)
 
     def exit_forward_thread(self) -> None:
         """The forward thread's last call, once nothing more is queued:
@@ -1161,9 +1173,10 @@ class HostDataPlane:
     def update_weights(self, payload: bytes) -> tuple[bool, str]:
         """Apply one weight operation (a msgpack control struct), ordered
         behind the forwards dispatched before it."""
-        ok, message = self._device.update_weights(
-            zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_CONTROL, payload])[0]
-        )
+        with self._torch_memory_cap_lifted("update-weights"):
+            ok, message = self._device.update_weights(
+                zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_CONTROL, payload])[0]
+            )
         return bool(ok), str(message)
 
     def commit_weight_update(self, success: bool) -> None:
@@ -1180,9 +1193,10 @@ class HostDataPlane:
 
     def reload_forward(self, payload: bytes) -> tuple[bool, str]:
         """Reload edited forward code and recapture the graphs (a msgpack ``ReloadForwardReqInput``); the engine drained and flushed."""
-        ok, message = self._device.reload_forward(
-            zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_CONTROL, payload])[0]
-        )
+        with self._torch_memory_cap_lifted("reload-forward"):
+            ok, message = self._device.reload_forward(
+                zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_CONTROL, payload])[0]
+            )
         return bool(ok), str(message)
 
     def check_memory_transition(
@@ -1197,7 +1211,8 @@ class HostDataPlane:
 
     def resume_memory(self, tags: list[str]) -> None:
         """Restore memory regions, in order."""
-        self._transition_memory(tags, release=False)
+        with self._torch_memory_cap_lifted("resume-memory"):
+            self._transition_memory(tags, release=False)
 
     def _transition_memory(self, tags: list[str], *, release: bool) -> None:
         completion = (
@@ -1467,6 +1482,8 @@ class HostBootstrap:
         gpu_id = mapping.gpu_id
         self._gpu_id = gpu_id
         self._port_args = port_args
+        # ``--torch-memory-reserve-gib``'s allocator cap; None when off.
+        self._torch_memory_cap: torch_memory_cap.TorchMemoryCap | None = None
         self._memory_sampler: MemoryMetricSampler | None = None
         self._hccl_saver = None
         attn_tp_rank = mapping.attn.tp_rank
@@ -2060,8 +2077,34 @@ class HostBootstrap:
         self.data_plane.finish_startup()
         arm_data_plane_sync_debug(self._server_args.device)
         mark_jit_compile_serving()
+        self._apply_torch_memory_cap()
         freeze_startup_heap()
         self._start_memory_metrics()
+
+    def _apply_torch_memory_cap(self) -> None:
+        """Cap PyTorch's caching allocator below ``--torch-memory-reserve-gib``
+        (execution/torch_memory_cap.py), once serving's static memory is in
+        place; nothing when the option is off."""
+        reserve_gib = self._server_args.torch_memory_reserve_gib
+        if reserve_gib is None or self._torch_memory_cap is not None:
+            return
+        mapping = self._server_args.mapping
+        self._torch_memory_cap = torch_memory_cap.apply_torch_memory_cap(
+            reserve_gib,
+            device_module=torch.get_device_module(
+                torch.device(self._server_args.device).type
+            ),
+            device=self._gpu_id,
+            label=(
+                f"rank={mapping.rank} dp_rank={mapping.attn.dp_rank or 0} "
+                f"gpu={self._gpu_id}"
+            ),
+            attach_observer=torch_memory_cap.torch_out_of_memory_observer_attacher(
+                torch
+            ),
+            log=logger.info,
+        )
+        self.data_plane.allocator_cap = self._torch_memory_cap
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the

@@ -518,6 +518,9 @@ class ServerArgs:
 
     # Memory and scheduling
     gpu_memory_utilization: float | None = None
+    # GiB of device memory PyTorch's caching allocator leaves free once serving
+    # starts (execution/torch_memory_cap.py); None (off) by default.
+    torch_memory_reserve_gib: float | None = None
     max_num_seqs: int | None = None
     # Additional resident requests per attention-DP rank; forwards still use
     # max_num_seqs. Omission adds one rank-local batch on decode; zero disables
@@ -1605,6 +1608,13 @@ class ServerArgs:
         # Set GPU memory utilization.
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
+        if self.torch_memory_reserve_gib is not None and not (
+            self.torch_memory_reserve_gib > 0
+        ):
+            raise ValueError(
+                "--torch-memory-reserve-gib must be positive, got "
+                f"{self.torch_memory_reserve_gib}"
+            )
 
         # Set the chunked prefill token budget.
         if self.chunked_prefill_size is None:
@@ -4230,6 +4240,22 @@ class ServerArgs:
             type=float,
             default=ServerArgs.gpu_memory_utilization,
             help="The fraction of GPU memory to use for model weights and KV cache. Use a smaller value if you see out-of-memory errors.",
+        )
+        parser.add_argument(
+            "--torch-memory-reserve-gib",
+            type=float,
+            default=ServerArgs.torch_memory_reserve_gib,
+            metavar="GIB",
+            help=(
+                "Once serving's static memory is in place (KV pool, workspaces, "
+                "CUDA-graph pools), cap PyTorch's caching allocator on each "
+                "rank at what it reserves then plus the free memory beyond "
+                "this many GiB, so at least this much stays free for memory "
+                "outside PyTorch (kernel scratch, RCCL/NCCL buffers). At the "
+                "cap the allocator frees its cached blocks and retries before "
+                "raising an out-of-memory error. Does not change the KV pool. "
+                "Off (None) by default."
+            ),
         )
         parser.add_argument(
             "--max-num-seqs",
