@@ -248,7 +248,7 @@ def test_step_record_never_raises_and_warns_once():
 
 def test_static_record_terms(monkeypatch):
     memory_delta.note_startup_terms(
-        weights=5, draft_weights=2, kv_cache=9, weights_loaded=50
+        weights=5, draft_weights=2, kv_cache=9, weights_loaded=50, weights_allocated=45
     )
     heap = SimpleNamespace(heap_bytes=lambda: (1000, 100))
     draft_heap = SimpleNamespace(heap_bytes=lambda: (500, 50))
@@ -275,7 +275,7 @@ def test_static_record_terms(monkeypatch):
     )
     assert fields["kv_arena"] == 77 and fields["fixed_workspace"] == 66
     assert fields["weights"] == 5 and fields["draft_weights"] == 2
-    assert fields["weights_loaded"] == 50
+    assert fields["weights_loaded"] == 50 and fields["weights_allocated"] == 45
     assert fields["graph_pool_reserved"] == 64
     assert fields["petit_heap_reserved"] == 1500
     assert fields["petit_heap_physical"] == 150

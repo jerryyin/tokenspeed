@@ -51,13 +51,14 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = get_colorful_logger(__name__)
 
 
-def _driver_free_bytes(device: str, gpu_id: int) -> int | None:
-    """The driver's free bytes on an accelerator, None on the CPU or when the
-    device module cannot say."""
+def _device_bytes(device: str, gpu_id: int) -> tuple[int, int] | None:
+    """The driver's free bytes and the allocator's allocated bytes on an
+    accelerator, None on the CPU or when the device module cannot say."""
     if device not in ("cuda", "npu"):
         return None
     try:
-        return int(torch.get_device_module(device).mem_get_info(gpu_id)[0])
+        module = torch.get_device_module(device)
+        return int(module.mem_get_info(gpu_id)[0]), int(module.memory_allocated(gpu_id))
     except Exception:
         return None
 
@@ -206,7 +207,7 @@ class WeightLoader:
         # end line's reading is what the weights hold (--memory-log's
         # static record; the memory summary's parameters miss weights held
         # outside parameters and buffers, such as packed MoE experts).
-        free_before = _driver_free_bytes(device, gpu_id)
+        bytes_before = _device_bytes(device, gpu_id)
 
         # Reduce thread conflicts during weight loading
         if device != "cpu":
@@ -257,14 +258,16 @@ class WeightLoader:
             f"Load weight end. type={type(model).__name__!s}, dtype={dtype!s}, avail "
             f"mem={get_available_gpu_memory(device, gpu_id):.2f} GB",
         )
-        free_after = _driver_free_bytes(device, gpu_id)
-        if free_before is not None and free_after is not None:
+        bytes_after = _device_bytes(device, gpu_id)
+        if bytes_before is not None and bytes_after is not None:
+            # Driver bytes include what loading created outside the allocator
+            # (kernel code objects, communication buffers); allocated bytes
+            # are the weights the allocator holds.
+            model_name = "draft_weights" if is_draft_worker else "weights"
             note_startup_terms(
                 **{
-                    (
-                        "draft_weights_loaded" if is_draft_worker else "weights_loaded"
-                    ): free_before
-                    - free_after
+                    f"{model_name}_loaded": bytes_before[0] - bytes_after[0],
+                    f"{model_name}_allocated": bytes_after[1] - bytes_before[1],
                 }
             )
 

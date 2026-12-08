@@ -1712,8 +1712,10 @@ time. When serving begins each rank writes one `MemoryStatic:` record:
 `kv_arena` (the cache arena target and draft share), `fixed_workspace`,
 `graph_pool_reserved` and `graph_pool_allocated` (CUDA-graph private pools),
 `petit_heap_reserved` and `petit_heap_physical` (per profile and summed),
-`weights_loaded` and `draft_weights_loaded` (the driver's free bytes each
-model's weight load took), `weights` and `draft_weights` (the memory
+`weights_allocated` and `draft_weights_allocated` (the allocator bytes each
+model's weight load added), `weights_loaded` and `draft_weights_loaded` (the
+driver's free bytes it took, which include what loading created outside the
+allocator), `weights` and `draft_weights` (the memory
 summary's parameters and buffers, which miss weights held outside them, such
 as packed MoE experts), and the allocator's and the driver's bytes.
 

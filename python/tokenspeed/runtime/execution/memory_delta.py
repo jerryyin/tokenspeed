@@ -404,9 +404,11 @@ def static_memory_record(
     ``kv_arena`` is the one cache arena the target and draft views share;
     ``fixed_workspace`` the attention backends' fixed workspaces;
     ``graph_pool_*`` the CUDA-graph private pools' segments; ``petit_heap_*``
-    Gluon Petit's VMM heaps (outside the allocator); ``weights_loaded`` and
-    ``draft_weights_loaded`` the driver's free bytes each model's weight load
-    took; ``weights`` and ``draft_weights`` the memory summary's parameters
+    Gluon Petit's VMM heaps (outside the allocator); ``weights_allocated``
+    and ``draft_weights_allocated`` the allocator bytes each model's weight
+    load added, ``weights_loaded`` and ``draft_weights_loaded`` the driver's
+    free bytes it took (more: it includes what loading created outside the
+    allocator); ``weights`` and ``draft_weights`` the memory summary's parameters
     and buffers (which miss weights held outside them).
     """
     fields: dict[str, Any] = {
@@ -425,6 +427,8 @@ def static_memory_record(
             fields[name] = int(geometry[key])
     terms = startup_terms()
     for name in (
+        "weights_allocated",
+        "draft_weights_allocated",
         "weights_loaded",
         "draft_weights_loaded",
         "weights",

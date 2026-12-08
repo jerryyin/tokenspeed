@@ -305,3 +305,20 @@ def test_pt_reload_discards_the_previous_checkpoint_shapes(tmp_path, monkeypatch
         assert ok, message
         assert torch.equal(runner.model.weight, expected["weight"].reshape(3, 4).T)
         assert torch.equal(runner.model.bias, expected["bias"])
+
+
+def test_weight_load_notes_its_device_bytes(tmp_path, monkeypatch):
+    """--memory-log's static terms: the driver's free bytes and the allocator's
+    allocated bytes across the load, read around it on an accelerator."""
+    from tokenspeed.runtime.execution import memory_delta
+
+    initial = tmp_path / "initial"
+    _write_checkpoint(initial, scale=1)
+    runner = _startup_runner(initial, "auto", _CheckpointLinear, monkeypatch)
+    readings = iter([(100, 10), (40, 55)])
+    monkeypatch.setattr(weight_loader, "_device_bytes", lambda *args: next(readings))
+    monkeypatch.setattr(memory_delta, "_STARTUP_TERMS", {})
+    runner.load_model()
+    terms = memory_delta.startup_terms()
+    assert terms["weights_loaded"] == 60 and terms["weights_allocated"] == 45
+    assert "draft_weights_loaded" not in terms
