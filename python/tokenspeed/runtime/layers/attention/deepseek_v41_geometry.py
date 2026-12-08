@@ -49,7 +49,7 @@ V41_WINDOW_SIZE = 128
 V41_PREFILL_QUERY_TILE = 2048
 V41_TAIL_ROWS = 2
 # Worst-case requests whose KV the batched prefill attention workspace holds,
-# unless the attention kernel's row bound caps it first.
+# unless the workspace's memory cap (dsv4_prefill_max_kv_rows) caps it first.
 V41_PREFILL_KV_WORKSPACE_REQUESTS = 4
 
 # (physical rows per page, raw tokens per row). Table columns remain absolute
@@ -238,17 +238,19 @@ def v41_prefill_kv_workspace_rows(
     A worst-case request needs its owner history (context_len // ratio rows at
     the smallest owner ratio), a full SWA window and every step query row. The
     workspace holds V41_PREFILL_KV_WORKSPACE_REQUESTS such requests, capped at
-    the attention kernel's row bound. Batches never exceed the workspace, so
-    the cap splits a step's requests into more attention calls, and any one
-    request still fits a batch.
+    max_rows, a bound on the workspace's memory (the attention kernels read
+    any row count). Batches never exceed the workspace, so the cap splits a
+    step's requests into more attention calls, and any one request still fits
+    a batch.
 
     Args:
         context_len: Maximum raw-token context length.
         max_query_tokens: Maximum query rows in one forward.
         kv_owners: Per-layer KV owner, -1 for SWA-only layers.
         compress_ratios: Per-layer compression ratio.
-        max_rows: Most KV rows one prefill attention call accepts
-            (``dsv4_prefill_max_kv_rows()``), or None if unbounded.
+        max_rows: Most KV rows the workspace may hold, one prefill attention
+            call's rows (``dsv4_prefill_max_kv_rows()``), or None if
+            unbounded.
 
     Returns:
         Row capacity.

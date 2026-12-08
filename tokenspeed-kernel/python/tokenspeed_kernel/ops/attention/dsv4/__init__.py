@@ -160,15 +160,16 @@ def dsv4_prefill(
 
 
 def dsv4_prefill_max_kv_rows() -> int | None:
-    """Return the most ``kv`` rows one ``dsv4_prefill`` call accepts here.
+    """Return the most ``kv`` rows a packed ``dsv4_prefill`` workspace holds here.
 
-    Callers that pack several requests into one dense workspace start another
-    call before this bound.
+    Callers that pack several requests into one dense workspace size it at
+    most this large and start another call before this bound. It bounds the
+    workspace's memory, not the kernels' addressing: every backend reads any
+    row count (gfx950 through 64-bit row addresses from 2 GiB on).
 
     Returns:
-        The gfx950 kernels' row bound (their 32-bit buffer offsets reach 2 GiB
-        of 1 KiB rows), or None where the backends address ``kv`` with 64-bit
-        offsets and bound no row count.
+        On gfx950, the workspace cap of just under 2 GiB of 1 KiB rows, or
+        None where no cap applies.
     """
     if current_platform().is_cdna4:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4 import (

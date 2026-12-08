@@ -50,6 +50,7 @@ def _reference(
     not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
 )
 # Heads are runtime: a partial 16-head group, a full one, and several groups.
+# 64 and 128 heads above width 128 take the 64-head sparse kernel.
 @pytest.mark.parametrize(
     "heads, width",
     [
@@ -58,6 +59,8 @@ def _reference(
         (64, 128),
         (7, 640),
         (16, 640),
+        (64, 640),
+        (128, 640),
     ],
 )
 def test_gluon_dsv4_prefill_matches_reference(heads: int, width: int) -> None:
@@ -125,12 +128,17 @@ def _serving_case(
 @pytest.mark.skipif(
     not (is_cdna4() or is_cdna5()), reason="AMD dense dsv4_prefill gluon"
 )
+@pytest.mark.parametrize("heads", [16, 64])
+# Holes: a window before position 0 and top-k rows past a short history are -1.
+# With 64 heads, 300 tokens take the sparse kernel's 32-row tiles.
 @pytest.mark.parametrize(
     "tokens, start, ratio",
-    [(70, 0, 2), (64, 4000, 2), (37, 100, 0), (128, 7872, 1)],
+    [(70, 0, 2), (64, 4000, 2), (37, 100, 0), (128, 7872, 1), (300, 0, 1)],
 )
-def test_gluon_dsv4_prefill_serving_layout(tokens: int, start: int, ratio: int) -> None:
-    q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, 16, seed=3)
+def test_gluon_dsv4_prefill_serving_layout(
+    tokens: int, start: int, ratio: int, heads: int
+) -> None:
+    q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, heads, seed=3)
     scale = 512**-0.5
     actual = dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
     expected = _reference(q, kv, indices, lens, sink, scale)
@@ -217,48 +225,63 @@ def test_gluon_dsv4_prefill_large_q(tokens: int, heads: int, width: int) -> None
     torch.testing.assert_close(out[rows], expected, atol=8e-3, rtol=8e-3)
 
 
-@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv4_prefill row bound")
-@pytest.mark.parametrize("heads", [16, 64])
-def test_gluon_dsv4_prefill_kv_row_bound(heads: int) -> None:
-    """Both gfx950 kernels (generic H=16, compact H=64) read the last row a
-    bounded kv may hold, and reject one row more.
-
-    Batched V4.1 prefill packs requests into one kv up to this bound. The
-    compact H=64/128 kernel assumes compact indices: every position below
-    ``lens`` is a valid row and it does not skip -1 pads. So each call keeps
-    its -1 pads at or past ``lens``, the contract both kernels accept.
-    """
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4 import (
-        DSV4_PREFILL_MAX_KV_ROWS,
+@pytest.fixture(scope="module")
+def kv_past_2gib() -> torch.Tensor:
+    """BF16 rows past 2 GiB, the reach of 32-bit buffer byte offsets."""
+    generator = torch.Generator(device="cuda:0").manual_seed(41)
+    return torch.randn(
+        ((1 << 21) + 4096, 512),
+        dtype=torch.bfloat16,
+        device="cuda:0",
+        generator=generator,
     )
 
-    bound = dsv4.dsv4_prefill_max_kv_rows()
-    assert bound == DSV4_PREFILL_MAX_KV_ROWS
-    torch.manual_seed(23)
-    device = torch.device("cuda:0")
-    tokens, width = 3, 640
-    first = bound - width
-    kv = torch.zeros((bound + 1, 512), dtype=torch.bfloat16, device=device)
-    kv[first:bound] = torch.randn((width, 512), dtype=torch.bfloat16, device=device)
-    q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=device)
-    sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv4_prefill gluon")
+# The generic kernel, and the sparse kernel's 64- and 32-row tiles.
+@pytest.mark.parametrize(
+    "heads, width, tokens", [(16, 128, 64), (64, 640, 64), (64, 640, 300)]
+)
+def test_gluon_dsv4_prefill_reads_kv_past_2gib(
+    kv_past_2gib: torch.Tensor, heads: int, width: int, tokens: int
+) -> None:
+    """One call reads rows over a workspace of more than 2^21 1 KiB rows.
+
+    Each token selects rows spread over the whole workspace and ends with
+    rows from its far end, past what 32-bit buffer offsets address.
+    """
+    kv = kv_past_2gib
+    rows = kv.shape[0]
+    device = kv.device
+    generator = torch.Generator(device=device).manual_seed(43)
+    indices = torch.randint(
+        0, rows, (tokens, width), dtype=torch.int32, device=device, generator=generator
+    )
+    far = (
+        torch.arange(32, device=device)[None, :] * 61
+        + torch.arange(tokens, device=device)[:, None]
+    )
+    indices[:, -32:] = (rows - 1 - far % 4096).to(torch.int32)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=generator)
     scale = 512**-0.5
-    # Only the last row the bound allows; the -1 pads lie past lens.
-    indices = torch.full((tokens, width), -1, dtype=torch.int32, device=device)
-    indices[:, 0] = bound - 1
-    lens = torch.ones((tokens,), dtype=torch.int32, device=device)
-    actual = dsv4.dsv4_prefill(q, kv[:bound], indices, lens, sink, scale)
-    expected = _reference(q, kv[bound - 1 :], indices.clamp_max(0), lens, sink, scale)
+    actual = dsv4.dsv4_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
+    expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
-    # The full width of the top rows, ending at the last row the bound allows.
-    rows = torch.arange(first, bound, dtype=torch.int32, device=device)
-    full = rows.expand(tokens, width).contiguous()
-    full_lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
-    actual = dsv4.dsv4_prefill(q, kv[:bound], full, full_lens, sink, scale)
-    expected = _reference(q, kv[first:bound], full - first, full_lens, sink, scale)
-    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
-    with pytest.raises(ValueError, match="32-bit buffer offsets"):
-        dsv4.dsv4_prefill(q, kv, indices, lens, sink, scale)
 
 
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense dsv4_prefill gluon")

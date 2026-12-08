@@ -379,7 +379,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # Batched prefill attention packs requests' owner histories and SWA
         # keys into this persistent workspace; requests beyond it start
         # another batch. Sized by v41_prefill_kv_workspace_rows, within the
-        # rows one attention call accepts.
+        # memory cap dsv4_prefill_max_kv_rows() sets on one call's rows.
         self._prefill_kv_rows = v41_prefill_kv_workspace_rows(
             config.context_len,
             spec.max_query_tokens,

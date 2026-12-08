@@ -337,7 +337,8 @@ class DeepseekV41Recipe(CacheRecipe):
             native_attention = 2 * query_tile * padded_heads * V41_HEAD_DIM * 2
         # Persistent BF16 workspace of batched prefill attention: each batch's
         # owner histories and SWA keys, sized for a few worst-case requests
-        # within the rows one attention call accepts (as the backend sizes it).
+        # within the memory cap on one attention call's rows (as the backend
+        # sizes it).
         compact_kv = (
             v41_prefill_kv_workspace_rows(
                 self.attn_config.context_len,

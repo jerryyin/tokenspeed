@@ -34,7 +34,7 @@ __all__ = ["DSV4_PREFILL_MAX_KV_ROWS", "launch_gluon_dsv4_prefill_gfx950"]
 
 
 def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
-    # Compact H=64/128 helper does not skip -1 pads; width 128 uses the generic kernel.
+    # 64/128 heads above width 128 take the 64-head sparse kernel.
     return q.shape[1] in (64, 128) and indices.shape[1] > 128
 
 
@@ -43,13 +43,12 @@ _BLOCK_H = 16
 _TILE_K = 32
 _NUM_WARPS = 4
 _NUM_XCDS = 8
-# Most rows of one call's kv. Both kernels address kv rows (512 BF16 = 1 KiB)
-# with 32-bit buffer byte offsets, so every row must start below 2^31 bytes.
-# Callers that pack several requests into one kv split their calls at it.
+# Most kv rows (512 BF16 = 1 KiB) a caller's packed prefill workspace holds:
+# just under 2 GiB. A memory bound, not an addressing one: both kernels read
+# any row count (64-bit row addresses from 2 GiB on), but callers that pack
+# several requests into one kv cap that workspace's memory here and split
+# their calls at it.
 DSV4_PREFILL_MAX_KV_ROWS = (1 << 21) - 1
-# The first row past that bound: its byte offset (2^21 x 1 KiB = 2^31) lies
-# past every buffer range, so buffer loads from it return zeros.
-_OOB_ROW = gl.constexpr(DSV4_PREFILL_MAX_KV_ROWS + 1)
 
 
 def _prefill_launch_metadata(grid, kernel, args):
@@ -67,6 +66,38 @@ def _prefill_launch_metadata(grid, kernel, args):
         "bytes": tokens * grid[1] * width * (head_dim * 2 + 4)
         + 2 * q.numel() * q.element_size(),
     }
+
+
+@gluon.jit
+def _gather_kv_rows(
+    dest,
+    kv,
+    rows,
+    empty_row,
+    kv_dims,
+    HEAD_DIM: gl.constexpr,
+    KV_INT64: gl.constexpr,
+):
+    """Copy the KV rows ``rows`` into ``dest`` ``[HEAD_DIM, rows]``.
+
+    A workspace under 2 GiB takes buffer copies with 32-bit offsets, whose
+    empty slots (-1) read zeros. A larger one (``KV_INT64``) forms each row's
+    address once in 64 bits and adds the channel offset to it; an empty slot
+    reads ``empty_row`` instead, a finite row whose probability is exactly
+    zero, so every lane issues its copy and the async-wait counts hold.
+    """
+    if KV_INT64:
+        row_ptrs = gl.where(rows >= 0, kv + rows.to(tl.int64) * HEAD_DIM, empty_row)
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            dest, row_ptrs[None, :] + kv_dims[:, None]
+        )
+    else:
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            dest=dest,
+            ptr=kv,
+            offsets=rows[None, :] * HEAD_DIM + kv_dims[:, None],
+            mask=(rows >= 0)[None, :],
+        )
 
 
 @gluon.jit(
@@ -89,6 +120,7 @@ def gluon_dsv4_prefill_gfx950(
     HEAD_DIM: gl.constexpr,
     INDEX_GROUPS_POW2: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    KV_INT64: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     # One workgroup per (token, 16-head group). The 16 heads are the MFMA M
@@ -245,8 +277,7 @@ def gluon_dsv4_prefill_gfx950(
     accumulator = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma_value)
 
     # Sanitize the selection once: invalid, padded, and out-of-length slots
-    # become _OOB_ROW, so KV copies need no mask (they load zeros) and the
-    # scores test one sentinel.
+    # become -1, so KV copies and the scores test one sentinel.
     gl.amd.cdna4.async_copy.wait_group(0)
     for group in gl.static_range((SELECTED_WIDTH + INDEX_GROUP - 1) // INDEX_GROUP):
         rows = index_groups.index(group).load(index_load_layout)
@@ -255,7 +286,7 @@ def gluon_dsv4_prefill_gfx950(
             & (rows >= 0)
             & (rows < num_kv_rows)
         )
-        index_groups.index(group).store(gl.where(valid, rows, _OOB_ROW))
+        index_groups.index(group).store(gl.where(valid, rows, -1))
     row_shared = index_groups.reinterpret(
         gl.int32, [INDEX_GROUPS_POW2 * INDEX_GROUP // TILE_K, TILE_K], flat_layout
     )
@@ -271,23 +302,27 @@ def gluon_dsv4_prefill_gfx950(
     )
     alpha_shared = gl.allocate_shared_memory(gl.float32, [BLOCK_H], layout=flat_layout)
     kv_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, kv_load_layout))
+    # Empty slots read the token's first query row (finite).
+    empty_row = q + token_idx.to(tl.int64) * num_heads * HEAD_DIM
 
     # Double-buffered KV tiles: the next tile's copy overlaps this tile.
     rows = row_shared.index(0).load(kv_row_layout)
-    gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        dest=kv_shared.index(0),
-        ptr=kv,
-        offsets=rows[None, :] * HEAD_DIM + kv_dims[:, None],
+    _gather_kv_rows(
+        kv_shared.index(0), kv, rows, empty_row, kv_dims, HEAD_DIM, KV_INT64
     )
     gl.amd.cdna4.async_copy.commit_group()
     for tile_idx in range(num_tiles):
         rows = row_shared.index(gl.minimum(tile_idx + 1, NUM_INDEX_TILES - 1)).load(
             kv_row_layout
         )
-        gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            dest=kv_shared.index((tile_idx + 1) % 2),
-            ptr=kv,
-            offsets=rows[None, :] * HEAD_DIM + kv_dims[:, None],
+        _gather_kv_rows(
+            kv_shared.index((tile_idx + 1) % 2),
+            kv,
+            rows,
+            empty_row,
+            kv_dims,
+            HEAD_DIM,
+            KV_INT64,
         )
         gl.amd.cdna4.async_copy.commit_group()
         score_rows = row_shared.index(tile_idx).load(gl.SliceLayout(0, soft_layout))
@@ -303,7 +338,7 @@ def gluon_dsv4_prefill_gfx950(
         exchange.store(partial)
         scores = gl.sum(exchange.load(reduce_layout), axis=0)
         scores = gl.where(
-            (score_rows != _OOB_ROW)[None, :], scores * qk_scale_log2, -float("inf")
+            (score_rows >= 0)[None, :], scores * qk_scale_log2, -float("inf")
         )
         next_max = gl.maximum(max_value, gl.max(scores, axis=1))
         safe_max = gl.where(next_max > -float("inf"), next_max, 0.0)
@@ -469,14 +504,6 @@ def launch_gluon_dsv4_prefill_gfx950(
         output.zero_()
         return output
 
-    kv_rows = kv.reshape(-1, 512)
-    # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
-    if kv_rows.shape[0] > DSV4_PREFILL_MAX_KV_ROWS:
-        raise ValueError(
-            f"kv has {kv_rows.shape[0]} rows; 32-bit buffer offsets reach "
-            f"at most {DSV4_PREFILL_MAX_KV_ROWS}"
-        )
-
     if _use_sparse_prefill(q, indices):
         return gluon_dsv4_sparse_prefill_gfx950(
             q=q,
@@ -488,6 +515,7 @@ def launch_gluon_dsv4_prefill_gfx950(
             out=output,
         )
 
+    kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
     if width % _TILE_K != 0:
         raise ValueError(f"selected width must be a multiple of {_TILE_K}, got {width}")
@@ -508,6 +536,8 @@ def launch_gluon_dsv4_prefill_gfx950(
         HEAD_DIM=512,
         INDEX_GROUPS_POW2=triton.next_power_of_2(triton.cdiv(width, 64 * _NUM_WARPS)),
         NUM_XCDS=_NUM_XCDS,
+        # Two values at most, so a workspace crossing 2 GiB compiles once more.
+        KV_INT64=kv_rows.numel() * kv_rows.element_size() >= 2**31,
         NUM_WARPS=_NUM_WARPS,
         num_warps=_NUM_WARPS,
     )

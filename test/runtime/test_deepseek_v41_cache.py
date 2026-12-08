@@ -2136,7 +2136,7 @@ def test_prefill_kv_workspace_rows_stay_within_the_attention_bound():
     )
     assert v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, request) == request
     # One request above the bound cannot be served: refuse at startup instead
-    # of failing in the attention kernel.
+    # of exceeding the workspace's memory cap.
     with pytest.raises(ValueError, match="attention KV rows"):
         v41_prefill_kv_workspace_rows(512, 514, owners, RATIOS, request - 1)
 
@@ -5052,11 +5052,11 @@ def test_prefill_chunk_grows_the_workspace_by_a_fixed_cost_per_query_row(
     monkeypatch,
 ):
     """The DEP8 rank's reserve (64 local heads, a 1M-token context, 168
-    requests, gfx950's prefill KV row bound): every further chunk row reserves
-    the same bytes, while the paged scores, the indexer scratch and the batched
-    prefill KV workspace stay at their caps. Petit sub-batches leave the chunk
-    free above Petit's capacity; this is what the attention backend reserves
-    for it out of the KV budget."""
+    requests, gfx950's prefill KV workspace cap): every further chunk row
+    reserves the same bytes, while the paged scores, the indexer scratch and
+    the batched prefill KV workspace stay at their caps. Petit sub-batches
+    leave the chunk free above Petit's capacity; this is what the attention
+    backend reserves for it out of the KV budget."""
     import tokenspeed_kernel.ops.attention.dsv4 as dsv4_ops
 
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
