@@ -5074,7 +5074,8 @@ class ServerArgs:
             default=ServerArgs.memory_watchdog_drop_gib,
             help=(
                 "A dump within --memory-watchdog-min-interval-s needs free "
-                "memory this many GiB below the previous dump's."
+                "memory this many GiB below the lowest free of any earlier "
+                "dump."
             ),
         )
         parser.add_argument(

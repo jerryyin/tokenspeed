@@ -444,8 +444,10 @@ class WatchdogPolicy:
     """When a crossing below the threshold becomes a dump.
 
     The first crossing dumps; after it, a dump needs ``min_interval_s`` since
-    the previous dump or free bytes ``drop_bytes`` below the previous dump's,
-    and at most ``max_dumps`` happen. Files rotate: the first dump's are kept,
+    the previous dump or free bytes ``drop_bytes`` below the lowest free of
+    any earlier dump (so drops alone dump at most threshold / drop times,
+    however often free memory recovers and falls again), and at most
+    ``max_dumps`` happen. Files rotate: the first dump's are kept,
     later dumps take ``keep_files - 1`` slots in turn, so the latest ones
     before an abort are on disk however long free memory stays low.
     """
@@ -458,6 +460,8 @@ class WatchdogPolicy:
     dumps: int = 0
     last_time: float | None = None
     last_free: int | None = None
+    #: The lowest free bytes of any dump so far.
+    low_free: int | None = None
 
     def should_dump(self, free_bytes: int, now: float) -> bool:
         if free_bytes >= self.threshold_bytes or self.dumps >= self.max_dumps:
@@ -466,7 +470,7 @@ class WatchdogPolicy:
             return True
         if now - self.last_time >= self.min_interval_s:
             return True
-        return free_bytes <= self.last_free - self.drop_bytes
+        return free_bytes <= self.low_free - self.drop_bytes
 
     def note_dump(self, free_bytes: int, now: float) -> int:
         """Count a dump; return the file slot it writes."""
@@ -474,6 +478,8 @@ class WatchdogPolicy:
         self.dumps += 1
         self.last_time = now
         self.last_free = free_bytes
+        if self.low_free is None or free_bytes < self.low_free:
+            self.low_free = free_bytes
         if index == 0 or self.keep_files <= 1:
             return 0
         return 1 + (index - 1) % (self.keep_files - 1)

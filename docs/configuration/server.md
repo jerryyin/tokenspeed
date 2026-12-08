@@ -1724,7 +1724,7 @@ for `torch.cuda.memory._dump_snapshot` viewers) and `.json` (the trigger,
 records) to `--memory-watchdog-dir`, and logs one `MemoryWatchdog: dump` line
 with the free bytes and the files. After the first dump another needs
 `--memory-watchdog-min-interval-s` or a further drop of
-`--memory-watchdog-drop-gib`, at most `--memory-watchdog-max-dumps`; the first
+`--memory-watchdog-drop-gib` below the lowest free of any earlier dump, at most `--memory-watchdog-max-dumps`; the first
 dump's files are kept and later dumps rotate over the other
 `--memory-watchdog-keep-files` slots. Every 300 s it logs a
 `MemoryWatchdog: status` line (polls, lowest free, dumps, mean poll CPU). The

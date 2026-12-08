@@ -310,6 +310,22 @@ def test_policy_first_crossing_interval_drop_and_cap():
     assert not policy.should_dump(0, 1e9)
 
 
+def test_policy_drop_counts_from_the_lowest_dump():
+    """An interval dump at a higher free value does not re-arm the drop: the
+    drop is measured from the lowest free of any earlier dump."""
+    policy = WatchdogPolicy(
+        threshold_bytes=8 * GIB, min_interval_s=100.0, drop_bytes=1 * GIB
+    )
+    policy.note_dump(2 * GIB, 0.0)
+    # Free memory recovers; the interval dumps at 7 GiB.
+    assert policy.should_dump(7 * GIB, 100.0)
+    policy.note_dump(7 * GIB, 100.0)
+    # 1 GiB below that interval dump, but not below the lowest dump (2 GiB).
+    assert not policy.should_dump(6 * GIB, 101.0)
+    assert not policy.should_dump(1.5 * GIB, 101.0)
+    assert policy.should_dump(1 * GIB, 101.0)
+
+
 def _watchdog(tmp_path, lines, *, step_log=None, dump_snapshot=None, **policy):
     clock = SimpleNamespace(now=0.0)
 
