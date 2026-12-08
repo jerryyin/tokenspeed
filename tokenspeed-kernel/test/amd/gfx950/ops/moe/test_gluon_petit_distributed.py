@@ -568,7 +568,8 @@ def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
     """Every rank sends a 32,768-token step; refreshed steps send each token's
     first route to one expert, so it receives every rank's tokens: 131,072 rows
     at EP4 and 262,144 at EP8, past the 17-bit receive count Petit once packed.
-    Each rank's receive area then spans more than 2^32 bytes.
+    The heap then spans more than 2^32 bytes: the higher ranks' receive slots
+    start more than 4 GiB past its base.
     """
     profile = _PROFILES[profile_name]
     local_rank = int(os.environ["LOCAL_RANK"])
