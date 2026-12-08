@@ -50,6 +50,7 @@ def _reference(
     not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
 # Heads are runtime: a partial 16-head group, a full one, and several groups.
+# 64 and 128 heads above width 128 take the 64-head sparse kernel.
 @pytest.mark.parametrize(
     "heads, width",
     [
@@ -58,6 +59,8 @@ def _reference(
         (64, 128),
         (7, 640),
         (16, 640),
+        (64, 640),
+        (128, 640),
     ],
 )
 def test_gluon_dsv41_dense_prefill_matches_reference(heads: int, width: int) -> None:
@@ -147,14 +150,17 @@ def _serving_case(
 @pytest.mark.skipif(
     not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )
+@pytest.mark.parametrize("heads", [16, 64])
+# Holes: a window before position 0 and top-k rows past a short history are -1.
+# With 64 heads, 300 tokens take the sparse kernel's 32-row tiles.
 @pytest.mark.parametrize(
     "tokens, start, ratio",
-    [(70, 0, 2), (64, 4000, 2), (37, 100, 0), (128, 7872, 1)],
+    [(70, 0, 2), (64, 4000, 2), (37, 100, 0), (128, 7872, 1), (300, 0, 1)],
 )
 def test_gluon_dsv41_dense_prefill_serving_layout(
-    tokens: int, start: int, ratio: int
+    tokens: int, start: int, ratio: int, heads: int
 ) -> None:
-    q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, 16, seed=3)
+    q, kv, indices, lens, sink = _serving_case(tokens, start, ratio, heads, seed=3)
     scale = 512**-0.5
     actual = dsv41.dense_prefill(
         q,
@@ -204,6 +210,65 @@ def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
         solution=None,
     )
     expected = _reference(q, kv, indices, lens, sink, scale).nan_to_num(0.0)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+
+
+@pytest.fixture(scope="module")
+def kv_past_2gib() -> torch.Tensor:
+    """BF16 rows past 2 GiB, the reach of 32-bit buffer byte offsets."""
+    generator = torch.Generator(device="cuda:0").manual_seed(41)
+    return torch.randn(
+        ((1 << 21) + 4096, 512),
+        dtype=torch.bfloat16,
+        device="cuda:0",
+        generator=generator,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+# The generic kernel, and the sparse kernel's 64- and 32-row tiles.
+@pytest.mark.parametrize(
+    "heads, width, tokens", [(16, 128, 64), (64, 640, 64), (64, 640, 300)]
+)
+def test_gluon_dsv41_dense_prefill_reads_kv_past_2gib(
+    kv_past_2gib: torch.Tensor, heads: int, width: int, tokens: int
+) -> None:
+    """One call reads rows over a workspace of more than 2^21 1 KiB rows.
+
+    Each token selects rows spread over the whole workspace and ends with
+    rows from its far end, past what 32-bit buffer offsets address.
+    """
+    kv = kv_past_2gib
+    rows = kv.shape[0]
+    device = kv.device
+    generator = torch.Generator(device=device).manual_seed(43)
+    indices = torch.randint(
+        0, rows, (tokens, width), dtype=torch.int32, device=device, generator=generator
+    )
+    far = (
+        torch.arange(32, device=device)[None, :] * 61
+        + torch.arange(tokens, device=device)[:, None]
+    )
+    indices[:, -32:] = (rows - 1 - far % 4096).to(torch.int32)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=generator)
+    scale = 512**-0.5
+    actual = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
+    )
+    expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
