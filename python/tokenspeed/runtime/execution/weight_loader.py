@@ -26,6 +26,7 @@ import torch
 from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.execution.memory_delta import note_startup_terms
 from tokenspeed.runtime.execution.weight_memory import backup_weights
 from tokenspeed.runtime.model_loader import get_model_loader
 from tokenspeed.runtime.model_loader.loader import (
@@ -48,6 +49,17 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
+
+
+def _driver_free_bytes(device: str, gpu_id: int) -> int | None:
+    """The driver's free bytes on an accelerator, None on the CPU or when the
+    device module cannot say."""
+    if device not in ("cuda", "npu"):
+        return None
+    try:
+        return int(torch.get_device_module(device).mem_get_info(gpu_id)[0])
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -190,6 +202,11 @@ class WeightLoader:
             "Load weight begin. avail mem="
             f"{get_available_gpu_memory(device, gpu_id):.2f} GB",
         )
+        # The log line above emptied the allocator's cache: the drop to the
+        # end line's reading is what the weights hold (--memory-log's
+        # static record; the memory summary's parameters miss weights held
+        # outside parameters and buffers, such as packed MoE experts).
+        free_before = _driver_free_bytes(device, gpu_id)
 
         # Reduce thread conflicts during weight loading
         if device != "cpu":
@@ -240,6 +257,16 @@ class WeightLoader:
             f"Load weight end. type={type(model).__name__!s}, dtype={dtype!s}, avail "
             f"mem={get_available_gpu_memory(device, gpu_id):.2f} GB",
         )
+        free_after = _driver_free_bytes(device, gpu_id)
+        if free_before is not None and free_after is not None:
+            note_startup_terms(
+                **{
+                    (
+                        "draft_weights_loaded" if is_draft_worker else "weights_loaded"
+                    ): free_before
+                    - free_after
+                }
+            )
 
         if isinstance(loader, CheckpointShapeProvider):
             shapes = loader.checkpoint_shapes

@@ -1712,7 +1712,10 @@ time. When serving begins each rank writes one `MemoryStatic:` record:
 `kv_arena` (the cache arena target and draft share), `fixed_workspace`,
 `graph_pool_reserved` and `graph_pool_allocated` (CUDA-graph private pools),
 `petit_heap_reserved` and `petit_heap_physical` (per profile and summed),
-`weights` and `draft_weights`, and the allocator's and the driver's bytes.
+`weights_loaded` and `draft_weights_loaded` (the driver's free bytes each
+model's weight load took), `weights` and `draft_weights` (the memory
+summary's parameters and buffers, which miss weights held outside them, such
+as packed MoE experts), and the allocator's and the driver's bytes.
 
 `--memory-watchdog-gib N` starts the allocator's memory history at rank
 startup (`--memory-watchdog-history-entries`, `--memory-watchdog-history-stacks`)
