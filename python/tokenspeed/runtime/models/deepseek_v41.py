@@ -1767,6 +1767,10 @@ class DeepseekV41Attention(nn.Module):
         # Kernels chosen once the loaded weights are final, so the per-call
         # dispatch skips the registry; None selects at the call.
         self._q_norm_quant_plan: KernelPlan | None = None
+        # gfx950 quantizes Q's latent rows with the Gluon kernel, others with Triton.
+        self._q_norm_quant_solution = (
+            "gluon" if current_platform().is_cdna4 else "triton"
+        )
         self._wo_a_grouped_plan: KernelPlan | None = None
         self._wo_a_grouped_fp8_plan: KernelPlan | None = None
         self._wo_b_fp8_plan: KernelPlan | None = None
@@ -1859,9 +1863,8 @@ class DeepseekV41Attention(nn.Module):
                 or current_platform().is_cdna5
             )
         ):
-            # The attention quantizes Q's BF16 latent rows through Triton.
             self._q_norm_quant_plan = plan_rmsnorm_quantize_fp8_group32(
-                torch.bfloat16, solution="triton"
+                torch.bfloat16, solution=self._q_norm_quant_solution
             )
         if not self.wo_a_fp8:
             return
@@ -2344,7 +2347,7 @@ class DeepseekV41Attention(nn.Module):
             scale_layout=self._q_scale_layout(None, True),
             return_normalized=need_normalized,
             override=None,
-            solution="triton",
+            solution=self._q_norm_quant_solution,
             plan=self._q_norm_quant_plan,
         )
         out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
@@ -2830,7 +2833,7 @@ class DeepseekV41Attention(nn.Module):
                 scale_layout=scale_layout,
                 return_normalized=need_normalized,
                 override=None,
-                solution="triton",
+                solution=self._q_norm_quant_solution,
                 plan=self._q_norm_quant_plan,
             )
         else:
