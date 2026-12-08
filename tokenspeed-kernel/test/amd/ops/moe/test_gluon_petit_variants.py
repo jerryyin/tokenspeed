@@ -64,7 +64,17 @@ def test_prefill_tail_variant_is_compiled() -> None:
     # 4,096-token chunks; its m64/w4 stage-1 variant compiled for 27-28 s
     # inside a serving step before startup compiled every variant.
     config = _config(4, 384, 6, 4096)
-    assert config.variant_key(848) == ("cta56", "m64_w4", "div16")
+    assert config.variant_key(848) == ("cta56", "m64_w4", "div16", "within_2gb")
     assert config.variant_key(848) in {
         config.variant_key(n) for n in config.variant_token_counts()
     }
+
+
+def test_routes_beyond_2gb_are_compiled() -> None:
+    # Routes are [num_tokens, 6, 5120] BF16, past 2^31 - 1 bytes from 34,953
+    # rows, where Triton on AMD compiles a separate combine kernel. Reduced
+    # rows stay within 2 GiB at this capacity.
+    config = _config(4, 384, 6, 65504)
+    counts = (0, 1, 2, 480, 481, 512, 513, 1008, 1009)
+    assert config.variant_token_counts() == counts
+    assert config.variant_token_counts(reduce_routes=False) == (*counts, 34953, 34960)
