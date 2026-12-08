@@ -570,18 +570,19 @@ def _ep4_mapping() -> SimpleNamespace:
             None,
             4096,
         ),
-        ({"chunked_prefill_size": 7808, "max_prefill_tokens": 7808}, None, 7808),
+        ({"chunked_prefill_size": 32768, "max_prefill_tokens": 32768}, None, 32768),
+        ({"chunked_prefill_size": 65504, "max_prefill_tokens": 65504}, None, 65504),
         (
-            {"chunked_prefill_size": 7809, "max_prefill_tokens": 1024},
-            "at most 7808 prefill tokens per rank at EP4",
+            {"chunked_prefill_size": 65505, "max_prefill_tokens": 1024},
+            "at most 65504 prefill tokens per rank at EP4",
             None,
         ),
         (
-            {"chunked_prefill_size": 4096, "max_prefill_tokens": 8192},
-            "at most 7808 prefill tokens per rank at EP4",
+            {"chunked_prefill_size": 4096, "max_prefill_tokens": 65536},
+            "at most 65504 prefill tokens per rank at EP4",
             None,
         ),
-        ({"chunked_prefill_size": 0}, "at most 7808 prefill tokens per rank", None),
+        ({"chunked_prefill_size": 0}, "at most 65504 prefill tokens per rank", None),
         # The decode limit stays at 1024 tokens per rank.
         ({"max_num_seqs": 4100}, "1024 decode tokens per rank", None),
     ],
@@ -600,8 +601,8 @@ def test_petit_ep4_prefill_capacity(petit_args, overrides, error, capacity) -> N
     "overrides,error,capacity",
     [
         ({}, None, 1024),
-        # EP8 raises Petit's capacity up to 2624 rows (the DSv4.1 Flash
-        # target's 32-bit heap limit).
+        # EP8 raises Petit's capacity up to 61664 rows (where the DSv4.1 Flash
+        # target's local area reaches 2**32 bytes).
         ({"chunked_prefill_size": 1025}, None, None),
         ({"max_prefill_tokens": 1025}, None, None),
         ({"chunked_prefill_size": 2048, "max_prefill_tokens": 2048}, None, 2048),
@@ -619,13 +620,14 @@ def test_petit_ep4_prefill_capacity(petit_args, overrides, error, capacity) -> N
             None,
             2560,
         ),
-        ({"chunked_prefill_size": 2624, "max_prefill_tokens": 2624}, None, 2624),
-        ({"chunked_prefill_size": 0}, "2624 prefill tokens per rank at EP8", None),
-        ({"chunked_prefill_size": 2625}, "2624 prefill tokens per rank at EP8", None),
-        ({"max_prefill_tokens": 2625}, "2624 prefill tokens per rank at EP8", None),
+        ({"chunked_prefill_size": 32768, "max_prefill_tokens": 32768}, None, 32768),
+        ({"chunked_prefill_size": 61664, "max_prefill_tokens": 61664}, None, 61664),
+        ({"chunked_prefill_size": 0}, "61664 prefill tokens per rank at EP8", None),
+        ({"chunked_prefill_size": 61665}, "61664 prefill tokens per rank at EP8", None),
+        ({"max_prefill_tokens": 61665}, "61664 prefill tokens per rank at EP8", None),
         (
-            {"chunked_prefill_size": 4096, "max_prefill_tokens": 4096},
-            "symmetric heap's 32-bit offsets",
+            {"chunked_prefill_size": 65504, "max_prefill_tokens": 65504},
+            "would not fit Petit's workspace layout",
             None,
         ),
     ],
@@ -654,18 +656,42 @@ def _dep8_dspark(petit_args: SimpleNamespace, **overrides) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
+    "chunk,capacity",
+    [
+        # The 2560-token step's capacity is unchanged.
+        (2560, 2560),
+        # vLLM's 32,768-token step at DEP8: one Petit call a layer, no
+        # sub-batches, for the target and its DSpark draft alike.
+        (32768, 32768),
+    ],
+)
+def test_petit_dep8_dspark_serves_the_chunk_in_one_call(
+    petit_args, chunk, capacity
+) -> None:
+    args = _dep8_dspark(
+        petit_args,
+        chunked_prefill_size=chunk,
+        max_prefill_tokens=chunk,
+        gluon_petit_sub_batch_tokens=0,
+    )
+    ServerArgs.validate_petit_moe_options(args)
+    assert ServerArgs.gluon_petit_max_tokens_per_rank(args) == capacity
+
+
+@pytest.mark.parametrize(
     "overrides,error,capacity",
     [
-        # Sub-batches admit chunks above the 2624-row capacity; Petit is
+        # Sub-batches admit chunks above the 61664-row capacity; Petit is
         # sized for the sub-batch, not the chunk.
         ({"chunked_prefill_size": 4096, "max_prefill_tokens": 4096}, None, 2560),
         ({"chunked_prefill_size": 8192, "max_prefill_tokens": 8192}, None, 2560),
         ({"chunked_prefill_size": 16384, "max_prefill_tokens": 16384}, None, 2560),
+        ({"chunked_prefill_size": 65536, "max_prefill_tokens": 65536}, None, 2560),
         ({"chunked_prefill_size": 2560, "max_prefill_tokens": 2560}, None, 2560),
         (
-            {"gluon_petit_sub_batch_tokens": 2624, "chunked_prefill_size": 8192},
+            {"gluon_petit_sub_batch_tokens": 61664, "chunked_prefill_size": 65536},
             None,
-            2624,
+            61664,
         ),
         # A sub-batch of one decode step keeps the default 1024-row heap.
         (
@@ -674,13 +700,13 @@ def _dep8_dspark(petit_args: SimpleNamespace, **overrides) -> SimpleNamespace:
             1024,
         ),
         (
-            {"gluon_petit_sub_batch_tokens": 2625, "chunked_prefill_size": 8192},
-            "between 1 and 2624",
+            {"gluon_petit_sub_batch_tokens": 61665, "chunked_prefill_size": 65536},
+            "between 1 and 61664",
             None,
         ),
         (
             {"gluon_petit_sub_batch_tokens": -1, "chunked_prefill_size": 8192},
-            "between 1 and 2624",
+            "between 1 and 61664",
             None,
         ),
         # Decode must stay one call (its captured graphs unchanged).
@@ -699,10 +725,10 @@ def _dep8_dspark(petit_args: SimpleNamespace, **overrides) -> SimpleNamespace:
         (
             {
                 "gluon_petit_sub_batch_tokens": 0,
-                "chunked_prefill_size": 8192,
-                "max_prefill_tokens": 8192,
+                "chunked_prefill_size": 65536,
+                "max_prefill_tokens": 65536,
             },
-            "2624 prefill tokens per rank at EP8",
+            "61664 prefill tokens per rank at EP8",
             None,
         ),
     ],

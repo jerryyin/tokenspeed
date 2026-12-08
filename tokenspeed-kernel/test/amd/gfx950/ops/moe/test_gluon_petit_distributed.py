@@ -22,8 +22,10 @@
 
 Run with torchrun --standalone --nproc_per_node=<4 or 8> -m pytest
 --import-mode=importlib <path-to-this-file>. Optional PETIT_OUTPUT_DIR saves outputs for an exact
-before/after comparison. Local fixtures are independent of benchmark timing
-scope. Normal single-process pytest skips the GPU test.
+before/after comparison; PETIT_MAX_TOKENS_PER_RANK then sizes the largest-capacity
+cases' workspaces like the other checkout's (see _largest_capacity). Local fixtures
+are independent of benchmark timing scope. Normal single-process pytest skips the
+GPU test.
 """
 
 from __future__ import annotations
@@ -390,6 +392,43 @@ def _reference(x, ids, weights, profile):
 
 
 _WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def _check_eager_and_refreshed_graph(
+    refresh, run, x, ids, weights, profile, name, rank
+):
+    """Check an eager call, then a captured graph replayed after refresh steps 0-2.
+
+    Every replay must match the reference, and the eager call (step 0) or a new
+    eager call (later steps) bit for bit. With PETIT_OUTPUT_DIR set, each replay's
+    output is saved as ``<name>-<step>-rank<rank>.pt``.
+    """
+    output_dir = os.environ.get("PETIT_OUTPUT_DIR")
+    eager = run().clone()
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for step in (0, 1, 2):
+        refresh(step)
+        graph.replay()
+        actual = captured.clone()
+        expected = _reference(x, ids, weights, profile)
+        # Sparse inputs keep the quantization-aware reference tight; BF16
+        # route rounding permits one final BF16 rounding difference.
+        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=8e-3)
+        torch.testing.assert_close(
+            actual, eager if step == 0 else run(), atol=0, rtol=0
+        )
+        assert torch.isfinite(actual).all()
+        if output_dir:
+            directory = Path(output_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            torch.save(actual.cpu(), directory / f"{name}-{step}-rank{rank}.pt")
+        dist.barrier()
+
+
 _REQUIRES_EP4_OR_EP8 = pytest.mark.skipif(
     _WORLD_SIZE not in (4, 8) or not is_cdna4(),
     reason="requires torchrun with four or eight gfx950 GPUs",
@@ -399,11 +438,37 @@ _REQUIRES_EP8 = pytest.mark.skipif(
     reason="requires torchrun with eight gfx950 GPUs",
 )
 # The raised capacity each world size serves DSv4.1 Flash with: EP4's
-# 4096-token chunks, and EP8's 2560 (a 512-multiple below its 2624-row limit).
+# 4096-token chunks, and EP8's 2560-token chunks.
 _RAISED_CAPACITY = {4: 4096, 8: 2560}.get(_WORLD_SIZE, 4096)
 # Rows of a 50,000-token prompt's last prefill chunk at each capacity
 # (848 at 1024 and 4096 rows, 1360 at 2560).
 _PROMPT_TOKENS = 50_000
+
+
+# Sizes a case's workspace for the profile's largest capacity at this EP size.
+_LARGEST = "largest"
+
+
+def _largest_capacity(profile_name: str, ep_size: int) -> int:
+    """The per-rank token capacity the ``_LARGEST`` cases size the workspace to.
+
+    The largest a server may size it to, or PETIT_MAX_TOKENS_PER_RANK, at most
+    that, when set: an earlier checkout's largest capacity makes those cases
+    send the same token counts on both, for an exact before/after comparison
+    through PETIT_OUTPUT_DIR.
+    """
+    from tokenspeed_kernel.ops.moe import gluon as petit
+
+    profile = next(p for p in petit._PROFILES if p.name == profile_name)
+    largest = petit._profile_largest_max_tokens_per_rank(profile, ep_size)
+    requested = os.environ.get("PETIT_MAX_TOKENS_PER_RANK")
+    if requested is None:
+        return largest
+    assert 0 < int(requested) <= largest, (
+        f"PETIT_MAX_TOKENS_PER_RANK={requested}: {profile_name} at EP{ep_size} "
+        f"fits at most {largest} tokens per rank"
+    )
+    return int(requested)
 
 
 def _skip_above_profile_capacity(profile_name: str, capacity: int) -> None:
@@ -419,13 +484,19 @@ def _skip_above_profile_capacity(profile_name: str, capacity: int) -> None:
 
 
 @_REQUIRES_EP4_OR_EP8
-@pytest.mark.parametrize("capacity", (1024, _RAISED_CAPACITY))
+@pytest.mark.parametrize("capacity", (1024, _RAISED_CAPACITY, _LARGEST))
 @pytest.mark.parametrize("profile_name", tuple(_PROFILES))
 def test_distributed_petit_reference(profile_name, capacity):
     profile = _PROFILES[profile_name]
     if _WORLD_SIZE not in profile.world_sizes:
         sizes = "/".join(map(str, profile.world_sizes))
         pytest.skip(f"{profile_name} is registered for EP{sizes} only")
+    if capacity == _LARGEST:
+        # Every rank at the largest capacity: its "full" case sends each
+        # destination every rank's whole capacity.
+        capacity = _largest_capacity(profile_name, _WORLD_SIZE)
+        if capacity == 1024:
+            pytest.skip(f"{profile_name} keeps the default capacity at EP{_WORLD_SIZE}")
     _skip_above_profile_capacity(profile_name, capacity)
     expected_root = os.environ.get("PETIT_EXPECTED_RUNTIME_ROOT")
     if expected_root is not None:
@@ -449,7 +520,6 @@ def test_distributed_petit_reference(profile_name, capacity):
         plan["gluon_petit_max_tokens_per_rank"] = capacity
     kernel_moe_process_weights(plan, layer)
     assert layer._moe_backend_state.max_tokens_per_rank == capacity
-    output_dir = os.environ.get("PETIT_OUTPUT_DIR")
     # Exercise empty source ranks, padding/tile boundaries and capacity, then
     # refresh both hidden states and destinations within the same captured graph.
     # Petit picks its producer geometry per rank from the token count; for the
@@ -520,37 +590,114 @@ def test_distributed_petit_reference(profile_name, capacity):
             )
 
         refresh(0)
-        eager = run().clone()
-        torch.cuda.synchronize()
-        dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = run()
-        for step in (0, 1, 2):
-            refresh(step)
-            graph.replay()
-            actual = captured.clone()
-            expected = _reference(x, ids, weights, profile)
-            # Sparse inputs keep the quantization-aware reference tight; BF16
-            # route rounding permits one final BF16 rounding difference.
-            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=8e-3)
-            torch.testing.assert_close(
-                actual, eager if step == 0 else run(), atol=0, rtol=0
-            )
-            assert torch.isfinite(actual).all()
-            if output_dir:
-                directory = Path(output_dir)
-                directory.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    actual.cpu(),
-                    directory
-                    / (
-                        f"{profile_name}-{case}-{step}-rank{rank}.pt"
-                        if capacity == 1024
-                        else f"{profile_name}-cap{capacity}-{case}-{step}-rank{rank}.pt"
-                    ),
-                )
-            dist.barrier()
+        _check_eager_and_refreshed_graph(
+            refresh,
+            run,
+            x,
+            ids,
+            weights,
+            profile,
+            (
+                f"{profile_name}-{case}"
+                if capacity == 1024
+                else f"{profile_name}-cap{capacity}-{case}"
+            ),
+            rank,
+        )
+
+
+# vLLM's DEP8 DeepSeek V4.1 Flash takes 32,768-token prefill steps per GPU.
+_PREFILL_STEP_TOKENS = 32768
+
+
+def _one_expert_routing(
+    tokens: int, destination: int, profile: _BenchmarkProfile, world_size: int, device
+) -> torch.Tensor:
+    """Top-k ids sending every token's first route to ``destination``'s first
+    local expert, and its other routes to distinct other experts there."""
+    local_experts = profile.experts // world_size
+    token = torch.arange(tokens, dtype=torch.int64, device=device)[:, None]
+    route = torch.arange(1, profile.top_k, dtype=torch.int64, device=device)[None, :]
+    others = 1 + (token * (profile.top_k - 1) + route - 1) % (local_experts - 1)
+    local = torch.cat((torch.zeros_like(token), others), dim=1)
+    return (destination * local_experts + local).to(torch.int32).contiguous()
+
+
+@_REQUIRES_EP4_OR_EP8
+@pytest.mark.parametrize("capacity", (_PREFILL_STEP_TOKENS, _LARGEST))
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name, capacity):
+    """Every rank sends a 32,768-token step in one call, with the workspace
+    sized for exactly that step and for the profile's largest capacity;
+    refreshed steps send each token's first route to one expert, so it
+    receives every rank's tokens: 131,072 rows at EP4 and 262,144 at EP8, past
+    the 17-bit receive count Petit once packed. The heap then spans more than
+    2^32 bytes: the higher ranks' receive slots start more than 4 GiB past its
+    base.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if capacity == _LARGEST:
+        capacity = _largest_capacity(profile_name, ws)
+    assert (
+        capacity >= _PREFILL_STEP_TOKENS
+    ), f"{profile_name} at EP{ws} holds {capacity} tokens per rank"
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    # The runtime passes ServerArgs.gluon_petit_max_tokens_per_rank here.
+    plan["gluon_petit_max_tokens_per_rank"] = capacity
+    kernel_moe_process_weights(plan, layer)
+    assert layer._moe_backend_state.max_tokens_per_rank == capacity
+    counts = [_PREFILL_STEP_TOKENS] * ws
+    count = counts[rank]
+    x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+    ids, weights = _routing(count, rank, profile, ws, device)
+
+    def refresh(step):
+        values = torch.arange(x.numel(), device=device).reshape(x.shape)
+        x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
+        new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
+        if step:
+            new_ids = _one_expert_routing(count, step % ws, profile, ws, device)
+        ids.copy_(new_ids)
+        weights.copy_(new_weights)
+
+    def run():
+        return kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((count, 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=True,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+        )
+
+    refresh(0)
+    _check_eager_and_refreshed_graph(
+        refresh,
+        run,
+        x,
+        ids,
+        weights,
+        profile,
+        f"{profile_name}-cap{capacity}-prefill_step",
+        rank,
+    )
 
 
 def _collective_check(device, check) -> None:

@@ -60,7 +60,17 @@ def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
 @pytest.mark.parametrize("experts,top_k", [(384, 6), (128, 3)])
 @pytest.mark.parametrize(
     "world_size,capacity",
-    [(4, 1024), (4, 2048), (4, 4096), (4, 7808), (8, 1024), (8, 2560), (8, 2624)],
+    [
+        (4, 1024),
+        (4, 2048),
+        (4, 4096),
+        (4, 7808),
+        (4, 32768),
+        (8, 1024),
+        (8, 2560),
+        (8, 2624),
+        (8, 32768),
+    ],
 )
 def test_variant_counts_cover_every_launchable_key(
     experts, top_k, world_size, capacity
@@ -120,6 +130,9 @@ def test_ep4_dsv41_variant_counts(experts, top_k, expected, capacity) -> None:
         # needs a capacity above 1024.
         (128, 3, 1024, (0, 1, 2, 12, 16, 24, 32, 256, 257, 1024)),
         (128, 3, 2560, (0, 1, 2, 12, 16, 24, 32, 256, 257, 1024, 1025)),
+        # A 32,768-token step's capacity compiles no further variant.
+        (384, 6, 32768, (0, 1, 2, 256, 257, 512, 513)),
+        (128, 3, 32768, (0, 1, 2, 12, 16, 24, 32, 256, 257, 1024, 1025)),
     ],
 )
 def test_ep8_dsv41_variant_counts(experts, top_k, capacity, expected) -> None:

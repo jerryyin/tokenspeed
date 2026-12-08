@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import importlib
 import logging
 import re
 from functools import partial
@@ -365,6 +366,68 @@ def test_workspace_rejects_world_size_outside_the_profile(
         _get_workspace(torch.device("cuda", 0), profile)
 
 
+def test_megamoe_config_sizes_the_workspace_for_its_capacity() -> None:
+    # A 32,768-token step at EP8 makes each rank's receive slot, and with it the
+    # heap's offsets, pass 2^32 bytes.
+    petit_kernel = _import_petit_kernel()
+    config = _megamoe_config(petit_kernel, _DSV41_FLASH_PROFILE, 8, 32768)
+    info = petit_kernel.ops.mega_moe_workspace_info(0, config._solution_id)
+    assert config.max_tokens_per_rank == info.max_tokens_per_rank == 32768
+    assert info.rank_slot_bytes > 1 << 32
+    assert info.input_tokens_offset > info.local_offset > 8 * info.rank_slot_bytes
+
+
+@pytest.mark.parametrize("ep_size", [4, 8])
+@pytest.mark.parametrize(
+    "profile",
+    [_DSV41_FLASH_PROFILE, _DSV41_FLASH_DSPARK_PROFILE],
+    ids=["dsv41_flash", "dsv41_flash_dspark"],
+)
+def test_capacity_holds_a_32k_token_prefill_step(profile, ep_size) -> None:
+    # A rank's 32,768-token prefill step (vLLM's at DEP8) fits the workspace
+    # in one call, without sub-batches.
+    assert _profile_largest_max_tokens_per_rank(profile, ep_size) >= 32768
+    assert gluon_petit_max_tokens_per_rank(ep_size, 32768, profile) == 32768
+    assert gluon_petit_max_tokens_per_rank(ep_size, 32768) == 32768
+
+
+def test_workspace_names_the_area_past_one_buffer_resource() -> None:
+    # Above 61664 tokens per rank at EP8, DSv4.1 Flash's local area, which one
+    # buffer resource addresses, reaches 2^32 bytes.
+    petit_kernel = _import_petit_kernel()
+    _megamoe_config(petit_kernel, _DSV41_FLASH_PROFILE, 8, 61664)
+    with pytest.raises(
+        petit_kernel.ops.MegaMoeWorkspaceTooLarge,
+        match=r"local area take \d+ bytes, past the 2\^32-byte range",
+    ):
+        _megamoe_config(petit_kernel, _DSV41_FLASH_PROFILE, 8, 61696)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        dict(m64=False, w8=False),
+        dict(m64=True, w8=False),
+        dict(m64=True, w8=True),
+        # The opt-in C5 (N=128 stage-1 tile), C5b (32x128 stage-2 tile) and
+        # C3 (residual folded into the combine) kernels.
+        dict(m64=False, w8=False, n128=True),
+        dict(m64=True, w8=True, stage2_n128=True),
+        dict(m64=True, w8=True, add_residual=True),
+    ],
+    ids=["m32", "m64_w4", "m64_w8", "m32_n128", "stage2_n128", "residual"],
+)
+def test_kernels_specialize_for_one_expert_receiving_every_rank_step(variant) -> None:
+    # 4 ranks x 32,768 tokens may all route to one expert: its 131,072 rows
+    # pass the 17-bit receive count Petit once packed beside each expert's
+    # block base, which refused to specialize the kernels for this capacity.
+    petit_kernel = _import_petit_kernel()
+    config = _megamoe_config(petit_kernel, _DSV41_FLASH_PROFILE, 4, 32768)
+    mega_moe = importlib.import_module("lib.moe.rocm.mega_moe")
+    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(32768))
+    adapter.Kernels(True, reduce_routes=True, **variant)
+
+
 @pytest.mark.parametrize(
     "overrides,error",
     [
@@ -660,7 +723,7 @@ _DEFAULT_CAPACITY_HEAP_BYTES = {
 def test_default_capacity_keeps_solution_and_heap(profile, world_size) -> None:
     petit_kernel = _import_petit_kernel()
     default = _megamoe_config(petit_kernel, profile, world_size, 1024)
-    # The capacity field (solution-id bits 52-59) is zero at 1024 rows, so the
+    # The capacity field (solution-id bits 52-62) is zero at 1024 rows, so the
     # solution id, kernel constants and caches are today's.
     assert default._solution_id >> 52 == 0
     assert default.max_tokens_per_rank == 1024
@@ -672,24 +735,39 @@ def test_default_capacity_keeps_solution_and_heap(profile, world_size) -> None:
 
 
 def test_largest_capacity_per_world_size() -> None:
-    # EP4: the DSv4.1 Flash target's heap reaches 2**32 above 7808 rows; the
-    # DSpark draft fits every encodable capacity. EP8: the rank-slot region
-    # grows with ranks squared, so the target reaches 2**32 above 2624 rows and
-    # the draft above 5280; the server's limit is the smaller.
-    assert gluon_petit_largest_max_tokens_per_rank(4) == 7808
-    assert gluon_petit_largest_max_tokens_per_rank(8) == 2624
+    # EP4: both DSv4.1 profiles fit every encodable capacity. EP8: the target's
+    # local area reaches 2**32 bytes above 61664 rows, while the draft fits
+    # every encodable capacity; the server's limit is the smaller.
+    assert gluon_petit_largest_max_tokens_per_rank(4) == 65504
+    assert gluon_petit_largest_max_tokens_per_rank(8) == 61664
     assert (
-        _import_petit_kernel().MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK == 9184
-    ), "the EP4 draft's largest is Petit's largest encodable capacity"
+        _import_petit_kernel().MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK == 65504
+    ), "the EP4 largest is Petit's largest encodable capacity"
+
+
+def test_solution_id_encodes_the_largest_capacity_in_eleven_bits() -> None:
+    # The capacity field counts 32-row blocks above 1024 rows in bits 52-62:
+    # 65504 rows are 2015 blocks, and the bits above the field stay clear.
+    petit_kernel = _import_petit_kernel()
+    largest = petit_kernel.MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK
+    mega_moe = importlib.import_module("lib.moe.rocm.mega_moe")
+    for rows in (1056, 2560, 32768, largest):
+        config = _megamoe_config(petit_kernel, _DSV41_FLASH_DSPARK_PROFILE, 4, rows)
+        blocks = config._solution_id >> 52
+        assert blocks == (rows - 1024) // 32 <= 0x7FF
+        adapter = mega_moe._MegaMoESolution(config._solution_id)
+        assert adapter.Config.kMaxTokensPerRank == rows
+    with pytest.raises(ValueError, match=f"in \\[1024, {largest}\\]"):
+        _megamoe_config(petit_kernel, _DSV41_FLASH_DSPARK_PROFILE, 4, largest + 32)
 
 
 @pytest.mark.parametrize(
     "profile,world_size,largest",
     [
-        (_DSV41_FLASH_PROFILE, 4, 7808),
-        (_DSV41_FLASH_DSPARK_PROFILE, 4, 9184),
-        (_DSV41_FLASH_PROFILE, 8, 2624),
-        (_DSV41_FLASH_DSPARK_PROFILE, 8, 5280),
+        (_DSV41_FLASH_PROFILE, 4, 65504),
+        (_DSV41_FLASH_DSPARK_PROFILE, 4, 65504),
+        (_DSV41_FLASH_PROFILE, 8, 61664),
+        (_DSV41_FLASH_DSPARK_PROFILE, 8, 65504),
         # Profiles that do not raise their capacity at EP8 keep 1024 rows.
         (_GPT_OSS_120B_PROFILE, 8, 1024),
         (_DSV4_PROFILE, 8, 1024),
@@ -708,18 +786,21 @@ def test_largest_capacity_per_profile(profile, world_size, largest) -> None:
         gluon_petit_max_tokens_per_rank(world_size, largest + 1, profile)
     petit_kernel = _import_petit_kernel()
     if 1024 < largest < petit_kernel.MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK:
-        # The limit is where the heap reaches 32-bit offsets.
+        # The limit is where an area one buffer resource addresses reaches
+        # 2**32 bytes; the heap itself is past 2**32 bytes long before.
         reserved, _ = _megamoe_config(
             petit_kernel, profile, world_size, largest
         ).heap_bytes()
-        assert reserved < 1 << 32
-        with pytest.raises(ValueError, match="32-bit offsets"):
+        assert reserved > 1 << 32
+        with pytest.raises(
+            petit_kernel.ops.MegaMoeWorkspaceTooLarge, match="past the 2\\^32-byte"
+        ):
             _megamoe_config(petit_kernel, profile, world_size, largest + 32)
 
 
 @pytest.mark.parametrize("profile", [_KIMI_K3_PROFILE, _MUSE_SPARK_PROFILE])
 def test_profile_without_raised_capacity_refuses_above_1024_at_ep8(profile) -> None:
-    # The server admits EP8 chunks up to 2624 rows for DSv4.1 Flash; a model
+    # The server admits EP8 chunks up to 61664 rows for DSv4.1 Flash; a model
     # whose profile keeps the default refuses them when its workspace is built.
     assert gluon_petit_max_tokens_per_rank(8, 2048) == 2048
     with pytest.raises(
@@ -766,7 +847,7 @@ print([f for f in fds if f.startswith(("/dev/kfd", "/dev/dri"))])
 
 
 def test_largest_capacity_needs_no_extension_or_gpu() -> None:
-    """Petit's capacity search sizes the heap in pure Python: 2368 and 2624
+    """Petit's capacity search sizes the heap in pure Python: 30112 and 61664
     rows at EP8 for the Muse Spark and DSv4.1 Flash shapes (the second is the
     value the DSv4.1 Flash profile serves), without loading the compiled
     extension or opening a GPU device."""
@@ -797,7 +878,7 @@ def test_largest_capacity_needs_no_extension_or_gpu() -> None:
         check=True,
     )
     capacities, gpu_files = result.stdout.splitlines()[-2:]
-    assert capacities == "2368 2624"
+    assert capacities == "30112 61664"
     assert gpu_files == "[]"
 
 
@@ -808,21 +889,23 @@ def test_largest_capacity_needs_no_extension_or_gpu() -> None:
         (4, 2048, 2048),
         (4, 4000, 4000),
         (4, 4096, 4096),
-        (4, 7808, 7808),
-        (4, 7809, None),
+        (4, 32768, 32768),
+        (4, 65504, 65504),
+        (4, 65505, None),
         (8, 1025, 1056),
         (8, 2048, 2048),
         (8, 2560, 2560),
-        (8, 2624, 2624),
-        (8, 2625, None),
-        (8, 4096, None),
+        (8, 32768, 32768),
+        (8, 61664, 61664),
+        (8, 61665, None),
+        (8, 65504, None),
     ],
 )
 def test_capacity_rounds_to_sorted_blocks_and_refuses_above_heap_limit(
     world_size, rows, capacity
 ) -> None:
     if capacity is None:
-        largest = 7808 if world_size == 4 else 2624
+        largest = 65504 if world_size == 4 else 61664
         with pytest.raises(ValueError, match=f"at most {largest} tokens per rank"):
             gluon_petit_max_tokens_per_rank(world_size, rows)
     else:
@@ -1114,14 +1197,13 @@ def test_sub_batch_capacity_keeps_the_ep8_heap_whatever_the_chunk(
     profile, heap
 ) -> None:
     """With sub-batches of 2560 rows the heap is the 2560-row one at any
-    chunk, below 2**32 reserved; only one rank's 8192-row call would need it
-    sized for 8192 rows, which 32-bit offsets refuse."""
+    chunk; only one rank's call of more rows than the largest capacity
+    (61664 at EP8) is refused."""
     petit_kernel = _import_petit_kernel()
     assert gluon_petit_max_tokens_per_rank(8, 2560) == 2560
     assert _megamoe_config(petit_kernel, profile, 8, 2560).heap_bytes() == heap
-    assert heap[0] < 1 << 32
-    with pytest.raises(ValueError, match="at most 2624 tokens per rank"):
-        gluon_petit_max_tokens_per_rank(8, 8192)
+    with pytest.raises(ValueError, match="at most 61664 tokens per rank"):
+        gluon_petit_max_tokens_per_rank(8, 65504)
 
 
 def test_workspace_logs_profile_capacity_and_heap(caplog) -> None:

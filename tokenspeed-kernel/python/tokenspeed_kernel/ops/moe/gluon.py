@@ -3270,8 +3270,9 @@ class _Profile:
     activation: str
     world_sizes: frozenset[int] = frozenset({8})
     # World sizes at which this profile's capacity may rise above the default
-    # 1024 rows, up to what keeps its symmetric heap below 32-bit offsets.
-    # Every other world size keeps the default.
+    # 1024 rows, up to the largest its workspace layout admits (every area one
+    # buffer resource addresses below 2^32 bytes, within the solution id's
+    # capacity field). Every other world size keeps the default.
     raised_capacity_world_sizes: frozenset[int] = frozenset()
 
 
@@ -3409,11 +3410,12 @@ def _raises_capacity(profile: _Profile, world_size: int) -> bool:
 
 @functools.cache
 def _profile_largest_max_tokens_per_rank(profile: _Profile, world_size: int) -> int:
-    """Return the largest capacity ``profile``'s heap admits at ``world_size``.
+    """Return the largest capacity ``profile``'s workspace admits at ``world_size``.
 
-    The largest 32-row multiple, at most Petit's largest encodable capacity,
-    whose symmetric heap stays below 32-bit offsets; 1024 rows when the
-    profile does not raise its capacity at ``world_size``. The search is
+    The largest 32-row multiple, at most Petit's largest encodable capacity
+    (65,504 rows), whose workspace keeps every area one buffer resource
+    addresses below 2^32 bytes; 1024 rows when the profile does not raise its
+    capacity at ``world_size``. The search is
     Petit's ``mega_moe_largest_max_tokens_per_rank``, which needs neither the
     compiled extension nor a GPU.
     """
@@ -3432,9 +3434,10 @@ def gluon_petit_largest_max_tokens_per_rank(world_size: int) -> int:
 
     The minimum, over the profiles whose capacity rises at ``world_size``
     (``_Profile.raised_capacity_world_sizes``: the DSv4.1 Flash target and
-    DSpark draft at EP4 and EP8), of the largest 32-row multiple whose
-    symmetric heap stays below 32-bit offsets: 7808 rows at EP4 and 2624 at
-    EP8, both set by the DSv4.1 Flash target. A world size at which no profile
+    DSpark draft at EP4 and EP8), of ``_profile_largest_max_tokens_per_rank``:
+    65,504 rows at EP4 (the solution id's capacity field binds for both) and
+    61,664 at EP8 (the DSv4.1 Flash target's local area reaches 2^32 bytes one
+    block above it). A world size at which no profile
     raises (and any world size Petit does not serve, which MoELayer refuses)
     keeps the default 1024 rows; so do the other profiles at EP8, which
     ``gluon_petit_max_tokens_per_rank`` enforces when given the profile.
@@ -3467,8 +3470,9 @@ def gluon_petit_max_tokens_per_rank(
 
     Raises:
         ValueError: if the capacity exceeds the largest one admitted at
-            ``world_size`` (its heap would exceed 32-bit offsets, or the
-            profile keeps the default capacity there).
+            ``world_size`` (an area of its workspace would reach 2^32 bytes or
+            the solution id could not encode it, or the profile keeps the
+            default capacity there).
     """
     world_size = int(world_size)
     rows_per_rank = int(rows_per_rank)
@@ -3489,8 +3493,7 @@ def gluon_petit_max_tokens_per_rank(
             f"Gluon Petit MegaMoE supports at most {largest} tokens per rank at "
             f"world size {world_size}{subject}; got {rows_per_rank}"
             + (
-                " (a larger capacity would exceed the symmetric heap's "
-                "32-bit offsets)"
+                " (a larger capacity would not fit Petit's workspace layout)"
                 if raised
                 else f" (EP{world_size} keeps the default capacity{subject})"
             )

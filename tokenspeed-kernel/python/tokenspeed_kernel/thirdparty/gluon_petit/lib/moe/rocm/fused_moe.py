@@ -163,11 +163,11 @@ class FusedMoESolutionId:
         return (56, 64, 128, 192)[self.ProducerGeometry()]
 
     # Per-rank token capacity of a MegaMoE solution, in 32-row sorted-token
-    # blocks above the default 1024 rows (bits 52-59; zero keeps every
-    # default-capacity solution id unchanged).
+    # blocks above the default 1024 rows (an 11-bit count in bits 52-62; zero
+    # keeps every default-capacity solution id unchanged).
     kDefaultMegaMaxTokensPerRank: ClassVar[int] = 1024
     kMegaMaxTokensShift: ClassVar[int] = 52
-    kMegaMaxTokensMask: ClassVar[int] = 0xFF
+    kMegaMaxTokensMask: ClassVar[int] = 0x7FF
 
     def MaxTokensPerRank(self):
         blocks = (self.Repr() >> self.kMegaMaxTokensShift) & self.kMegaMaxTokensMask

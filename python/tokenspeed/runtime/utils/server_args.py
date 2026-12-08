@@ -3595,8 +3595,8 @@ class ServerArgs:
                     "per rank)"
                 )
             # Petit's buffers are sized for the largest per-rank batch; above
-            # 1024 rows its heap grows up to the 32-bit offset limit for the
-            # profiles that list this world size in
+            # 1024 rows its workspace grows up to the largest capacity its
+            # layout admits for the profiles that list this world size in
             # _Profile.raised_capacity_world_sizes; the others keep 1024 rows,
             # which Petit's workspace enforces per model.
             from tokenspeed_kernel.ops.moe.gluon import (
@@ -3620,8 +3620,8 @@ class ServerArgs:
                     f"than {largest} and --max-prefill-tokens no greater than "
                     f"{largest}"
                     + (
-                        "; a larger per-rank capacity would exceed the Petit "
-                        "symmetric heap's 32-bit offsets"
+                        "; a larger per-rank capacity would not fit Petit's "
+                        "workspace layout"
                         if largest > 1024
                         else f"; EP{world_size} keeps Petit's 1024-token capacity"
                     )
@@ -5175,7 +5175,7 @@ class ServerArgs:
             "Petit call into calls of at most this many tokens per rank, every "
             "rank issuing as many calls as the rank with the most tokens needs, "
             "so --chunked-prefill-size and --max-prefill-tokens may exceed "
-            "Petit's per-rank capacity (2624 at EP8 for DeepSeek V4.1 Flash). "
+            "Petit's per-rank capacity (61664 at EP8 for DeepSeek V4.1 Flash). "
             "Petit's capacity is then sized for this value instead of the "
             "chunk. At least the decode tokens per rank, so decode stays one "
             "call; DeepSeek V4.1 only; needs --disable-prefill-graph. 0 "

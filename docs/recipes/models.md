@@ -1601,7 +1601,8 @@ tokenspeed serve deepseek-ai/DeepSeek-V4.1-Flash \
 On gfx950 under attention DP with Gluon Petit expert parallelism
 (`--moe-backend gluon_petit --all2all-backend gluon_petit`), Petit's per-rank
 token capacity bounds `--chunked-prefill-size` and `--max-prefill-tokens`
-(2624 tokens at EP8, where its symmetric heap reaches 32-bit offsets).
+(61,664 tokens at EP8, where the DeepSeek V4.1 Flash workspace's local area
+reaches 2^32 bytes; 65,504 at EP4, the largest the solution id encodes).
 `--gluon-petit-sub-batch-tokens N` lifts that bound: each MoE layer splits its
 Petit call into calls of at most N tokens per rank, every rank issuing as many
 calls as the rank with the most tokens needs (from the DP token counts the

@@ -357,15 +357,16 @@ class MegaMoESolutionAdapter:
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
+        # Heap offsets are 64-bit; the local area's helpers count from its start.
         return MegaMoEWorkspaceInfo(
-            W.XGpuBarrierRecordBytes(),
-            W.RankSymBufferBase(),
-            W.RankSymBufferSlotBytes(),
-            W.LocalOffsetBase(),
+            W.kXGpuBarrierRecordBytes,
+            W.kRankSymBufferBase,
+            W.kSlotStride,
+            W.kLocalOffsetBase,
             W.kLocalBytes,
-            W.InputTokensOffset(),
-            W.InputTokenTopKExpertIDOffset(),
-            W.InputTokenTopKExpertWeightOffset(),
+            W.kLocalOffsetBase + W.InputTokensOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertIDOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertWeightOffset(),
             C.kInputTokenBytes,
             C.kMaxTokensPerRank,
             C.kNumRanks,
@@ -501,8 +502,9 @@ def _MegaMoESolution(solution_id):
     The registry holds each solution at the default per-rank token capacity;
     a larger capacity (FusedMoESolutionId.MaxTokensPerRank) reuses the
     registered solution with buffers sized for it. Returns None for an
-    unregistered solution and raises ValueError when the capacity's
-    workspace does not fit 32-bit offsets.
+    unregistered solution; raises MegaMoEWorkspaceTooLarge when an area the
+    capacity's workspace addresses through one buffer resource reaches 2^32
+    bytes.
     """
     solutions = _MegaMoESolutions()
     adapter = solutions.get(solution_id)
@@ -514,14 +516,7 @@ def _MegaMoESolution(solution_id):
     )
     if default.Repr() == solution_id or default.Repr() not in solutions:
         return None
-    try:
-        return MegaMoESolutionAdapter(solution)
-    except AssertionError as exc:
-        raise ValueError(
-            f"MegaMoE workspace for {solution.MaxTokensPerRank()} tokens per rank "
-            f"at {1 << solution.NumRanksLog2()} ranks and "
-            f"{solution.NumExperts()} experts exceeds 32-bit offsets"
-        ) from exc
+    return MegaMoESolutionAdapter(solution)
 
 
 def MegaMoECompute(params, solution_id, compile_only=False):
@@ -565,9 +560,10 @@ def MegaMoEHeapBytes(solution_id):
     """Return one rank's VMM heap ``(reserved, physical)`` bytes.
 
     Mirrors VmmSymmetricHeap::Allocate: every region is 4 KiB aligned, the
-    reserved range is ``local_offset + local_bytes`` (which must stay below
-    2**32), and one rank backs its barrier record, its rank slot, the padding
-    up to ``local_offset`` and its local data with physical memory.
+    reserved range is ``local_offset + local_bytes`` (64-bit; no buffer
+    resource spans it), and one rank backs its barrier record, its rank slot,
+    the padding up to ``local_offset`` and its local data with physical
+    memory. Raises MegaMoEWorkspaceTooLarge as ``_MegaMoESolution`` does.
     """
     info = GetMegaMoEWorkspaceInfo(0, solution_id)
 

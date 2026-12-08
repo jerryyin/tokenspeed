@@ -87,14 +87,13 @@ class _MegaMoeTileShape(enum.IntEnum):
 
 
 # Per-rank token capacity: the default sizes every buffer for 1024 rows; a
-# larger capacity is encoded in solution-id bits 52-59 as extra 32-row
-# sorted-token blocks, so the default keeps today's solution ids.
+# larger capacity is encoded in solution-id bits 52-62 as an 11-bit count of
+# extra 32-row sorted-token blocks, so the default keeps today's solution ids.
+# The largest capacity is 0x7FF blocks of 32 rows (65,504), which the field
+# holds as 2015 extra blocks.
 MEGA_MOE_DEFAULT_MAX_TOKENS_PER_RANK = 1024
 MEGA_MOE_SORTED_TOKEN_BLOCK = 32
-MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK = (
-    MEGA_MOE_DEFAULT_MAX_TOKENS_PER_RANK + 0xFF * MEGA_MOE_SORTED_TOKEN_BLOCK
-)
-MEGA_MOE_HEAP_OFFSET_LIMIT = 1 << 32
+MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK = 0x7FF * MEGA_MOE_SORTED_TOKEN_BLOCK
 
 
 class _MegaMoeProducerGeometry(enum.IntEnum):
@@ -293,7 +292,8 @@ class MegaMoeConfig:
     inter_dim: int = 3072
     has_bias: bool = True
     # Rows each rank may send per call; sizes the symmetric heap. Values above
-    # the default must keep the heap below 32-bit offsets.
+    # the default must keep every area one buffer resource addresses below
+    # 2^32 bytes (MegaMoEWorkspaceTooLarge names the one that binds).
     max_tokens_per_rank: int = MEGA_MOE_DEFAULT_MAX_TOKENS_PER_RANK
     _solution_id: int = field(init=False, repr=False, compare=False)
 
@@ -419,14 +419,9 @@ class MegaMoeConfig:
         )
         object.__setattr__(self, "max_tokens_per_rank", int(self.max_tokens_per_rank))
         if self.max_tokens_per_rank != MEGA_MOE_DEFAULT_MAX_TOKENS_PER_RANK:
-            reserved, _ = self.heap_bytes()
-            if reserved >= MEGA_MOE_HEAP_OFFSET_LIMIT:
-                raise ValueError(
-                    f"MegaMoE max_tokens_per_rank={self.max_tokens_per_rank} "
-                    f"needs a {reserved}-byte symmetric heap at world_size="
-                    f"{self.world_size} with {self.num_experts} experts, "
-                    "exceeding 32-bit offsets"
-                )
+            # Fail here, not at heap allocation, when the workspace cannot fit:
+            # sizing it raises MegaMoEWorkspaceTooLarge (a ValueError).
+            self.heap_bytes()
 
     def heap_bytes(self) -> tuple[int, int]:
         """Return one rank's VMM heap ``(reserved, physical)`` bytes."""
@@ -739,12 +734,12 @@ def mega_moe_largest_max_tokens_per_rank(**config) -> int:
 
     ``config`` holds every ``MegaMoeConfig`` field but ``max_tokens_per_rank``.
     The result is the largest 32-row multiple, at most
-    ``MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK``, whose symmetric heap stays
-    below 32-bit offsets (binary search from the default 1024 rows, which
-    always fit). The heap is sized in pure Python (``MegaMoEHeapBytes`` over
-    the solution registry), so this neither builds or loads the compiled
-    extension nor initializes the GPU runtime: a host without a GPU can size
-    capacities.
+    ``MEGA_MOE_LARGEST_ENCODED_MAX_TOKENS_PER_RANK``, whose workspace keeps
+    every area one buffer resource addresses below 2^32 bytes (binary search
+    from the default 1024 rows, which always fit). The heap is sized in pure
+    Python (``MegaMoEHeapBytes`` over the solution registry), so this neither
+    builds or loads the compiled extension nor initializes the GPU runtime: a
+    host without a GPU can size capacities.
     """
 
     def fits(rows: int) -> bool:
