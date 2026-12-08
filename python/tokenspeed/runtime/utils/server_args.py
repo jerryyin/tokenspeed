@@ -608,6 +608,21 @@ class ServerArgs:
     ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
+    # Per-step device-memory records and the pre-abort memory watchdog
+    # (execution/memory_delta.py); both off by default.
+    memory_log: bool = False
+    memory_log_interval: int = 1
+    memory_log_largest_free_interval: int = 50
+    memory_log_ring: int = 64
+    memory_watchdog_gib: float | None = None
+    memory_watchdog_dir: str = "memory-watchdog"
+    memory_watchdog_poll_ms: float = 25.0
+    memory_watchdog_min_interval_s: float = 120.0
+    memory_watchdog_drop_gib: float = 1.0
+    memory_watchdog_max_dumps: int = 32
+    memory_watchdog_keep_files: int = 4
+    memory_watchdog_history_entries: int = 100000
+    memory_watchdog_history_stacks: str = "python"
     metrics_reporters: list[str] | None = None
     metrics_reporter_config: str | None = None
     # Port for the engine's Prometheus /metrics HTTP endpoint, served from the
@@ -4958,6 +4973,145 @@ class ServerArgs:
             type=int,
             default=ServerArgs.decode_log_interval,
             help="The log interval of decode batch.",
+        )
+        parser.add_argument(
+            "--memory-log",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.memory_log,
+            help=(
+                "Log one 'MemoryStep:' record per forward step of each rank, "
+                "beside the batch line: the allocator's allocated and reserved "
+                "bytes and their peaks since the previous record (reset at "
+                "each record), the driver's used bytes (total minus free, so "
+                "memory outside the allocator: kernel scratch, Gluon Petit's "
+                "heap, communication buffers), allocator retries and OOMs, "
+                "segments, inactive split bytes, the largest free cached "
+                "block (sampled, see --memory-log-largest-free-interval), and "
+                "the step's makeup (kind, prefill tokens, decode rows and "
+                "tokens, requests); and one 'MemoryStatic:' record a rank "
+                "when serving begins with the static terms in bytes (KV "
+                "arena, fixed workspaces, CUDA-graph pools, Gluon Petit heaps, "
+                "weights, allocator and device bytes). Off by default."
+            ),
+        )
+        parser.add_argument(
+            "--memory-log-interval",
+            type=int,
+            default=ServerArgs.memory_log_interval,
+            help=(
+                "With --memory-log, record every Nth forward step; the peaks "
+                "then cover the N steps since the previous record."
+            ),
+        )
+        parser.add_argument(
+            "--memory-log-largest-free-interval",
+            type=int,
+            default=ServerArgs.memory_log_largest_free_interval,
+            help=(
+                "With --memory-log, read the largest free cached block from "
+                "an allocator snapshot every Nth record (0: never); the "
+                "records in between repeat the last value with the step it "
+                "was read at (largest_free_step), as a snapshot walks every "
+                "segment."
+            ),
+        )
+        parser.add_argument(
+            "--memory-log-ring",
+            type=int,
+            default=ServerArgs.memory_log_ring,
+            help=(
+                "With --memory-log, the last records each rank keeps for the "
+                "memory watchdog's dumps."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-gib",
+            type=float,
+            default=ServerArgs.memory_watchdog_gib,
+            help=(
+                "Turn on the memory watchdog: a thread on each rank polls the "
+                "driver's free device memory every --memory-watchdog-poll-ms "
+                "and, when it falls below this many GiB, dumps the allocator's "
+                "memory history (live allocations with their call stacks; "
+                "recording starts at rank startup), memory_stats() and the "
+                "last --memory-log-ring step records to "
+                "--memory-watchdog-dir, logging one 'MemoryWatchdog: dump' "
+                "line with the free bytes and the files. Rate-limited "
+                "(--memory-watchdog-min-interval-s, --memory-watchdog-drop-gib, "
+                "--memory-watchdog-max-dumps); never raises into serving. "
+                "Off (None) by default."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-dir",
+            type=str,
+            default=ServerArgs.memory_watchdog_dir,
+            help=(
+                "Directory of the memory watchdog's dumps: one file set a "
+                "dump, memwatch-rank<R>-dp<D>-gpu<G>-pid<P>-slot<S>.pickle "
+                "(torch.cuda.memory._dump_snapshot) and .json."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-poll-ms",
+            type=float,
+            default=ServerArgs.memory_watchdog_poll_ms,
+            help="Milliseconds between the memory watchdog's free-memory polls.",
+        )
+        parser.add_argument(
+            "--memory-watchdog-min-interval-s",
+            type=float,
+            default=ServerArgs.memory_watchdog_min_interval_s,
+            help=(
+                "After the first dump, seconds before the next one while free "
+                "memory stays below the threshold (a further drop of "
+                "--memory-watchdog-drop-gib dumps sooner)."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-drop-gib",
+            type=float,
+            default=ServerArgs.memory_watchdog_drop_gib,
+            help=(
+                "A dump within --memory-watchdog-min-interval-s needs free "
+                "memory this many GiB below the previous dump's."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-max-dumps",
+            type=int,
+            default=ServerArgs.memory_watchdog_max_dumps,
+            help="Dumps a rank takes at most.",
+        )
+        parser.add_argument(
+            "--memory-watchdog-keep-files",
+            type=int,
+            default=ServerArgs.memory_watchdog_keep_files,
+            help=(
+                "File sets a rank keeps: the first dump's, then the later "
+                "dumps rotate over the remaining slots, so the latest dumps "
+                "before an abort are on disk."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-history-entries",
+            type=int,
+            default=ServerArgs.memory_watchdog_history_entries,
+            help=(
+                "Allocator events the memory history keeps "
+                "(torch.cuda.memory._record_memory_history max_entries); 0 "
+                "records no history (dumps then hold the segments only)."
+            ),
+        )
+        parser.add_argument(
+            "--memory-watchdog-history-stacks",
+            type=str,
+            choices=["python", "all"],
+            default=ServerArgs.memory_watchdog_history_stacks,
+            help=(
+                "Call stacks the memory history records with each allocation: "
+                "'python' (cheaper) or 'all' (Python and C++)."
+            ),
         )
         parser.add_argument(
             "--kv-events-config",

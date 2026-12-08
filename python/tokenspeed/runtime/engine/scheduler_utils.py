@@ -46,6 +46,7 @@ from tokenspeed.runtime.cache.transfer.ops import (
     RestoreTelemetry,
     SnapshotOp,
 )
+from tokenspeed.runtime.execution.memory_delta import note_startup_terms
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     require_positive_int,
 )
@@ -1277,7 +1278,8 @@ def log_gpu_memory_summary(
         device_used = device_total - device_free
         # KV pool bytes read straight from the pool buffers. Draft KV lives in
         # the target's merged arena (its pool is a view), so dedupe to count once.
-        kv_cache_gb = _kv_pool_bytes(kv_pool, draft_kv_pool) / GB
+        kv_cache_bytes = _kv_pool_bytes(kv_pool, draft_kv_pool)
+        kv_cache_gb = kv_cache_bytes / GB
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
@@ -1285,6 +1287,13 @@ def log_gpu_memory_summary(
         torch_weights = weights_total + draft_gb - vmm_gb
         activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
         non_torch = max(0.0, device_used - reserved - vmm_gb)
+        # In bytes, for ``--memory-log``'s serving-start record.
+        note_startup_terms(
+            weights=sum(groups.values()),
+            draft_weights=draft_total,
+            kv_cache=kv_cache_bytes,
+            vmm_weights=vmm_bytes,
+        )
 
         rows = [
             ("Attention weights", groups["attention_weights"] / GB),

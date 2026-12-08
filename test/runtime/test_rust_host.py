@@ -604,7 +604,11 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    defer_recurrent_state=False,
+    epd_publisher=None,
+    memory_log=None,
 ) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
@@ -627,6 +631,7 @@ def _data_plane(
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
+        memory_log=memory_log,
     )
 
 
@@ -1001,3 +1006,48 @@ def test_reused_external_id_binds_the_new_admissions_stops(executor):
         scheduler.next_execution_plan()
         assert scheduler.request_token_size("reused") == -1
         plane.release(["reused"])
+
+
+def test_memory_log_records_each_launched_step(executor):
+    """``--memory-log``: the data plane hands each launched forward's op to
+    the step log, which reads its makeup; without one nothing is called."""
+    from tokenspeed.runtime.execution.memory_delta import StepMemoryLog
+
+    class Device:
+        def memory_stats_as_nested_dict(self, device):
+            return {"allocated_bytes": {"all": {"current": 3, "peak": 4}}}
+
+        def mem_get_info(self, device):
+            return 6, 10
+
+        def reset_peak_memory_stats(self, device):
+            pass
+
+    lines = []
+    log = StepMemoryLog(
+        device_module=Device(), gpu_id=0, rank=0, dp_rank=0, log=lines.append
+    )
+    plane = _data_plane(DeviceHandle(executor), memory_log=log)
+    scheduler = _scheduler(max_batch_size=1)
+    params = _resolved("m", max_new_tokens=4)
+    plane.admit([("m", 1, msgspec.msgpack.encode(params), [], 30, None)])
+    spec = RequestSpec()
+    spec.request_id = "m"
+    spec.tokens = list(range(10))
+    spec.max_new_tokens = 4
+    scheduler.submit_requests([spec])
+    plan = scheduler.next_execution_plan()
+    pending = plane.execute(plan, None, None, None, (None, 0), None)
+    assert pending is not None
+    plane.complete(pending)
+    assert len(lines) == 1
+    fields = dict(pair.split("=", 1) for pair in lines[0].split(" ")[1:])
+    assert lines[0].startswith("MemoryStep: ")
+    assert fields["kind"] == "prefill"
+    assert fields["extend_tokens"] == "10"
+    assert (fields["reqs"], fields["decode_rows"]) == ("1", "0")
+    assert (fields["alloc"], fields["alloc_peak"], fields["device_used"]) == (
+        "3",
+        "4",
+        "4",
+    )

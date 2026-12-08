@@ -132,6 +132,15 @@ from tokenspeed.runtime.execution.device import (
     maybe_control_plane_guard,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.memory_delta import (
+    STATIC_RECORD_PREFIX,
+    MemoryWatchdog,
+    StepMemoryLog,
+    WatchdogPolicy,
+    format_record,
+    start_memory_history,
+    static_memory_record,
+)
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     InputLogprobPlan,
@@ -747,8 +756,11 @@ class HostDataPlane:
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
+        memory_log: StepMemoryLog | None = None,
     ) -> None:
         self._device = handle
+        # ``--memory-log``: a memory record per forward step; None when off.
+        self._memory_log = memory_log
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
         # The engine serves its own startup requests (``HostConfig``'s
@@ -1013,6 +1025,12 @@ class HostDataPlane:
             )
             if idle_forward:
                 self._device.run_idle_forward(dp_metadata)
+        if self._memory_log is not None and (planned is not None or idle_forward):
+            self._memory_log.record(
+                planned.forward_op if planned is not None else None,
+                idle=idle_forward,
+                starting=self._starting,
+            )
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
@@ -1319,20 +1337,28 @@ _MEMORY_METRIC_INTERVAL_SECONDS = 10.0
 
 
 class MemoryMetricSampler(threading.Thread):
-    """Emit allocator and driver memory gauges for one rank."""
+    """Emit allocator and driver memory gauges for one rank, and feed the
+    memory watchdog (``--memory-watchdog-gib``) the driver's free bytes.
+
+    Without a watchdog it samples every 10 s for the metrics sink, as it
+    always has; with one it polls at the watchdog's interval and still emits
+    the gauges every 10 s when a sink is set.
+    """
 
     def __init__(
         self,
         *,
-        sink: MetricEventSink,
+        sink: MetricEventSink | None,
         model_name: str,
         app_key: str,
         dp_rank: int,
         gpu_id: int,
         device: str,
+        watchdog: MemoryWatchdog | None = None,
     ) -> None:
         super().__init__(name="ts-memory-metrics", daemon=True)
         self._sink = sink
+        self._watchdog = watchdog
         self._labels = {
             "model_name": model_name,
             "app_key": app_key,
@@ -1355,9 +1381,21 @@ class MemoryMetricSampler(threading.Thread):
             )
             return
         warned = False
-        while not self._stopping.wait(_MEMORY_METRIC_INTERVAL_SECONDS):
+        watchdog = self._watchdog
+        interval = (
+            watchdog.interval_s
+            if watchdog is not None
+            else _MEMORY_METRIC_INTERVAL_SECONDS
+        )
+        next_metrics = time.monotonic() + _MEMORY_METRIC_INTERVAL_SECONDS
+        while not self._stopping.wait(interval):
             try:
                 free_bytes, total_bytes = device_module.mem_get_info(self._gpu_id)
+                if watchdog is not None:
+                    watchdog.observe(free_bytes, total_bytes)
+                    if self._sink is None or time.monotonic() < next_metrics:
+                        continue
+                    next_metrics = time.monotonic() + _MEMORY_METRIC_INTERVAL_SECONDS
                 allocated = device_module.memory_allocated(self._gpu_id)
                 reserved = device_module.memory_reserved(self._gpu_id)
             except Exception as exc:
@@ -1385,6 +1423,98 @@ class MemoryMetricSampler(threading.Thread):
                         labels=dict(self._labels),
                     )
                 )
+
+
+def _start_memory_observation(
+    server_args: ServerArgs, *, gpu_id: int, rank: int, dp_rank: int
+) -> StepMemoryLog | None:
+    """At rank startup: start the allocator's memory history when the memory
+    watchdog is on, so its dumps carry every live allocation's stack, and
+    build ``--memory-log``'s step log. Both off by default: nothing runs."""
+    if server_args.memory_watchdog_gib is not None:
+        try:
+            if start_memory_history(
+                server_args.memory_watchdog_history_entries,
+                stacks=server_args.memory_watchdog_history_stacks,
+            ):
+                logger.info(
+                    "Memory history recording on for the memory watchdog: "
+                    f"max_entries={server_args.memory_watchdog_history_entries} "
+                    f"stacks={server_args.memory_watchdog_history_stacks}"
+                )
+        except Exception as exc:
+            logger.warning(f"Memory history recording unavailable: {exc!r}")
+    if not server_args.memory_log:
+        return None
+    return StepMemoryLog(
+        device_module=torch.get_device_module(torch.device(server_args.device).type),
+        gpu_id=gpu_id,
+        rank=rank,
+        dp_rank=dp_rank,
+        log=logger.info,
+        interval=server_args.memory_log_interval,
+        largest_free_interval=server_args.memory_log_largest_free_interval,
+        ring_size=server_args.memory_log_ring,
+    )
+
+
+def _memory_watchdog(
+    server_args: ServerArgs,
+    *,
+    gpu_id: int,
+    rank: int,
+    dp_rank: int,
+    step_log: StepMemoryLog | None,
+    cache_storage: dict | None,
+) -> MemoryWatchdog | None:
+    """``--memory-watchdog-gib``'s watchdog for this rank; None when off."""
+    if server_args.memory_watchdog_gib is None:
+        return None
+    gib = 1 << 30
+    device_module = torch.get_device_module(torch.device(server_args.device).type)
+
+    def static_record() -> dict | None:
+        try:
+            return static_memory_record(
+                device_module=device_module,
+                gpu_id=gpu_id,
+                rank=rank,
+                dp_rank=dp_rank,
+                cache_storage=cache_storage,
+            )
+        except Exception:
+            return None
+
+    watchdog = MemoryWatchdog(
+        policy=WatchdogPolicy(
+            threshold_bytes=int(server_args.memory_watchdog_gib * gib),
+            min_interval_s=server_args.memory_watchdog_min_interval_s,
+            drop_bytes=int(server_args.memory_watchdog_drop_gib * gib),
+            max_dumps=server_args.memory_watchdog_max_dumps,
+            keep_files=server_args.memory_watchdog_keep_files,
+        ),
+        directory=server_args.memory_watchdog_dir,
+        gpu_id=gpu_id,
+        rank=rank,
+        dp_rank=dp_rank,
+        log=logger.info,
+        interval_s=server_args.memory_watchdog_poll_ms / 1000.0,
+        step_log=step_log,
+        static_record=static_record,
+    )
+    if step_log is not None:
+        step_log.watchdog = watchdog
+    logger.info(
+        "Memory watchdog on: "
+        f"threshold_gib={server_args.memory_watchdog_gib} "
+        f"poll_ms={server_args.memory_watchdog_poll_ms} "
+        f"dir={os.path.abspath(server_args.memory_watchdog_dir)} "
+        f"min_interval_s={server_args.memory_watchdog_min_interval_s} "
+        f"drop_gib={server_args.memory_watchdog_drop_gib} "
+        f"max_dumps={server_args.memory_watchdog_max_dumps} "
+        f"keep_files={server_args.memory_watchdog_keep_files}"
+    )
+    return watchdog
 
 
 def _peer_sharing_settings(
@@ -1468,6 +1598,8 @@ class HostBootstrap:
         self._gpu_id = gpu_id
         self._port_args = port_args
         self._memory_sampler: MemoryMetricSampler | None = None
+        # ``--memory-log``'s per-step records; None when off.
+        self._memory_log: StepMemoryLog | None = None
         self._hccl_saver = None
         attn_tp_rank = mapping.attn.tp_rank
         dp_rank = mapping.attn.dp_rank
@@ -1556,6 +1688,9 @@ class HostBootstrap:
                 global_rank=global_rank,
                 hidden_size=model_config.hidden_size,
                 before_memory_profile=before_memory_profile,
+            )
+            self._memory_log = _start_memory_observation(
+                server_args, gpu_id=gpu_id, rank=global_rank, dp_rank=dp_rank or 0
             )
             overlap_schedule_depth = int(
                 should_use_overlap_schedule(
@@ -1986,6 +2121,7 @@ class HostBootstrap:
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                memory_log=self._memory_log,
             )
             self._device = device.handle
             on_startup_failure.pop_all()
@@ -2021,28 +2157,39 @@ class HostBootstrap:
             }
         )
 
-    def _start_memory_metrics(self) -> None:
-        """Sample this rank's accelerator memory, if an output plugin is on.
-
-        Only the rank that owns EngineMetrics reports, and only when a raw
-        reporter (not just Prometheus) selected this process's sink.
-        """
-        if self._memory_sampler is not None:
-            return
+    def _memory_metrics_sink(self) -> MetricEventSink | None:
+        """This rank's metrics sink for the memory gauges, if an output plugin
+        is on: only the rank that owns EngineMetrics reports, and only when a
+        raw reporter (not just Prometheus) selected this process's sink."""
         if not raw_metrics_enabled(self._server_args):
-            return
+            return None
         if self._server_args.mapping.attn.tp_rank != 0:
-            return
+            return None
         configs = self._port_args.metrics_producer_configs
         if not configs:
-            return
+            return None
         try:
             metrics_service.connect(configs)
-            sink = metrics_service.get_event_sink()
+            return metrics_service.get_event_sink()
         except Exception:
             logger.warning("memory metrics are unavailable", exc_info=True)
+            return None
+
+    def _start_memory_metrics(self) -> None:
+        """Sample this rank's accelerator memory, if an output plugin or the
+        memory watchdog (``--memory-watchdog-gib``, every rank) is on."""
+        if self._memory_sampler is not None:
             return
-        if sink is None:
+        sink = self._memory_metrics_sink()
+        watchdog = _memory_watchdog(
+            self._server_args,
+            gpu_id=self._gpu_id,
+            rank=self._server_args.mapping.rank,
+            dp_rank=self._server_args.mapping.attn.dp_rank or 0,
+            step_log=self._memory_log,
+            cache_storage=self._cache_storage,
+        )
+        if sink is None and watchdog is None:
             return
         self._memory_sampler = MemoryMetricSampler(
             sink=sink,
@@ -2051,8 +2198,28 @@ class HostBootstrap:
             dp_rank=self._server_args.mapping.attn.dp_rank or 0,
             gpu_id=self._gpu_id,
             device=self._server_args.device,
+            watchdog=watchdog,
         )
         self._memory_sampler.start()
+
+    def _log_static_memory(self) -> None:
+        """``--memory-log``: the static terms when serving begins."""
+        if self._memory_log is None:
+            return
+        try:
+            device_module = torch.get_device_module(
+                torch.device(self._server_args.device).type
+            )
+            fields = static_memory_record(
+                device_module=device_module,
+                gpu_id=self._gpu_id,
+                rank=self._server_args.mapping.rank,
+                dp_rank=self._server_args.mapping.attn.dp_rank or 0,
+                cache_storage=self._cache_storage,
+            )
+            logger.info(format_record(STATIC_RECORD_PREFIX, fields))
+        except Exception as exc:
+            logger.warning(f"{STATIC_RECORD_PREFIX} unavailable: {exc!r}")
 
     def enter_serving(self) -> None:
         """End startup: from here on a host synchronization or a kernel
@@ -2061,6 +2228,7 @@ class HostBootstrap:
         arm_data_plane_sync_debug(self._server_args.device)
         mark_jit_compile_serving()
         freeze_startup_heap()
+        self._log_static_memory()
         self._start_memory_metrics()
 
     def close(self) -> None:

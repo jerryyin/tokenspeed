@@ -1385,6 +1385,8 @@ cause; it is not a successful cancellation acknowledgement.
 | `--metrics-port` | Port for the engine's `/metrics` HTTP endpoint. Defaults to an automatically allocated free port (logged at startup). |
 | `--metrics-host` | Bind host for the `/metrics` endpoint. Defaults to `--host`. |
 | `--decode-log-interval` | Decode batch log interval. |
+| `--memory-log`, `--memory-log-interval`, `--memory-log-largest-free-interval`, `--memory-log-ring` | Off by default. One `MemoryStep:` record per forward step of each rank (every Nth with the interval): allocator allocated and reserved bytes and their peaks since the previous record, the driver's used bytes, allocator retries, OOMs and segments, the largest free cached block (read from an allocator snapshot every Nth record, default 50), and the step's kind, prefill tokens, decode rows and requests; one `MemoryStatic:` record a rank when serving begins with the static terms. See below. |
+| `--memory-watchdog-gib` (`-dir`, `-poll-ms`, `-min-interval-s`, `-drop-gib`, `-max-dumps`, `-keep-files`, `-history-entries`, `-history-stacks`) | Off by default. A thread on each rank polls free device memory and, below the threshold, dumps the allocator's memory history, `memory_stats()` and the last step records. See below. |
 | `--kv-events-config` | JSON config for KV cache mutation events. Set `enable_kv_cache_events` and a publisher such as `zmq` to publish device prefix-cache stores and removals. |
 | `--otlp-traces-endpoint` | OTLP/HTTP traces endpoint (a collector's `/v1/traces`, Jaeger, Langfuse). Each finished request exports one span built from its lifecycle timestamps. |
 | `--trace-sample-ratio` | The share of requests the OTLP endpoint traces (0..1). 0, the default, disables tracing. |
@@ -1688,6 +1690,46 @@ at the same summary boundary. It may include time before Rust registration;
 `created_time` is not necessarily the gateway's HTTP arrival time. Unreached
 phases and an unavailable creation time are JSON null. Gateway output processing
 and delivery to the HTTP client occur after this measurement.
+
+### Device memory records and the memory watchdog
+
+`--memory-log` writes, on each rank's forward thread right after a step's
+launch, one line
+
+```
+MemoryStep: t=<epoch s> rank=<global> dp_rank=<attention DP> gpu=<index> step=<n> [startup=1] kind=prefill|mixed|decode|idle extend_tokens=<prefill tokens> decode_rows=<rows> decode_tokens=<tokens> reqs=<rows> alloc=<bytes> alloc_peak=<bytes> reserved=<bytes> reserved_peak=<bytes> device_used=<bytes> device_total=<bytes> inactive_split=<bytes> segments=<n> retries=<n> ooms=<n> [largest_free=<bytes> largest_free_step=<n>] [wd_min_free=<bytes>] cost_us=<us> [prev_log_us=<us>]
+```
+
+The peaks cover the steps since the previous record (the allocator's peak
+counters are reset at each record); `device_used` is the driver's total minus
+free, so it includes memory outside the allocator (kernel scratch, Gluon
+Petit's heap, communication buffers); `largest_free` is the largest inactive
+block of the default pool, from an allocator snapshot every
+`--memory-log-largest-free-interval` records; `wd_min_free` is the lowest
+free memory the watchdog polled since the previous record; `cost_us` is the
+record's own collection time and `prev_log_us` the previous line's logging
+time. When serving begins each rank writes one `MemoryStatic:` record:
+`kv_arena` (the cache arena target and draft share), `fixed_workspace`,
+`graph_pool_reserved` and `graph_pool_allocated` (CUDA-graph private pools),
+`petit_heap_reserved` and `petit_heap_physical` (per profile and summed),
+`weights` and `draft_weights`, and the allocator's and the driver's bytes.
+
+`--memory-watchdog-gib N` starts the allocator's memory history at rank
+startup (`--memory-watchdog-history-entries`, `--memory-watchdog-history-stacks`)
+and a thread on each rank that polls the driver's free memory every
+`--memory-watchdog-poll-ms`. Below N GiB it writes
+`memwatch-rank<R>-dp<D>-gpu<G>-pid<P>-slot<S>.pickle` (the allocator snapshot,
+for `torch.cuda.memory._dump_snapshot` viewers) and `.json` (the trigger,
+`memory_stats()`, the static record and the last `--memory-log-ring` step
+records) to `--memory-watchdog-dir`, and logs one `MemoryWatchdog: dump` line
+with the free bytes and the files. After the first dump another needs
+`--memory-watchdog-min-interval-s` or a further drop of
+`--memory-watchdog-drop-gib`, at most `--memory-watchdog-max-dumps`; the first
+dump's files are kept and later dumps rotate over the other
+`--memory-watchdog-keep-files` slots. Every 300 s it logs a
+`MemoryWatchdog: status` line (polls, lowest free, dumps, mean poll CPU). The
+caching allocator may hold memory up to the device total for long stretches
+without failing, so expect dumps while it does.
 
 ### Per-request stats
 

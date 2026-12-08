@@ -552,3 +552,39 @@ def test_weighted_observations_preserve_exact_prometheus_totals():
             )
             == 49
         )
+
+
+def test_memory_sampler_feeds_the_watchdog_without_a_sink(monkeypatch):
+    import types
+
+    from tokenspeed.runtime.engine import rust_host
+
+    polls = []
+
+    class Watchdog:
+        interval_s = 0.001
+
+        def observe(self, free, total):
+            polls.append((free, total))
+            if len(polls) >= 3:
+                sampler._stopping.set()
+
+    device_module = types.SimpleNamespace(
+        mem_get_info=lambda gpu: (5, 10),
+        memory_allocated=lambda gpu: pytest.fail("no gauges without a sink"),
+        memory_reserved=lambda gpu: pytest.fail("no gauges without a sink"),
+    )
+    monkeypatch.setattr(
+        rust_host.torch, "get_device_module", lambda kind: device_module
+    )
+    sampler = rust_host.MemoryMetricSampler(
+        sink=None,
+        model_name="m",
+        app_key="k",
+        dp_rank=0,
+        gpu_id=0,
+        device="cuda",
+        watchdog=Watchdog(),
+    )
+    sampler.run()
+    assert polls == [(5, 10)] * 3
