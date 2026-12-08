@@ -265,7 +265,8 @@ def _host(reserve_gib, device, monkeypatch):
         lambda kind: device,
     )
     monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.torch_out_of_memory_observer_attacher",
+        torch_memory_cap,
+        "torch_out_of_memory_observer_attacher",
         lambda torch_module: None,
     )
     monkeypatch.setattr(
@@ -281,7 +282,7 @@ def test_the_host_applies_nothing_when_off(monkeypatch):
     host._apply_torch_memory_cap()
     assert host._torch_memory_cap is None and device.fractions == []
     plane = host.data_plane
-    assert plane.torch_memory_cap is None
+    assert plane.allocator_cap is None
     calls = []
     plane._device = SimpleNamespace(
         update_weights=lambda request: calls.append(request) or (True, "ok")
@@ -297,7 +298,7 @@ def test_the_host_caps_once_and_lifts_around_maintenance(monkeypatch):
     cap = host._torch_memory_cap
     assert cap is not None and cap.device == 1
     assert cap.label == "rank=1 dp_rank=1 gpu=1"
-    assert host.data_plane.torch_memory_cap is cap
+    assert host.data_plane.allocator_cap is cap
     host._apply_torch_memory_cap()  # a second call keeps the first cap
     assert host._torch_memory_cap is cap and len(device.fractions) == 1
     seen = []
