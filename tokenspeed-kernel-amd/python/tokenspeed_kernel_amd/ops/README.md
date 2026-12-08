@@ -1208,8 +1208,9 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
   indices and lengths, and a contiguous BF16 or FP32 sink. Registered selected
   widths are 128, 384, 512, 640, 768, 1024, and 1152; gfx1250 also registers
   133, the DSpark draft window of 128 rows plus the 5-row block. On gfx950,
-  `q` and the workspace must each be smaller than 2 GiB (32-bit buffer
-  offsets).
+  the workspace must be smaller than 2 GiB (32-bit buffer offsets). `q` and
+  the output have no such bound: each workgroup addresses them from a 64-bit
+  base at its token's row, with 32-bit offsets inside the row.
 - Negative indices are holes. Invalid indices, empty selections, partial
   tiles, and lengths outside the selected capacity do not read invalid rows.
   Unsupported traits use the portable implementation.

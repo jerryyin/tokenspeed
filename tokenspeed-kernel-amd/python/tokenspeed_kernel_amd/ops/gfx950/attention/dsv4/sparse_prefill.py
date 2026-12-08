@@ -163,12 +163,14 @@ def gluon_dsv4_prefill_sparse_k64_gfx950(
     head_off = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_q)
     dim_off = gl.arange(0, BLOCK_D, layout=sl_d_q)
     q_off = head_off[:, None] * stride_qh + dim_off[None, :] * stride_qd
+    # Widen before multiplying: a token's q and o row offsets can exceed 2**31
+    # elements; offsets inside the row stay 32-bit.
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
     cdna4_async.buffer_load_to_shared(
         q_smem,
-        q + query_idx * stride_qm,
+        q + query_idx.to(tl.int64) * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
@@ -421,7 +423,7 @@ def gluon_dsv4_prefill_sparse_k64_gfx950(
     output_lo = gl.convert_layout(output_lo, store_layout)
     out_off = out_head[:, None] * stride_oh + out_dim[None, :] * stride_od
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_lo,
     )
     output_hi = gl.convert_layout(output_hi, store_layout)
@@ -429,7 +431,7 @@ def gluon_dsv4_prefill_sparse_k64_gfx950(
         out_head[:, None] * stride_oh + (BLOCK_D // 2 + out_dim[None, :]) * stride_od
     )
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_hi,
     )
 
@@ -548,12 +550,14 @@ def gluon_dsv4_prefill_sparse_k32_gfx950(
     head_off = head_block_idx * BLOCK_H + gl.arange(0, BLOCK_H, layout=sl_h_q)
     dim_off = gl.arange(0, BLOCK_D, layout=sl_d_q)
     q_off = head_off[:, None] * stride_qh + dim_off[None, :] * stride_qd
+    # Widen before multiplying: a token's q and o row offsets can exceed 2**31
+    # elements; offsets inside the row stay 32-bit.
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
     cdna4_async.buffer_load_to_shared(
         q_smem,
-        q + query_idx * stride_qm,
+        q + query_idx.to(tl.int64) * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
@@ -784,7 +788,7 @@ def gluon_dsv4_prefill_sparse_k32_gfx950(
     output_lo = gl.convert_layout(output_lo, store_layout)
     out_off = out_head[:, None] * stride_oh + out_dim[None, :] * stride_od
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_lo,
     )
     output_hi = gl.convert_layout(output_hi, store_layout)
@@ -792,7 +796,7 @@ def gluon_dsv4_prefill_sparse_k32_gfx950(
         out_head[:, None] * stride_oh + (BLOCK_D // 2 + out_dim[None, :]) * stride_od
     )
     gl.store(
-        o + query_idx * stride_om + out_off,
+        o + query_idx.to(tl.int64) * stride_om + out_off,
         output_hi,
     )
 
