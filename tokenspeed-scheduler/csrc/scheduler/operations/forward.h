@@ -201,6 +201,10 @@ struct ForwardBatch {
     // Logical indexing stays absolute: released prefixes are zero and row
     // padding is -1. The owned transport windows omit the long zero prefixes.
     std::map<std::string, ForwardBlockTableRows> block_tables;
+    // Extend rows whose chunk the per-request cap
+    // (SchedulerConfig::long_prefill_token_threshold) shortened; always 0
+    // with the cap off. The batch log reports it.
+    std::int32_t capped_prefills{0};
     explicit ForwardBatch(std::vector<ForwardOperation> ops) {
         // Flattens every row's whole block table, which at long contexts
         // costs a plan more than choosing its batch.

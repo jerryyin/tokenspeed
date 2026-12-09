@@ -1146,7 +1146,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
             return std::holds_alternative<PrefillOperation>(operation);
         });
-        plan.With(ForwardBatch{std::move(built.forward)});
+        ForwardBatch batch{std::move(built.forward)};
+        batch.capped_prefills = built.capped_prefills;
+        plan.With(std::move(batch));
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {

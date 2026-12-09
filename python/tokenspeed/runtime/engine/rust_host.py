@@ -736,6 +736,9 @@ class HostConfig:
         spec_num_steps: Draft steps per verify, 0 without speculation.
         cache_state_group_ids: The state-family cache groups.
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
+        long_prefill_token_threshold: The scheduler's per-request prompt-token
+            cap (``--long-prefill-token-threshold``, 0 off): above 0 every
+            prefill or mixed batch line ends with ``, #capped-req: K``.
         log_request_stats: Include detailed request statistics in the finish
             event when ``--enable-log-request-stats`` is set.
         kv_events: This rank's scheduler records and drains KV cache events:
@@ -826,6 +829,7 @@ class HostConfig:
     spec_num_steps: int
     cache_state_group_ids: tuple[str, ...]
     log_spec_accept_lengths: bool
+    long_prefill_token_threshold: int
     log_request_stats: bool
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
@@ -2170,6 +2174,9 @@ class HostBootstrap:
                 spec_num_steps=specs.spec_num_steps,
                 cache_state_group_ids=tuple(specs.cache_state_group_ids),
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
+                long_prefill_token_threshold=(
+                    server_args.scheduler_long_prefill_token_threshold
+                ),
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
                 kv_events_publisher=kv_events_publisher,

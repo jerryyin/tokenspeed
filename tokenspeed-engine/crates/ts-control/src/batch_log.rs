@@ -53,6 +53,11 @@ pub struct BatchLogConfig {
     /// `TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS`: log every verify step's accept
     /// lengths.
     pub log_spec_accept_lengths: bool,
+    /// The scheduler's per-request prompt-token cap
+    /// (`--long-prefill-token-threshold`). Above 0 every prefill or mixed
+    /// line ends with `, #capped-req: K`, the rows the cap shortened; at 0
+    /// the line is as without the cap.
+    pub long_prefill_token_threshold: i32,
 }
 
 /// The scheduler's counts a line reads, sampled when the round planned.
@@ -144,6 +149,11 @@ impl BatchLogger {
     }
 
     fn log_extend(&mut self, batch: &ForwardBatchView, stats: &RoundStats) {
+        let line = self.extend_line(batch, stats);
+        tracing::info!("{line}");
+    }
+
+    fn extend_line(&mut self, batch: &ForwardBatchView, stats: &RoundStats) -> String {
         let num_extends = batch.num_extends;
         let bs = batch.request_ids.len();
         let mode = if num_extends == bs { "Prefill" } else { "Mix" };
@@ -159,12 +169,17 @@ impl BatchLogger {
         }
         self.seen_prefill_ids
             .extend(batch.request_ids[..num_extends].iter().cloned());
-        tracing::info!(
+        let capped = if self.config.long_prefill_token_threshold > 0 {
+            format!(", #capped-req: {}", batch.capped_prefills)
+        } else {
+            String::new()
+        };
+        format!(
             "{mode} batch. #dp-rank: {}, #new-seq: {num_extends}, #new-token: {total_tokens}, \
-             #cached-token: {cached_tokens}, #running-req: {bs}{}",
+             #cached-token: {cached_tokens}, #running-req: {bs}{}{capped}",
             self.config.dp_rank,
             self.queue_suffix(stats)
-        );
+        )
     }
 
     fn log_decode(
@@ -278,6 +293,7 @@ mod tests {
             extend_prefix_lens: prefixes.to_vec(),
             extend_replay_lens: vec![0; num_extends],
             num_extends,
+            capped_prefills: 0,
         }
     }
 
@@ -292,6 +308,7 @@ mod tests {
             disaggregated: false,
             cache_state_group_ids: Vec::new(),
             log_spec_accept_lengths: false,
+            long_prefill_token_threshold: 0,
         });
         let stats = RoundStats {
             queued: 0,
@@ -323,6 +340,7 @@ mod tests {
             disaggregated: false,
             cache_state_group_ids: Vec::new(),
             log_spec_accept_lengths: false,
+            long_prefill_token_threshold: 0,
         });
         let stats = RoundStats {
             queued: 0,
@@ -348,5 +366,50 @@ mod tests {
         }
         // A decode line goes out every third round.
         assert_eq!(reads, 2);
+    }
+
+    fn extend_line(threshold: i32, capped_prefills: i32) -> String {
+        let mut logger = BatchLogger::new(BatchLogConfig {
+            enabled: true,
+            decode_log_interval: 40,
+            num_total_pages: 100,
+            spec_num_steps: 0,
+            dp_rank: 3,
+            disaggregated: false,
+            cache_state_group_ids: Vec::new(),
+            log_spec_accept_lengths: false,
+            long_prefill_token_threshold: threshold,
+        });
+        let stats = RoundStats {
+            queued: 7,
+            allocated_request_slots: 0,
+            active_decode_slots: 0,
+            ready_waiting: 0,
+            active_pages: 1,
+            cached_pages: 0,
+            pd: [0; 5],
+        };
+        let mut mixed = batch(&["a", "b", "c"], 2, &[0, 4]);
+        mixed.capped_prefills = capped_prefills;
+        logger.extend_line(&mixed, &stats)
+    }
+
+    #[test]
+    fn without_the_cap_the_extend_line_is_unchanged() {
+        assert_eq!(
+            extend_line(0, 0),
+            "Mix batch. #dp-rank: 3, #new-seq: 2, #new-token: 12, #cached-token: 4, \
+             #running-req: 3, #queue-req: 7"
+        );
+    }
+
+    #[test]
+    fn with_the_cap_the_extend_line_ends_with_the_capped_rows() {
+        assert_eq!(
+            extend_line(8192, 2),
+            "Mix batch. #dp-rank: 3, #new-seq: 2, #new-token: 12, #cached-token: 4, \
+             #running-req: 3, #queue-req: 7, #capped-req: 2"
+        );
+        assert!(extend_line(8192, 0).ends_with(", #queue-req: 7, #capped-req: 0"));
     }
 }
