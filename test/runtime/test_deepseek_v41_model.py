@@ -1792,6 +1792,22 @@ def _old_share_hc_residual(residual, fork, enabled):
         residual.record_stream(fork.aux_stream)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
+def test_hc_residual_is_recorded_on_the_aux_stream_only_under_capture(
+    monkeypatch, enabled, capturing
+):
+    """Captures keep the record their pools were probed with; eager joins."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    residual = Mock()
+    fork = SimpleNamespace(aux_stream=object())
+    v41._share_hc_residual(residual, fork, enabled)
+    if enabled and capturing:
+        residual.record_stream.assert_called_once_with(fork.aux_stream)
+    else:
+        residual.record_stream.assert_not_called()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
     """Eager prefill layers free each HC residual on the main stream at once.
