@@ -4136,6 +4136,10 @@ def test_distributed_attention_tp4(monkeypatch, tmp_path):
             reduce_output=True,
         )
         torch.testing.assert_close(out, expected, rtol=0.02, atol=0.003)
+        if not current_platform().is_nvidia:
+            # moe.apply's mega_moe solution has NVIDIA kernels only (DeepGEMM,
+            # CuTe DSL, FlashInfer): the attention check above is what runs.
+            pytest.skip("MegaMoE (moe.apply solution mega_moe) needs NVIDIA")
         # Exercise the real packed-weight MegaMoE lifecycle, not the CPU loader
         # plan mocks: load -> process -> dense preparation -> full text forward.
         monkeypatch.setattr(v4, "get_moe_backend", lambda: MoeBackend.MEGA_MOE)
@@ -5140,6 +5144,11 @@ def test_model_qcp_ced_communication_and_outputs(
 def test_distributed_model_qcp_four_way(monkeypatch, tmp_path):
     if int(os.environ.get("WORLD_SIZE", "1")) != 4:
         pytest.skip("launch with torchrun --nproc_per_node=4")
+    if not current_platform().is_nvidia:
+        # The model's token all-gather takes TritonRSAG's symmetric-memory
+        # buffers, which resolve no process group on ROCm (the logits
+        # processor uses TritonRSAG on NVIDIA only for the same reason).
+        pytest.skip("TritonRSAG symmetric memory needs NVIDIA")
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
