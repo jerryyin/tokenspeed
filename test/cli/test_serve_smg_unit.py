@@ -480,13 +480,41 @@ def test_policy_spec_is_left_with_a_warning(caplog, policy):
     with caplog.at_level("WARNING"):
         out = _gateway_args_with_default_policy(args, engine_count=2)
 
-    # The document decides the rank: no policy replaces its own, and with none
-    # named the default stands as it does without a document.
-    assert out == (args if policy else [*args, "--policy", "consistent_hashing"])
+    # The document decides the rank: no policy replaces its own, and none is
+    # added (the gateway refuses --policy beside a document).
+    assert out == args
     warnings = _warnings(caplog)
     assert len(warnings) == 1
     assert "--policy-spec" in warnings[0]
     assert "policy document decides the rank" in warnings[0]
+    assert "refuses --grouped-dp-sticky beside a policy document" in warnings[0]
+
+
+@pytest.mark.parametrize("engine_count", [1, 2])
+@pytest.mark.parametrize(
+    "extra", [[], ["--routing-key-headers", "h"]], ids=["bare", "headers"]
+)
+def test_policy_spec_gets_no_default_policy_and_no_default_headers(
+    caplog, engine_count, extra
+):
+    args = ["--model", "/m", "--policy-spec", "/p.yaml", *extra]
+    with caplog.at_level("INFO"):
+        out = _gateway_args_with_default_policy(args, engine_count=engine_count)
+
+    assert out == args
+    assert _warnings(caplog) == []
+    assert _infos(caplog) == []
+
+
+@pytest.mark.parametrize("engine_count", [1, 2])
+def test_the_defaults_pipeline_adds_no_policy_beside_policy_spec(engine_count):
+    out = _gateway_args_with_defaults(
+        ["--model", "/m", "--policy-spec", "/p.yaml"], engine_count=engine_count
+    )
+
+    assert "--policy" not in out
+    assert "--routing-key-headers" not in out
+    assert out[:4] == ["--model", "/m", "--policy-spec", "/p.yaml"]
 
 
 @pytest.mark.parametrize("override", ["--routing-key-override", "--sticky-sessions"])

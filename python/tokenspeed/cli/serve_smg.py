@@ -312,12 +312,17 @@ def _gateway_args_with_default_policy(
       whatever the load (a sticky override, ``--routing-key-override``, drops
       its pin when smg's worker-overload veto trips), with a warning;
     * ``consistent_hashing`` and ``manual`` honor the key and are left;
-    * any other policy, or ``--policy-spec``, is left with a warning that it
-      decides the rank.
+    * any other policy is left with a warning that it decides the rank;
+    * ``--policy-spec`` is left with a warning that the document decides the
+      rank and that the gateway refuses ``--grouped-dp-sticky`` beside it.
 
     Nothing is rewritten for one engine (an ungrouped worker, where the hash
     still acts), nor when the operator has pinned by routing key themselves
     (``--routing-key-override`` / ``--sticky-sessions``).
+
+    With ``--policy-spec`` given, no default policy and no default routing key
+    headers are added: the gateway refuses ``--policy`` beside a policy
+    document, which decides the routing itself.
 
     With no ``--policy`` named, the default follows the attention-DP size:
 
@@ -352,7 +357,9 @@ def _gateway_args_with_default_policy(
         if "--policy-spec" in gateway_args:
             logger.warning(
                 "--grouped-dp-sticky is inert with attention-DP rank workers and "
-                "--policy-spec is given: the policy document decides the rank"
+                "--policy-spec is given: the policy document decides the rank, "
+                "and the gateway refuses --grouped-dp-sticky beside a policy "
+                "document, so it will not start"
             )
         elif policy in _KEY_IGNORING_POLICIES:
             logger.warning(
@@ -372,7 +379,10 @@ def _gateway_args_with_default_policy(
                 f"between ranks and lose its prefix cache "
                 f"(--policy {_KEYED_POLICY} keeps a routing key on one rank)"
             )
-    if policy is not None:
+    if policy is not None or "--policy-spec" in gateway_args:
+        # A policy document decides the routing, and the gateway refuses
+        # ``--policy`` beside one: inject neither the default policy nor the
+        # default routing key headers.
         return gateway_args
     if engine_count > 1:
         if "--routing-key-headers" in gateway_args:

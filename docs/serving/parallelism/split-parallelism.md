@@ -263,8 +263,10 @@ moves a session between ranks, and its later turns recompute a prefix another
 rank already holds. With a `--policy` of your own, `--grouped-dp-sticky` (not
 `off`) and `--routing-key-headers`, `ts serve` replaces `round_robin`,
 `random` or `passthrough` with `consistent_hashing` and logs a warning.
-Another policy, a `--policy-spec` document, or your own
-`--routing-key-override` stays as given and decides the rank itself.
+Another policy, or your own `--routing-key-override`, stays as given and
+decides the rank itself. With a `--policy-spec` document `ts serve` adds no
+policy and no routing key headers, since the gateway refuses `--policy` beside
+a document, and the document decides the rank.
 
 ## Identify scheduler ranks
 
