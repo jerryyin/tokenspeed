@@ -35,6 +35,7 @@ from tokenspeed.runtime.engine.scheduler_utils import (
     _kv_pool_bytes,
     log_gpu_memory_summary,
 )
+from tokenspeed.runtime.execution import memory_delta
 
 
 @pytest.mark.parametrize(
@@ -163,6 +164,7 @@ def test_summary_counts_local_vmm_allocation_once(caplog, monkeypatch):
         mem_get_info=lambda _: (3 * gb, 8 * gb),
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _: counters)
+    monkeypatch.setattr(memory_delta, "_STARTUP_TERMS", {})
     logger = logging.getLogger(__name__)
     with caplog.at_level(logging.INFO, logger=logger.name):
         log_gpu_memory_summary(
@@ -170,5 +172,36 @@ def test_summary_counts_local_vmm_allocation_once(caplog, monkeypatch):
         )
     rows = _summary_rows(caplog.records[-1].getMessage())
     assert rows["Engram weights (tables/wkv)"] == 1
-    assert rows["Activations + device graphs"] == 2
+    assert rows["Other allocated (non-parameter tensors, graphs)"] == 2
+    assert "of which weight loads beyond parameters" not in rows
     assert rows["Non-torch (context/collectives)"] == 1
+
+
+def test_summary_names_weight_loads_beyond_parameters(caplog, monkeypatch):
+    # The allocated rest beyond parameters and the KV pool is no activations at
+    # startup: part of it is weights held outside parameters (packed MoE
+    # experts), which the weight loads' allocator bytes give.
+    gb = 1 << 30
+    model = nn.Module()
+    model.mlp = nn.Linear(1024, 256, bias=False)
+    params = model.mlp.weight.nbytes
+    counters = SimpleNamespace(
+        memory_allocated=lambda _: params + 40 * gb,
+        memory_reserved=lambda _: params + 41 * gb,
+        mem_get_info=lambda _: (100 * gb, 288 * gb),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _: counters)
+    monkeypatch.setattr(
+        memory_delta,
+        "_STARTUP_TERMS",
+        {"weights_allocated": params + 30 * gb, "draft_weights_allocated": 4 * gb},
+    )
+    logger = logging.getLogger(__name__)
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        log_gpu_memory_summary(
+            model, 0, 0, logger, device="cpu", host_backed_parameter_ids=set()
+        )
+    rows = _summary_rows(caplog.records[-1].getMessage())
+    assert rows["Other allocated (non-parameter tensors, graphs)"] == 40
+    assert rows["of which weight loads beyond parameters"] == 34
+    assert "Activations + device graphs" not in rows

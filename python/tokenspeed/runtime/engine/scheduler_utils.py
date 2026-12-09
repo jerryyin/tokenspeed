@@ -46,7 +46,10 @@ from tokenspeed.runtime.cache.transfer.ops import (
     RestoreTelemetry,
     SnapshotOp,
 )
-from tokenspeed.runtime.execution.memory_delta import note_startup_terms
+from tokenspeed.runtime.execution.memory_delta import (
+    note_startup_terms,
+    startup_terms,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     require_positive_int,
 )
@@ -1280,12 +1283,25 @@ def log_gpu_memory_summary(
         # the target's merged arena (its pool is a view), so dedupe to count once.
         kv_cache_bytes = _kv_pool_bytes(kv_pool, draft_kv_pool)
         kv_cache_gb = kv_cache_bytes / GB
-        # Allocated beyond the classified target+draft weights and the KV pool is
-        # activations + captured-graph private pools; non-torch is
+        # Allocated beyond the classified target+draft parameters and buffers
+        # and the KV pool: weight tensors held outside them (packed MoE
+        # experts), captured-graph private pools and persistent workspaces. No
+        # forward runs here, so none of it is activations. Non-torch is
         # context/NCCL/DeepEP.
         vmm_gb = vmm_bytes / GB
         torch_weights = weights_total + draft_gb - vmm_gb
-        activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
+        other_allocated = max(0.0, allocated - torch_weights - kv_cache_gb)
+        # The allocator bytes the weight loads added (weight_loader), when
+        # noted: what they hold beyond the parameters and buffers is weights.
+        loads = startup_terms()
+        weights_beyond_parameters = None
+        if "weights_allocated" in loads:
+            loaded = loads["weights_allocated"] + loads.get(
+                "draft_weights_allocated", 0
+            )
+            weights_beyond_parameters = min(
+                other_allocated, max(0.0, loaded / GB - torch_weights)
+            )
         non_torch = max(0.0, device_used - reserved - vmm_gb)
         # In bytes, for ``--memory-log``'s serving-start record.
         note_startup_terms(
@@ -1309,7 +1325,13 @@ def log_gpu_memory_summary(
             rows.append(("Draft model weights", draft_gb))
         rows += [
             ("KV cache", kv_cache_gb),
-            ("Activations + device graphs", activations_and_graphs),
+            ("Other allocated (non-parameter tensors, graphs)", other_allocated),
+        ]
+        if weights_beyond_parameters is not None:
+            rows.append(
+                ("  of which weight loads beyond parameters", weights_beyond_parameters)
+            )
+        rows += [
             ("Torch allocated (total)", allocated),
             ("Torch reserved (allocator pool)", reserved),
             ("Non-torch (context/collectives)", non_torch),
