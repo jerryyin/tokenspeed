@@ -246,9 +246,10 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     liveness check, the path that reconnects a restarted engine, and the
     gateway keeps it on whatever it is told.
 
-    NOTE: ``--dp-aware`` is deliberately NOT auto-injected — rank pinning
-    needs smg releases with TokenSpeed dp-affinity support; bump the
-    tokenspeed-smg* pins in lockstep before enabling it.
+    NOTE: ``--dp-aware`` is not injected: the pinned ``tokenspeed-smg``
+    registers each attention-DP rank as its own worker (``url@0``,
+    ``url@1``) with no option, and accepts and ignores ``--dp-aware``. The
+    routing policy picks the rank (see ``_gateway_args_with_default_policy``).
     """
     keep_load_monitoring = _operator_policy(gateway_args) == "cache_aware"
     result = list(gateway_args)
@@ -890,7 +891,8 @@ class EngineLayout:
 
     Attributes:
         count: The attention-DP ranks, each of which registers with the
-            gateway as an engine of its one worker.
+            gateway as a worker of its own (``url@0``, ``url@1``); the
+            routing policy picks among them.
         remote_handshake: Where the gateway's handshake listens when some
             replica's first rank, the one that registers, sits on another
             node: ``(host, port)``, the host of ``--dist-init-addr`` and the

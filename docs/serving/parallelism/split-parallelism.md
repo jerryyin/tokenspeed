@@ -248,10 +248,18 @@ must match the rank a prefill pin selects, so a frontend pins the prefill
 rank and mints the room from one decision. Without a pin, a PD request
 follows the room residue (`room % dp_size`).
 
-Under `ts serve`, the engine's attention-DP ranks register with the bundled
-gateway as one grouped worker, which places each unpinned request on its
-least-loaded rank itself; the gateway's `--dp-aware` expansion does not apply
-to it.
+Under `ts serve`, the bundled gateway registers each attention-DP rank as a
+worker of its own (`url@0`, `url@1`), so its routing policy picks the rank.
+`--dp-aware` is accepted and ignored, and `--grouped-dp-sticky` acts only on a
+grouped worker, so it does nothing for these. A policy that ignores a
+request's routing key (`round_robin`) moves a session between ranks, and its
+later turns recompute a prefix another rank already holds. With
+`--grouped-dp-sticky` (not `off`) and `--routing-key-headers`, `ts serve`
+replaces `--policy round_robin`, `random` or `passthrough` with
+`consistent_hashing`, which places a request that carries one of those headers
+on the same rank every time, and logs a warning. Another policy, a
+`--policy-spec` document, or your own `--routing-key-override` stays as given
+and decides the rank itself.
 
 ## Identify scheduler ranks
 

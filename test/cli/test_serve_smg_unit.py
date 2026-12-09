@@ -163,7 +163,7 @@ def test_gateway_args_defaults_include_port_and_reasoning_parser():
 
 
 def test_gateway_args_defaults_inject_passthrough_policy():
-    """``ts serve`` fronts a single backend, so the default routing policy is
+    """With no ``--policy`` named, the default routing policy is
     ``passthrough`` (no load balancing / monitoring / KV-event subscription)."""
     gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], engine_count=1)
 
@@ -342,7 +342,7 @@ def test_operator_policy_is_last_wins():
 def test_gateway_defaults_pipeline_for_cache_aware():
     # Pipeline-level guarantee: explicit cache_aware keeps load monitoring,
     # keeps the other disable defaults, does not duplicate --policy, and does
-    # NOT auto-inject --dp-aware (wheel-pin lockstep is the operator's call).
+    # NOT inject --dp-aware (the gateway accepts and ignores it).
     gateway_args = _gateway_args_with_defaults(
         ["--model", "/tmp/x", "--policy", "cache_aware"], engine_count=1
     )
