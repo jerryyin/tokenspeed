@@ -130,6 +130,14 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return value
 
 
+# Policies that choose a worker without reading the routing key.
+_KEY_IGNORING_POLICIES = frozenset({"round_robin", "random", "passthrough"})
+# The policy smg places by routing key on a hash ring. A request it places that
+# way stays on its ring owner under smg's worker-overload veto (see the help of
+# ``--worker-overload-waiting-requests`` in smg's ``router_args.py``).
+_KEYED_POLICY = "consistent_hashing"
+
+
 def _wants_grouped_dp_sticky(args: list[str]) -> bool:
     """True when the operator asked for ``--grouped-dp-sticky`` (not ``off``)
     keyed by ``--routing-key-headers``, and has not pinned by routing key
@@ -142,6 +150,60 @@ def _wants_grouped_dp_sticky(args: list[str]) -> bool:
         a == "--routing-key-headers" or a.startswith("--routing-key-headers=")
         for a in args
     )
+
+
+def _gateway_args_keyed_by_dp_rank(args: list[str]) -> list[str]:
+    """``args`` with the routing policy set so a routing key keeps one
+    attention-DP rank, for ``--grouped-dp-sticky`` under smg rank workers.
+
+    Since smg post20261203 each attention-DP rank registers as its own worker
+    (``url@0``, ``url@1``). ``--grouped-dp-sticky`` only acts on a grouped
+    worker, so it is inert and the routing policy alone picks the rank:
+    ``round_robin`` alternates ranks, moving a session off the rank that holds
+    its prefix cache. ``--routing-key-override`` does not fix that: smg drops a
+    pin on a worker over ``--worker-overload-waiting-requests`` and re-pins it
+    to the other rank. ``consistent_hashing`` places a keyed request on its
+    ring owner whatever the load, so a key-ignoring policy (the one given, or
+    the default) is replaced by it. A key-honoring policy, another policy the
+    operator chose, or an operator-given sticky override is left alone.
+    """
+    if not _wants_grouped_dp_sticky(args):
+        return args
+    if "--policy-spec" in args or any(a.startswith("--policy-spec=") for a in args):
+        logger.warning(
+            "--grouped-dp-sticky is inert with attention-DP rank workers and "
+            "--policy-spec is given: the policy document decides the rank"
+        )
+        return args
+    policy = _flag_value(args, "--policy")
+    if policy is not None and policy not in _KEY_IGNORING_POLICIES:
+        if policy not in ("consistent_hashing", "manual"):
+            logger.warning(
+                f"--grouped-dp-sticky is inert with attention-DP rank workers; "
+                f"--policy {policy} decides the rank, so a session may move "
+                f"between ranks and lose its prefix cache "
+                f"(--policy {_KEYED_POLICY} keeps a routing key on one rank)"
+            )
+        return args
+    out = list(args)
+    replaced = False
+    for i in range(len(out) - 1, -1, -1):
+        if out[i] == "--policy" and i + 1 < len(out):
+            out[i + 1] = _KEYED_POLICY
+            replaced = True
+            break
+        if out[i].startswith("--policy="):
+            out[i] = f"--policy={_KEYED_POLICY}"
+            replaced = True
+            break
+    if not replaced:
+        out += ["--policy", _KEYED_POLICY]
+    logger.warning(
+        f"--grouped-dp-sticky is inert with attention-DP rank workers and "
+        f"--policy {policy or 'default'} ignores the routing key: using "
+        f"--policy {_KEYED_POLICY} so a routing key stays on one rank"
+    )
+    return out
 
 
 async def spawn_gateway(
@@ -169,15 +231,7 @@ async def spawn_gateway(
     if engine_count > 1:
         # Every attention-DP rank registers on the worker's one socket set.
         cmd += ["--zmq-engine-count", str(engine_count)]
-    cmd += args
-    if engine_count > 1 and _wants_grouped_dp_sticky(args):
-        # Since smg post20261203 each attention-DP rank registers as its own
-        # worker (``url@0``, ``url@1``) and ``--grouped-dp-sticky`` only acts on
-        # a worker with no DP rank, so it is inert and the routing policy
-        # (round_robin) alternates ranks, moving a session off the rank that
-        # holds its prefix cache. ``--routing-key-override`` pins each routing
-        # key to the rank worker the policy first chose.
-        cmd.append("--routing-key-override")
+    cmd += _gateway_args_keyed_by_dp_rank(args) if engine_count > 1 else args
     logger.info(f"spawn gateway: {' '.join(cmd)}")
     return await asyncio.create_subprocess_exec(
         *cmd,
