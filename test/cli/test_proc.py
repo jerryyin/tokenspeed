@@ -54,7 +54,7 @@ class _RecordingProcess:
         return self.returncode
 
 
-async def _gateway_command(monkeypatch, **kwargs) -> tuple:
+async def _gateway_command(monkeypatch, args=("--model", "/m"), **kwargs) -> tuple:
     captured = {}
 
     async def fake_exec(*cmd, **exec_kwargs):
@@ -67,7 +67,7 @@ async def _gateway_command(monkeypatch, **kwargs) -> tuple:
         return _P()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    await spawn_gateway(["--model", "/m"], **kwargs)
+    await spawn_gateway(list(args), **kwargs)
     return captured["cmd"]
 
 
@@ -98,6 +98,57 @@ async def test_spawn_gateway_awaits_every_attention_dp_rank(monkeypatch):
         monkeypatch, worker_url="ipc:///tmp/smg-zmq/ts0.ipc", engine_count=4
     )
     assert _value(cmd, "--zmq-engine-count") == "4"
+
+
+_STICKY = ["--grouped-dp-sticky", "hash", "--routing-key-headers", "x-correlation-id"]
+
+
+@pytest.mark.asyncio
+async def test_spawn_gateway_pins_routing_keys_to_one_dp_rank(monkeypatch, caplog):
+    """Rank workers leave ``--grouped-dp-sticky`` inert, so DP > 1 with it adds
+    ``--routing-key-override`` once, after the operator's args and in the log."""
+    with caplog.at_level("INFO"):
+        cmd = await _gateway_command(
+            monkeypatch,
+            args=["--model", "/m", *_STICKY],
+            worker_url="ipc:///tmp/smg-zmq/ts0.ipc",
+            engine_count=2,
+        )
+    assert cmd.count("--routing-key-override") == 1
+    assert cmd[-1] == "--routing-key-override"
+    assert cmd[-5:-1] == tuple(_STICKY)
+    assert "--routing-key-override" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args, engine_count",
+    [
+        # Already pinned by the operator, under either name.
+        (["--routing-key-override", *_STICKY], 2),
+        ([*_STICKY, "--sticky-sessions"], 2),
+        # One engine is an ungrouped worker: the hash still acts.
+        (_STICKY, 1),
+        # No grouped-dp-sticky asked for, or asked off, or no routing key.
+        (["--routing-key-headers", "x-correlation-id"], 2),
+        (["--model", "/m"], 2),
+        (["--grouped-dp-sticky", "off", "--routing-key-headers", "k"], 2),
+        (["--grouped-dp-sticky", "hash"], 2),
+    ],
+)
+async def test_spawn_gateway_leaves_other_argv_alone(monkeypatch, args, engine_count):
+    cmd = await _gateway_command(
+        monkeypatch,
+        args=args,
+        worker_url="ipc:///tmp/smg-zmq/ts0.ipc",
+        engine_count=engine_count,
+    )
+    # The gateway's own prefix adds no pin flag; the operator's args are all
+    # there is, unchanged and last.
+    ours = cmd[: len(cmd) - len(args)]
+    assert "--routing-key-override" not in ours
+    assert "--sticky-sessions" not in ours
+    assert cmd[-len(args) :] == tuple(args)
 
 
 def test_handshake_port_matches_the_gateways_derivation():

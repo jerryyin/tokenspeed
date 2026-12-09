@@ -118,6 +118,32 @@ async def spawn_engine(
     )
 
 
+def _flag_value(args: list[str], flag: str) -> str | None:
+    """Value of ``flag`` in ``args`` (``--flag v`` or ``--flag=v``), or ``None``
+    when absent. The last occurrence wins, as argparse does."""
+    value = None
+    for i, arg in enumerate(args):
+        if arg == flag:
+            value = args[i + 1] if i + 1 < len(args) else ""
+        elif arg.startswith(flag + "="):
+            value = arg[len(flag) + 1 :]
+    return value
+
+
+def _wants_grouped_dp_sticky(args: list[str]) -> bool:
+    """True when the operator asked for ``--grouped-dp-sticky`` (not ``off``)
+    keyed by ``--routing-key-headers``, and has not pinned by routing key
+    through ``--routing-key-override`` / ``--sticky-sessions`` already."""
+    if any(a in ("--routing-key-override", "--sticky-sessions") for a in args):
+        return False
+    if _flag_value(args, "--grouped-dp-sticky") in (None, "off"):
+        return False
+    return any(
+        a == "--routing-key-headers" or a.startswith("--routing-key-headers=")
+        for a in args
+    )
+
+
 async def spawn_gateway(
     args: list[str],
     *,
@@ -144,6 +170,14 @@ async def spawn_gateway(
         # Every attention-DP rank registers on the worker's one socket set.
         cmd += ["--zmq-engine-count", str(engine_count)]
     cmd += args
+    if engine_count > 1 and _wants_grouped_dp_sticky(args):
+        # Since smg post20261203 each attention-DP rank registers as its own
+        # worker (``url@0``, ``url@1``) and ``--grouped-dp-sticky`` only acts on
+        # a worker with no DP rank, so it is inert and the routing policy
+        # (round_robin) alternates ranks, moving a session off the rank that
+        # holds its prefix cache. ``--routing-key-override`` pins each routing
+        # key to the rank worker the policy first chose.
+        cmd.append("--routing-key-override")
     logger.info(f"spawn gateway: {' '.join(cmd)}")
     return await asyncio.create_subprocess_exec(
         *cmd,
