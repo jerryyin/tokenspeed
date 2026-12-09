@@ -118,24 +118,44 @@ async def spawn_engine(
     )
 
 
-def _flag_value(args: list[str], flag: str) -> str | None:
-    """Value of ``flag`` in ``args`` (``--flag v`` or ``--flag=v``), or ``None``
-    when absent. The last occurrence wins, as argparse does."""
-    value = None
+def _last_flag(args: list[str], flag: str) -> int | None:
+    """Index of the last ``flag`` or ``flag=value`` in ``args`` (the one
+    argparse honors), or ``None`` when absent."""
+    last = None
     for i, arg in enumerate(args):
-        if arg == flag:
-            value = args[i + 1] if i + 1 < len(args) else ""
-        elif arg.startswith(flag + "="):
-            value = arg[len(flag) + 1 :]
-    return value
+        if arg == flag or arg.startswith(flag + "="):
+            last = i
+    return last
 
 
-# Policies that choose a worker without reading the routing key.
-_KEY_IGNORING_POLICIES = frozenset({"round_robin", "random", "passthrough"})
-# The policy smg places by routing key on a hash ring. A request it places that
-# way stays on its ring owner under smg's worker-overload veto (see the help of
-# ``--worker-overload-waiting-requests`` in smg's ``router_args.py``).
+def _flag_value(args: list[str], flag: str) -> str | None:
+    """Value of the last ``flag`` in ``args``, or ``None`` when absent."""
+    i = _last_flag(args, flag)
+    if i is None:
+        return None
+    if args[i] == flag:
+        return args[i + 1] if i + 1 < len(args) else ""
+    return args[i][len(flag) + 1 :]
+
+
+def _with_flag_value(args: list[str], flag: str, value: str) -> list[str]:
+    """``args`` with the last ``flag`` set to ``value`` in its own spelling,
+    or ``--flag value`` appended when absent."""
+    out = list(args)
+    i = _last_flag(out, flag)
+    if i is None:
+        out += [flag, value]
+    elif out[i] == flag:
+        out[i + 1 : i + 2] = [value]
+    else:
+        out[i] = f"{flag}={value}"
+    return out
+
+
+# smg's policies by how they use the routing key.
 _KEYED_POLICY = "consistent_hashing"
+_KEY_HONORING_POLICIES = frozenset({_KEYED_POLICY, "manual"})
+_KEY_IGNORING_POLICIES = frozenset({"round_robin", "random", "passthrough"})
 
 
 def _wants_grouped_dp_sticky(args: list[str]) -> bool:
@@ -146,30 +166,28 @@ def _wants_grouped_dp_sticky(args: list[str]) -> bool:
         return False
     if _flag_value(args, "--grouped-dp-sticky") in (None, "off"):
         return False
-    return any(
-        a == "--routing-key-headers" or a.startswith("--routing-key-headers=")
-        for a in args
-    )
+    return _last_flag(args, "--routing-key-headers") is not None
 
 
 def _gateway_args_keyed_by_dp_rank(args: list[str]) -> list[str]:
     """``args`` with the routing policy set so a routing key keeps one
     attention-DP rank, for ``--grouped-dp-sticky`` under smg rank workers.
 
-    Since smg post20261203 each attention-DP rank registers as its own worker
-    (``url@0``, ``url@1``). ``--grouped-dp-sticky`` only acts on a grouped
-    worker, so it is inert and the routing policy alone picks the rank:
-    ``round_robin`` alternates ranks, moving a session off the rank that holds
-    its prefix cache. ``--routing-key-override`` does not fix that: smg drops a
-    pin on a worker over ``--worker-overload-waiting-requests`` and re-pins it
-    to the other rank. ``consistent_hashing`` places a keyed request on its
-    ring owner whatever the load, so a key-ignoring policy (the one given, or
-    the default) is replaced by it. A key-honoring policy, another policy the
-    operator chose, or an operator-given sticky override is left alone.
+    smg registers each attention-DP rank as its own worker (``url@0``,
+    ``url@1``). ``--grouped-dp-sticky`` only acts on a grouped worker, so it is
+    inert and the routing policy alone picks the rank: ``round_robin``
+    alternates ranks, moving a session off the rank that holds its prefix
+    cache. A sticky override (``--routing-key-override``) does not fix that:
+    smg's worker-overload veto (``--worker-overload-waiting-requests``) drops
+    the pin and re-pins to the other rank. ``consistent_hashing`` is exempt
+    from the veto and places a keyed request on its ring owner whatever the
+    load, so a key-ignoring policy (the one given, or the default) is replaced
+    by it. A key-honoring policy, another policy the operator chose, or an
+    operator-given sticky override is left alone.
     """
     if not _wants_grouped_dp_sticky(args):
         return args
-    if "--policy-spec" in args or any(a.startswith("--policy-spec=") for a in args):
+    if _last_flag(args, "--policy-spec") is not None:
         logger.warning(
             "--grouped-dp-sticky is inert with attention-DP rank workers and "
             "--policy-spec is given: the policy document decides the rank"
@@ -177,7 +195,7 @@ def _gateway_args_keyed_by_dp_rank(args: list[str]) -> list[str]:
         return args
     policy = _flag_value(args, "--policy")
     if policy is not None and policy not in _KEY_IGNORING_POLICIES:
-        if policy not in ("consistent_hashing", "manual"):
+        if policy not in _KEY_HONORING_POLICIES:
             logger.warning(
                 f"--grouped-dp-sticky is inert with attention-DP rank workers; "
                 f"--policy {policy} decides the rank, so a session may move "
@@ -185,25 +203,12 @@ def _gateway_args_keyed_by_dp_rank(args: list[str]) -> list[str]:
                 f"(--policy {_KEYED_POLICY} keeps a routing key on one rank)"
             )
         return args
-    out = list(args)
-    replaced = False
-    for i in range(len(out) - 1, -1, -1):
-        if out[i] == "--policy" and i + 1 < len(out):
-            out[i + 1] = _KEYED_POLICY
-            replaced = True
-            break
-        if out[i].startswith("--policy="):
-            out[i] = f"--policy={_KEYED_POLICY}"
-            replaced = True
-            break
-    if not replaced:
-        out += ["--policy", _KEYED_POLICY]
     logger.warning(
         f"--grouped-dp-sticky is inert with attention-DP rank workers and "
         f"--policy {policy or 'default'} ignores the routing key: using "
         f"--policy {_KEYED_POLICY} so a routing key stays on one rank"
     )
-    return out
+    return _with_flag_value(args, "--policy", _KEYED_POLICY)
 
 
 async def spawn_gateway(

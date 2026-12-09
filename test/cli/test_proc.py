@@ -101,8 +101,6 @@ async def test_spawn_gateway_awaits_every_attention_dp_rank(monkeypatch):
 
 
 _STICKY = ["--grouped-dp-sticky", "hash", "--routing-key-headers", "x-correlation-id"]
-
-
 _URL = "ipc:///tmp/smg-zmq/ts0.ipc"
 
 
@@ -122,9 +120,8 @@ def _policies(cmd) -> list[str]:
 async def test_spawn_gateway_keys_dp_rank_by_consistent_hashing(
     monkeypatch, caplog, policy
 ):
-    """Rank workers leave ``--grouped-dp-sticky`` inert and a sticky override is
-    undone by smg's overload veto, so a key-ignoring policy becomes
-    ``consistent_hashing`` in place, with a warning and no sticky override."""
+    """A key-ignoring policy becomes ``consistent_hashing`` in place, with a
+    warning and no sticky override."""
     args = ["--model", "/m", "--policy", policy, *_STICKY, "--port", "1"]
     with caplog.at_level("WARNING"):
         cmd = await _gateway_command(
