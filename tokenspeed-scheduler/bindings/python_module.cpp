@@ -264,6 +264,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     scheduler_config.def(nb::init<>())
         .def_rw("prefix_granularity", &tokenspeed::SchedulerConfig::prefix_granularity)
         .def_rw("max_scheduled_tokens", &tokenspeed::SchedulerConfig::max_scheduled_tokens)
+        // The most prompt tokens one request computes in a round while more
+        // than one request is live (vLLM's long_prefill_token_threshold);
+        // 0 is off.
+        .def_rw("long_prefill_token_threshold", &tokenspeed::SchedulerConfig::long_prefill_token_threshold)
         .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
         .def_rw("short_prefill_aging", &tokenspeed::SchedulerConfig::short_prefill_aging)
@@ -842,6 +846,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                  }
                  return out;
              })
+        // Extend rows the per-request cap (long_prefill_token_threshold)
+        // shortened; 0 with the cap off.
+        .def_ro("capped_prefills", &tokenspeed::ForwardBatch::capped_prefills)
         .def("num_extends", &tokenspeed::ForwardBatch::NumExtends);
 
     // ─── CacheOperation (attached to the Cache submodule) ──────────

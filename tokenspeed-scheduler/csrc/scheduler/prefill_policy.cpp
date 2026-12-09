@@ -104,8 +104,8 @@ CarryResult carryWholePrompts(PrefillSchedulingContext& context, std::span<const
         if (!prompt.request->Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
             prompt.tokens > budget.tokens)
             continue;
-        const auto admission =
-            context.Admit({{prompt.index, prompt.request}, budget.tokens, 0, PrefillCompletion::kRequireComplete});
+        const auto admission = context.Admit(
+            CappedAllocation({prompt.index, prompt.request}, budget, 0, PrefillCompletion::kRequireComplete));
         if (admission.status == PrefillAdmissionStatus::kScheduled)
             ++result.admitted;
         else if (admission.status == PrefillAdmissionStatus::kCapacityBlocked ||
@@ -185,7 +185,7 @@ public:
             if (!candidate) return;
             ProfileSpan profile_span{"Scheduler::carryWholePrompts"};
             const auto result =
-                context.Admit({*candidate, context.Budget().tokens, 0, PrefillCompletion::kRequireComplete});
+                context.Admit(CappedAllocation(*candidate, context.Budget(), 0, PrefillCompletion::kRequireComplete));
             if (result.status == PrefillAdmissionStatus::kCapacityBlocked ||
                 result.status == PrefillAdmissionStatus::kStopped)
                 return;
@@ -233,7 +233,11 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         const std::size_t from = config.role == Role::kP && !resident ? candidate->index + 1 : 0;
         std::vector<WholePrompt> carried;
         std::int32_t yield_tokens = 0;
-        if (config.prefill_chunk_yield_tokens > 0 &&
+        // Under the per-request cap (long_prefill_token_threshold) a chunk
+        // takes at most the cap and keeps no line; the budget it leaves goes
+        // to the candidates behind it, so it gives nothing way.
+        const bool capped = budget.request_cap > 0 && budget.request_cap < budget.tokens;
+        if (!capped && config.prefill_chunk_yield_tokens > 0 &&
             request->PrefillRoundsGivenWay() < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
             if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);
@@ -245,10 +249,11 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
             carried = carriedPrompts(context, *whole_prompts, from, !resident, holder_pages);
             for (const auto& prompt : carried) yield_tokens += prompt.tokens;
         }
-        const auto result = context.Admit({*candidate, budget.tokens, yield_tokens, PrefillCompletion::kAllowPartial});
+        const auto result =
+            context.Admit(CappedAllocation(*candidate, budget, yield_tokens, PrefillCompletion::kAllowPartial));
         if (result.status == PrefillAdmissionStatus::kStopped) return false;
         if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
-        if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
+        if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete || capped) continue;
         const auto carry = carryWholePrompts(context, carried);
         if (carry.admitted > 0 || result.chunk_gave_way) request->NotePrefillGaveWay();
         if (config.role == Role::kP && !carry.stopped && !context.Budget().stopped) {
@@ -297,6 +302,12 @@ private:
 };
 
 }  // namespace
+
+PrefillAllocation CappedAllocation(PrefillCandidate candidate, const PrefillBudget& budget, std::int32_t yield_tokens,
+                                   PrefillCompletion completion) {
+    const bool capped = budget.request_cap > 0 && budget.request_cap < budget.tokens;
+    return {candidate, capped ? budget.request_cap : budget.tokens, yield_tokens, completion, capped};
+}
 
 std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging) {
     switch (kind) {

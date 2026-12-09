@@ -521,6 +521,38 @@ void SchedulerConfig::ValidateCapacityInputs() const {
                 "plus max(that window, prefix_granularity)");
         }
     }
+    if (long_prefill_token_threshold < 0) {
+        throw std::invalid_argument(
+            "Scheduler: long_prefill_token_threshold (--long-prefill-token-threshold) must be >= 0");
+    }
+    if (long_prefill_token_threshold > 0) {
+        // The cap is a per-request chunk budget, so it obeys the floors the
+        // round budget does: below them a capped request could never advance.
+        // A chunk may end anywhere in a page, so pages need no rounding; an
+        // aligned State checkpoint segment does, and is refused, not rounded.
+        if (long_prefill_token_threshold > max_scheduled_tokens) {
+            throw std::invalid_argument(
+                "Scheduler: long_prefill_token_threshold (--long-prefill-token-threshold) must be at most "
+                "max_scheduled_tokens (--chunked-prefill-size)");
+        }
+        if (checkpoint_granularity > 1 && long_prefill_token_threshold % checkpoint_granularity != 0) {
+            throw std::invalid_argument(
+                "Scheduler: long_prefill_token_threshold (--long-prefill-token-threshold) must be a multiple of "
+                "the State groups' checkpoint_granularity");
+        }
+        if (replay_window_tokens > 0 &&
+            long_prefill_token_threshold <
+                std::int64_t{replay_window_tokens} + std::max(replay_window_tokens, prefix_granularity)) {
+            throw std::invalid_argument(
+                "Scheduler: long_prefill_token_threshold (--long-prefill-token-threshold) must cover the "
+                "replayable groups' largest sliding_window_tokens plus max(that window, prefix_granularity)");
+        }
+        if (role == Role::kD) {
+            throw std::invalid_argument(
+                "Scheduler: long_prefill_token_threshold (--long-prefill-token-threshold) is for the P and fused "
+                "roles: the D role computes no prompt");
+        }
+    }
 }
 
 }  // namespace tokenspeed

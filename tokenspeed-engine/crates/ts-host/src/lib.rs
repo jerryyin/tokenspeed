@@ -780,6 +780,9 @@ impl HostConfig {
                 disaggregated: requires_bootstrap,
                 cache_state_group_ids: config.getattr("cache_state_group_ids")?.extract()?,
                 log_spec_accept_lengths: config.getattr("log_spec_accept_lengths")?.extract()?,
+                long_prefill_token_threshold: config
+                    .getattr("long_prefill_token_threshold")?
+                    .extract()?,
             },
             finish_log: FinishLog {
                 enabled: config.getattr("finish_log")?.extract()?,
