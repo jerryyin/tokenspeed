@@ -153,11 +153,17 @@ def step_makeup(forward_op, idle: bool) -> dict[str, Any]:
     Extend rows come first in a forward op (``num_extends()`` of them); their
     ``input_lengths`` are the step's prefill tokens, and the rows after them
     are decode rows (each feeding its verify width with speculative decoding).
+    ``extend_context_max`` and ``extend_context_sum`` are the extend rows'
+    context before the step (``extend_prefix_lens``: a later chunk of a long
+    prompt attends to the chunks before it), so a step's scratch can be told
+    apart from its size; 0 with no extend row or no prefix lengths.
     """
     if forward_op is None:
         return {
             "kind": "idle" if idle else "none",
             "extend_tokens": 0,
+            "extend_context_max": 0,
+            "extend_context_sum": 0,
             "decode_rows": 0,
             "decode_tokens": 0,
             "reqs": 0,
@@ -167,6 +173,10 @@ def step_makeup(forward_op, idle: bool) -> dict[str, Any]:
     lengths = forward_op.input_lengths
     extend_tokens = int(sum(lengths[:extends]))
     decode_tokens = int(sum(lengths[extends:rows]))
+    prefix_lens = getattr(forward_op, "extend_prefix_lens", None)
+    prefixes = (
+        [] if prefix_lens is None else [int(n) for n in list(prefix_lens)[:extends]]
+    )
     if extends == 0:
         kind = "decode"
     elif extends < rows:
@@ -176,6 +186,8 @@ def step_makeup(forward_op, idle: bool) -> dict[str, Any]:
     return {
         "kind": kind,
         "extend_tokens": extend_tokens,
+        "extend_context_max": max(prefixes, default=0),
+        "extend_context_sum": sum(prefixes),
         "decode_rows": rows - extends,
         "decode_tokens": decode_tokens,
         "reqs": rows,

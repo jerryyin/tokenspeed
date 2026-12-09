@@ -92,11 +92,12 @@ class FakeDevice:
         self.peak_reserved = self.reserved
 
 
-def _op(lengths, extends):
+def _op(lengths, extends, prefixes=None):
     return SimpleNamespace(
         request_ids=[f"r{i}" for i in range(len(lengths))],
         input_lengths=list(lengths),
         num_extends=lambda: extends,
+        extend_prefix_lens=[0] * extends if prefixes is None else list(prefixes),
     )
 
 
@@ -142,10 +143,24 @@ def test_step_makeup(lengths, extends, kind, extend_tokens, decode_rows, decode_
     assert makeup == {
         "kind": kind,
         "extend_tokens": extend_tokens,
+        "extend_context_max": 0,
+        "extend_context_sum": 0,
         "decode_rows": decode_rows,
         "decode_tokens": decode_tokens,
         "reqs": len(lengths),
     }
+
+
+def test_step_makeup_gives_the_extend_rows_context():
+    # the second 32k chunk of a long prompt beside a first chunk; decode rows have no prefix in the record
+    makeup = step_makeup(_op([32768, 2048, 4, 4], 2, prefixes=[32768, 0]), idle=False)
+    assert makeup["extend_context_max"] == 32768
+    assert makeup["extend_context_sum"] == 32768
+    assert makeup["extend_tokens"] == 34816
+    # an op without prefix lengths still records the step
+    op = _op([100], 1)
+    del op.extend_prefix_lens
+    assert step_makeup(op, idle=False)["extend_context_max"] == 0
 
 
 def test_step_makeup_of_an_idle_forward():
