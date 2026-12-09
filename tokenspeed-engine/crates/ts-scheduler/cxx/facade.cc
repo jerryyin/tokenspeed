@@ -914,6 +914,7 @@ ForwardBatchView batch_view(const tokenspeed::ForwardBatch& batch) {
         .extend_prefix_lens = to_rust(batch.extend_prefix_lens),
         .extend_replay_lens = to_rust(batch.extend_replay_lens),
         .num_extends = batch.NumExtends(),
+        .capped_prefills = batch.capped_prefills,
     };
 }
 

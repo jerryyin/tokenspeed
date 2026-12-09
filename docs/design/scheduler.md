@@ -483,6 +483,43 @@ option, and only the budget it leaves is filled. The fused role does
 neither: there, retraction picks the largest incomplete prefill first, and a
 carried prompt could make the chunk's own request that victim.
 
+**A per-request cap shares a round (`long_prefill_token_threshold`).** With
+`--long-prefill-token-threshold` N > 0 (vLLM's option of that name, read at
+`vllm/v1/core/sched/scheduler.py`; off by default) one request computes at
+most N prompt tokens in a round -- its chunk's forward input, a hit's replay
+window included, the hit itself not counted -- while more than one request is
+live on the scheduler. Live counts as vLLM does (its running queue, decoding
+requests included, plus its waiting queues): every request this scheduler
+holds but Finishing, Finished and PdTransferring (`longPrefillCap`), so on a
+serving rank one decode is enough for the cap to apply, and a lone prompt still
+takes the whole budget. The cap is the quota of every local chunk: a
+resident's, a new prompt's first, a capacity grant's after retraction, and on
+the P role a carried or filled whole prompt's (one above N is not carried).
+**A chunk the cap ends does not hold the head of line**: the round goes on to
+the requests behind it with the budget it leaves, each again at most N, until
+the budget, the batch or the queue runs out, so a budget of 4N with five long
+prompts runs four chunks of N, and the fifth waits. A chunk cut by anything
+else -- the budget left below N, a junction under a full-budget quota -- holds
+the line as above. So with the cap a round may carry several truncated
+prefills; the completing ones are moved ahead of them all, so they still form
+a prefix of the batch's extend rows, which is what the runtime relies on
+(`unified_path.md`). The serial rule's reason applies to them: each holds pages
+with no claim on the capacity it still needs, which retraction resolves as for
+any incomplete prefill; how many can be in flight is bounded by about the
+budget over N, since residents take the budget first. A capped chunk gives
+nothing way (`--prefill-chunk-yield-tokens` sizes only uncapped chunks): the
+budget it leaves already goes to the prompts behind it. The cap changes
+neither the mixed-mode decode reserve (decodes take their budget first; the
+prefills share what is left), nor the prefill gate (a round the gate keeps
+from prefill schedules none), nor where in-forward State checkpoints fall
+(sized from the round budget, `PrefillStateCheckpointTokens`). The forward
+batch counts the chunks the cap shortened (`ForwardBatch::capped_prefills`:
+the request wanted more than N and the budget left had room), which the batch
+log appends to each prefill or mixed line as `, #capped-req: K` while N > 0.
+N is at most `max_scheduled_tokens`, at least the floor that budget has
+(`MinPrefillChunkTokens`), and a multiple of an aligned State checkpoint
+segment; the D role refuses it. With N = 0 the round is as without it.
+
 
 **New prompts retain submission order by default.**
 `--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt

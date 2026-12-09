@@ -868,7 +868,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (forward_allowed_) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
         builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
-        plan.With(ForwardBatch{std::move(built.forward)});
+        ForwardBatch batch{std::move(built.forward)};
+        batch.capped_prefills = built.capped_prefills;
+        plan.With(std::move(batch));
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {

@@ -576,6 +576,9 @@ class HostConfig:
         spec_num_steps: Draft steps per verify, 0 without speculation.
         cache_state_group_ids: The state-family cache groups.
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
+        long_prefill_token_threshold: The scheduler's per-request prompt-token
+            cap (``--long-prefill-token-threshold``, 0 off): above 0 every
+            prefill or mixed batch line ends with ``, #capped-req: K``.
         finish_log: This rank logs each request's finish line: the
             attention-TP group's first rank.
         ttft_trace_sampling_percentage: Percentage of PD rooms to log at bootstrap and first output.
@@ -663,6 +666,7 @@ class HostConfig:
     spec_num_steps: int
     cache_state_group_ids: tuple[str, ...]
     log_spec_accept_lengths: bool
+    long_prefill_token_threshold: int
     finish_log: bool
     log_request_stats: bool
     ttft_trace_sampling_percentage: int
@@ -2002,6 +2006,9 @@ class HostBootstrap:
                 spec_num_steps=specs.spec_num_steps,
                 cache_state_group_ids=tuple(specs.cache_state_group_ids),
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
+                long_prefill_token_threshold=(
+                    server_args.scheduler_long_prefill_token_threshold
+                ),
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 ttft_trace_sampling_percentage=server_args.ttft_trace_sampling_percentage,

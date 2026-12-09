@@ -270,6 +270,7 @@ pub fn batch(config: &Config, rids: &[String], prefill: bool) -> ForwardBatchVie
             vec![]
         },
         num_extends: if prefill { config.batch } else { 0 },
+        capped_prefills: 0,
     }
 }
 

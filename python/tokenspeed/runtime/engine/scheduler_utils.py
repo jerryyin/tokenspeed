@@ -163,6 +163,7 @@ def make_config(
     checkpoint_retention_leaf_distance: int | None = None,
     prefill_chunk_yield_tokens: int = 0,
     shared_l2_config: SharedL2Config | None = None,
+    long_prefill_token_threshold: int = 0,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
@@ -296,6 +297,12 @@ def make_config(
             (``SchedulerConfig::Validate`` refuses it elsewhere). The prefill
             role fills the budget a chunk leaves on its own whatever this
             value (docs/design/scheduler.md section 1.1).
+        long_prefill_token_threshold:
+            ``--long-prefill-token-threshold``: the most prompt tokens one
+            request computes in a round while more than one request is live on
+            the scheduler (vLLM's ``long_prefill_token_threshold``). 0 is off;
+            otherwise at most ``max_scheduled_tokens``
+            (``SchedulerConfig::Validate`` holds it to the chunk floors).
         shared_l2_config: With a shared L2 pool as the Host tier
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and
@@ -329,9 +336,18 @@ def make_config(
             "prefill_chunk_yield_tokens must be non-negative; "
             f"got {prefill_chunk_yield_tokens}."
         )
+    if long_prefill_token_threshold < 0:
+        raise ValueError(
+            "long_prefill_token_threshold must be non-negative; "
+            f"got {long_prefill_token_threshold}."
+        )
     cfg = SchedulerConfig()
     cfg.num_device_pages = num_device_pages
     cfg.max_scheduled_tokens = max_scheduled_tokens
+    if long_prefill_token_threshold:
+        # Set only when on, like the yield: a scheduler build without the
+        # field still takes the default configuration.
+        cfg.long_prefill_token_threshold = long_prefill_token_threshold
     if max_kv_page_num:
         cfg.max_kv_page_num = max_kv_page_num
     cfg.max_batch_size = max_batch_size

@@ -212,6 +212,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
             disaggregated: false,
             cache_state_group_ids: Vec::new(),
             log_spec_accept_lengths: false,
+            long_prefill_token_threshold: 0,
         },
         kv_events: false,
         epd_admission: None,

@@ -49,6 +49,10 @@ struct PrefillAllocation {
     std::int32_t yield_tokens;
     // Requiring completion is supported for a new prompt's first chunk.
     PrefillCompletion completion;
+    // max_tokens is the round's per-request cap (PrefillBudget::request_cap),
+    // below the budget left: a chunk it leaves incomplete keeps no head of
+    // line, and counts as capped when the request wanted more.
+    bool capped{false};
 };
 
 struct PrefillBudget {
@@ -57,7 +61,17 @@ struct PrefillBudget {
     std::int32_t request_slots;
     std::int32_t batch_slots;
     bool stopped;
+    // The most prompt tokens one request may compute this round
+    // (SchedulerConfig::long_prefill_token_threshold while more than one
+    // request is live); 0 is no cap.
+    std::int32_t request_cap{0};
 };
+
+// The allocation of `tokens` (normally the budget left) to one candidate
+// under the round's per-request cap: min(tokens, cap), marked capped when the
+// cap is the smaller. Without a cap, exactly {candidate, tokens, ...}.
+PrefillAllocation CappedAllocation(PrefillCandidate candidate, const PrefillBudget& budget, std::int32_t yield_tokens,
+                                   PrefillCompletion completion);
 
 enum class PrefillAdmissionStatus : std::uint8_t {
     kScheduled,

@@ -374,6 +374,7 @@ def scheduler_config_from_args(
         checkpoint_retention_requests=server_args.checkpoint_retention_requests,
         checkpoint_retention_leaf_distance=server_args.checkpoint_retention_leaf_distance,
         prefill_chunk_yield_tokens=server_args.scheduler_prefill_chunk_yield_tokens,
+        long_prefill_token_threshold=server_args.scheduler_long_prefill_token_threshold,
         shared_l2_config=shared_l2_config,
     )
     config.peer_config = peer_config

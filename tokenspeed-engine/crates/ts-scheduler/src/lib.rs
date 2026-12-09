@@ -183,6 +183,9 @@ mod ffi {
         extend_replay_lens: Vec<i32>,
         /// Extend (prefill) rows come first; the rest are decodes.
         num_extends: usize,
+        /// Extend rows whose chunk the per-request cap
+        /// (`long_prefill_token_threshold`) shortened; 0 with the cap off.
+        capped_prefills: i32,
     }
 
     /// One cache group's block table over a batch's rows.

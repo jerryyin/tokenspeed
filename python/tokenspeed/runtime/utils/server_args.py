@@ -534,6 +534,11 @@ class ServerArgs:
     # (docs/design/scheduler.md section 1.1). 0 is off; at most half of
     # chunked_prefill_size; a decode server ignores it.
     prefill_chunk_yield_tokens: int = 0
+    # Opt-in: the most prompt tokens one request computes in one scheduling
+    # round while more than one request is live on its scheduler (vLLM's
+    # long_prefill_token_threshold; docs/design/scheduler.md section 1.1).
+    # 0 is off; at most chunked_prefill_size; a decode server ignores it.
+    long_prefill_token_threshold: int = 0
     enable_mixed_batch: bool = False
     # Decode rounds owed to the running decodes after each prefill round; 0 is
     # off (docs/design/scheduler.md §3.3).
@@ -2090,6 +2095,15 @@ class ServerArgs:
         return self.prefill_chunk_yield_tokens
 
     @property
+    def scheduler_long_prefill_token_threshold(self) -> int:
+        """The per-request prompt-token cap this engine's scheduler applies:
+        the flag, except on a decode server, which computes no prompt and
+        takes it as a no-op (so a PD launcher may pass it to both roles)."""
+        if self.disaggregation_mode == "decode":
+            return 0
+        return self.long_prefill_token_threshold
+
+    @property
     def retraction_snapshot_pool_disabled(self) -> bool:
         """Whether no image can ever be taken, so a capacity block aborts.
 
@@ -3368,6 +3382,27 @@ class ServerArgs:
                     f"{self.prefill_chunk_yield_tokens}"
                 )
 
+        # The per-request cap is a chunk budget: chunked prefill must be on,
+        # and the cap within the round budget. The scheduler refuses a cap
+        # below its chunk floors (replay window, aligned State segment).
+        if self.long_prefill_token_threshold < 0:
+            raise ValueError(
+                "--long-prefill-token-threshold must be non-negative; got "
+                f"{self.long_prefill_token_threshold}"
+            )
+        if self.long_prefill_token_threshold > 0:
+            if self.chunked_prefill_size is None or self.chunked_prefill_size <= 0:
+                raise ValueError(
+                    "--long-prefill-token-threshold requires chunked prefill "
+                    "(a positive --chunked-prefill-size)"
+                )
+            if self.long_prefill_token_threshold > self.chunked_prefill_size:
+                raise ValueError(
+                    "--long-prefill-token-threshold must be at most "
+                    f"--chunked-prefill-size ({self.chunked_prefill_size}); got "
+                    f"{self.long_prefill_token_threshold}"
+                )
+
     def validate_forward_reload(self):
         """A forward reload recaptures graphs, which tagged pools cannot, and spans one engine, which PD roles are not."""
         if not self.allow_reload_forward:
@@ -4341,6 +4376,20 @@ class ServerArgs:
             "Whatever N, a prefill server fills the budget a chunk leaves on "
             "its own with bootstrapped prompts that fit whole in it. See "
             "docs/design/scheduler.md section 1.1.",
+        )
+        parser.add_argument(
+            "--long-prefill-token-threshold",
+            type=int,
+            default=ServerArgs.long_prefill_token_threshold,
+            metavar="N",
+            help="The most prompt tokens one request may compute in one "
+            "scheduling round (its chunk, replay included; a prefix-cache hit "
+            "is not counted), applied only while more than one request, "
+            "decoding ones included, is live on the scheduler: the other "
+            "requests take the rest of the --chunked-prefill-size budget in "
+            "order. vLLM's --long-prefill-token-threshold. 0 (default) is off. "
+            "At most --chunked-prefill-size; requires chunked prefill; a "
+            "decode server ignores it. See docs/design/scheduler.md section 1.1.",
         )
         parser.add_argument(
             "--prefill-scheduling-policy",

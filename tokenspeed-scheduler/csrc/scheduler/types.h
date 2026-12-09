@@ -143,6 +143,18 @@ struct SchedulerConfig {
     bool PublishesCompletedPages() const { return !disable_prefix_cache; }
 
     std::int32_t max_scheduled_tokens{};
+    // P and fused roles: the most prompt tokens one request may compute in one
+    // round (its chunk's forward input, replay included; a prefix hit is not
+    // counted), while more than one request is live on this scheduler -- a
+    // decoding request counts -- so one long prompt cannot take a round's
+    // whole budget. A chunk the cap ends does not hold the head of line: the
+    // budget it leaves goes to the requests behind it, in order
+    // (docs/design/scheduler.md §1.1). Ported from vLLM's
+    // long_prefill_token_threshold (vllm/v1/core/sched/scheduler.py, Apache-2.0).
+    // 0 (the default) is off. Otherwise at most max_scheduled_tokens and at
+    // least the smallest chunk the budget itself may be (MinPrefillChunkTokens'
+    // floor and an aligned State checkpoint segment).
+    std::int32_t long_prefill_token_threshold{0};
     // Sum of ceil((cached prefix + this chunk) / prefix_granularity) across
     // all local prefill requests in one batch. Zero leaves this unbounded.
     std::int32_t max_kv_page_num{0};

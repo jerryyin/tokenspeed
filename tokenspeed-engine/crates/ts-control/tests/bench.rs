@@ -65,6 +65,7 @@ fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView
         extend_prefix_lens: rows[..num_extends].iter().map(|r| r.2).collect(),
         extend_replay_lens: vec![0; num_extends],
         num_extends,
+        capped_prefills: 0,
     }
 }
 
@@ -471,6 +472,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             disaggregated: false,
             cache_state_group_ids: Vec::new(),
             log_spec_accept_lengths: false,
+            long_prefill_token_threshold: 0,
         },
         kv_events: false,
         epd_admission: None,

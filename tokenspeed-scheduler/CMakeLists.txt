@@ -185,6 +185,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_forward_cache_ops.cpp
         tests/cpp/test_prefill_chunk.cpp
         tests/cpp/test_prefill_order.cpp
+        tests/cpp/test_long_prefill_cap.cpp
         tests/cpp/test_prefill_gate.cpp
         tests/cpp/test_group_demands.cpp
         tests/cpp/test_group_geometry.cpp

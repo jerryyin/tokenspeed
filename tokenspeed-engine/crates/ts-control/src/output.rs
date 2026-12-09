@@ -2502,6 +2502,7 @@ mod tests {
             extend_prefix_lens: rows[..num_extends].iter().map(|r| r.2).collect(),
             extend_replay_lens: vec![0; num_extends],
             num_extends,
+            capped_prefills: 0,
         }
     }
 
@@ -2835,6 +2836,7 @@ mod tests {
             extend_prefix_lens: rows[..num_extends].iter().map(|r| r.2).collect(),
             extend_replay_lens: vec![0; num_extends],
             num_extends,
+            capped_prefills: 0,
         }
     }
 

@@ -328,6 +328,7 @@ fn batch() -> ForwardBatchView {
         extend_prefix_lens: Vec::new(),
         extend_replay_lens: Vec::new(),
         num_extends: 0,
+        capped_prefills: 0,
     }
 }
 
