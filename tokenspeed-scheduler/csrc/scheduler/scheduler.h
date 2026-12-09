@@ -486,6 +486,8 @@ private:
         // holds pages, so no release can fund it: the one the no-progress
         // abort takes (NextExecutionPlan).
         Request* blocked_alone{nullptr};
+        // PlanBuild::capped_prefills.
+        std::int32_t capped_prefills{0};
     };
     BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
                                            std::vector<WriteBackOperation>& write_back_operations, PlanOptions options);
@@ -803,6 +805,13 @@ private:
         // prefill that cannot advance in smaller chunks (MinPrefillChunkTokens;
         // fused mixed mode only).
         std::int32_t pending_prefill_reserve{0};
+        // The most prompt tokens one request may compute this round
+        // (SchedulerConfig::long_prefill_token_threshold while more than one
+        // request is live, LongPrefillCap); 0 is no cap.
+        std::int32_t long_prefill_cap{0};
+        // Prefill chunks this round that the cap shortened: each wanted more
+        // than the cap, and the budget left had room for more.
+        std::int32_t capped_prefills{0};
         // The requests whose prefill chunk this round runs. Unlike
         // `scheduled`, a forced retraction victim sitting the round out is
         // not among them.
@@ -884,7 +893,11 @@ private:
         const bool new_prompts_sealed_;
         const std::int32_t decode_reserve_;
         Request* serial_holder_{nullptr};
-        std::size_t serial_holder_row_{0};
+        // The first of the rows that leave their prompt incomplete: the
+        // holder's, and before it any chunk the long-prefill cap ended
+        // (which keeps no line). Completing prefills are moved ahead of
+        // them, so they form a prefix of the batch's extend rows.
+        std::optional<std::size_t> incomplete_rows_begin_;
         Request* blocked_resident_{nullptr};
     };
 
@@ -989,6 +1002,15 @@ private:
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
+    // The round's per-request prompt-token cap: long_prefill_token_threshold
+    // while more than one request is live on this scheduler (vLLM counts its
+    // running and waiting requests, decoding ones included), else 0.
+    std::int32_t longPrefillCap() const;
+    // Counts a prefill chunk scheduled under the cap's quota as capped when
+    // the request wanted more than the quota (input_length tokens now and
+    // unscheduled_after still to come).
+    static void noteCappedPrefill(PlanBuild& build, std::int32_t quota, std::int32_t input_length,
+                                  std::int32_t unscheduled_after);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                              bool new_prompts_sealed);
     void scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,

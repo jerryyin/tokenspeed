@@ -2007,12 +2007,21 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // Everything else is local prefill work joining the model batch.
             // No chunk yield: it is a P-role option, and the P role never
             // retracts.
-            const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
+            // A local grant is capped like any other chunk (longPrefillCap).
+            const bool capped =
+                !remote_grant && build.long_prefill_cap > 0 && build.long_prefill_cap < build.token_budget;
+            const std::int32_t budget = remote_grant ? blocker->PrefillSize()
+                                        : capped     ? build.long_prefill_cap
+                                                     : build.token_budget;
             const bool first_admission = blocker->Is<fsm::Submitted>();
             if (auto admitted =
                     schedulePrefillCandidate(build.plan, feedback, blocker, budget, config_.decode_input_tokens,
                                              build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
                                              /*must_complete=*/false)) {
+                if (capped) {
+                    noteCappedPrefill(build, budget, admitted->input_length,
+                                      blocker->Is<fsm::Prefilling>() ? blocker->UnscheduledPrefillSize() : 0);
+                }
                 if (remote_grant) {
                     // The blocker is now RemotePrefilling: the peer's prefill
                     // is out against its pages (pdTransferInFlight).
@@ -2311,6 +2320,27 @@ void Scheduler::ageWaitingPrefills(const PlanBuild& build, std::span<Request* co
             ++age;
         }
     }
+}
+
+std::int32_t Scheduler::longPrefillCap() const {
+    // vLLM (vllm/v1/core/sched/scheduler.py, Apache-2.0) applies its
+    // long_prefill_token_threshold only while its running and waiting queues
+    // together hold more than one request: a lone prompt has nobody to
+    // starve. Its running queue holds decoding requests too, so a decode
+    // counts here as well: every request this scheduler holds that has not
+    // finished, or left for its PD transfer.
+    if (config_.long_prefill_token_threshold <= 0) return 0;
+    std::size_t live = 0;
+    for (const auto& request : requests_) {
+        if (request->IsAnyOf<fsm::Finishing, fsm::Finished, fsm::PdTransferring>()) continue;
+        if (++live > 1) return config_.long_prefill_token_threshold;
+    }
+    return 0;
+}
+
+void Scheduler::noteCappedPrefill(PlanBuild& build, std::int32_t quota, std::int32_t input_length,
+                                  std::int32_t unscheduled_after) {
+    if (std::int64_t{input_length} + unscheduled_after > quota) ++build.capped_prefills;
 }
 
 void Scheduler::scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build,
@@ -2628,6 +2658,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     PlanBuild build{plan, options};
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;
+    build.long_prefill_cap = longPrefillCap();
     switch (config_.role) {
         case Role::kP:
             buildPrefillWorkerPlan(feedback, build, candidates);
@@ -2667,6 +2698,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
         .blocked_alone = alone ? stuck : nullptr,
+        .capped_prefills = build.capped_prefills,
     };
 }
 

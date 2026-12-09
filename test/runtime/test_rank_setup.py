@@ -1294,6 +1294,89 @@ def test_a_decode_server_takes_the_prefill_chunk_yield_as_a_no_op():
     assert cfg.prefill_chunk_yield_tokens == 0
 
 
+def test_the_long_prefill_cap_is_off_by_default():
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8"])
+    assert args.long_prefill_token_threshold == 0
+    assert args.scheduler_long_prefill_token_threshold == 0
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.long_prefill_token_threshold == 0
+
+
+@pytest.mark.parametrize("tokens", [8192, 32768])
+def test_the_long_prefill_cap_reaches_a_fused_servers_scheduler(tokens):
+    # Up to the whole chunk budget (vLLM's DP engine: 8192 of 32768).
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--chunked-prefill-size",
+            "32768",
+            "--max-prefill-tokens",
+            "32768",
+            "--long-prefill-token-threshold",
+            str(tokens),
+        ]
+    )
+    assert args.long_prefill_token_threshold == tokens
+    assert args.scheduler_long_prefill_token_threshold == tokens
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.long_prefill_token_threshold == tokens
+    assert cfg.max_scheduled_tokens == 32768
+
+
+def test_a_decode_server_takes_the_long_prefill_cap_as_a_no_op():
+    # A decode server computes no prompt, so a PD launcher may pass the flag
+    # to both roles; the scheduler would refuse it on the D role.
+    args = ServerArgs(
+        model="x",
+        max_num_seqs=8,
+        disaggregation_mode="decode",
+        disaggregation_transfer_backend="mooncake",
+        disable_kvstore=True,
+        long_prefill_token_threshold=4096,
+    )
+    assert args.scheduler_long_prefill_token_threshold == 0
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=5, max_retracted=8))
+    assert cfg.long_prefill_token_threshold == 0
+
+
+@pytest.mark.parametrize(
+    "flags, match",
+    [
+        (["--long-prefill-token-threshold", "-1"], "must be non-negative"),
+        (
+            [
+                "--chunked-prefill-size",
+                "8192",
+                "--long-prefill-token-threshold",
+                "8193",
+            ],
+            r"at most --chunked-prefill-size \(8192\)",
+        ),
+        (
+            ["--chunked-prefill-size", "-1", "--long-prefill-token-threshold", "8192"],
+            "requires chunked prefill",
+        ),
+    ],
+)
+def test_the_long_prefill_cap_is_validated(flags, match):
+    with pytest.raises(ValueError, match=match):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+
+
+def test_the_scheduler_config_builder_refuses_a_negative_long_prefill_cap():
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8"])
+    args.long_prefill_token_threshold = -1
+    with pytest.raises(ValueError, match="long_prefill_token_threshold"):
+        _config(args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8))
+
+
 @pytest.mark.parametrize(
     "flags, match",
     [

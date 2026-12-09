@@ -53,7 +53,8 @@ PrefillBudget Scheduler::PrefillContext::Budget() const {
             .kv_pages = build_.kv_page_budget,
             .request_slots = scheduler_.req_pool_allocator_.AvailableSlots(),
             .batch_slots = Config().max_batch_size - CheckedInt32(build_.operations.size()),
-            .stopped = build_.Full(Config().max_batch_size) || scheduler_.lone_requests_.ActedInPlan()};
+            .stopped = build_.Full(Config().max_batch_size) || scheduler_.lone_requests_.ActedInPlan(),
+            .request_cap = build_.long_prefill_cap};
 }
 
 bool Scheduler::PrefillContext::Eligible(const Request& request) const {
@@ -94,6 +95,10 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     if (allocation.max_tokens < 0 || allocation.max_tokens > build_.token_budget || allocation.yield_tokens < 0) {
         throw std::invalid_argument("prefill allocation must fit the remaining token budget");
     }
+    if (allocation.capped && (build_.long_prefill_cap <= 0 || allocation.max_tokens != build_.long_prefill_cap ||
+                              allocation.max_tokens >= build_.token_budget)) {
+        throw std::invalid_argument("a capped prefill allocation must be the round's cap, below the budget left");
+    }
     if (allocation.completion != PrefillCompletion::kAllowPartial &&
         allocation.completion != PrefillCompletion::kRequireComplete) {
         throw std::invalid_argument("unknown prefill completion constraint");
@@ -131,18 +136,28 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
                                   .input_tokens = operation->input_length,
                                   .incomplete = request.Is<fsm::Prefilling>(),
                                   .chunk_gave_way = feedback_.chunk_gave_way};
+    if (allocation.capped) {
+        Scheduler::noteCappedPrefill(build_, allocation.max_tokens, result.input_tokens,
+                                     result.incomplete ? request.UnscheduledPrefillSize() : 0);
+    }
     scheduler_.pushOperation(build_, request, std::move(*operation));
     request.TrackScheduledForward();
-    if (serial_holder_) {
-        // P carry/fill admits the partial holder first, but executes complete
-        // prompts before it, preserving the existing output prefix contract.
-        const auto holder = build_.operations.begin() + static_cast<std::ptrdiff_t>(serial_holder_row_);
-        std::rotate(holder, holder + 1, build_.operations.end());
-        ++serial_holder_row_;
-    }
     if (result.incomplete) {
-        serial_holder_ = &request;
-        serial_holder_row_ = build_.operations.size() - 1;
+        // The row joins the incomplete suffix. A chunk the cap ended keeps no
+        // line (vLLM's long_prefill_token_threshold): the budget it leaves
+        // goes on to the requests behind it. Any other incomplete chunk
+        // holds the line, as without the cap.
+        if (!incomplete_rows_begin_) incomplete_rows_begin_ = build_.operations.size() - 1;
+        if (!allocation.capped) serial_holder_ = &request;
+    } else if (incomplete_rows_begin_) {
+        // P carry/fill admits the partial holder first, and a capped chunk
+        // may precede a completing prompt; either way the complete prompt
+        // executes before every incomplete row, preserving the output prefix
+        // contract (docs/design/unified_path.md). With one incomplete row
+        // this is the holder's rotation as before the cap.
+        const auto first = build_.operations.begin() + static_cast<std::ptrdiff_t>(*incomplete_rows_begin_);
+        std::rotate(first, build_.operations.end() - 1, build_.operations.end());
+        ++*incomplete_rows_begin_;
     }
     return result;
 }

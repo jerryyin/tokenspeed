@@ -168,6 +168,7 @@ class CpuConfig:
     spec_num_steps: int = 0
     cache_state_group_ids: tuple = ()
     log_spec_accept_lengths: bool = False
+    long_prefill_token_threshold: int = 0
     finish_log: bool = False
     log_request_stats: bool = False
     otlp_traces_endpoint: object = None
