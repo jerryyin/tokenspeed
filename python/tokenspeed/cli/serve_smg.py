@@ -260,17 +260,67 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     return result
 
 
-def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
-    """Front smg's single backend with the ``passthrough`` routing policy.
+# smg's policies by how they use a request's routing key
+# (``--routing-key-headers``) when choosing among attention-DP rank workers.
+_KEYED_POLICY = "consistent_hashing"
+_KEY_HONORING_POLICIES = frozenset({_KEYED_POLICY, "manual"})
+_KEY_IGNORING_POLICIES = frozenset({"round_robin", "random", "passthrough"})
 
-    ``ts serve`` always orchestrates exactly one engine endpoint, so smg's binary
-    default (``cache_aware``) is pure overhead here: it runs the load-aware worker
-    monitor and subscribes to the engine's KV events. The ``passthrough`` policy
-    (smg#1797) forwards every request to the single healthy worker with no
-    load-aware routing or KV-event subscription. Separately,
-    ``--disable-load-monitoring`` turns off smg's background engine-load polling.
 
-    Default-when-unset: an explicit operator ``--policy`` is preserved.
+def _wants_grouped_dp_sticky(gateway_args: list[str]) -> bool:
+    """True when the operator asked for ``--grouped-dp-sticky`` (not ``off``)
+    keyed by ``--routing-key-headers``, and has not pinned by routing key
+    through ``--routing-key-override`` / ``--sticky-sessions`` already.
+
+    ``split_argv`` hands the gateway these flags in the canonical
+    ``--flag value`` form whichever spelling the operator used, so the
+    canonical-form helpers read them. ``--routing-key-headers`` takes several
+    values and may repeat, so its presence is the question.
+    """
+    if any(
+        flag in gateway_args for flag in ("--routing-key-override", "--sticky-sessions")
+    ):
+        return False
+    if _get_from_args(gateway_args, "--grouped-dp-sticky", "off") == "off":
+        return False
+    return "--routing-key-headers" in gateway_args
+
+
+def _gateway_args_with_default_policy(
+    gateway_args: list[str], *, engine_count: int
+) -> list[str]:
+    """Decide smg's routing policy, the one place ``ts serve`` does.
+
+    ``engine_count`` is the engine's attention-DP size. The gateway registers
+    each attention-DP rank as its own worker (``url@0``, ``url@1``), so the
+    routing policy picks the rank. ``--grouped-dp-sticky`` acts only on a
+    grouped worker and is inert for rank workers, and a policy that ignores
+    the routing key (``round_robin``) moves a session between ranks, so its
+    later turns recompute a prefix another rank already holds. Under
+    ``--grouped-dp-sticky`` (not ``off``) with ``--routing-key-headers``, the
+    operator has stated that a routing key should keep one rank:
+
+    * ``round_robin``, ``random`` or ``passthrough`` is replaced by
+      ``consistent_hashing``, which places a keyed request on its ring owner
+      whatever the load (a sticky override, ``--routing-key-override``, drops
+      its pin when smg's worker-overload veto trips), with a warning;
+    * ``consistent_hashing`` and ``manual`` honor the key and are left;
+    * any other policy, or ``--policy-spec``, is left with a warning that it
+      decides the rank.
+
+    Nothing is rewritten for one engine (an ungrouped worker, where the hash
+    still acts), nor when the operator has pinned by routing key themselves
+    (``--routing-key-override`` / ``--sticky-sessions``).
+
+    With no ``--policy`` named, the default is ``passthrough`` whatever the
+    attention-DP size. smg's binary default (``cache_aware``) runs the
+    load-aware worker monitor and subscribes to the engine's KV events, which
+    ``ts serve`` does not need; the ``passthrough`` policy (smg#1797) does
+    neither and picks the first healthy worker that is under smg's overload
+    thresholds, so with rank workers it keeps to one rank rather than
+    balancing across them. Separately, ``--disable-load-monitoring`` turns off
+    smg's background engine-load polling. An explicit operator ``--policy`` is
+    preserved.
 
     NOTE: ``--policy`` is whitelisted by smg's clap ``value_parser`` — a gateway
     that predates smg#1797 rejects ``passthrough`` and fails to start. This
@@ -278,8 +328,35 @@ def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
     the pin in ``python/pyproject.toml`` must be bumped to such a release in
     lockstep with this default.
     """
-    if _operator_policy(gateway_args) is not None:
+    policy = _operator_policy(gateway_args)
+    if engine_count > 1 and _wants_grouped_dp_sticky(gateway_args):
+        if "--policy-spec" in gateway_args:
+            logger.warning(
+                "--grouped-dp-sticky is inert with attention-DP rank workers and "
+                "--policy-spec is given: the policy document decides the rank"
+            )
+        elif policy in _KEY_IGNORING_POLICIES:
+            logger.warning(
+                f"--grouped-dp-sticky is inert with attention-DP rank workers and "
+                f"--policy {policy} ignores the routing key: using "
+                f"--policy {_KEYED_POLICY} so a routing key stays on one rank"
+            )
+            return [
+                *_drop_from_args(gateway_args, "--policy"),
+                "--policy",
+                _KEYED_POLICY,
+            ]
+        elif policy is not None and policy not in _KEY_HONORING_POLICIES:
+            logger.warning(
+                f"--grouped-dp-sticky is inert with attention-DP rank workers; "
+                f"--policy {policy} decides the rank, so a session may move "
+                f"between ranks and lose its prefix cache "
+                f"(--policy {_KEYED_POLICY} keeps a routing key on one rank)"
+            )
+    if policy is not None:
         return gateway_args
+    # No policy named: the default, for any attention-DP size. A different
+    # default under ``engine_count > 1`` is this branch's to choose.
     return [*gateway_args, "--policy", DEFAULT_SMG_POLICY]
 
 
@@ -729,12 +806,14 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], tokenizer: str | None = None
+    gateway_args: list[str], tokenizer: str | None = None, *, engine_count: int
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
     gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
     gateway_args = _gateway_args_with_smg_disable_defaults(gateway_args)
-    gateway_args = _gateway_args_with_default_policy(gateway_args)
+    gateway_args = _gateway_args_with_default_policy(
+        gateway_args, engine_count=engine_count
+    )
     gateway_args = _gateway_args_with_default_tokenizer_cache(gateway_args)
     return _gateway_args_with_default_log_level(gateway_args)
 
@@ -1110,6 +1189,14 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
     else:
         node_rank = int(node_rank)
 
+    # The attention-DP size decides the routing policy below; a role ``ts serve``
+    # cannot front is refused here, before any process starts.
+    try:
+        layout = _engine_layout(engine_args)
+    except ServeConfigError as error:
+        sys.stderr.write(f"ts serve: {error}\n")
+        sys.exit(2)
+
     tokenizer = None
     if node_rank == 0:
         gateway_args = _gateway_args_with_engine_identity(engine_args, gateway_args)
@@ -1117,16 +1204,13 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
         if model_id is not None:
             _prewarm_hf_tokenizer(model_id)
         tokenizer = _template_tokenizer(gateway_args)
-    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer)
+    gateway_args = _gateway_args_with_defaults(
+        gateway_args, tokenizer, engine_count=layout.count
+    )
     gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
     user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
     user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
 
-    try:
-        layout = _engine_layout(engine_args)
-    except ServeConfigError as error:
-        sys.stderr.write(f"ts serve: {error}\n")
-        sys.exit(2)
     if node_rank == 0:
         rc = asyncio.run(
             run_smg(

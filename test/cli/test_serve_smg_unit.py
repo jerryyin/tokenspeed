@@ -58,6 +58,7 @@ from tokenspeed.cli.serve_smg import (
     _add_metrics_port,
     _args_with_default_model_parsers,
     _declares_response_template,
+    _drop_from_args,
     _engine_layout,
     _free_port_avoiding_ephemeral_range,
     _gateway_args_with_default_log_level,
@@ -121,19 +122,23 @@ def test_gateway_args_preserve_user_reasoning_parser():
 
 
 def test_gateway_args_default_policy_is_passthrough():
-    gateway_args = _gateway_args_with_default_policy(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_default_policy(
+        ["--model", "/tmp/x"], engine_count=1
+    )
 
     assert gateway_args == ["--model", "/tmp/x", "--policy", "passthrough"]
 
 
 def test_gateway_args_preserve_user_policy():
-    gateway_args = _gateway_args_with_default_policy(["--policy", "round_robin"])
+    gateway_args = _gateway_args_with_default_policy(
+        ["--policy", "round_robin"], engine_count=1
+    )
 
     assert gateway_args == ["--policy", "round_robin"]
 
 
 def test_gateway_args_defaults_include_port_and_reasoning_parser():
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], engine_count=1)
 
     # No --prometheus-port here: run_smg allocates it right before
     # spawn_gateway so the port cannot be lost during engine startup (see
@@ -160,7 +165,7 @@ def test_gateway_args_defaults_include_port_and_reasoning_parser():
 def test_gateway_args_defaults_inject_passthrough_policy():
     """``ts serve`` fronts a single backend, so the default routing policy is
     ``passthrough`` (no load balancing / monitoring / KV-event subscription)."""
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], engine_count=1)
 
     assert "--policy" in gateway_args
     idx = gateway_args.index("--policy")
@@ -170,7 +175,7 @@ def test_gateway_args_defaults_inject_passthrough_policy():
 def test_gateway_args_defaults_preserve_user_policy():
     """An explicit operator ``--policy`` is never overridden by the default."""
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "round_robin"]
+        ["--model", "/tmp/x", "--policy", "round_robin"], engine_count=1
     )
 
     # Exactly one --policy (default not appended on top of the explicit value).
@@ -339,7 +344,7 @@ def test_gateway_defaults_pipeline_for_cache_aware():
     # keeps the other disable defaults, does not duplicate --policy, and does
     # NOT auto-inject --dp-aware (wheel-pin lockstep is the operator's call).
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "cache_aware"]
+        ["--model", "/tmp/x", "--policy", "cache_aware"], engine_count=1
     )
 
     assert "--disable-load-monitoring" not in gateway_args
@@ -357,7 +362,7 @@ def test_gateway_defaults_pipeline_for_cache_aware_equals_form():
     # flag spelling, or clap's last-wins silently reverts the operator's
     # policy to passthrough while load monitoring stays on.
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy=cache_aware"]
+        ["--model", "/tmp/x", "--policy=cache_aware"], engine_count=1
     )
 
     # No bare "--policy <value>" pair may be appended; the operator's
@@ -368,6 +373,250 @@ def test_gateway_defaults_pipeline_for_cache_aware_equals_form():
     assert gateway_args.count("--policy=cache_aware") == 1
     assert "--disable-load-monitoring" not in gateway_args
     assert "--disable-circuit-breaker" in gateway_args
+
+
+# The routing policy under attention DP: ``_gateway_args_with_default_policy``
+# decides it once, from the attention-DP size. ``--grouped-dp-sticky`` is inert
+# for the gateway's per-rank workers, so a policy that ignores the routing key
+# moves a session between ranks.
+_STICKY = ["--grouped-dp-sticky", "hash", "--routing-key-headers", "x-correlation-id"]
+
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+def _policies(gateway_args: list[str]) -> list[str]:
+    """Every ``--policy`` value, in order."""
+    return [
+        gateway_args[i + 1]
+        for i, arg in enumerate(gateway_args)
+        if arg == "--policy" and i + 1 < len(gateway_args)
+    ]
+
+
+@pytest.mark.parametrize("policy", ["round_robin", "random", "passthrough"])
+def test_key_ignoring_policy_is_replaced_by_consistent_hashing(caplog, policy):
+    args = ["--model", "/m", "--policy", policy, *_STICKY, "--port", "1"]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert _policies(out) == ["consistent_hashing"]
+    # The rest of the operator's argv is untouched and in order.
+    assert _drop_from_args(out, "--policy") == _drop_from_args(args, "--policy")
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert f"--policy {policy} ignores the routing key" in warnings[0]
+    assert "--policy consistent_hashing" in warnings[0]
+
+
+def test_the_policy_spelled_with_an_equals_sign_is_replaced(caplog):
+    # ``split_argv`` hands the gateway ``--flag value`` for ``--flag=value``.
+    gateway_args = split_argv(
+        [
+            "--model",
+            "/m",
+            "--policy=round_robin",
+            "--grouped-dp-sticky=hash",
+            "--routing-key-headers=x-correlation-id",
+        ]
+    ).gateway
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(gateway_args, engine_count=2)
+
+    assert _policies(out) == ["consistent_hashing"]
+    assert "round_robin" not in out
+    assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "policies, replaced",
+    [
+        (["cache_aware", "round_robin"], True),
+        (["consistent_hashing", "random"], True),
+        (["round_robin", "cache_aware"], False),
+        (["round_robin", "consistent_hashing"], False),
+    ],
+)
+def test_the_last_policy_is_the_one_decided_on(caplog, policies, replaced):
+    args = [x for p in policies for x in ("--policy", p)] + _STICKY
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    if replaced:
+        assert _policies(out) == ["consistent_hashing"]
+        assert "--policy" in _warnings(caplog)[0]
+    else:
+        assert out == args
+
+
+@pytest.mark.parametrize("policy", ["consistent_hashing", "manual"])
+def test_a_key_honoring_policy_is_left_silently(caplog, policy):
+    args = ["--policy", policy, *_STICKY]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == args
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "policy", ["cache_aware", "power_of_two", "prefix_hash", "least_load", "bucket"]
+)
+def test_another_policy_is_left_with_a_warning_that_it_decides_the_rank(caplog, policy):
+    args = ["--policy", policy, *_STICKY]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == args
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert f"--policy {policy} decides the rank" in warnings[0]
+
+
+@pytest.mark.parametrize("policy", [[], ["--policy", "round_robin"]])
+def test_policy_spec_is_left_with_a_warning(caplog, policy):
+    args = ["--policy-spec", "/p.yaml", *policy, *_STICKY]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    # The document decides the rank: no policy replaces its own, and with none
+    # named the default stands as it does without a document.
+    assert out == (args if policy else [*args, "--policy", "passthrough"])
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "--policy-spec" in warnings[0]
+    assert "policy document decides the rank" in warnings[0]
+
+
+@pytest.mark.parametrize("override", ["--routing-key-override", "--sticky-sessions"])
+def test_an_operators_sticky_override_disables_the_replacement(caplog, override):
+    args = ["--policy", "round_robin", override, *_STICKY]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == args
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("policy", ["round_robin", "random", "passthrough"])
+def test_one_engine_is_never_rewritten(caplog, policy):
+    # An ungrouped worker: the sticky hash still acts there.
+    args = ["--policy", policy, *_STICKY]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=1)
+
+    assert out == args
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "sticky",
+    [
+        # No --grouped-dp-sticky, or off, or no routing key to hash.
+        ["--routing-key-headers", "x-correlation-id"],
+        ["--grouped-dp-sticky", "off", "--routing-key-headers", "x-correlation-id"],
+        ["--grouped-dp-sticky", "hash"],
+        [],
+    ],
+    ids=["no-sticky", "sticky-off", "no-key-headers", "neither"],
+)
+def test_no_grouped_dp_sticky_with_routing_key_headers_is_left(caplog, sticky):
+    args = ["--policy", "round_robin", *sticky]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == args
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("sticky", [_STICKY, []], ids=["sticky", "no-sticky"])
+@pytest.mark.parametrize("engine_count", [1, 2, 4])
+def test_no_policy_named_gets_the_default_without_a_warning(
+    caplog, sticky, engine_count
+):
+    args = ["--model", "/m", *sticky]
+    with caplog.at_level("WARNING"):
+        out = _gateway_args_with_default_policy(args, engine_count=engine_count)
+
+    assert out == [*args, "--policy", "passthrough"]
+    assert _warnings(caplog) == []
+
+
+def test_the_defaults_pipeline_decides_the_policy_from_the_engine_count(caplog):
+    args = ["--model", "/tmp/x", "--policy", "round_robin", *_STICKY]
+    with caplog.at_level("WARNING"):
+        keyed = _gateway_args_with_defaults(args, engine_count=2)
+        plain = _gateway_args_with_defaults(args, engine_count=1)
+
+    assert _policies(keyed) == ["consistent_hashing"]
+    assert _policies(plain) == ["round_robin"]
+    # The reliability defaults are unaffected by the replacement.
+    assert "--disable-load-monitoring" in keyed
+    assert len(_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "attention_dp, policy", [(2, "consistent_hashing"), (1, "round_robin")]
+)
+def test_run_smg_from_args_decides_the_policy_from_the_layout(
+    monkeypatch, attention_dp, policy
+):
+    argv = [
+        "--model",
+        "/tmp/x",
+        "--node-rank",
+        "0",
+        "--policy=round_robin",
+        "--grouped-dp-sticky=hash",
+        "--routing-key-headers=x-correlation-id",
+    ]
+    captured = _run_smg_from_args_with(
+        monkeypatch,
+        argv,
+        lambda _: None,
+        layout=EngineLayout(attention_dp, None),
+    )
+
+    assert _policies(captured["gateway_args"]) == [policy]
+    assert captured["layout"] == EngineLayout(attention_dp, None)
+
+
+def test_a_disaggregated_role_is_refused_before_anything_starts(
+    llama_dir, monkeypatch, capsys
+):
+    started = []
+    monkeypatch.setattr("tokenspeed.cli.serve_smg.print_logo", lambda: None)
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._check_serve_extra_installed", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._prewarm_hf_tokenizer", started.append
+    )
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg.asyncio.run", lambda *a, **kw: started.append("run")
+    )
+
+    from argparse import Namespace
+
+    from tokenspeed.cli.serve_smg import run_smg_from_args
+
+    with pytest.raises(SystemExit) as exc:
+        run_smg_from_args(
+            Namespace(),
+            [
+                "--model",
+                llama_dir,
+                "--node-rank",
+                "0",
+                "--disaggregation-mode",
+                "prefill",
+            ],
+        )
+
+    assert exc.value.code == 2
+    assert "disaggregation-mode prefill" in capsys.readouterr().err
+    assert started == []
 
 
 def test_get_from_args_extracts_value():
@@ -570,7 +819,7 @@ def test_kimi_k3_default_reasoning_parser_survives_gateway_defaults():
         ["--model", model],
         ["--model", model],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, engine_count=1)
 
     # Exactly one reasoning parser, and it is the Kimi K3 default — the
     # generic passthrough reasoning-parser default must not be layered on top.
@@ -625,7 +874,7 @@ def test_muse_spark_defaults_survive_gateway_defaults():
         ["--model", MUSE_SPARK_MODEL_ID],
         ["--model", MUSE_SPARK_MODEL_ID],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, engine_count=1)
 
     assert gateway_args.count("--parser") == 1
     assert _get_from_args(gateway_args, "--parser") == MUSE_SPARK_GATEWAY_PARSER
@@ -1828,7 +2077,7 @@ def test_template_tokenizer_is_the_gateways_tokenizer():
     assert _template_tokenizer([]) is None
 
 
-def _run_smg_from_args_with(monkeypatch, argv, prewarm):
+def _run_smg_from_args_with(monkeypatch, argv, prewarm, layout=EngineLayout(1, None)):
     captured = {}
 
     async def fake_run_smg(**kwargs):
@@ -1841,9 +2090,7 @@ def _run_smg_from_args_with(monkeypatch, argv, prewarm):
     )
     monkeypatch.setattr("tokenspeed.cli.serve_smg._prewarm_hf_tokenizer", prewarm)
     monkeypatch.setattr("tokenspeed.cli.serve_smg.run_smg", fake_run_smg)
-    monkeypatch.setattr(
-        "tokenspeed.cli.serve_smg._engine_layout", lambda _: EngineLayout(1, None)
-    )
+    monkeypatch.setattr("tokenspeed.cli.serve_smg._engine_layout", lambda _: layout)
 
     from argparse import Namespace
 
