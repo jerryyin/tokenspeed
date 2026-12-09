@@ -102,9 +102,10 @@ MUSE_SPARK_TOOL_CALL_PARSER = "muse"
 MUSE_SPARK_GATEWAY_PARSER = "symphony"
 MUSE_SPARK_GRAMMAR_BACKEND = "xgrammar"
 DEFAULT_SMG_LOG_LEVEL = "warn"
-# smg routing policy for ``ts serve``. Distinct from DEFAULT_REASONING_PARSER,
-# which happens to share the "passthrough" string but configures an unrelated
-# flag (--reasoning-parser).
+# smg routing policy for ``ts serve`` with one attention-DP rank (the gateway
+# has one worker to pick); with more, see ``_gateway_args_with_default_policy``.
+# Distinct from DEFAULT_REASONING_PARSER, which happens to share the
+# "passthrough" string but configures an unrelated flag (--reasoning-parser).
 DEFAULT_SMG_POLICY = "passthrough"
 # smg reliability and background load-monitoring knobs we always want disabled
 # when launched under ts serve. These are tokenspeed-internal defaults: not
@@ -264,6 +265,11 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
 # smg's policies by how they use a request's routing key
 # (``--routing-key-headers``) when choosing among attention-DP rank workers.
 _KEYED_POLICY = "consistent_hashing"
+# The headers a routing key is read from when the operator gives none under
+# attention DP > 1: smg's own default first, so it keeps working, then the
+# header clients such as AgentX send a session id in. Passing
+# ``--routing-key-headers`` to smg replaces its list, not extends it.
+_DEFAULT_RANK_KEY_HEADERS = ("x-smg-routing-key", "x-correlation-id")
 _KEY_HONORING_POLICIES = frozenset({_KEYED_POLICY, "manual"})
 _KEY_IGNORING_POLICIES = frozenset({"round_robin", "random", "passthrough"})
 
@@ -313,15 +319,27 @@ def _gateway_args_with_default_policy(
     still acts), nor when the operator has pinned by routing key themselves
     (``--routing-key-override`` / ``--sticky-sessions``).
 
-    With no ``--policy`` named, the default is ``passthrough`` whatever the
-    attention-DP size. smg's binary default (``cache_aware``) runs the
-    load-aware worker monitor and subscribes to the engine's KV events, which
-    ``ts serve`` does not need; the ``passthrough`` policy (smg#1797) does
-    neither and picks the first healthy worker that is under smg's overload
-    thresholds, so with rank workers it keeps to one rank rather than
-    balancing across them. Separately, ``--disable-load-monitoring`` turns off
-    smg's background engine-load polling. An explicit operator ``--policy`` is
-    preserved.
+    With no ``--policy`` named, the default follows the attention-DP size:
+
+    * one rank: ``--policy passthrough``. smg's binary default
+      (``cache_aware``) runs the load-aware worker monitor and subscribes to
+      the engine's KV events, which ``ts serve`` does not need; the
+      ``passthrough`` policy (smg#1797) does neither and has one worker to
+      pick;
+    * more than one: ``--policy consistent_hashing`` and, when the operator
+      passed no ``--routing-key-headers``, ``--routing-key-headers
+      x-smg-routing-key x-correlation-id``. ``passthrough`` picks the first
+      healthy worker under smg's overload thresholds, so with rank workers
+      every request would go to rank 0 until it trips them: a spill, not a
+      balance. ``consistent_hashing`` keeps a request that carries a routing
+      key on its ring owner whatever the load, and draws a request without
+      one uniformly over the ranks. An operator's own
+      ``--routing-key-headers`` is kept as given (smg replaces its default
+      list with it). This path logs one info line naming both, no warning:
+      the operator did nothing wrong.
+
+    Separately, ``--disable-load-monitoring`` turns off smg's background
+    engine-load polling. An explicit operator ``--policy`` is preserved.
 
     NOTE: ``--policy`` is whitelisted by smg's clap ``value_parser`` — a gateway
     that predates smg#1797 rejects ``passthrough`` and fails to start. This
@@ -356,8 +374,21 @@ def _gateway_args_with_default_policy(
             )
     if policy is not None:
         return gateway_args
-    # No policy named: the default, for any attention-DP size. A different
-    # default under ``engine_count > 1`` is this branch's to choose.
+    if engine_count > 1:
+        if "--routing-key-headers" in gateway_args:
+            headers = "the operator's --routing-key-headers"
+        else:
+            headers = f"--routing-key-headers {' '.join(_DEFAULT_RANK_KEY_HEADERS)}"
+            gateway_args = [
+                *gateway_args,
+                "--routing-key-headers",
+                *_DEFAULT_RANK_KEY_HEADERS,
+            ]
+        logger.info(
+            f"attention-DP size {engine_count} and no --policy named: using "
+            f"--policy {_KEYED_POLICY} with {headers}"
+        )
+        return [*gateway_args, "--policy", _KEYED_POLICY]
     return [*gateway_args, "--policy", DEFAULT_SMG_POLICY]
 
 

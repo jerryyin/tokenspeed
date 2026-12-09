@@ -482,7 +482,7 @@ def test_policy_spec_is_left_with_a_warning(caplog, policy):
 
     # The document decides the rank: no policy replaces its own, and with none
     # named the default stands as it does without a document.
-    assert out == (args if policy else [*args, "--policy", "passthrough"])
+    assert out == (args if policy else [*args, "--policy", "consistent_hashing"])
     warnings = _warnings(caplog)
     assert len(warnings) == 1
     assert "--policy-spec" in warnings[0]
@@ -530,17 +530,173 @@ def test_no_grouped_dp_sticky_with_routing_key_headers_is_left(caplog, sticky):
     assert _warnings(caplog) == []
 
 
-@pytest.mark.parametrize("sticky", [_STICKY, []], ids=["sticky", "no-sticky"])
-@pytest.mark.parametrize("engine_count", [1, 2, 4])
-def test_no_policy_named_gets_the_default_without_a_warning(
-    caplog, sticky, engine_count
+_RANK_HEADERS = ["x-smg-routing-key", "x-correlation-id"]
+
+
+def _infos(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+
+
+@pytest.mark.parametrize("engine_count", [2, 4])
+def test_no_policy_under_attention_dp_keys_ranks_by_the_routing_headers(
+    caplog, engine_count
 ):
-    args = ["--model", "/m", *sticky]
-    with caplog.at_level("WARNING"):
+    args = ["--model", "/m", "--port", "1"]
+    with caplog.at_level("INFO"):
         out = _gateway_args_with_default_policy(args, engine_count=engine_count)
+
+    assert out == [
+        *args,
+        "--routing-key-headers",
+        *_RANK_HEADERS,
+        "--policy",
+        "consistent_hashing",
+    ]
+    # The operator did nothing wrong: one info line, no warning.
+    assert _warnings(caplog) == []
+    (info,) = _infos(caplog)
+    assert f"attention-DP size {engine_count}" in info
+    assert "--policy consistent_hashing" in info
+    assert "--routing-key-headers x-smg-routing-key x-correlation-id" in info
+
+
+@pytest.mark.parametrize("engine_count", [2, 4])
+def test_no_policy_under_attention_dp_keeps_the_operators_routing_key_headers(
+    caplog, engine_count
+):
+    args = ["--model", "/m", "--routing-key-headers", "h", "--port", "1"]
+    with caplog.at_level("INFO"):
+        out = _gateway_args_with_default_policy(args, engine_count=engine_count)
+
+    assert out == [*args, "--policy", "consistent_hashing"]
+    assert _warnings(caplog) == []
+    (info,) = _infos(caplog)
+    assert "--policy consistent_hashing" in info
+    assert "x-correlation-id" not in info
+
+
+def test_the_sticky_flag_is_no_longer_needed_but_harmless_without_a_policy(caplog):
+    # --grouped-dp-sticky is inert for rank workers; with no policy named the
+    # default already keys the ranks, so it changes nothing and warns of nothing.
+    args = ["--model", "/m", *_STICKY]
+    with caplog.at_level("INFO"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == [*args, "--policy", "consistent_hashing"]
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("sticky", [_STICKY, []], ids=["sticky", "no-sticky"])
+def test_no_policy_with_one_engine_is_passthrough_and_adds_no_headers(caplog, sticky):
+    args = ["--model", "/m", *sticky]
+    with caplog.at_level("INFO"):
+        out = _gateway_args_with_default_policy(args, engine_count=1)
 
     assert out == [*args, "--policy", "passthrough"]
     assert _warnings(caplog) == []
+    assert _infos(caplog) == []
+
+
+@pytest.mark.parametrize("policy", ["round_robin", "cache_aware"])
+def test_an_operator_policy_under_attention_dp_gets_no_default_headers(caplog, policy):
+    args = ["--model", "/m", "--policy", policy]
+    with caplog.at_level("INFO"):
+        out = _gateway_args_with_default_policy(args, engine_count=2)
+
+    assert out == args
+    assert _warnings(caplog) == []
+    assert _infos(caplog) == []
+
+
+# The gateway argv ``ts serve`` ends up with for an attention-DP 2 launch, from
+# the gateway args the operator gave through the defaults pipeline.
+_SETTINGS_B = [
+    "--model",
+    "/tmp/x",
+    "--policy",
+    "round_robin",
+    "--grouped-dp-sticky",
+    "hash",
+    "--routing-key-headers",
+    "x-correlation-id",
+    "--idle-connection-timeout-secs",
+    "900",
+]
+_PIPELINE_DEFAULTS_TAIL = [
+    "--tokenizer-cache-enable-l0",
+    "--tokenizer-cache-enable-l1",
+    "--log-level",
+    "warn",
+]
+_PIPELINE_DEFAULTS_HEAD = [
+    "--port",
+    "8000",
+    "--reasoning-parser",
+    "passthrough",
+    "--disable-circuit-breaker",
+    "--disable-retries",
+    "--disable-load-monitoring",
+]
+
+
+def test_the_defaults_pipeline_at_dp_2_for_the_three_operator_settings(caplog):
+    with caplog.at_level("INFO"):
+        explicit = _gateway_args_with_defaults(_SETTINGS_B, engine_count=2)
+        keyed = _gateway_args_with_defaults(
+            [
+                a
+                for a in _SETTINGS_B
+                if a not in ("--policy", "round_robin", "--grouped-dp-sticky", "hash")
+            ],
+            engine_count=2,
+        )
+        bare = _gateway_args_with_defaults(
+            ["--model", "/tmp/x", "--idle-connection-timeout-secs", "900"],
+            engine_count=2,
+        )
+
+    # An explicit key-ignoring policy under --grouped-dp-sticky is replaced.
+    assert explicit == [
+        "--model",
+        "/tmp/x",
+        "--grouped-dp-sticky",
+        "hash",
+        "--routing-key-headers",
+        "x-correlation-id",
+        "--idle-connection-timeout-secs",
+        "900",
+        *_PIPELINE_DEFAULTS_HEAD,
+        "--policy",
+        "consistent_hashing",
+        *_PIPELINE_DEFAULTS_TAIL,
+    ]
+    # No policy and no sticky flag, the operator's header kept.
+    assert keyed == [
+        "--model",
+        "/tmp/x",
+        "--routing-key-headers",
+        "x-correlation-id",
+        "--idle-connection-timeout-secs",
+        "900",
+        *_PIPELINE_DEFAULTS_HEAD,
+        "--policy",
+        "consistent_hashing",
+        *_PIPELINE_DEFAULTS_TAIL,
+    ]
+    # Nothing named: the default policy and both headers.
+    assert bare == [
+        "--model",
+        "/tmp/x",
+        "--idle-connection-timeout-secs",
+        "900",
+        *_PIPELINE_DEFAULTS_HEAD,
+        "--routing-key-headers",
+        *_RANK_HEADERS,
+        "--policy",
+        "consistent_hashing",
+        *_PIPELINE_DEFAULTS_TAIL,
+    ]
+    assert len(_warnings(caplog)) == 1  # the replacement of the first only
 
 
 def test_the_defaults_pipeline_decides_the_policy_from_the_engine_count(caplog):

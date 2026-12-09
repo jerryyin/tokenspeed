@@ -251,15 +251,20 @@ follows the room residue (`room % dp_size`).
 Under `ts serve`, the bundled gateway registers each attention-DP rank as a
 worker of its own (`url@0`, `url@1`), so its routing policy picks the rank.
 `--dp-aware` is accepted and ignored, and `--grouped-dp-sticky` acts only on a
-grouped worker, so it does nothing for these. A policy that ignores a
-request's routing key (`round_robin`) moves a session between ranks, and its
-later turns recompute a prefix another rank already holds. With
-`--grouped-dp-sticky` (not `off`) and `--routing-key-headers`, `ts serve`
-replaces `--policy round_robin`, `random` or `passthrough` with
-`consistent_hashing`, which places a request that carries one of those headers
-on the same rank every time, and logs a warning. Another policy, a
-`--policy-spec` document, or your own `--routing-key-override` stays as given
-and decides the rank itself.
+grouped worker, so it does nothing for these. With no `--policy`, `ts serve`
+uses `passthrough` for one rank, and for more than one rank
+`consistent_hashing` with `--routing-key-headers x-smg-routing-key
+x-correlation-id` (your own `--routing-key-headers` is used as given instead).
+`consistent_hashing` keeps a request that carries one of those headers on the
+same rank whatever the load, and sends a request without one to a rank drawn
+at random; `passthrough` picks the first rank that is not overloaded, which
+does not balance. A policy that ignores a request's routing key (`round_robin`)
+moves a session between ranks, and its later turns recompute a prefix another
+rank already holds. With a `--policy` of your own, `--grouped-dp-sticky` (not
+`off`) and `--routing-key-headers`, `ts serve` replaces `round_robin`,
+`random` or `passthrough` with `consistent_hashing` and logs a warning.
+Another policy, a `--policy-spec` document, or your own
+`--routing-key-override` stays as given and decides the rank itself.
 
 ## Identify scheduler ranks
 
