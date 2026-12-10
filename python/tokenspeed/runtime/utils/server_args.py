@@ -3458,6 +3458,14 @@ class ServerArgs:
                     "--prefill-chunk-yield-tokens is for prefill servers "
                     "(--disaggregation-mode prefill; a decode server ignores it)"
                 )
+        # The per-request cap's sign is checked here, where the chunk size may
+        # still be unset; its bounds against the chunk size are checked in
+        # validate_chunked_prefill_size, once the size is known.
+        if self.long_prefill_token_threshold < 0:
+            raise ValueError(
+                "--long-prefill-token-threshold must be non-negative; got "
+                f"{self.long_prefill_token_threshold}"
+            )
 
     def validate_chunked_prefill_size(self):
         """Refuse a --chunked-prefill-size the rest of the launch cannot use."""
@@ -3484,11 +3492,6 @@ class ServerArgs:
         # The per-request cap is a chunk budget: chunked prefill must be on,
         # and the cap within the round budget. The scheduler refuses a cap
         # below its chunk floors (replay window, aligned State segment).
-        if self.long_prefill_token_threshold < 0:
-            raise ValueError(
-                "--long-prefill-token-threshold must be non-negative; got "
-                f"{self.long_prefill_token_threshold}"
-            )
         if self.long_prefill_token_threshold > 0:
             if self.chunked_prefill_size is None or self.chunked_prefill_size <= 0:
                 raise ValueError(
