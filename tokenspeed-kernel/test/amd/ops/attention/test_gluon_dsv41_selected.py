@@ -817,3 +817,89 @@ def test_selected_waves_no_recompile_across_rows():
         for rows in (1, 5, 17, 24, 96, 252, 258, 498, 510, 516, 522):
             run(rows)
     torch.cuda.synchronize()
+
+
+# The default (non-opt-in) kernel alone against the torch reference on the
+# eight-wave tests' shapes and tolerances, so a tolerance failure there can be
+# placed on the kernel each tree serves by default.
+
+
+def _rope_pairs_close(actual, expected, rope_dim, rtol, atol):
+    """The RoPE tail compared as the (even, odd) pairs it rotates, each pair's
+    error norm held to sqrt(2) * atol + rtol * |pair|."""
+    a = actual[..., -rope_dim:].float()
+    e = expected[..., -rope_dim:].float()
+    err = torch.hypot(a[..., 0::2] - e[..., 0::2], a[..., 1::2] - e[..., 1::2])
+    bound = atol * 2**0.5 + rtol * torch.hypot(e[..., 0::2], e[..., 1::2])
+    bad = err > bound
+    assert not bool(bad.any()), (
+        f"{int(bad.sum())} of {bad.numel()} RoPE pairs outside sqrt(2)*{atol} + "
+        f"{rtol}*|pair|; worst excess {float((err - bound).max())}"
+    )
+
+
+def _launch_default(q, sink, segments, rope=None):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    (swa, swa_slots, swa_lens, _), *rest = segments
+    glob, global_slots, global_lens = (rest[0][:3]) if rest else (None, None, None)
+    return selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
+        512**-0.5, None, 256, None, None, None, **(rope or {}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "with_rope", "live"),
+    [
+        pytest.param(6, 64, True, True, None, id="6-64-global-rope"),
+        pytest.param(24, 64, True, False, None, id="24-64-global-plain"),
+        pytest.param(48, 64, False, True, None, id="48-64-swa-rope"),
+        pytest.param(192, 64, True, True, None, id="192-64-global-rope"),
+        pytest.param(6, 128, True, True, None, id="6-128-global-rope"),
+        pytest.param(252, 64, True, True, None, id="252-64-global-rope"),
+        pytest.param(522, 64, True, True, None, id="522-64-global-rope"),
+        pytest.param(768, 64, True, True, 498, id="768-64-global-rope-live498"),
+        pytest.param(768, 64, False, True, 498, id="768-64-swa-rope-live498"),
+    ],
+)
+def test_default_selected_matches_reference_on_waves_shapes(
+    tokens, heads, with_global, with_rope, live
+):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 selected attention")
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 17)
+    if not with_global:
+        segments = segments[:1]
+    if live is not None:
+        for _, slots, lens, _ in segments:
+            slots[live:] = -1
+            lens[live:] = 0
+    q, sink = _padded_query(tokens, heads, heads, device, 19)
+    expected = _gather_softmax(q, sink, segments).bfloat16()
+    out = _launch_default(q, sink, segments)
+    torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        angles = torch.randn(
+            (tokens + 5, 32), dtype=torch.float32, generator=generator
+        ).to(device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
+        rotated = _launch_default(q, sink, segments, rope)
+        torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
+        torch.testing.assert_close(
+            rotated[..., -64:],
+            dsv41.rope_inplace(out.clone(), positions, cos_sin, None)[..., -64:],
+            rtol=0.008,
+            atol=0.0005,
+        )
+        expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
+        _rope_pairs_close(rotated, expected, 64, rtol=0.008, atol=0.004)
+        out = rotated
+    if live is not None:
+        assert torch.count_nonzero(out[live:]).item() == 0
