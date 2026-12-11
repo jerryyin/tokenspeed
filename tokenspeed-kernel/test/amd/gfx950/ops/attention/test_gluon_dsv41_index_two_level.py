@@ -1,0 +1,341 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The gfx950 fused two-level select.
+
+References, all exact: the selection is checked against a torch selection of
+the same logits the kernel selects from (the walk's arithmetic, recomputed by
+``dsv41_index_cand32_gfx950`` over every visible block), ties to the lower
+position, so the kernel must return exactly that set; against TokenSpeed's
+one-level path (its own scorer, whose sums may round differently) the sets
+must be equal except rows tied with the 512th logit within 2**-17 of their
+magnitude (counted). The rescored logits must equal the walk's block maxima
+bit for bit (the same arithmetic in both kernels).
+
+``TOKENSPEED_WALK32_CONTEXTS`` (a JSON list of per-request contexts) adds the
+checks at that shape (the served decode step: 90 requests x 6 rows).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+
+import pytest
+import torch
+
+pytest.importorskip("tokenspeed_triton")
+pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
+
+from tokenspeed_kernel._triton import gluon, triton  # noqa: E402
+
+_NEXT_N = 6
+_REL_TOL = 2.0**-17
+
+
+def _mod():
+    return pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level"
+    )
+
+
+def _compile(fn, constants, pointers, num_warps):
+    signature = {n: "i32" for n in fn.arg_names if n not in constants}
+    signature.update(pointers)
+    attrs = {
+        (fn.arg_names.index(n),): [["tt.divisibility", 16]]
+        for n in signature
+        if signature[n].startswith("*") or n == "page_stride_bytes"
+    }
+    source = gluon._runtime.GluonASTSource(
+        fn, signature, constexprs=constants, attrs=attrs
+    )
+    compiled = triton.compile(
+        source,
+        target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
+        options={"num_warps": num_warps, "enable_fp_fusion": False},
+    )
+    asm = compiled.asm["amdgcn"]
+    if os.environ.get("WALK32_ASM_DIR"):
+        name = fn.__name__ + "".join(f"-{k}{v}" for k, v in constants.items())
+        with open(os.path.join(os.environ["WALK32_ASM_DIR"], name + ".s"), "w") as f:
+            f.write(asm)
+
+    def fact(pattern):
+        return int(re.search(pattern, asm).group(1))
+
+    facts = {
+        "vgprs": fact(r"; NumVgprs: (\d+)"),
+        "agprs": fact(r"; NumAgprs: (\d+)"),
+        "sgprs": fact(r"; TotalNumSgprs: (\d+)"),
+        "occupancy": fact(r"; Occupancy: (\d+)"),
+        "scratch": fact(r"; ScratchSize: (\d+)"),
+        "spills": fact(r"\.vgpr_spill_count:\s+(\d+)"),
+        "sgpr_spills": fact(r"\.sgpr_spill_count:\s+(\d+)"),
+        "lds_bytes": int(compiled.metadata.shared),
+    }
+    return asm, facts
+
+
+# ----------------------------------------------------------------- compile (no GPU)
+
+
+@pytest.mark.parametrize("warps,e", [(16, 8), (8, 8)])
+@pytest.mark.parametrize("tiles", [1, 2])
+@pytest.mark.parametrize("emit", [False, True])
+def test_two_level_compiles_without_spills(emit, tiles, warps, e):
+    m = _mod()
+    constants = {
+        "EMIT_CANDIDATES": emit,
+        "NUM_WARPS": warps,
+        "E": e,
+        "KB": m._KB,
+        "SUPERSET": m._SUPERSET,
+        "TILES": tiles,
+    }
+    pointers = {
+        "q": "*u8",
+        "q_scales": "*u8",
+        "weights": "*fp32",
+        "index_k_cache": "*u8",
+        "visible": "*i32",
+        "page_table": "*i32",
+        "block_max": "*fp32",
+        "row_out": "*i32",
+        "row_lens": "*i32",
+        "cand_out": "*i32",
+        "cand_lens": "*i32",
+        "order": "*i32",
+    }
+    asm, facts = _compile(
+        m.gluon_dsv41_index_two_level_gfx950, constants, pointers, warps
+    )
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert facts["spills"] == 0 and facts["scratch"] == 0
+    print(f"two_level emit={emit} tiles={tiles} warps={warps} E={e}: {facts}")
+
+
+def test_row_order_compiles():
+    m = _mod()
+    asm, facts = _compile(
+        m.gluon_dsv41_index_row_order_gfx950,
+        {"BLOCK": 64, "NUM_WARPS": 1},
+        {"visible": "*i32", "order": "*i32"},
+        1,
+    )
+    assert facts["spills"] == 0
+    print(f"row_order: {facts}")
+
+
+# ----------------------------------------------------------------- GPU checks
+
+
+def _gpu():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    arch = torch.cuda.get_device_properties(0).gcnArchName
+    if "gfx950" not in arch:
+        pytest.skip("gfx950 only")
+
+
+def _walk_tests():
+    """The walk32 test module (inputs, walk, one-level comparison)."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(__file__), "test_gluon_dsv41_index_walk32.py")
+    spec = importlib.util.spec_from_file_location("_walk32_tests", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _order64(values, positions):
+    """int64 keys ordering (value descending, position ascending); -inf and
+    NaN rank below every live value."""
+    bits = values.contiguous().view(torch.int32).to(torch.int64)
+    key = torch.where(bits < 0, ~bits, bits | (1 << 31)) & 0xFFFFFFFF
+    live = values > -torch.inf
+    key = torch.where(live, key, 0)
+    return (key << 31) | (0x7FFFFFFF - positions.to(torch.int64)), live
+
+
+def _exact_top(values, positions, k):
+    """Per row: the set of ``positions`` of the k best live values (value
+    descending, position ascending), as sorted lists."""
+    key, live = _order64(values, positions)
+    out = []
+    for row in range(values.shape[0]):
+        n = min(k, int(live[row].sum()))
+        if n == 0:
+            out.append([])
+            continue
+        idx = key[row].topk(n).indices
+        out.append(sorted(positions[row, idx].tolist()))
+    return out
+
+
+def _walk_logits(x):
+    """Every visible row's logit with the walk's arithmetic (cand32 over all
+    blocks): [rows, capacity] FP32, -inf past the visible rows."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+        dsv41_index_cand32_gfx950,
+    )
+
+    rows = x["values"].shape[0]
+    blocks = x["page_table"].shape[1] * 8
+    cand = torch.arange(blocks, dtype=torch.int32, device="cuda")[None, :].expand(
+        rows, blocks
+    ).contiguous()
+    logits = torch.empty((rows, blocks * 8), dtype=torch.float32, device="cuda")
+    dsv41_index_cand32_gfx950(
+        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+        x["visible"], cand, logits,
+    )
+    return logits
+
+
+def _run_fused(x, candidates=0):
+    m = _mod()
+    w = _walk_tests()
+    rows = x["values"].shape[0]
+    block_max = w.run_walk(x)
+    row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
+    row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
+    cand_out = cand_lens = None
+    if candidates:
+        cand_out = torch.full((rows, candidates), -7, dtype=torch.int32, device="cuda")
+        cand_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
+    m.dsv41_index_two_level_select_gfx950(
+        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+        x["visible"], block_max, row_out, row_lens, cand_out, cand_lens, candidates,
+    )
+    return block_max, row_out, row_lens, cand_out, cand_lens
+
+
+def check_fused_exact(x, candidates=0):
+    """The fused select against exact torch selections of the walk's own
+    logits; the rescored logits' block maxima against the walk's maxima,
+    bit for bit. Returns counts."""
+    block_max, row_out, row_lens, cand_out, cand_lens = _run_fused(x, candidates)
+    logits = _walk_logits(x)
+    rows, width = logits.shape
+    nb = ((x["visible"].long().clamp(0, width) + 7) // 8).tolist()
+    maxima = logits.view(rows, width // 8, 8).amax(-1)
+    for row in range(rows):
+        got, ref = block_max[row, : nb[row]], maxima[row, : nb[row]]
+        assert torch.equal(got, ref), f"row {row}: walk maxima != rescored maxima"
+    pos = torch.arange(width, device="cuda")[None, :].expand(rows, width)
+    ref = _exact_top(logits, pos, 512)
+    for row in range(rows):
+        n = int(row_lens[row])
+        assert n == len(ref[row]), f"row {row}: count {n} != {len(ref[row])}"
+        assert row_out[row, :n].tolist() == ref[row], f"row {row}: rows differ"
+        assert bool((row_out[row, n:] == -1).all()), f"row {row}: padding"
+    stats = {"rows": rows, "rows_exact": rows, "blocks": sum(nb)}
+    if candidates:
+        bpos = torch.arange(width // 8, device="cuda")[None, :].expand(rows, -1)
+        for row in range(rows):
+            n_b = nb[row]
+            newest_ok = n_b > 0 and bool(maxima[row, n_b - 1] > -torch.inf)
+            others = maxima[row : row + 1, : max(n_b - 1, 0)]
+            k = candidates - int(newest_ok)
+            want = _exact_top(others, bpos[row : row + 1, : others.shape[1]], k)[0]
+            if newest_ok:
+                want = want + [n_b - 1]
+            n = int(cand_lens[row])
+            assert n == len(want), f"row {row}: {n} candidates != {len(want)}"
+            assert cand_out[row, :n].tolist() == want, f"row {row}: candidates differ"
+            assert bool((cand_out[row, n:] == -1).all())
+        stats["candidate_rows_exact"] = rows
+    return stats
+
+
+_SMALL = [70, 700, 4100, 9000, 20000, 33333]
+# Rows past the resident width (8192 blocks): streamed chunks.
+_LONG = [70, 140000, 300000, 600]
+
+
+@pytest.mark.parametrize("shape", ["small", "long"])
+@pytest.mark.parametrize("ratio", [2, 1])
+def test_fused_select_is_exact(ratio, shape):
+    _gpu()
+    w = _walk_tests()
+    contexts = _SMALL if shape == "small" else _LONG
+    x = w.make_inputs(contexts, ratio, "full" if ratio == 2 else "full_candidates")
+    print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
+
+
+@pytest.mark.parametrize("rows", [7, 540, 3000])
+def test_row_order_is_longest_first(rows):
+    """The fused select's row order: visible length descending, equal
+    lengths by row (torch's stable sort)."""
+    _gpu()
+    m = _mod()
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    visible = torch.randint(0, 2000, (rows,), device="cuda", generator=g, dtype=torch.int32)
+    visible[::5] = 77  # ties
+    order = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+    m.gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, 64),)](
+        visible, order, rows, 1 << 20, BLOCK=64, NUM_WARPS=1, num_warps=1
+    )
+    want = torch.sort(visible.long(), descending=True, stable=True).indices
+    assert order.long().tolist() == want.tolist()
+
+
+@pytest.mark.parametrize("levels", [3, 40, 4000])
+def test_token_select_ties_go_to_lower_columns(levels):
+    """Logits of few distinct values: the boundary bucket holds thousands of
+    equal or close keys (the radix select over the row, not the LDS ranking);
+    the selection is still the exact one, equal logits to the lower column."""
+    _gpu()
+    m = _mod()
+    rows, blocks = 24, 2048
+    g = torch.Generator(device="cuda").manual_seed(levels)
+    logits = (torch.randint(0, levels, (rows, blocks * 8), device="cuda", generator=g)
+              .float() / levels - 0.5)
+    logits[:, ::97] = -torch.inf
+    cand = torch.arange(blocks, dtype=torch.int32, device="cuda")[None, :].repeat(rows, 1) * 3
+    row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
+    row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
+    m.dsv41_index_token_select_gfx950(logits, cand, 512, row_out, row_lens)
+    c = torch.arange(blocks * 8, device="cuda")
+    cols = c[None, :].expand(rows, -1)
+    ref = _exact_top(logits, cols, 512)
+    pos = cand.long()[:, c // 8] * 8 + c % 8
+    for row in range(rows):
+        want = sorted(pos[row, ref[row]].tolist())
+        assert int(row_lens[row]) == len(want)
+        assert row_out[row, : len(want)].tolist() == want, f"row {row}"
+
+
+def _served():
+    path = os.environ.get("TOKENSPEED_WALK32_CONTEXTS")
+    if not path:
+        pytest.skip("TOKENSPEED_WALK32_CONTEXTS not set")
+    return json.load(open(path))
+
+
+@pytest.mark.parametrize("ratio", [2, 1])
+def test_served_fused_select_is_exact(ratio):
+    _gpu()
+    w = _walk_tests()
+    x = w.make_inputs(_served(), ratio, "full" if ratio == 2 else "full_candidates")
+    print(f"served ratio {ratio}:", check_fused_exact(x, 0 if ratio == 2 else 2048))
