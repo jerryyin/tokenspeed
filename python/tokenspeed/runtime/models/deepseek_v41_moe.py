@@ -290,6 +290,74 @@ def _deepseek_v4_routed_expert_quant_config(
     )
 
 
+def check_v41_expert_placement(
+    placement,
+    *,
+    mega_moe: bool,
+    gluon_petit: bool,
+    attention_tp_size: int,
+    ep_dispatch_algorithm: str | None,
+    enable_eplb: bool,
+    num_routed_experts: int,
+    ep_size: int,
+) -> None:
+    """Refuse an expert placement a V4.1 MoE layer cannot serve.
+
+    The layer maps the router's logical ids to the placement's slots
+    (``static_dispatch``, or MegaMoE's EPLB staging) and counts the routes, so
+    it needs attention TP1 (each rank routes its own rows) and the static
+    replica choice. MegaMoE serves any placement, replicas and online EPLB
+    included. Gluon Petit owns ``n_routed_experts / ep_size`` contiguous slots
+    per rank and takes global slot ids, so it serves a permutation of the
+    routed experts (the trivial one included, which load recording builds):
+    no redundant experts, and no online EPLB, whose replica dispatch and
+    weight moves are wired for MegaMoE only.
+
+    Args:
+        placement: The ``ExpertLocationMetadata`` the layer is built under.
+        mega_moe: The MoE backend is MegaMoE.
+        gluon_petit: The MoE backend is Gluon Petit.
+        attention_tp_size: The attention tensor-parallel size.
+        ep_dispatch_algorithm: ``--ep-dispatch-algorithm``.
+        enable_eplb: ``--enable-eplb``.
+        num_routed_experts: The model's routed experts per layer.
+        ep_size: The MoE expert-parallel size.
+
+    Raises:
+        ValueError: The placement cannot be served; the message names why.
+    """
+    if (
+        not (mega_moe or gluon_petit)
+        or attention_tp_size != 1
+        or ep_dispatch_algorithm != "static"
+    ):
+        raise ValueError(
+            "V4.1 expert placement requires MegaMoE or Gluon Petit, attention "
+            "TP1 and static replica dispatch"
+        )
+    if (
+        placement.num_logical_experts != num_routed_experts
+        or placement.ep_size != ep_size
+    ):
+        raise ValueError(
+            "V4.1 expert placement does not match the routed expert geometry"
+        )
+    if gluon_petit:
+        if enable_eplb:
+            raise ValueError(
+                "Gluon Petit serves a static V4.1 expert placement only: online "
+                "EPLB (--enable-eplb) moves experts through MegaMoE's replica "
+                "dispatch, which Petit does not have"
+            )
+        if placement.num_physical_experts != num_routed_experts:
+            raise ValueError(
+                "Gluon Petit serves a permutation of the routed experts only "
+                f"({num_routed_experts // ep_size} slots per rank); "
+                f"{placement.num_physical_experts} slots need "
+                "--ep-num-redundant-experts, which Petit has no solution for"
+            )
+
+
 class DeepseekV4MoE(nn.Module):
     def __init__(
         self,
@@ -321,21 +389,16 @@ class DeepseekV4MoE(nn.Module):
         self.static_dispatch: ExpertLocationDispatchInfo | None = None
         physical_experts = config.n_routed_experts
         if placement is not None:
-            if (
-                not self.use_mega_moe
-                or mapping.attn.tp_size != 1
-                or global_server_args_dict["ep_dispatch_algorithm"] != "static"
-            ):
-                raise ValueError(
-                    "V4.1 expert placement requires MegaMoE, attention TP1 and static replica dispatch"
-                )
-            if (
-                placement.num_logical_experts != config.n_routed_experts
-                or placement.ep_size != mapping.moe.ep_size
-            ):
-                raise ValueError(
-                    "V4.1 expert placement does not match the routed expert geometry"
-                )
+            check_v41_expert_placement(
+                placement,
+                mega_moe=self.use_mega_moe,
+                gluon_petit=self.use_gluon_petit,
+                attention_tp_size=mapping.attn.tp_size,
+                ep_dispatch_algorithm=global_server_args_dict["ep_dispatch_algorithm"],
+                enable_eplb=global_server_args_dict["enable_eplb"],
+                num_routed_experts=config.n_routed_experts,
+                ep_size=mapping.moe.ep_size,
+            )
             physical_experts = placement.num_physical_experts
             if global_server_args_dict["enable_eplb"]:
                 row_mask = placement.load_rows
@@ -444,6 +507,9 @@ class DeepseekV4MoE(nn.Module):
             persistent_max_num_tokens_per_gpu=(
                 _deepseek_v4_mega_moe_max_num_tokens() if self.use_mega_moe else None
             ),
+            # The routes reach the experts as the placement's slot ids
+            # (``_forward_routed_experts``).
+            routes_physical_experts=placement is not None,
         )
         self.topk = DeepseekV4TopK(
             top_k=config.num_experts_per_tok,
@@ -499,8 +565,7 @@ class DeepseekV4MoE(nn.Module):
                 f"{tuple(gate_up.weight.shape)} and {tuple(down.weight.shape)}"
             )
         logger.info(
-            f"Layer {self.layer_index} runs its shared expert outside MegaMoE: "
-            f"{reason}"
+            f"Layer {self.layer_index} runs its shared expert outside MegaMoE: {reason}"
         )
 
     def warmup(self) -> None:

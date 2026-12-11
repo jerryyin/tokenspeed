@@ -368,14 +368,10 @@ def test_petit_shared_parallelism(petit_args, attn_tp, dense_tp) -> None:
         ({}, {}, {}, {"ep_size": 1, "tp_size": 2}, True, "MoE tensor parallel size 1"),
         ({}, {}, {"enable_eplb": True}, {}, True, "trivial expert placement"),
         ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, "trivial expert placement"),
-        (
-            {},
-            {},
-            {"init_expert_location": "custom"},
-            {},
-            True,
-            "trivial expert placement",
-        ),
+        # The layer judges the installed placement, not the flag: a draft is
+        # built with the target's placement hidden
+        # (test_petit_layer_serves_a_placement_only_for_a_slot_router).
+        ({}, {}, {"init_expert_location": "custom"}, {}, True, None),
         ({}, {}, {}, {"quant_config": None}, True, "serialized MXFP4 expert weights"),
         ({}, {}, {}, {"activation_alpha": 1.5}, True, "nonstandard SiLU alpha"),
     ],
@@ -464,6 +460,79 @@ def test_petit_layer_constraints(
                 petit_args.chunked_prefill_size, 1024
             )
             weights.assert_called_once()
+
+
+@pytest.mark.parametrize("routes_physical_experts", [False, True])
+@pytest.mark.parametrize("installed", [False, True])
+def test_petit_layer_serves_a_placement_only_for_a_slot_router(
+    petit_args, installed, routes_physical_experts
+) -> None:
+    """Verify Petit admits an installed placement only for a caller mapping ids.
+
+    DeepSeek V4.1 maps the router's logical ids to the placement's slots
+    (static dispatch), so Petit, which takes global slot ids, serves the
+    permutation as is; a layer that routes logical ids keeps refusing it.
+    """
+    # 128 experts over EP8, every layer's experts in reverse order.
+    placement = SimpleNamespace(
+        physical_to_logical_map=torch.arange(127, -1, -1).repeat(2, 1)
+    )
+    with (
+        mock.patch.dict(
+            expert_module.global_server_args_dict,
+            mapping=petit_args.mapping,
+            enable_eplb=False,
+            ep_num_redundant_experts=0,
+            init_expert_location="placement.pt" if installed else "trivial",
+            moe_mxfp4_fp8_activation=False,
+            chunked_prefill_size=petit_args.chunked_prefill_size,
+            max_num_seqs=petit_args.max_num_seqs,
+            speculative_algorithm=petit_args.speculative_algorithm,
+            speculative_num_draft_tokens=petit_args.speculative_num_draft_tokens,
+        ),
+        mock.patch.object(
+            expert_module,
+            "_installed_expert_placement",
+            return_value=placement if installed else None,
+        ),
+        mock.patch.object(
+            expert_module,
+            "current_platform",
+            return_value=SimpleNamespace(is_cdna4=True),
+        ),
+        mock.patch.object(
+            expert_module,
+            "get_all2all_backend",
+            return_value=All2AllBackend.GLUON_PETIT,
+        ),
+        mock.patch.object(
+            expert_module, "get_moe_backend", return_value=MoeBackend.GLUON_PETIT
+        ),
+        mock.patch.object(
+            expert_module, "kernel_moe_plan", return_value={"solution": "gluon"}
+        ),
+        mock.patch.object(expert_module, "create_layer_weights"),
+    ):
+        args = dict(
+            top_k=4,
+            num_experts=128,
+            hidden_size=2880,
+            intermediate_size=3072,
+            quant_config=Mxfp4Config(
+                ignored_layers=[], is_checkpoint_mxfp4_serialized=True
+            ),
+            layer_index=0,
+            tp_rank=0,
+            tp_size=1,
+            ep_rank=0,
+            ep_size=8,
+            routes_physical_experts=routes_physical_experts,
+        )
+        if installed and not routes_physical_experts:
+            with pytest.raises(ValueError, match="this layer routes logical ids"):
+                MoELayer(**args)
+        else:
+            assert MoELayer(**args).num_experts == 128
 
 
 def _model_config(architecture: str, hf_config: PretrainedConfig) -> SimpleNamespace:
