@@ -43,6 +43,7 @@ holds (``V41Metadata.global_write_floor``).
 """
 
 import logging
+import os
 import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -447,6 +448,18 @@ class V41IndexGeometry:
     kernel_metadata: object | None
 
 
+# Opt-in: prefill attention over an E4M3 workspace with FP8 dots (vLLM's
+# mechanism as far as V4.1's cache formats allow). Histories are gathered
+# straight to E4M3; the SWA keys are written as today and cast once a batch.
+PREFILL_FP8_ENV = "TOKENSPEED_DSV41_PREFILL_FP8"
+_E4M3_MAX = 448.0
+
+
+def prefill_fp8_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_PREFILL_FP8=1`` selects the E4M3 workspace."""
+    return os.environ.get(PREFILL_FP8_ENV, "0") == "1"
+
+
 def _copy_rows(
     dst: torch.Tensor,
     target: slice | torch.Tensor | None,
@@ -550,6 +563,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             spec.compress_ratios,
         )
         self._prefill_kv: torch.Tensor | None = None
+        # The E4M3 twin of _prefill_kv when PREFILL_FP8_ENV is set: histories
+        # land there directly and SWA keys are cast into it per batch.
+        self._prefill_fp8 = prefill_fp8_enabled()
+        self._prefill_kv_fp8: torch.Tensor | None = None
         # Batch addressing per (SWA plan, compression ratio); cleared with the
         # SWA plans.
         self._prefill_layouts: dict[tuple[int, int], V41PrefillLayout] = {}
@@ -558,6 +575,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # rows. A layer reading the same owner and batch skips the history
         # gather; any global write and every layout reset clears it.
         self._prefill_kv_batch: tuple[int, V41PrefillBatch] | None = None
+        # Whether _prefill_kv_batch's histories are in the E4M3 workspace.
+        self._prefill_kv_held_fp8 = False
         # Workspace attention indices per batch, keyed by id(batch): (batch,
         # logical rows, global slots, indices). Reuse layers read their source's
         # selection tensors, so one build serves them. Index scratch: it lives
@@ -625,6 +644,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             dtype=torch.bfloat16,
             device=self.device,
         )
+        if self._prefill_fp8:
+            self._prefill_kv_fp8 = torch.empty(
+                (self._prefill_kv_rows, V41_HEAD_DIM),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
         self.forward_metadata = None
         self.forward_prefill_metadata = None
         self.forward_decode_metadata = None
@@ -3577,6 +3602,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         else:
             out = torch.zeros_like(q)
         batches = list(zip(layout.batches, layout.history_slots, strict=True))
+        # The E4M3 workspace serves the plain path only: the fused FP8-output
+        # kernel and the head exchange read the BF16 workspace.
+        fp8 = (
+            self._prefill_kv_fp8 is not None
+            and fused_decode_groups is None
+            and q.shape[1] % 64 == 0
+            and not (
+                canonical
+                and q.is_cuda
+                and index_process_group is None
+                and len(self.spec.attention_query_group) > 1
+            )
+        )
+        if fp8 != self._prefill_kv_held_fp8:
+            # Histories held in the other workspace do not count.
+            self._prefill_kv_batch = None
+            self._prefill_kv_held_fp8 = fp8
         # Run the batch whose histories the workspace still holds first, so a
         # layer after its owner reuses them even when the step needs several
         # batches. Batches write disjoint output rows; the order is the same
@@ -3595,6 +3637,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # rewritten per layer; histories only when the workspace holds
             # another owner or batch, or the owner has written new global rows.
             workspace = self._prefill_kv[: batch.kv_rows]
+            # Histories go to the attention's workspace: BF16, or E4M3.
+            histories = (
+                self._prefill_kv_fp8[: batch.kv_rows] if fp8 else workspace
+            )
             reuse = self._holds_prefill_histories(owner, batch)
             # Mark the workspace as holding this batch only once its histories
             # are complete.
@@ -3612,7 +3658,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     global_cache,
                     history_slots,
                     self.global_format,
-                    workspace[: batch.history_rows],
+                    histories[: batch.history_rows],
                 )
             elif owner >= 0 and not reuse:
                 # KVP owners exchange each request's history; every rank joins.
@@ -3631,7 +3677,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         packed,
                         compact_slots,
                         self.global_format,
-                        workspace[start : start + history_count],
+                        histories[start : start + history_count],
                     )
                     del packed, compact_slots
             # Owners of one ratio share batches, so record the owner too.
@@ -3640,6 +3686,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if rows is None:
                 # Only empty query shards: they joined the history gathers.
                 continue
+            if fp8:
+                # The batch's SWA keys, [history_rows, kv_rows), as E4M3 at
+                # unit scale (saturating: E4M3FN has no infinity).
+                histories[batch.history_rows :].copy_(
+                    workspace[batch.history_rows :].clamp(-_E4M3_MAX, _E4M3_MAX)
+                )
+                workspace = histories
             indices = (
                 self._prefill_attention_indices(batch, logical_rows, global_slots)
                 if owner >= 0
