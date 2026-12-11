@@ -70,7 +70,10 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.model_loader import get_model_architecture
 from tokenspeed.runtime.moe import eplb_algorithms
 from tokenspeed.runtime.moe.dispatch_algorithm import STATIC_EP_DISPATCH_ALGORITHMS
-from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
+from tokenspeed.runtime.moe.expert_load_rows import (
+    EXPERT_LOAD_STEP_KINDS,
+    ExpertLoadRowMask,
+)
 from tokenspeed.runtime.moe.placement_maps import (
     compute_placement_maps,
     pad_replica_table,
@@ -179,6 +182,17 @@ class ExpertLocationMetadata:
     # Which rows of the MoE input are real tokens (padded forwards carry
     # filler rows the counters must not see); enabled with the counters.
     load_rows: ExpertLoadRowMask | None = field(init=False, default=None)
+    # (kinds, layers, num_physical_experts) int64 routes of the forwards of
+    # each step kind (EXPERT_LOAD_STEP_KINDS) whose counts have left
+    # ``physical_load``; None unless the counters are split by step kind.
+    load_by_step_kind: torch.Tensor | None = field(init=False, default=None)
+    # The step kind ``physical_load`` is counting now, None before the
+    # first forward of a window.
+    _load_step_kind: int | None = field(init=False, default=None, repr=False)
+    # Forwards counted per step kind since the last reset (host ints).
+    forwards_by_step_kind: list[int] = field(
+        init=False, default_factory=lambda: [0] * len(EXPERT_LOAD_STEP_KINDS)
+    )
     # This rank's static dispatch map (layers, num_logical_experts), computed
     # on first use: only all-to-all EP under a static algorithm needs it.
     _rank_dispatch_map: torch.Tensor | None = field(
@@ -419,7 +433,12 @@ class ExpertLocationMetadata:
     # -------------------------------- load recording ---------------------------------
 
     def enable_load_recording(
-        self, mapping: Mapping, *, local_rows: bool, windowed: bool
+        self,
+        mapping: Mapping,
+        *,
+        local_rows: bool,
+        windowed: bool,
+        by_step_kind: bool = False,
     ) -> None:
         """Allocate the per-physical-expert route counters the router bumps.
 
@@ -437,6 +456,8 @@ class ExpertLocationMetadata:
             windowed: Start with recording disabled and use a device gate to
                 count only during an enabled window. Otherwise count on every
                 forward that uses this placement.
+            by_step_kind: Keep the counts of decode-only and prefill-carrying
+                steps apart (``begin_load_step``), in ``load_by_step_kind``.
         """
         self.physical_load = torch.zeros(
             (self.num_layers, self.num_physical_experts),
@@ -453,6 +474,35 @@ class ExpertLocationMetadata:
             self.load_rows.recording_enabled = torch.zeros(
                 (), dtype=torch.bool, device=self.physical_load.device
             )
+        if by_step_kind:
+            self.load_by_step_kind = torch.zeros(
+                (len(EXPERT_LOAD_STEP_KINDS), *self.physical_load.shape),
+                dtype=torch.int64,
+                device=self.physical_load.device,
+            )
+
+    def begin_load_step(self, kind: int) -> None:
+        """Count the next forward's routes as a step of ``kind``.
+
+        The router keeps bumping the one ``physical_load`` its captured
+        graphs hold; when the step kind changes, the counts so far move to
+        their kind's row of ``load_by_step_kind`` and the counters restart.
+        Two small device ops at a change of kind, none otherwise. Called by
+        the forward thread before a served forward, on the execution stream,
+        so the move lands between the forwards of the two kinds. A no-op
+        unless the counters are split by step kind.
+
+        Args:
+            kind: Index into ``EXPERT_LOAD_STEP_KINDS``
+                (``expert_load_step_kind``).
+        """
+        if self.load_by_step_kind is None:
+            return
+        if self._load_step_kind is not None and kind != self._load_step_kind:
+            self.load_by_step_kind[self._load_step_kind].add_(self.physical_load)
+            self.physical_load.zero_()
+        self._load_step_kind = kind
+        self.forwards_by_step_kind[kind] += 1
 
     def reserve_load_rows(self, max_rows: int) -> None:
         """Reserve the live-row mask for the largest MoE input any forward carries."""
@@ -465,6 +515,10 @@ class ExpertLocationMetadata:
             raise RuntimeError("expert load recording is not enabled")
         self.physical_load.zero_()
         self._logical_correction.zero_()
+        if self.load_by_step_kind is not None:
+            self.load_by_step_kind.zero_()
+            self._load_step_kind = None
+            self.forwards_by_step_kind = [0] * len(EXPERT_LOAD_STEP_KINDS)
 
     def _logical_load(self, physical: torch.Tensor) -> torch.Tensor:
         logical = logical_count_of(
@@ -486,12 +540,41 @@ class ExpertLocationMetadata:
         """
         # A copy even on a CPU device: the record must outlive the next reset.
         physical = physical_load.to(device="cpu", dtype=torch.int64, copy=True)
+        if self.load_by_step_kind is None:
+            return {
+                "physical_count": physical,
+                "logical_count": self._logical_load(physical),
+                "physical_to_logical_map": self.physical_to_logical_map_cpu.clone(),
+                "ep_rank": self.ep_rank,
+                "ep_size": self.ep_size,
+            }
+        # Split by step kind: ``physical_load`` holds the current kind's
+        # counts since its last change, the rest are in their rows.
+        by_kind = self.load_by_step_kind.to(device="cpu", dtype=torch.int64, copy=True)
+        if self._load_step_kind is not None:
+            by_kind[self._load_step_kind] += physical
+        total = by_kind.sum(0)
         return {
-            "physical_count": physical,
-            "logical_count": self._logical_load(physical),
+            "physical_count": total,
+            "logical_count": self._logical_load(total),
             "physical_to_logical_map": self.physical_to_logical_map_cpu.clone(),
             "ep_rank": self.ep_rank,
             "ep_size": self.ep_size,
+            "step_kinds": list(EXPERT_LOAD_STEP_KINDS),
+            "physical_count_by_step_kind": by_kind,
+            "logical_count_by_step_kind": torch.stack(
+                [
+                    logical_count_of(
+                        kind,
+                        self.physical_to_logical_map_cpu,
+                        self.num_logical_experts,
+                    )
+                    for kind in by_kind
+                ]
+            ),
+            "forwards_by_step_kind": torch.tensor(
+                self.forwards_by_step_kind, dtype=torch.int64
+            ),
         }
 
     # -------------------------------- construction ------------------------------------
@@ -1026,6 +1109,9 @@ def build_expert_placement(
             server_args.mapping,
             local_rows=is_causal_lm and model_class.expert_placement_local_rows,
             windowed=windowed,
+            # The EXPERT_LOAD profile's counts, by step kind; the online
+            # rebalance snapshots the counters itself and balances their sum.
+            by_step_kind=not server_args.enable_eplb,
         )
     if server_args.ep_dispatch_algorithm in STATIC_EP_DISPATCH_ALGORITHMS and (
         server_args.all2all_backend != "none"
@@ -1064,7 +1150,11 @@ def merge_expert_load_records(paths: Sequence[str | Path]) -> dict:
         ``physical_count``, the ``physical_to_logical_map`` and ``ep_size`` the
         records share, the ``ep_ranks`` merged, ``rank_count`` (``[layers,
         ep]`` routes per rank) and the per-layer ``balancedness`` (mean rank
-        load over the busiest rank's load).
+        load over the busiest rank's load). When every record splits its
+        counts by step kind, also ``step_kinds`` and the summed
+        ``logical_count_by_step_kind`` ``[kinds, layers, logical]``,
+        ``physical_count_by_step_kind`` and ``forwards_by_step_kind`` (the
+        ranks' forwards per kind, summed).
     """
     if not paths:
         raise ValueError("no expert load records to merge")
@@ -1073,8 +1163,25 @@ def merge_expert_load_records(paths: Sequence[str | Path]) -> dict:
     physical_to_logical_map: torch.Tensor | None = None
     ep_size: int | None = None
     ep_ranks: list[int] = []
+    # Per step kind, summed while every record carries them.
+    by_kind: dict[str, torch.Tensor] | None = {}
     for path in paths:
         record = torch.load(path, weights_only=True)
+        if by_kind is not None and "logical_count_by_step_kind" in record:
+            if record.get("step_kinds") != list(EXPERT_LOAD_STEP_KINDS):
+                raise ValueError(
+                    f"{path} splits its counts by step kinds "
+                    f"{record.get('step_kinds')}, not {list(EXPERT_LOAD_STEP_KINDS)}"
+                )
+            for key in (
+                "logical_count_by_step_kind",
+                "physical_count_by_step_kind",
+                "forwards_by_step_kind",
+            ):
+                value = record[key].to(torch.int64)
+                by_kind[key] = by_kind[key] + value if key in by_kind else value
+        else:
+            by_kind = None
         if physical_count is None:
             physical_count = torch.zeros_like(
                 record["physical_count"], dtype=torch.int64
@@ -1114,7 +1221,7 @@ def merge_expert_load_records(paths: Sequence[str | Path]) -> dict:
         logical_count += logical.to(torch.int64)
         ep_ranks.append(int(record["ep_rank"]))
     num_layers = physical_to_logical_map.shape[0]
-    return {
+    merged = {
         "logical_count": logical_count,
         "physical_count": physical_count,
         "physical_to_logical_map": physical_to_logical_map,
@@ -1123,6 +1230,10 @@ def merge_expert_load_records(paths: Sequence[str | Path]) -> dict:
         "rank_count": physical_count.view(num_layers, ep_size, -1).sum(-1),
         "balancedness": load_balancedness(physical_count, ep_size),
     }
+    if by_kind:
+        merged["step_kinds"] = list(EXPERT_LOAD_STEP_KINDS)
+        merged.update(by_kind)
+    return merged
 
 
 InitExpertLocationForm = Literal["trivial", "json", "directory", "file", "glob"]

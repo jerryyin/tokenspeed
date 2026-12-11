@@ -48,7 +48,40 @@ from tokenspeed_kernel.ops.moe import record_expert_load
 from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
 from tokenspeed.runtime.distributed.mapping import Mapping
 
-__all__ = ["ExpertLoadRowMask", "LayerExpertLoad"]
+__all__ = [
+    "EXPERT_LOAD_STEP_KINDS",
+    "ExpertLoadRowMask",
+    "LayerExpertLoad",
+    "expert_load_step_kind",
+]
+
+# The step kinds the load counters keep apart, by index: forwards of a step
+# that carries no prefill token, and forwards of a step that carries some (an
+# extend or mixed forward on any attention-DP rank).
+EXPERT_LOAD_STEP_KINDS = ("decode", "prefill")
+
+
+def expert_load_step_kind(
+    *,
+    is_decode_or_idle: bool,
+    dp_gathered: bool,
+    all_decode_or_idle: bool,
+) -> int:
+    """Index into ``EXPERT_LOAD_STEP_KINDS`` of a forward's step.
+
+    Every EP rank of a step waits for the same layers' slowest rank, so a
+    step's kind is the step's, not the rank's: under attention DP a rank
+    running decode rows in a step another rank fills with prefill counts as a
+    prefill-carrying step (the gathered ``all_decode_or_idle``). Without the
+    gathered metadata the rank's own forward mode decides.
+
+    Args:
+        is_decode_or_idle: This rank's forward carries no extend rows.
+        dp_gathered: The forward carries the DP group's gathered metadata.
+        all_decode_or_idle: Every rank of the DP group decodes or idles.
+    """
+    decode_only = all_decode_or_idle if dp_gathered else is_decode_or_idle
+    return 0 if decode_only else 1
 
 
 class ExpertLoadRowMask:

@@ -157,6 +157,7 @@ from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
 )
+from tokenspeed.runtime.moe.expert_load_rows import expert_load_step_kind
 from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 from tokenspeed.runtime.sampling.diagnostics import sample_with_diagnostics
 from tokenspeed.runtime.sampling.dp_sampling_config import (
@@ -2364,6 +2365,25 @@ class ModelExecutor:
         lengths = length_parts[0] if len(length_parts) == 1 else torch.cat(length_parts)
         return tokens, lengths
 
+    def _begin_expert_load_step(self, ctx: ForwardContext) -> None:
+        """Tell expert load counters split by step kind this forward's kind.
+
+        Only served forwards reach here: idle forwards, warm-up and capture
+        never change the kind (their rows are not counted either). A no-op
+        without such counters (``--expert-distribution-recorder-mode``).
+        """
+        placement = self.model_runner.expert_placement
+        if placement is None or placement.load_by_step_kind is None:
+            return
+        mode = ctx.forward_mode
+        placement.begin_load_step(
+            expert_load_step_kind(
+                is_decode_or_idle=mode is None or mode.is_decode_or_idle(),
+                dp_gathered=ctx.global_num_tokens is not None,
+                all_decode_or_idle=ctx.all_decode_or_idle,
+            )
+        )
+
     def _log_dp_sampling_route(self, bs: int, ctx: ForwardContext) -> None:
         runtime = self.dp_sampling_runtime_config
         if (
@@ -3538,6 +3558,7 @@ class ModelExecutor:
                     dp_metadata,
                     required=self.model_runner.mapping.requires_forward_coordination,
                 )
+                self._begin_expert_load_step(ctx)
                 with nvtx_range("sampling_prep", color="yellow"):
                     sampling_start = time.perf_counter() if timing_enabled else 0.0
                     sampling_info = self._build_sampling_info(bs, num_extends)
