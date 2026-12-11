@@ -322,3 +322,73 @@ def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts
     assert x["index_cache"].shape[0] == 11
     with pytest.raises(BenchmarkCaseError, match="context_lengths"):
         dsv41_generator._context_lengths({"context_lengths": [1, 2]}, 3)
+
+
+def test_dsv41_selected_persistent_needs_a_gfx950_registration() -> None:
+    with pytest.raises(BenchmarkCaseError, match="'persistent' needs a gfx950"):
+        dsv41_generator._with_selected_waves(
+            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, True
+        )
+
+
+def test_dsv41_selected_persistent_holds_both_switches_while_invoking() -> None:
+    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    before = (
+        selected._waves_default,
+        selected._persistent_default,
+        selected._persistent_pieces,
+    )
+    seen = []
+    invoke = dsv41_generator._with_selected_waves(
+        "gluon_dsv41_selected_attention_rope_gfx950",
+        lambda: seen.append(
+            (
+                selected._waves_default,
+                selected._persistent_default,
+                selected._persistent_pieces,
+            )
+        )
+        or "out",
+        True,
+        2,
+    )
+    assert invoke() == "out"
+    waves_only = dsv41_generator._with_selected_waves(
+        "gluon_dsv41_selected_attention_rope_gfx950",
+        lambda: seen.append((selected._waves_default, selected._persistent_default))
+        or "out",
+    )
+    assert waves_only() == "out"
+    assert seen == [(True, True, 2), (True, False)]
+    assert (
+        selected._waves_default,
+        selected._persistent_default,
+        selected._persistent_pieces,
+    ) == before
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"selected_kernel": "waves", "persistent_max_pieces": 2},
+        {"selected_kernel": "persistent", "persistent_max_pieces": 0},
+        {"selected_kernel": "persistent", "persistent_max_pieces": 17},
+        {"selected_kernel": "persistent", "persistent_max_pieces": True},
+    ],
+)
+def test_dsv41_selected_persistent_max_pieces_is_checked(parameters) -> None:
+    request = _request(
+        "dsv41_selected_attention",
+        {
+            "local_heads": 64,
+            "batch": 2,
+            "q_len_per_req": 6,
+            "context_length": 4096,
+            "compress_ratio": 2,
+            **parameters,
+        },
+    )
+    with pytest.raises(BenchmarkCaseError, match="persistent_max_pieces"):
+        dsv41_generator.prepare_dsv41_selected_attention(request, None)

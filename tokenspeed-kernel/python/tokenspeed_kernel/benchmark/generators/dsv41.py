@@ -321,27 +321,33 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
-_SELECTED_KERNELS = ("default", "waves")
+_SELECTED_KERNELS = ("default", "waves", "persistent")
 
 
-def _with_selected_waves(registration: str, invoke):
-    """``invoke`` with the gfx950 selected attention's eight-wave kernel on.
+def _with_selected_waves(
+    registration: str, invoke, persistent: bool = False, max_pieces=None
+):
+    """``invoke`` with the gfx950 selected attention's eight-wave kernel on
+    (and, with ``persistent``, its persistent work-list mode, the last
+    round's rows split into at most ``max_pieces`` key ranges).
 
     Only the gfx950 registrations have that kernel; any other registration is
-    not applicable. The switch is held while the call launches, so an eager
-    warmup and a graph capture both record the eight-wave kernel.
+    not applicable. The switches are held while the call launches, so an
+    eager warmup and a graph capture both record the chosen kernel.
     """
+    kind = "persistent" if persistent else "waves"
     if not registration.endswith("_gfx950"):
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
-            f"selected_kernel 'waves' needs a gfx950 registration, not {registration}",
+            f"selected_kernel '{kind}' needs a gfx950 registration, not {registration}",
         )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+        use_selected_persistent,
         use_selected_waves,
     )
 
     def invoke_waves() -> object:
-        with use_selected_waves(True):
+        with use_selected_waves(True), use_selected_persistent(persistent, max_pieces):
             return invoke()
 
     return invoke_waves
@@ -365,7 +371,10 @@ def prepare_dsv41_selected_attention(
     graph bucket of that many requests, whose rows past ``batch`` select
     nothing. ``selected_kernel`` (default ``"default"``) set to ``"waves"``
     runs the gfx950 registration with its opt-in eight-wave DMA-ring kernel
-    (``use_selected_waves``), so one suite times both kernels on one call.
+    (``use_selected_waves``), so one suite times both kernels on one call;
+    ``"persistent"`` runs that kernel's persistent work-list mode
+    (``use_selected_persistent``), with ``persistent_max_pieces`` (default
+    the launcher's) key ranges at most for a row of the last round.
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
@@ -400,6 +409,17 @@ def prepare_dsv41_selected_attention(
     if selected_kernel not in _SELECTED_KERNELS:
         raise _invalid(
             f"DSV4.1 selected_kernel must be one of {', '.join(_SELECTED_KERNELS)}"
+        )
+    max_pieces = parameters.get("persistent_max_pieces")
+    if max_pieces is not None and (
+        selected_kernel != "persistent"
+        or not isinstance(max_pieces, int)
+        or isinstance(max_pieces, bool)
+        or not 1 <= max_pieces <= 16
+    ):
+        raise _invalid(
+            "DSV4.1 persistent_max_pieces must be an integer in [1, 16] "
+            "with selected_kernel 'persistent'"
         )
     spec, kernel = _select(
         request,
@@ -496,8 +516,10 @@ def prepare_dsv41_selected_attention(
         )
 
     chosen = invoke_rope if output_rope else invoke
-    if selected_kernel == "waves":
-        chosen = _with_selected_waves(spec.name, chosen)
+    if selected_kernel in ("waves", "persistent"):
+        chosen = _with_selected_waves(
+            spec.name, chosen, selected_kernel == "persistent", max_pieces
+        )
 
     return PreparedBenchmark(
         registration=spec,
@@ -511,6 +533,7 @@ def prepare_dsv41_selected_attention(
             "output_rope": output_rope,
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
+            "persistent_max_pieces": max_pieces,
             "query_rows": query_rows,
             "live_rows": live_rows,
             "swa_ring_rows_per_request": ring_rows,
