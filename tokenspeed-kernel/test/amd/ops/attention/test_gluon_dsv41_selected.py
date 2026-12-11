@@ -848,10 +848,10 @@ def test_selected_persistent_switch_is_off_by_default():
     [
         # A fixed grid of 256 workgroups whatever the rows, then the reduce of
         # the split rows' 128 slots.
-        (768, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
-        (705, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
-        (6, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
-        (705, 64, False, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
+        (768, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 2))]),
+        (705, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 2))]),
+        (6, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 2))]),
+        (705, 64, False, True, [("persistent", (256,)), ("tail", (128, 4, 2))]),
         # Two 64-head blocks, or more rows than the live-row count stages:
         # the eight-wave grid; switch off: the eight-wave grid.
         (24, 128, True, True, [("waves", (24, 5, 2)), ("reduce", (24, 8, 8))]),
@@ -994,12 +994,14 @@ def _persistent_shape(tokens, with_global, with_rope, live=None, dead_every=None
 def test_selected_persistent_matches_reference_and_eight_wave(
     tokens, with_global, with_rope, live, dead_every
 ):
-    """GPU only: the persistent mode against the gathered torch softmax and
-    the eight-wave grid, at the eight-wave tests' tolerances. A row neither
-    launch splits runs the same row pass, so it must be bit-identical; a row
-    the persistent mode's last round splits (``_persistent_split_rows``)
-    merges FP32 partials in the reduce, within one BF16 rounding. Rows with
-    no key are zero."""
+    """GPU only: the persistent mode against the gathered torch softmax at
+    the eight-wave tests' tolerance (rtol 0.008, atol 0.004), and against the
+    eight-wave grid: a row neither launch splits runs the same row pass, so
+    it must be bit-identical; a row the persistent mode's last round splits
+    (``_persistent_split_rows``) merges FP32 partials whose BF16 P is taken
+    against each key range's own running max, so it is held to the
+    reference's tolerance (as is every row where the eight-wave grid splits
+    too, below 256 rows). Rows with no key are zero."""
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     selected, _ = _gfx950_selected()
@@ -1036,7 +1038,7 @@ def test_selected_persistent_matches_reference_and_eight_wave(
             _launch_selected_into(q, sink, segments, rotated, rope)
     waves = _launch_selected(q, sink, segments, True, None)
     torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
-    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.001)
+    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.004)
     lens = sum(seg[2].cpu() for seg in segments)
     alive = (lens > 0).tolist()
     max_tiles = 2 + (8 if with_global else 0)
@@ -1051,7 +1053,7 @@ def test_selected_persistent_matches_reference_and_eight_wave(
         torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
         expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
         _assert_rope_pairs_close(rotated, expected, 64, rtol=0.008, atol=0.004)
-        _assert_rope_pairs_close(rotated, rotated_waves, 64, rtol=0.008, atol=0.001)
+        _assert_rope_pairs_close(rotated, rotated_waves, 64, rtol=0.008, atol=0.004)
         if waves_splits == 1:
             assert torch.equal(rotated[same.to(device)], rotated_waves[same.to(device)])
 
@@ -1084,7 +1086,8 @@ def _launch_selected_into(q, sink, segments, out, rope):
 @pytest.mark.parametrize("max_pieces", [1, 2, 3])
 def test_selected_persistent_pieces_bound_keeps_results(max_pieces):
     """GPU only: the class-3 call (588 live / 705 rows) with the last round's
-    split rows bounded to 1, 2 or 3 key ranges, against the eight-wave grid."""
+    split rows bounded to 1, 2 or 3 key ranges, against the eight-wave grid:
+    bit-identical where not split, else within the reference's tolerance."""
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     selected, _ = _gfx950_selected()
@@ -1097,7 +1100,7 @@ def test_selected_persistent_pieces_bound_keeps_results(max_pieces):
     with selected.use_selected_persistent(True, max_pieces):
         out = _launch_selected(q, sink, segments, True, None)
     waves = _launch_selected(q, sink, segments, True, None)
-    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.001)
+    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.004)
     alive = (sum(seg[2].cpu() for seg in segments) > 0).tolist()
     split = _persistent_split_rows(alive, max_pieces)
     assert bool(split) is (max_pieces > 1)

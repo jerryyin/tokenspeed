@@ -68,6 +68,8 @@ _MAX_SPLITS = 16
 # The reduce splits head dims over workgroups too: one workgroup per token and
 # 16-head group alone is too few to stream a small batch's partials.
 _REDUCE_DIM_BLOCK = 64
+# The persistent mode's tail reduce: 256 dims a program (2 a 16-head group).
+_TAIL_DIM_BLOCK = 256
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
 # The opt-in eight-wave kernel (selected_waves.py) stages a row's slot list in
@@ -2184,8 +2186,9 @@ def _launch_persistent(
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )
+    # Few programs a slot: a launch with no split row is cheap.
     gluon_dsv41_selected_attention_tail_reduce_gfx950[
-        (tail_slots, triton.cdiv(heads, _BLOCK_H), _HEAD_DIM // _REDUCE_DIM_BLOCK)
+        (tail_slots, triton.cdiv(heads, _BLOCK_H), _HEAD_DIM // _TAIL_DIM_BLOCK)
     ](
         part_stats,
         part_acc,
@@ -2201,7 +2204,7 @@ def _launch_persistent(
         BLOCK_H=_BLOCK_H,
         MAX_SPLITS=_MAX_SPLITS,
         HEAD_DIM=_HEAD_DIM,
-        DIM_BLOCK=_REDUCE_DIM_BLOCK,
+        DIM_BLOCK=_TAIL_DIM_BLOCK,
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
         num_warps=4,
     )

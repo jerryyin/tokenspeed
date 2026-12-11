@@ -960,27 +960,23 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
     ``gluon_dsv41_selected_attention_tail_reduce_gfx950`` merges them. Rows
     with no key are written as zeros, as the row pass does.
     """
-    CHUNK: gl.constexpr = 512
-    chunk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
+    # Every row's live flag in one load a lane (MAX_ROWS / 512 rows each).
+    rows_layout: gl.constexpr = gl.BlockedLayout([MAX_ROWS // 512], [64], [8], [0])
     out_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [8, 1], [1, 0])
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
     block = gl.program_id(axis=0)
     per_xcd = gl.num_programs(axis=0) // XCDS
     xcd = block % XCDS
     j = block // XCDS
-    chunks = gl.cdiv(tokens, CHUNK)
 
     # The running live-row count, row by row (rows past `tokens` never count).
-    counts = gl.allocate_shared_memory(gl.int32, [MAX_ROWS // CHUNK, CHUNK], flat)
-    live_total = block * 0
-    for c in range(0, chunks):
-        rows = c * CHUNK + gl.arange(0, CHUNK, layout=chunk_layout)
-        live = _live_rows(
-            swa_lens, global_lens, rows, tokens, swa_width, global_width, HAS_GLOBAL
-        )
-        running = gl.cumsum(live, axis=0) + live_total
-        counts.index(c).store(gl.where(rows < tokens, running, 2147483647))
-        live_total += gl.sum(live, axis=0)
+    all_rows = gl.arange(0, MAX_ROWS, layout=rows_layout)
+    live = _live_rows(
+        swa_lens, global_lens, all_rows, tokens, swa_width, global_width, HAS_GLOBAL
+    )
+    counts = gl.allocate_shared_memory(gl.int32, [MAX_ROWS], flat)
+    counts.store(gl.where(all_rows < tokens, gl.cumsum(live, axis=0), 2147483647))
+    live_total = gl.sum(live, axis=0)
     gl.barrier()
 
     units = gl.cdiv(live_total, XCDS)
@@ -1010,10 +1006,7 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
         piece = gl.where(tail, j % pieces, 0)
         num_pieces = gl.where(tail, pieces, 1)
         # The rank-th live row: the rows whose running count is <= rank.
-        row = rank * 0
-        for c in range(0, chunks):
-            running = counts.index(c).load(chunk_layout)
-            row += gl.sum((running <= rank).to(gl.int32), axis=0)
+        row = gl.sum((counts.load(rows_layout) <= rank).to(gl.int32), axis=0)
         if tail & split_tail & (piece == 0):
             slot = entry_base + (j // pieces) * 4
             gl.store(slot, row)
@@ -1036,7 +1029,10 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             piece,
             num_pieces,
             part_row,
-            0,
+            # Head 0, as a value of the item (rows are never negative): the
+            # compiler then computes the row pass's lane offsets per item
+            # instead of keeping them live from before the item loop.
+            gl.minimum(row, 0),
             stride_q_t,
             stride_q_h,
             swa_page_stride,
@@ -1061,27 +1057,39 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             False,
         )
 
-    # Rows with no selected key get zeros (the row pass's output for them).
+    # Rows with no selected key get zeros (the row pass's output for them):
+    # this workgroup's rows block + i * grid, their lengths in one load.
+    ZERO_ROWS: gl.constexpr = MAX_ROWS // 256
+    zero_layout: gl.constexpr = gl.BlockedLayout([ZERO_ROWS], [64], [8], [0])
+    mine_rows = block + gl.arange(0, ZERO_ROWS, layout=zero_layout) * gl.num_programs(
+        axis=0
+    )
+    dead = (
+        _live_rows(
+            swa_lens,
+            global_lens,
+            mine_rows,
+            tokens,
+            swa_width,
+            global_width,
+            HAS_GLOBAL,
+        )
+        == 0
+    ) & (mine_rows < tokens)
     heads = gl.arange(0, 64, layout=gl.SliceLayout(1, out_layout))
     dims = gl.arange(0, 128, layout=gl.SliceLayout(0, out_layout))
     zeros = gl.zeros([64, 128], dtype=gl.bfloat16, layout=out_layout)
-    for t in range(block, tokens, gl.num_programs(axis=0)):
-        dead = (
+    for i in gl.static_range(ZERO_ROWS):
+        t = block + i * gl.num_programs(axis=0)
+        if (
             gl.sum(
-                _live_rows(
-                    swa_lens,
-                    global_lens,
-                    t + gl.arange(0, 1, layout=gl.SliceLayout(1, out_layout)),
-                    tokens,
-                    swa_width,
-                    global_width,
-                    HAS_GLOBAL,
+                gl.where(gl.arange(0, ZERO_ROWS, layout=zero_layout) == i, dead, 0).to(
+                    gl.int32
                 ),
                 axis=0,
             )
-            == 0
-        )
-        if dead:
+            > 0
+        ):
             base = (
                 out
                 + t.to(tl.int64) * stride_o_t
