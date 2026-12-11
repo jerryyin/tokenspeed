@@ -548,10 +548,24 @@ class Profiler:
                 f"{EXPERT_LOAD_RECORD_SUFFIX}",
             )
             record = self._device.dump_expert_load(record_path)
+            by_kind = record.get("physical_count_by_step_kind")
+            split = (
+                ""
+                if by_kind is None
+                else " ("
+                + ", ".join(
+                    f"{kind} steps {int(count.sum())} in {int(forwards)} forwards"
+                    for kind, count, forwards in zip(
+                        record["step_kinds"], by_kind, record["forwards_by_step_kind"]
+                    )
+                )
+                + ")"
+            )
             logger.info(
-                f"Expert load: {int(record['physical_count'].sum())} routes counted "
-                f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
-                "directory to --init-expert-location to merge every rank's record"
+                f"Expert load: {int(record['physical_count'].sum())} routes counted"
+                f"{split} on EP rank {record['ep_rank']} written to {record_path}; "
+                "pass the directory to --init-expert-location to merge every "
+                "rank's record"
             )
 
         proton_error: Exception | None = None
