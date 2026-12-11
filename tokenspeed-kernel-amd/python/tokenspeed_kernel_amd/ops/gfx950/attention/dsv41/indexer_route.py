@@ -54,9 +54,11 @@ SOURCE = "source"  # full scan that also emits candidate blocks
 CONSUMER = "consumer"  # scores the source's candidate blocks only
 
 # The one-level select splits a row over several programs when a call has at
-# most this many rows and wider rows (``_select_chunks``); there one request's
+# most 6 rows and wider rows (``_select_chunks``); there one request's 6
 # decode rows cost more one-level than two-level at every context (source).
-_SPLIT_SELECT_ROWS = 6
+# A one-row prefill window (an unbroadcast table row) does not: the fused
+# select's one workgroup a row is 1.08-1.29x the split select at 65k-1M keys.
+_ONE_REQUEST_ROWS = 6
 _SPLIT_SELECT_WIDTH = 65536
 # Consumers: cand32 + the one-level select beats the one-level scorer from
 # this many rows at every context (the cost is the candidate width's, 2,048
@@ -93,9 +95,9 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
     is the one-level path's logits tile (``tiled_index_logit_rows(columns)``).
 
     - consumer: from CONSUMER_MIN_ROWS rows;
-    - source: one request (at most 6 rows) at a table wider than 65,536 keys,
-      where the one-level select splits each row, or more rows than one
-      one-level tile holds;
+    - source: one request's 6 rows at a table wider than 65,536 keys, where
+      the one-level select splits each row, or more rows than one one-level
+      tile holds;
     - dense: never. At 2-160 requests the two-level path is 1.2-1.6x the
       one-level one at contexts up to 16k tokens and wins only from about
       64k; a captured graph cannot tell them apart.
@@ -107,7 +109,7 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
         return rows >= CONSUMER_MIN_ROWS
     if kind == SOURCE:
         return (
-            rows <= _SPLIT_SELECT_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
+            rows == _ONE_REQUEST_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
         ) or rows > int(tile_rows)
     return False
 
