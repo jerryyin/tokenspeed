@@ -970,6 +970,851 @@ def _waves_row(
     )
 
 
+# ---------------------------------------------------------------------------
+# FP8 operand mode of the eight-wave row pass (opt-in: FP8=1).
+#
+# The operands are those of vLLM's ROCm sparse MLA decode
+# (amd-kernels ``sparse_mla_decode_fp8kv_h64_d512_rot64/kernel_hg.py``, the
+# kernel vLLM's DeepSeek V4.1 backend calls), which keeps its cache as
+# per-tensor E4M3 with unit scale: E4M3 queries with an E8M0 scale a 32-dim
+# group (MXFP8, quantized here in the prologue, so the caller is unchanged),
+# QK on the scaled 16x16x128 FP8 MFMA, the keys and values of a tile as one
+# E4M3 tile at unit scale, and P as E4M3 on the scaled 32x32x64 FP8 MFMA. No
+# code is taken from it.
+#
+# TokenSpeed's cache keeps per-row block scales, so each tile is converted
+# once in LDS from the DMA ring into that E4M3 tile (replacing the BF16
+# dequant, at half its bytes):
+# - SWA rows (E4M3 x E8M0 a 32-dim group): E4M3 x 2^(e-127) re-rounded to
+#   E4M3 at unit scale; exact while the value stays in E4M3's normal range
+#   [2^-6, 448], rounded below it (subnormals down to 2^-9).
+# - Global rows (E2M1 x E4M3 a 16-dim group): the product, exact in FP32,
+#   rounded once to E4M3 (relative error at most 2^-4: the product of a
+#   1-bit and a 3-bit mantissa needs up to 5 bits).
+# Like vLLM's cache this needs |K|, |V| <= 448 (E4M3's largest finite value).
+# P is exp2(score - max + FP8_P_SHIFT) <= 2^8 rounded to E4M3 (relative error
+# at most 2^-4); the denominator sums the unrounded P. The running max and
+# the stored partial max are shifted by FP8_P_SHIFT so the reduce kernel and
+# the sink see the eight-wave kernel's (max, sum) convention.
+# ---------------------------------------------------------------------------
+
+LOG2E = gl.constexpr(1.4426950408889634)
+LN2 = gl.constexpr(0.6931471805599453)
+# P <= 2^FP8_P_SHIFT: 256 <= 448, E4M3's largest finite value.
+FP8_P_SHIFT = gl.constexpr(8.0)
+
+_QK8 = gl.constexpr(
+    gl.amd.cdna4.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[4, 2]
+    )
+)
+_PV8 = gl.constexpr(
+    gl.amd.cdna4.AMDMFMALayout(
+        version=4, instr_shape=[32, 32, 64], transposed=True, warps_per_cta=[2, 4]
+    )
+)
+# The E4M3 tile [64 keys, 512 dims] in LDS: 32-byte runs of dims, then rows
+# 1, 2, 4, dims 32 .. 256, rows 16, 8, 32, with 32 bytes of padding a KiB
+# (AITER's bank-conflict-free order for the K ds_read_b128 and the V
+# transposed ds_read_b64_tr_b8 passes, as dense_prefill_fp8 uses it).
+_TILE8 = gl.constexpr(
+    gl.PaddedSharedLayout(
+        [[1024, 32]],
+        [
+            [0, 1],
+            [0, 2],
+            [0, 4],
+            [0, 8],
+            [0, 16],
+            [1, 0],
+            [2, 0],
+            [4, 0],
+            [0, 32],
+            [0, 64],
+            [0, 128],
+            [0, 256],
+            [16, 0],
+            [8, 0],
+            [32, 0],
+        ],
+        [],
+        [64, 512],
+    )
+)
+_P8 = gl.constexpr(gl.PaddedSharedLayout.with_identity_for([[64, 16]], [64, 64], [1, 0]))
+
+
+@gluon.jit
+def _q_chunk_fp8(x, Q_OP: gl.constexpr, SCALE_LAYOUT: gl.constexpr):
+    """One 128-dim chunk of BF16 queries [64, 128] as MXFP8: E4M3 values in
+    the QK MFMA's A layout and their E8M0 scale a 32-dim group [64, 4]. The
+    scale 2^e puts each group's largest |q| in [128, 256)."""
+    x = x.to(gl.float32)
+    groups = gl.reshape(x, [64, 4, 32])
+    amax = gl.max(gl.abs(groups), axis=2)
+    exponent = ((amax.to(gl.int32, bitcast=True) >> 23) & 255) - 127 - 7
+    exponent = gl.where(amax > 0.0, gl.maximum(exponent, -127), 0)
+    inverse = ((127 - exponent) << 23).to(gl.float32, bitcast=True)
+    scaled = gl.reshape(groups * inverse[:, :, None], [64, 128])
+    q8 = gl.convert_layout(scaled.to(gl.float8e4nv), Q_OP)
+    scale = gl.convert_layout((exponent + 127).to(gl.uint8), SCALE_LAYOUT)
+    return q8, scale
+
+
+@gluon.jit
+def _row_queries_fp8(
+    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+):
+    """The row's 64 queries as four MXFP8 128-dim chunks (values, scales); a
+    row without keys reads none."""
+    q_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=_QK8, k_width=16)
+    scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(q_op, [64, 4])
+    load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [8, 1], [1, 0])
+    heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, load_layout))
+    dims = gl.arange(0, 128, layout=gl.SliceLayout(0, load_layout))
+    rows = (
+        q
+        + token_idx.to(tl.int64) * stride_q_t
+        + heads[:, None].to(tl.int64) * stride_q_h
+        + dims[None, :]
+    )
+    mask = ((heads < num_heads) & (tiles > 0))[:, None]
+    x0 = gl.load(rows, mask=mask, other=0.0)
+    x1 = gl.load(rows + 128, mask=mask, other=0.0)
+    x2 = gl.load(rows + 2 * 128, mask=mask, other=0.0)
+    x3 = gl.load(rows + 3 * 128, mask=mask, other=0.0)
+    q0, s0 = _q_chunk_fp8(x0, q_op, scale_layout)
+    q1, s1 = _q_chunk_fp8(x1, q_op, scale_layout)
+    q2, s2 = _q_chunk_fp8(x2, q_op, scale_layout)
+    q3, s3 = _q_chunk_fp8(x3, q_op, scale_layout)
+    return q0, q1, q2, q3, s0, s1, s2, s3
+
+
+@gluon.jit
+def _e2m1_pair_fp8(pair, scale):
+    """One byte's two E2M1 values (an FP32 pair in an int64) times their E4M3
+    scale, exact in FP32, rounded once to E4M3 (as bytes)."""
+    low = (pair & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True) * scale
+    high = (pair >> 32).to(gl.int32).to(gl.float32, bitcast=True) * scale
+    return (
+        low.to(gl.float8e4nv).to(gl.uint8, bitcast=True),
+        high.to(gl.float8e4nv).to(gl.uint8, bitcast=True),
+    )
+
+
+@gluon.jit
+def _global_rows_fp8(values, scales):
+    """E2M1 (even dim in the low nibble) times E4M3 into E4M3 bytes [64, 512]:
+    ``selected.py``'s ``_dequant_global_rows`` with one E4M3 rounding of the
+    FP32 product instead of one BF16 rounding."""
+    scale = scales.to(tl.float8e4nv, bitcast=True).to(gl.float32)
+    values, scale = gl.broadcast(values, scale[:, :, :, None])
+    byte0, byte1, byte2, byte3 = gl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
+        "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]",
+        "=&v,=&v,=&v,=&v,v",
+        [values],
+        dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
+        is_pure=True,
+        pack=1,
+    )
+    low0, high0 = _e2m1_pair_fp8(byte0, scale)
+    low1, high1 = _e2m1_pair_fp8(byte1, scale)
+    low2, high2 = _e2m1_pair_fp8(byte2, scale)
+    low3, high3 = _e2m1_pair_fp8(byte3, scale)
+    low = gl.join(gl.join(low0, low2), gl.join(low1, low3))
+    high = gl.join(gl.join(high0, high2), gl.join(high1, high3))
+    kv = gl.join(low, high)
+    return kv.reshape([kv.shape[0], 512])
+
+
+@gluon.jit
+def _swa_word_bytes(pair):
+    """An FP32 pair (an int64) as two E4M3 bytes."""
+    low = (pair & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True)
+    high = (pair >> 32).to(gl.int32).to(gl.float32, bitcast=True)
+    return (
+        low.to(gl.float8e4nv).to(gl.uint8, bitcast=True),
+        high.to(gl.float8e4nv).to(gl.uint8, bitcast=True),
+    )
+
+
+@gluon.jit
+def _swa_words_fp8(words, factor):
+    """Words of four E4M3 bytes times their power-of-two factor, rounded back
+    to E4M3 bytes [..., 16 bytes a lane's 4 words]: each
+    v_cvt_scalef32_pk_f32_fp8 upcasts two bytes (op_sel picks the word's
+    half) with the factor folded in (exact: a power of two)."""
+    pair0, pair1 = gl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp8 $0, $2, $3\n"
+        "v_cvt_scalef32_pk_f32_fp8 $1, $2, $3 op_sel:[1,0,0]",
+        "=&v,=&v,v,v",
+        [words, factor],
+        dtype=(gl.int64, gl.int64),
+        is_pure=True,
+        pack=1,
+    )
+    byte0, byte1 = _swa_word_bytes(pair0)
+    byte2, byte3 = _swa_word_bytes(pair1)
+    # join appends its new axis last, so [.., inner, outer] flattens as
+    # (inner 0: byte0, byte1), (inner 1: byte2, byte3) in this order.
+    kv = gl.join(gl.join(byte0, byte2), gl.join(byte1, byte3))
+    return kv.reshape([kv.shape[0], kv.shape[1], kv.shape[2], 16])
+
+
+@gluon.jit
+def _convert_tile_fp8(
+    swa_ids,
+    global_ids,
+    absolute,
+    swa_tiles,
+    ring_values,
+    ring_scales,
+    ring_slot,
+    tile8,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    RING_LINEAR3: gl.constexpr,
+    RING_LINEAR4: gl.constexpr,
+    RING_LINEAR5: gl.constexpr,
+    SWA_RAW: gl.constexpr,
+    GLOBAL_RAW: gl.constexpr,
+    GLOBAL_RAW5: gl.constexpr,
+):
+    """The ring slot's raw tile as the E4M3 tile [64, 512] at unit scale
+    (``_dequant_tile``'s reads; rows that are not selected are zero)."""
+    values = ring_values.index(ring_slot)
+    scales = ring_scales.index(ring_slot)
+    if absolute < swa_tiles:
+        row_layout: gl.constexpr = gl.SliceLayout(
+            1, gl.SliceLayout(2, gl.SliceLayout(3, SWA_RAW))
+        )
+        scale_layout: gl.constexpr = gl.SliceLayout(2, gl.SliceLayout(3, SWA_RAW))
+        valid = swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)).load(row_layout) >= 0
+        # [row, scale group, half, word]: a lane's 16 bytes as 4 words.
+        swa_words = values.reinterpret(gl.int32, [64, 16, 2, 4], RING_LINEAR4).load(
+            SWA_RAW
+        )
+        swa_words = swa_words & gl.where(valid, -1, 0)[:, None, None, None]
+        scale = scales.slice(0, 16, dim=1).load(scale_layout)
+        # E8M0 127 is 1.0: a stale byte could be the NaN code 255.
+        scale = gl.where(valid[:, None], scale, 127)
+        # 2^(e - 127) as FP32 bits (E8M0 0, 2^-127, reads as 0).
+        factor = (scale.to(gl.int32) << 23).to(gl.float32, bitcast=True)
+        factor, swa_words = gl.broadcast(factor[:, :, None, None], swa_words)
+        tile8.store(_swa_words_fp8(swa_words, factor).reshape([64, 512]))
+    else:
+        if HAS_GLOBAL:
+            row_layout_g: gl.constexpr = gl.SliceLayout(
+                1, gl.SliceLayout(2, gl.SliceLayout(3, GLOBAL_RAW))
+            )
+            valid_g = (
+                global_ids.index(
+                    gl.minimum(absolute - swa_tiles, GLOBAL_TILES - 1)
+                ).load(row_layout_g)
+                >= 0
+            )
+            keep = gl.where(valid_g, -1, 0)
+            words = (
+                values.reinterpret(gl.int32, [64, 2, 16, 2, 2], RING_LINEAR5)
+                .slice(0, 1, dim=1)
+                .load(GLOBAL_RAW5)
+            )
+            words = gl.convert_layout(words.reshape([64, 16, 2, 2]), GLOBAL_RAW)
+            scale_g = (
+                scales.reinterpret(gl.uint8, [64, 16, 2], RING_LINEAR3)
+                .load(gl.SliceLayout(3, GLOBAL_RAW))
+                .to(gl.int32)
+            )
+            words = words & keep[:, None, None, None]
+            scale_g = (scale_g & keep[:, None, None]).to(gl.uint8)
+            tile8.store(_global_rows_fp8(words, scale_g))
+
+
+@gluon.jit
+def _attend_fp8_tile(
+    tile8,
+    p_shared,
+    alpha_shared,
+    max_shared,
+    valid_rows,
+    q0,
+    q1,
+    q2,
+    q3,
+    s0,
+    s1,
+    s2,
+    s3,
+    score_scale,
+    max_value,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    PAIR_LAYOUT: gl.constexpr,
+):
+    """Fold the E4M3 tile into the online softmax of all 64 heads (log2
+    units): S = Q K^T on the scaled 16x16x128 MFMA (wave (g, k): heads
+    16 g.., keys 32 k..), the pair's maxima through LDS, P as E4M3 and the
+    rescale factors through LDS, then O += P V on the scaled 32x32x64 MFMA
+    (wave (h, d): heads 32 h.., dims 32 d.. of each 128-dim chunk)."""
+    k_op: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=_QK8, k_width=16)
+    p_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=_PV8, k_width=16)
+    v_op: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=_PV8, k_width=16)
+    keys = tile8.permute([1, 0])
+    scores = gl.zeros([64, 64], dtype=gl.float32, layout=_QK8)
+    scores = gl.amd.cdna4.mfma_scaled(
+        q0,
+        s0,
+        "e4m3",
+        keys.slice(0, 128, dim=0).load(k_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        scores,
+    )
+    scores = gl.amd.cdna4.mfma_scaled(
+        q1,
+        s1,
+        "e4m3",
+        keys.slice(128, 128, dim=0).load(k_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        scores,
+    )
+    scores = gl.amd.cdna4.mfma_scaled(
+        q2,
+        s2,
+        "e4m3",
+        keys.slice(256, 128, dim=0).load(k_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        scores,
+    )
+    scores = gl.amd.cdna4.mfma_scaled(
+        q3,
+        s3,
+        "e4m3",
+        keys.slice(384, 128, dim=0).load(k_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        scores,
+    )
+    scores = scores * score_scale
+    scores = gl.where(valid_rows[None, :], scores, -float("inf"))
+    max_shared.store(_wave_key_maxima(scores, 64, 64))
+    gl.barrier()
+    tile_max = gl.convert_layout(
+        gl.max(max_shared.load(PAIR_LAYOUT), axis=1), gl.SliceLayout(1, _QK8)
+    )
+    next_max = gl.maximum(max_value, tile_max)
+    safe_next_max = gl.where(next_max > -float("inf"), next_max, 0.0)
+    previous_scale = gl.exp2(max_value - safe_next_max)
+    probabilities = gl.exp2(scores - (safe_next_max - FP8_P_SHIFT)[:, None])
+    denominator = gl.convert_layout(
+        previous_scale, gl.SliceLayout(1, denominator.type.layout)
+    )[:, None] * denominator + _wave_key_sums(probabilities, 64, 64)
+    p_shared.store(probabilities.to(gl.float8e4nv).to(gl.uint8, bitcast=True))
+    alpha_shared.store(previous_scale)
+    # P and the rescale factors are complete (the pair's next writes come
+    # after the tile loop's barriers).
+    gl.barrier()
+    alpha = alpha_shared.load(gl.SliceLayout(1, _PV8))
+    p8 = p_shared.load(p_op).to(gl.float8e4nv, bitcast=True)
+    acc0 = gl.amd.cdna4.mfma_scaled(
+        p8,
+        None,
+        "e4m3",
+        tile8.slice(0, 128, dim=1).load(v_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        acc0 * alpha[:, None],
+    )
+    acc1 = gl.amd.cdna4.mfma_scaled(
+        p8,
+        None,
+        "e4m3",
+        tile8.slice(128, 128, dim=1).load(v_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        acc1 * alpha[:, None],
+    )
+    acc2 = gl.amd.cdna4.mfma_scaled(
+        p8,
+        None,
+        "e4m3",
+        tile8.slice(256, 128, dim=1).load(v_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        acc2 * alpha[:, None],
+    )
+    acc3 = gl.amd.cdna4.mfma_scaled(
+        p8,
+        None,
+        "e4m3",
+        tile8.slice(384, 128, dim=1).load(v_op).to(gl.float8e4nv, bitcast=True),
+        None,
+        "e4m3",
+        acc3 * alpha[:, None],
+    )
+    return next_max, denominator, acc0, acc1, acc2, acc3
+
+
+@gluon.jit
+def _row_state_fp8(sink, single):
+    """The FP8 pass's start (log2 units): one split starts at the sink, whose
+    weight relative to max - FP8_P_SHIFT is 2^FP8_P_SHIFT = 256."""
+    max_value = gl.where(single, sink * LOG2E, -float("inf"))
+    denominator = _wave_key_sums(
+        gl.zeros([64, 64], dtype=gl.float32, layout=_QK8), 64, 64
+    )
+    first_wave = gl.arange(0, 2, layout=gl.SliceLayout(0, denominator.type.layout)) == 0
+    denominator += gl.where(single & first_wave, 256.0, 0.0)[None, :]
+    acc0 = gl.zeros([64, 128], dtype=gl.float32, layout=_PV8)
+    acc1 = gl.zeros([64, 128], dtype=gl.float32, layout=_PV8)
+    acc2 = gl.zeros([64, 128], dtype=gl.float32, layout=_PV8)
+    acc3 = gl.zeros([64, 128], dtype=gl.float32, layout=_PV8)
+    return max_value, denominator, acc0, acc1, acc2, acc3
+
+
+@gluon.jit
+def _row_tiles_fp8(
+    swa_cache,
+    swa_page_stride,
+    swa_ids,
+    global_cache,
+    global_page_stride,
+    global_ids,
+    tiles,
+    tile_begin,
+    swa_tiles,
+    ring_values,
+    ring_scales,
+    tile8,
+    p_shared,
+    alpha_shared,
+    max_shared,
+    q0,
+    q1,
+    q2,
+    q3,
+    s0,
+    s1,
+    s2,
+    s3,
+    score_scale,
+    max_value,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+):
+    """``_row_tiles`` with the E4M3 tile: wait for a tile, convert it, issue
+    the tile two ahead, attend; then wait for every copy."""
+    pair_layout: gl.constexpr = _pair_layout(
+        gl.to_linear_layout(gl.SliceLayout(1, _QK8), [64])
+    )
+    score_row_layout: gl.constexpr = gl.SliceLayout(0, _QK8)
+    value_dma: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 16], [2, 2, 16], [8, 1, 1], [2, 1, 0]
+    )
+    scale_dma: gl.constexpr = gl.BlockedLayout([1, 4], [8, 8], [8, 1], [1, 0])
+    # SWA words [row, scale group, half, word]: a lane's 16 bytes.
+    swa_raw: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1, 4], [2, 16, 2, 1], [8, 1, 1, 1], [3, 2, 1, 0]
+    )
+    global_raw: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 2, 2], [4, 16, 1, 1], [8, 1, 1, 1], [3, 2, 1, 0]
+    )
+    global_raw5: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1, 2, 2], [4, 1, 16, 1, 1], [8, 1, 1, 1, 1], [4, 3, 2, 1, 0]
+    )
+    ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
+    ring_linear4: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[3, 2, 1, 0])
+    ring_linear5: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[4, 3, 2, 1, 0])
+    for tile in range(0, tiles):
+        ring_slot = tile % 2
+        absolute = tile_begin + tile
+        # This thread's copies of `tile` are done; the barrier makes every
+        # thread's visible and ends the previous tile's reads of the E4M3 tile.
+        gl.amd.cdna4.async_copy.wait_group(1)
+        gl.barrier()
+        _convert_tile_fp8(
+            swa_ids,
+            global_ids,
+            absolute,
+            swa_tiles,
+            ring_values,
+            ring_scales,
+            ring_slot,
+            tile8,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+            ring_linear3,
+            ring_linear4,
+            ring_linear5,
+            swa_raw,
+            global_raw,
+            global_raw5,
+        )
+        # The E4M3 tile is complete and the ring slot is free again.
+        gl.barrier()
+        _issue_tile(
+            swa_cache,
+            swa_page_stride,
+            swa_ids,
+            global_cache,
+            global_page_stride,
+            global_ids,
+            tile + 2,
+            tiles,
+            tile_begin,
+            swa_tiles,
+            ring_values,
+            ring_scales,
+            ring_slot,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+            value_dma,
+            scale_dma,
+        )
+        if absolute < swa_tiles:
+            ids_row = swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)).load(
+                score_row_layout
+            )
+        else:
+            ids_row = global_ids.index(
+                gl.minimum(absolute - swa_tiles, GLOBAL_TILES - 1)
+            ).load(score_row_layout)
+        max_value, denominator, acc0, acc1, acc2, acc3 = _attend_fp8_tile(
+            tile8,
+            p_shared,
+            alpha_shared,
+            max_shared,
+            ids_row >= 0,
+            q0,
+            q1,
+            q2,
+            q3,
+            s0,
+            s1,
+            s2,
+            s3,
+            score_scale,
+            max_value,
+            denominator,
+            acc0,
+            acc1,
+            acc2,
+            acc3,
+            pair_layout,
+        )
+    gl.amd.cdna4.async_copy.wait_group(0)
+    return max_value, denominator, acc0, acc1, acc2, acc3
+
+
+@gluon.jit
+def _row_store_fp8(
+    out,
+    part_stats,
+    part_acc,
+    active_flag,
+    token_idx,
+    split_idx,
+    single,
+    part_row,
+    head_base,
+    max_value,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    stride_o_t,
+    stride_o_h,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope,
+    ROPE_DIM: gl.constexpr,
+):
+    """``_row_store`` for the FP8 pass: the stored partial max is the natural
+    log of the reference P is relative to (max - FP8_P_SHIFT, log2 units)."""
+    head_layout: gl.constexpr = gl.SliceLayout(1, _QK8)
+    score_heads = head_base + gl.arange(0, 64, layout=head_layout)
+    valid_heads = score_heads < num_heads
+    rope_row = rope_cos_sin
+    if ROPE_DIM > 0:
+        rope_row += (
+            gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+            * stride_rope
+        )
+    out_heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _OUT_LAYOUT))
+    out_base = out + token_idx.to(tl.int64) * stride_o_t
+    denominator = gl.convert_layout(gl.sum(denominator, axis=1), head_layout)
+    scale = gl.convert_layout(
+        gl.where(denominator > 0.0, 1.0 / denominator, 0.0), gl.SliceLayout(1, _PV8)
+    )
+    if not single:
+        stats = part_stats + (part_row * num_heads + score_heads) * 2
+        gl.store(stats, (max_value - FP8_P_SHIFT) * LN2, mask=valid_heads)
+        gl.store(stats + 1, denominator, mask=valid_heads)
+        if split_idx == 0:
+            # Every 16-head group is computed: the reduce merges all four.
+            gl.store(active_flag, 15)
+    _store_all_heads_chunk(
+        acc0,
+        scale,
+        0,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        128,
+        ROPE_DIM,
+        _OUT_LAYOUT,
+    )
+    _store_all_heads_chunk(
+        acc1,
+        scale,
+        128,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        128,
+        ROPE_DIM,
+        _OUT_LAYOUT,
+    )
+    _store_all_heads_chunk(
+        acc2,
+        scale,
+        2 * 128,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        128,
+        ROPE_DIM,
+        _OUT_LAYOUT,
+    )
+    _store_all_heads_chunk(
+        acc3,
+        scale,
+        3 * 128,
+        out_base,
+        stride_o_h,
+        part_acc,
+        part_row,
+        out_heads,
+        num_heads,
+        single,
+        rope_row,
+        128,
+        ROPE_DIM,
+        _OUT_LAYOUT,
+    )
+
+
+@gluon.jit
+def _waves_row_fp8(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    attn_sink,
+    out,
+    part_stats,
+    part_acc,
+    active_flag,
+    token_idx,
+    split_idx,
+    num_splits,
+    part_row,
+    head_base,
+    stride_q_t,
+    stride_q_h,
+    swa_page_stride,
+    swa_slot_stride,
+    swa_width,
+    global_page_stride,
+    global_slot_stride,
+    global_width,
+    stride_o_t,
+    stride_o_h,
+    softmax_scale,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """``_waves_row`` with FP8 operands (see the section comment)."""
+    ring_linear2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
+
+    single = num_splits == 1
+    swa_tiles, tile_begin, tiles, swa_bound, global_bound = _row_extent(
+        swa_lens,
+        global_lens,
+        token_idx,
+        split_idx,
+        num_splits,
+        swa_width,
+        global_width,
+        HAS_GLOBAL,
+    )
+    swa_row = token_idx.to(tl.int64) * swa_slot_stride
+    if HAS_GLOBAL:
+        global_row = token_idx.to(tl.int64) * global_slot_stride
+    else:
+        global_row = token_idx.to(tl.int64) * 0
+
+    ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], ring_linear3)
+    ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
+    tile8 = gl.allocate_shared_memory(gl.uint8, [64, 512], _TILE8)
+    p_shared = gl.allocate_shared_memory(gl.uint8, [64, 64], _P8)
+    alpha_shared = gl.allocate_shared_memory(
+        gl.float32, [64], gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    )
+    max_shared = gl.allocate_shared_memory(
+        gl.float32, [64, 2], gl.SwizzledSharedLayout(1, 1, 1, order=[0, 1])
+    )
+    swa_ids = _stage_ids(
+        swa_slots, swa_row, swa_bound, swa_width, swa_capacity, SWA_TILES, _IDS_LAYOUT
+    )
+    if HAS_GLOBAL:
+        global_ids = _stage_ids(
+            global_slots,
+            global_row,
+            global_bound,
+            global_width,
+            global_capacity,
+            GLOBAL_TILES,
+            _IDS_LAYOUT,
+        )
+    else:
+        global_ids = swa_ids
+    gl.barrier()
+
+    score_heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _QK8))
+    sink = gl.load(attn_sink + score_heads, mask=score_heads < num_heads, other=0.0).to(
+        gl.float32
+    )
+    q0, q1, q2, q3, s0, s1, s2, s3 = _row_queries_fp8(
+        q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+    )
+    max_value, denominator, acc0, acc1, acc2, acc3 = _row_state_fp8(sink, single)
+
+    if tiles > 0:
+        _row_first_tiles(
+            swa_cache,
+            swa_page_stride,
+            swa_ids,
+            global_cache,
+            global_page_stride,
+            global_ids,
+            tiles,
+            tile_begin,
+            swa_tiles,
+            ring_values,
+            ring_scales,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+        )
+        max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_fp8(
+            swa_cache,
+            swa_page_stride,
+            swa_ids,
+            global_cache,
+            global_page_stride,
+            global_ids,
+            tiles,
+            tile_begin,
+            swa_tiles,
+            ring_values,
+            ring_scales,
+            tile8,
+            p_shared,
+            alpha_shared,
+            max_shared,
+            q0,
+            q1,
+            q2,
+            q3,
+            s0,
+            s1,
+            s2,
+            s3,
+            softmax_scale * LOG2E,
+            max_value,
+            denominator,
+            acc0,
+            acc1,
+            acc2,
+            acc3,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+        )
+
+    _row_store_fp8(
+        out,
+        part_stats,
+        part_acc,
+        active_flag,
+        token_idx,
+        split_idx,
+        single,
+        part_row,
+        head_base,
+        max_value,
+        denominator,
+        acc0,
+        acc1,
+        acc2,
+        acc3,
+        stride_o_t,
+        stride_o_h,
+        num_heads,
+        rope_positions,
+        rope_cos_sin,
+        stride_rope,
+        ROPE_DIM,
+    )
+
+
 @gluon.jit(launch_metadata=_waves_metadata)
 def gluon_dsv41_selected_attention_waves_gfx950(
     q,
@@ -1005,6 +1850,7 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    FP8: gl.constexpr = 0,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -1013,47 +1859,89 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     token_idx = gl.program_id(axis=0)
     split_idx = gl.program_id(axis=1)
     num_splits = gl.num_programs(axis=1)
-    _waves_row(
-        q,
-        swa_cache,
-        swa_slots,
-        swa_lens,
-        global_cache,
-        global_slots,
-        global_lens,
-        attn_sink,
-        out,
-        part_stats,
-        part_acc,
-        part_active + token_idx * gl.num_programs(axis=2) + gl.program_id(axis=2),
-        token_idx,
-        split_idx,
-        num_splits,
-        (token_idx * num_splits + split_idx).to(tl.int64),
-        gl.program_id(axis=2) * 64,
-        stride_q_t,
-        stride_q_h,
-        swa_page_stride,
-        swa_slot_stride,
-        swa_width,
-        global_page_stride,
-        global_slot_stride,
-        global_width,
-        stride_o_t,
-        stride_o_h,
-        softmax_scale,
-        swa_capacity,
-        global_capacity,
-        num_heads,
-        rope_positions,
-        rope_cos_sin,
-        stride_rope,
-        HAS_GLOBAL,
-        SWA_TILES,
-        GLOBAL_TILES,
-        ROPE_DIM,
-        True,
-    )
+    if FP8:
+        _waves_row_fp8(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            attn_sink,
+            out,
+            part_stats,
+            part_acc,
+            part_active + token_idx * gl.num_programs(axis=2) + gl.program_id(axis=2),
+            token_idx,
+            split_idx,
+            num_splits,
+            (token_idx * num_splits + split_idx).to(tl.int64),
+            gl.program_id(axis=2) * 64,
+            stride_q_t,
+            stride_q_h,
+            swa_page_stride,
+            swa_slot_stride,
+            swa_width,
+            global_page_stride,
+            global_slot_stride,
+            global_width,
+            stride_o_t,
+            stride_o_h,
+            softmax_scale,
+            swa_capacity,
+            global_capacity,
+            num_heads,
+            rope_positions,
+            rope_cos_sin,
+            stride_rope,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+            ROPE_DIM,
+        )
+    else:
+        _waves_row(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            attn_sink,
+            out,
+            part_stats,
+            part_acc,
+            part_active + token_idx * gl.num_programs(axis=2) + gl.program_id(axis=2),
+            token_idx,
+            split_idx,
+            num_splits,
+            (token_idx * num_splits + split_idx).to(tl.int64),
+            gl.program_id(axis=2) * 64,
+            stride_q_t,
+            stride_q_h,
+            swa_page_stride,
+            swa_slot_stride,
+            swa_width,
+            global_page_stride,
+            global_slot_stride,
+            global_width,
+            stride_o_t,
+            stride_o_h,
+            softmax_scale,
+            swa_capacity,
+            global_capacity,
+            num_heads,
+            rope_positions,
+            rope_cos_sin,
+            stride_rope,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+            ROPE_DIM,
+            True,
+        )
 
 
 # The persistent work-list mode (opt-in): PERSISTENT_CTAS workgroups over

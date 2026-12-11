@@ -54,6 +54,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
 __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
     "selected_waves_plan",
+    "use_selected_fp8",
     "use_selected_persistent",
     "use_selected_waves",
 ]
@@ -88,6 +89,10 @@ _PERSISTENT_ENV = "TOKENSPEED_DSV41_SELECTED_PERSISTENT"
 _PERSISTENT_MAX_PIECES = 16
 _persistent_default = os.environ.get(_PERSISTENT_ENV, "0") == "1"
 _persistent_pieces = _PERSISTENT_MAX_PIECES
+# The eight-wave kernel's opt-in FP8 operand mode (selected_waves.py,
+# _waves_row_fp8): E4M3 queries, keys, values and P on the scaled FP8 MFMAs.
+_FP8_ENV = "TOKENSPEED_DSV41_SELECTED_FP8"
+_fp8_default = os.environ.get(_FP8_ENV, "0") == "1"
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -120,6 +125,20 @@ def use_selected_persistent(enabled, max_pieces=None):
         yield
     finally:
         _persistent_default, _persistent_pieces = saved
+
+
+@contextlib.contextmanager
+def use_selected_fp8(enabled):
+    """Make eight-wave launches that pass no ``fp8`` run (or not) the FP8
+    operand mode inside the block; the default is
+    ``TOKENSPEED_DSV41_SELECTED_FP8`` at import (off unless "1"). It applies
+    only where the eight-wave grid kernel runs (not the persistent mode)."""
+    global _fp8_default
+    saved, _fp8_default = _fp8_default, bool(enabled)
+    try:
+        yield
+    finally:
+        _fp8_default = saved
 
 
 @contextlib.contextmanager
@@ -1682,6 +1701,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     *,
     waves=None,
     persistent=None,
+    fp8=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
@@ -1695,7 +1715,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     same split rule and reduce kernel. ``persistent=True`` (or ``None`` with
     ``TOKENSPEED_DSV41_SELECTED_PERSISTENT=1`` / ``use_selected_persistent``)
     runs that kernel's persistent work-list mode where
-    ``selected_persistent_applies`` allows it.
+    ``selected_persistent_applies`` allows it. ``fp8=True`` (or ``None`` with
+    ``TOKENSPEED_DSV41_SELECTED_FP8=1`` / ``use_selected_fp8(True)``) runs the
+    eight-wave grid kernel with FP8 operands (selected_waves.py's FP8 mode:
+    E4M3 queries, keys, values and P; it needs |K|, |V| <= 448, as vLLM's
+    per-tensor E4M3 cache does) where it runs and the persistent mode does
+    not.
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
@@ -1859,6 +1884,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_cos_sin,
             plan,
             _persistent_default if persistent is None else persistent,
+            _fp8_default if fp8 is None else fp8,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -1986,8 +2012,10 @@ def _launch_waves(
     rope_cos_sin,
     plan,
     persistent=False,
+    fp8=False,
 ):
-    """Launch the eight-wave kernel (and the reduce for split rows)."""
+    """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
+    its FP8 operand mode."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2070,6 +2098,7 @@ def _launch_waves(
         SWA_TILES=swa_tiles,
         GLOBAL_TILES=global_tiles,
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        **({"FP8": 1} if fp8 else {}),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )

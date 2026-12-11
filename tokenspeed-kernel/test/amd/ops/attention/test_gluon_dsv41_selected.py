@@ -1251,3 +1251,239 @@ def test_default_selected_matches_reference_on_waves_shapes(
         out = rotated
     if live is not None:
         assert torch.count_nonzero(out[live:]).item() == 0
+
+
+# The eight-wave kernel's opt-in FP8 operand mode (selected_waves.py,
+# _waves_row_fp8): device-free checks of its switch, dispatch and compiled
+# resources, then GPU checks against an emulation of its quantization and
+# against the torch reference.
+
+
+def test_selected_fp8_switch_is_off_by_default():
+    selected, _ = _gfx950_selected()
+    import os
+
+    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8", "0") == "1"
+    assert selected._fp8_default is expected
+    with selected.use_selected_fp8(True):
+        assert selected._fp8_default is True
+        with selected.use_selected_fp8(False):
+            assert selected._fp8_default is False
+        assert selected._fp8_default is True
+    assert selected._fp8_default is expected
+
+
+@pytest.mark.parametrize(
+    ("waves", "fp8", "persistent", "expected"),
+    [
+        (True, True, False, {"FP8": 1}),
+        (True, False, False, {}),
+        (True, None, False, {}),
+        (False, True, False, None),  # the four-wave kernel has no FP8 mode
+        (True, True, True, None),  # nor has the persistent mode
+    ],
+)
+def test_selected_fp8_dispatch(monkeypatch, waves, fp8, persistent, expected):
+    """fp8=True sends the eight-wave grid kernel FP8=1 and nothing else; the
+    switch does not reach the four-wave kernel or the persistent mode."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(768, 64, True, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=waves, fp8=fp8, persistent=persistent
+    )
+    name, _, kwargs, _ = launches[0]
+    if expected is None:
+        assert "FP8" not in kwargs
+        assert name != "gluon_dsv41_selected_attention_waves_gfx950"
+    else:
+        assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+        assert {k: v for k, v in kwargs.items() if k == "FP8"} == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope"),
+    [(768, True, True), (768, False, True), (768, True, False), (6, True, True)],
+)
+def test_selected_fp8_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope
+):
+    """Compiled for gfx950 without a device, as the eight-wave kernel's own
+    check: at most 256 registers a wave, no spill or scratch, LDS within
+    160 KiB, the tile loop waiting for one tile's 5 copies a lane; and its
+    MFMAs are the scaled FP8 ones only (QK 16x16x128, PV 32x32x64)."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope = _host_decode_args(rows, 64, with_global, with_rope)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, fp8=True
+    )
+    name, _, kwargs, compiled = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert kwargs["FP8"] == 1
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "s_waitcnt vmcnt(5)" in asm
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert "v_mfma_f32_16x16x32_bf16" not in asm
+
+
+def _e4m3(x):
+    """Round to E4M3 (round to nearest even), back in FP32."""
+    return x.float().to(torch.float8_e4m3fn).float()
+
+
+def _fp8_queries(q):
+    """The FP8 mode's queries: E4M3 with an E8M0 scale 2^e a 32-dim group,
+    e = floor(log2(max |q|)) - 7 (0 for an all-zero group), dequantized."""
+    x = q.float().reshape(*q.shape[:-1], q.shape[-1] // 32, 32)
+    amax = x.abs().amax(-1, keepdim=True)
+    _, e = torch.frexp(amax)  # amax = m 2^e, m in [0.5, 1)
+    e = (e - 1 - 7).clamp_min(-127).float()
+    e = torch.where(amax > 0, e, torch.zeros_like(e))
+    return (_e4m3(x * torch.exp2(-e)) * torch.exp2(e)).reshape(q.shape)
+
+
+def _fp8_emulation(q, sink, segments):
+    """The FP8 mode's arithmetic but P: E4M3 queries (_fp8_queries), keys
+    and values rounded once to E4M3 from the exact cache values, FP64 scores
+    and softmax with the sink. Returns (output, bound), the bound on |kernel -
+    output| elementwise that the kernel's only remaining roundings give:
+
+    - P in E4M3 (round to nearest even): each key's weight w_i is off by at
+      most 2^-4 of itself while P' = 2^8 P / P_max is normal (P' >= 2^-6),
+      so the output by at most 2^-4 sum_i w_i |v_i|;
+    - P' in E4M3's subnormal range: off by at most 2^-10 in P' units, which is
+      2^-18 of the top weight (1 / sum) or less: 2^-18 max_j w_j sum_i |v_i|;
+    - the BF16 output: 2^-8 |output|; and 1e-5 for the FP32 sums.
+    """
+    parts, masks = [], []
+    for cache, slots, lens, fmt in segments:
+        parts.append(_e4m3(dsv41.cache_gather(cache, slots, fmt, None).float()))
+        masks.append(
+            (torch.arange(slots.shape[1], device=q.device) < lens[:, None])
+            & (slots >= 0)
+            & (slots < cache.shape[0] * 64)
+        )
+    kv, valid = torch.cat(parts, dim=1).double(), torch.cat(masks, dim=1)
+    logits = torch.bmm(_fp8_queries(q).double(), kv.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(~valid[:, None], -torch.inf)
+    sinks = sink.double()[None, :, None].expand(q.shape[0], -1, 1)
+    probs = torch.cat((logits, sinks), dim=-1).softmax(dim=-1)
+    top = probs.amax(-1, keepdim=True)
+    probs = probs[..., :-1]
+    out = torch.bmm(probs, kv)
+    absolute = kv.abs() * valid[..., None]
+    bound = (
+        2.0**-4 * torch.bmm(probs, absolute)
+        + 2.0**-18 * top * absolute.sum(1)[:, None, :]
+        + 2.0**-8 * out.abs()
+        + 1e-5
+    )
+    return out, bound
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "with_rope", "live"),
+    [
+        _waves_shape(6, 64, True, True),  # split over 10 workgroups + reduce
+        _waves_shape(24, 64, True, False),
+        _waves_shape(48, 64, False, True),  # SWA-only layers, split
+        _waves_shape(192, 64, True, True),  # one split
+        _waves_shape(6, 128, True, True),  # two 64-head blocks
+        _waves_shape(522, 64, True, True),  # a Mix round's eager rows
+        _waves_shape(768, 64, True, True, 498),  # decode graph bucket, padded
+        _waves_shape(768, 64, False, True, 498),
+    ],
+)
+def test_selected_fp8_matches_emulation_and_reference(
+    tokens, heads, with_global, with_rope, live
+):
+    """GPU only: the FP8 mode against its emulation (_fp8_emulation) within
+    the P-rounding bound elementwise, and its accuracy against the exact
+    torch reference: every row's cosine at least 0.99 and the relative
+    Frobenius error at most 0.1. Each of the four roundings (Q, the global
+    keys, the global values, P) is at most 2^-4 relative a value, about 3 %
+    rms, and moves the output by about 3 % of its norm, so together about
+    6 %; 0.1 and 0.99 (an error of 14 % of a row) leave room for rows of few
+    keys. With DSV41_FP8_ACCURACY_OUT set, each case appends its measured
+    worst cosine, relative error and largest bound use as a JSON line there.
+    Rows without keys stay zero; the RoPE launch rotates the plain launch's
+    output as rope_inplace does."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 17)
+    if not with_global:
+        segments = segments[:1]
+    if live is not None:
+        for _, slots, lens, _ in segments:
+            slots[live:] = -1
+            lens[live:] = 0
+    q, sink = _padded_query(tokens, heads, heads, device, 19)
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    with selected.use_selected_fp8(True):
+        out = _launch_selected(q, sink, segments, True, None)
+    emulated, bound = _fp8_emulation(q, sink, segments)
+    error = (out.double() - emulated).abs()
+    bad = error > bound
+    assert not bool(bad.any()), (
+        f"{int(bad.sum())} of {bad.numel()} outside the P-rounding bound; "
+        f"worst excess {float((error - bound).max())}"
+    )
+    exact = _gather_softmax(q, sink, segments).double()
+    rows = exact.norm(dim=-1) > 0
+    cosine = torch.nn.functional.cosine_similarity(out.double(), exact, dim=-1)
+    worst = float(cosine[rows].min())
+    relative = float((out.double() - exact).norm() / exact.norm())
+    emulated_relative = float((out.double() - emulated).norm() / emulated.norm())
+    import json
+    import os
+
+    record = os.environ.get("DSV41_FP8_ACCURACY_OUT")
+    if record:
+        with open(record, "a") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "case": f"{tokens}-{heads}-{with_global}-{with_rope}-{live}",
+                        "lazy": False,
+                        "worst_row_cosine": worst,
+                        "mean_row_cosine": float(cosine[rows].mean()),
+                        "relative_error_vs_exact": relative,
+                        "relative_error_vs_emulation": emulated_relative,
+                        "max_error_over_bound": float((error / bound).max()),
+                    }
+                )
+                + "\n"
+            )
+    assert worst >= 0.99, worst
+    assert relative <= 0.1, relative
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        angles = torch.randn(
+            (tokens + 5, 32), dtype=torch.float32, generator=generator
+        ).to(device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
+        with selected.use_selected_fp8(True):
+            rotated = _launch_selected(q, sink, segments, True, rope)
+        torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
+        torch.testing.assert_close(
+            rotated[..., -64:],
+            dsv41.rope_inplace(out.clone(), positions, cos_sin, None)[..., -64:],
+            rtol=0.008,
+            atol=0.0005,
+        )
+        out = rotated
+    if live is not None:
+        assert torch.count_nonzero(out[live:]).item() == 0
