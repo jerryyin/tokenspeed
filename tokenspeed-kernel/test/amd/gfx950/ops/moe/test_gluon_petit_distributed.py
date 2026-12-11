@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -964,6 +965,12 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         _weights(layers[name], profile, rank, ws, slot_experts=slot_experts)
         plans[name] = _make_plan(profile, ws)
         kernel_moe_process_weights(plans[name], layers[name])
+    # The workspace build created the device's (live, padded) pair eagerly:
+    # the placed call below is captured before any eager Petit call, and a
+    # pair first created inside that capture would hold uninitialized counts
+    # for the eager calls after it (test_gluon_petit_live_rows.py).
+    live_rows_pairs = sys.modules["lib.moe.rocm.mega_moe"]._live_rows_pairs
+    assert live_rows_pairs[device].tolist() == [1, 1]
 
     def all_ranks(check):
         error = None
