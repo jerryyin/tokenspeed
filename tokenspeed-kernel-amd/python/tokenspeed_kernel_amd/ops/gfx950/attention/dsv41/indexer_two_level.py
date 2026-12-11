@@ -807,7 +807,11 @@ def dsv41_index_two_level_select_gfx950(
     if emit:
         candidate_topk = min(int(candidate_topk), int(cand_out.shape[1]))
     capacity = int(table.shape[1]) * 64
-    if rows > 1 and rows <= _ORDER_ROWS and os.environ.get(
+    if rows > 1 and table.stride(0) == 0:
+        # One request's consecutive rows (a prefill window): visible counts
+        # grow with the row, so the last row first is longest first.
+        order = torch.arange(rows - 1, -1, -1, dtype=torch.int32, device=values.device)
+    elif rows > 1 and rows <= _ORDER_ROWS and os.environ.get(
         "TOKENSPEED_TWO_LEVEL_LPT", "1"
     ) == "1":
         order = torch.empty((rows,), dtype=torch.int32, device=values.device)

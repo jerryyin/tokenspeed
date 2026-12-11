@@ -1306,7 +1306,9 @@ def run_dsv41_csa2_index_topk_two_level(
             (tokens, blocks), dtype=torch.float32, device=values.device
         )
         dsv41_index_walk32_gfx950(
-            values, scales, folded, cache_2d, table, visible, block_max, next_n
+            values, scales, folded, cache_2d, table, visible, block_max, next_n,
+            # A prefill window (shared table): fixed 64-page segments.
+            seg_tiles=64 if table.stride(0) == 0 else 0,
         )
         dsv41_index_two_level_select_gfx950(
             values,
