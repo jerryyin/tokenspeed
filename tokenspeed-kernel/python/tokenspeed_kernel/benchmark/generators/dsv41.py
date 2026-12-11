@@ -251,6 +251,64 @@ def pad_query_rows(x: torch.Tensor, rows: int, fill: int | float) -> torch.Tenso
     return torch.cat((x, pad), dim=0)
 
 
+def served_rows(
+    batch: int,
+    q_len_per_req: int,
+    graph_batch: int,
+    live_rows: object = None,
+    query_rows: object = None,
+) -> tuple[int, int]:
+    """Return ``(live, launched)`` query rows of a selected-attention call.
+
+    ``live_rows`` (default every row of the ``batch`` requests) keeps only the
+    first rows of the last request live, so a row count that is not a
+    multiple of ``q_len_per_req`` (a served mean such as 539) can be timed;
+    it must leave each of the ``batch`` requests at least one live row.
+    ``query_rows`` (default ``graph_batch * q_len_per_req``) is the launched
+    row count, any integer >= ``live``; it excludes a ``graph_batch`` other
+    than ``batch``.
+    """
+    tokens = batch * q_len_per_req
+    if live_rows is None:
+        live = tokens
+    elif (
+        not isinstance(live_rows, int)
+        or isinstance(live_rows, bool)
+        or not (batch - 1) * q_len_per_req < live_rows <= tokens
+    ):
+        raise _invalid(
+            "DSV4.1 live_rows must be an integer in "
+            "((batch - 1) * q_len_per_req, batch * q_len_per_req]"
+        )
+    else:
+        live = live_rows
+    if query_rows is None:
+        launched = max(graph_batch * q_len_per_req, live)
+    elif graph_batch != batch:
+        raise _invalid("DSV4.1 query_rows and graph_batch are exclusive")
+    elif (
+        not isinstance(query_rows, int)
+        or isinstance(query_rows, bool)
+        or query_rows < live
+    ):
+        raise _invalid("DSV4.1 query_rows must be an integer >= the live rows")
+    else:
+        launched = query_rows
+    return live, launched
+
+
+def fit_query_rows(
+    x: torch.Tensor, live: int, launched: int, fill: int | float
+) -> torch.Tensor:
+    """Rows of ``x`` past ``live`` set to ``fill``, then cut or padded with
+    ``fill`` to ``launched`` leading rows (a captured bucket's empty rows)."""
+    x = x.clone()
+    x[live:] = fill
+    if launched <= x.shape[0]:
+        return x[:launched].contiguous()
+    return pad_query_rows(x, launched, fill)
+
+
 def _query_positions(
     batch: int, q_len_per_req: int, context_length: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -307,6 +365,9 @@ def prepare_dsv41_selected_attention(
     nothing. ``selected_kernel`` (default ``"default"``) set to ``"waves"``
     runs the gfx950 registration with its opt-in eight-wave DMA-ring kernel
     (``use_selected_waves``), so one suite times both kernels on one call.
+    ``live_rows`` and ``query_rows`` set the live and launched row counts
+    exactly (``served_rows``), for row counts that are not a multiple of
+    ``q_len_per_req``.
     """
 
     config = _resolve_config(request)
@@ -327,6 +388,13 @@ def prepare_dsv41_selected_attention(
         or graph_batch < batch
     ):
         raise _invalid("DSV4.1 graph_batch must be an integer >= batch")
+    live_rows, query_rows = served_rows(
+        batch,
+        q_len_per_req,
+        graph_batch,
+        parameters.get("live_rows"),
+        parameters.get("query_rows"),
+    )
     selected_kernel = parameters.get("selected_kernel", "default")
     if selected_kernel not in _SELECTED_KERNELS:
         raise _invalid(
@@ -374,15 +442,14 @@ def prepare_dsv41_selected_attention(
             rows >= 0, rows + (requests * global_rows)[:, None].to(torch.int32), -1
         ).to(torch.int32)
 
-    query_rows = graph_batch * q_len_per_req
-    if query_rows > tokens:
-        q = pad_query_rows(q, query_rows, 0.0)
-        positions = pad_query_rows(positions, query_rows, 0)
-        swa_slots = pad_query_rows(swa_slots, query_rows, -1)
-        swa_lens = pad_query_rows(swa_lens, query_rows, 0)
+    if (live_rows, query_rows) != (tokens, tokens):
+        q = fit_query_rows(q, live_rows, query_rows, 0.0)
+        positions = fit_query_rows(positions, live_rows, query_rows, 0)
+        swa_slots = fit_query_rows(swa_slots, live_rows, query_rows, -1)
+        swa_lens = fit_query_rows(swa_lens, live_rows, query_rows, 0)
         if ratio:
-            global_slots = pad_query_rows(global_slots, query_rows, -1)
-            global_lens = pad_query_rows(global_lens, query_rows, 0)
+            global_slots = fit_query_rows(global_slots, live_rows, query_rows, -1)
+            global_lens = fit_query_rows(global_lens, live_rows, query_rows, 0)
 
     out = torch.empty_like(q)
 
@@ -444,6 +511,7 @@ def prepare_dsv41_selected_attention(
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
             "query_rows": query_rows,
+            "live_rows": live_rows,
             "swa_ring_rows_per_request": ring_rows,
             "global_rows_per_request": global_rows,
             "selected_width": config.swa_window + (config.index_topk if ratio else 0),

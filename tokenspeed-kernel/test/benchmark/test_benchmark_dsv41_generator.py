@@ -72,6 +72,37 @@ def test_pad_query_rows_appends_empty_selections() -> None:
         dsv41_generator.pad_query_rows(lens, 2, 0)
 
 
+def test_served_rows_sets_live_and_launched_rows() -> None:
+    assert dsv41_generator.served_rows(90, 6, 90) == (540, 540)
+    assert dsv41_generator.served_rows(83, 6, 128) == (498, 768)
+    assert dsv41_generator.served_rows(90, 6, 90, 539, 676) == (539, 676)
+    assert dsv41_generator.served_rows(43, 6, 43, 256, 256) == (256, 256)
+    assert dsv41_generator.served_rows(90, 6, 90, 539) == (539, 540)
+    for live, launched, message in [
+        (534, None, "live_rows must be an integer"),
+        (541, None, "live_rows must be an integer"),
+        (True, None, "live_rows must be an integer"),
+        (539, 538, "query_rows must be an integer >= the live rows"),
+        (539, 676.0, "query_rows must be an integer >= the live rows"),
+    ]:
+        with pytest.raises(BenchmarkCaseError, match=message):
+            dsv41_generator.served_rows(90, 6, 90, live, launched)
+    with pytest.raises(BenchmarkCaseError, match="exclusive"):
+        dsv41_generator.served_rows(90, 6, 113, 539, 676)
+
+
+def test_fit_query_rows_empties_rows_past_live() -> None:
+    lens = torch.tensor([3, 5, 7, 9], dtype=torch.int32)
+    cut = dsv41_generator.fit_query_rows(lens, 2, 3, 0)
+    padded = dsv41_generator.fit_query_rows(lens, 3, 6, 0)
+    slots = dsv41_generator.fit_query_rows(torch.tensor([[1, 2], [3, 4]]), 1, 3, -1)
+
+    assert cut.dtype == torch.int32 and cut.tolist() == [3, 5, 0]
+    assert padded.tolist() == [3, 5, 7, 0, 0, 0]
+    assert slots.tolist() == [[1, 2], [-1, -1], [-1, -1]]
+    assert lens.tolist() == [3, 5, 7, 9]
+
+
 def test_prefill_swa_indices_address_retained_prefix_and_chunk() -> None:
     # Prefix 200 retains positions 73..199; the chunk starts at row 127.
     indices = dsv41_generator.prefill_swa_indices(
