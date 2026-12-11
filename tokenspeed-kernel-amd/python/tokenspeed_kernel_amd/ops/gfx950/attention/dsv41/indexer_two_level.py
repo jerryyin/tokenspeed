@@ -73,6 +73,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
 )
 
 __all__ = [
+    "dsv41_index_token_select_capacity",
     "dsv41_index_token_select_gfx950",
     "dsv41_index_two_level_select_gfx950",
     "gluon_dsv41_index_row_order_gfx950",
@@ -985,6 +986,12 @@ def gluon_dsv41_index_token_select_gfx950(
     gl.store(row_lens + q, count)
 
 
+def dsv41_index_token_select_capacity() -> int:
+    """Most logits a row ``dsv41_index_token_select_gfx950`` holds."""
+    warps = int(os.environ.get("TOKENSPEED_TOKEN_SELECT_WARPS", _TOKEN_WARPS))
+    return _TOKEN_E * 64 * warps
+
+
 def dsv41_index_token_select_gfx950(logits, candidates, topk, row_out, row_lens):
     """``launch_gluon_dsv41_index_topk_select_gfx950(logits, candidates, None,
     topk, row_out, row_lens)`` for candidate logits (the consumers' 2,048
@@ -1001,8 +1008,10 @@ def dsv41_index_token_select_gfx950(logits, candidates, topk, row_out, row_lens)
     if candidates.shape[0] != queries or candidates.shape[1] * 8 < width:
         raise ValueError(f"candidates must be [{queries}, >= {-(-width // 8)}]")
     warps = int(os.environ.get("TOKENSPEED_TOKEN_SELECT_WARPS", _TOKEN_WARPS))
-    if width > _TOKEN_E * 64 * warps:
-        raise ValueError(f"token select holds at most {_TOKEN_E * 64 * warps} logits a row")
+    if width > dsv41_index_token_select_capacity():
+        raise ValueError(
+            f"token select holds at most {dsv41_index_token_select_capacity()} logits a row"
+        )
     gluon_dsv41_index_token_select_gfx950[(queries,)](
         logits,
         candidates,
