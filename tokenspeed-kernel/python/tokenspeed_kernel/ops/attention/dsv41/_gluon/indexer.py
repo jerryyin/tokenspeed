@@ -28,7 +28,10 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41 import _inputs
 from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
-from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
+from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    tiled_index_logit_bytes,
+    tiled_index_logit_rows,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
@@ -50,18 +53,66 @@ _QUERY_CHUNK_CAP = 256
 _TWO_LEVEL_MAX_ROWS = 4096
 
 
-def _two_level_route(page_table, index_cache, topk, process_group, launch_logits) -> bool:
-    return (
-        os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") == "1"
-        and launch_logits is launch_gfx950_logits
-        and process_group is None
-        and index_cache.ndim == 3
-        and index_cache.shape[2] == 68
+def _two_level_route(
+    page_table, index_cache, candidate_blocks, topk, process_group, launch_logits
+) -> bool:
+    """Whether the opt-in two-level path serves this call; every other shape
+    keeps the one-level path (which also raises on invalid arguments):
+
+    - gfx950 scoring of local heads into 64-row pages of 68-byte rows;
+    - an int32 page table with a row per query (no broadcast prefill row), 1
+      to _TWO_LEVEL_MAX_ROWS rows and at least one page;
+    - 1 <= topk <= 512 (the fused select's capacity);
+    - consumers: a candidate width cand32 scores in whole segments
+      (``cand32_supports``; the prefill warm-up's 65 blocks are not one) and,
+      with TOKENSPEED_DSV41_TOKEN_SELECT=two_level, that the token select
+      holds;
+    - scratch (Full: FP32 block maxima of every table block; consumers: FP32
+      logits of every candidate row, both for all rows at once) within the
+      one-level path's peak, ``tiled_index_logit_bytes``, so long contexts
+      take no more memory than the runtime reserves.
+    """
+    if (
+        os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") != "1"
+        or launch_logits is not launch_gfx950_logits
+        or process_group is not None
+    ):
+        return False
+    if not (
+        index_cache.ndim == 3
+        and tuple(index_cache.shape[1:]) == (_PAGE_SIZE, 68)
         and page_table.ndim == 2
+        and page_table.dtype == torch.int32
         and page_table.stride(0) != 0
         and 0 < page_table.shape[0] <= _TWO_LEVEL_MAX_ROWS
-        and int(topk) <= 512
-    )
+        and page_table.shape[1] > 0
+        and 1 <= int(topk) <= 512
+    ):
+        return False
+    rows = int(page_table.shape[0])
+    if candidate_blocks is None:
+        columns = int(page_table.shape[1]) * _PAGE_SIZE
+        scratch = rows * (columns // 8) * 4
+    else:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+            cand32_supports,
+        )
+
+        if candidate_blocks.ndim != 2 or candidate_blocks.shape[0] != rows:
+            return False
+        blocks = int(candidate_blocks.shape[1])
+        if not cand32_supports(blocks):
+            return False
+        columns = blocks * 8
+        if os.environ.get("TOKENSPEED_DSV41_TOKEN_SELECT", "select") == "two_level":
+            from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
+                dsv41_index_token_select_capacity,
+            )
+
+            if columns > dsv41_index_token_select_capacity():
+                return False
+        scratch = rows * columns * 4
+    return scratch <= tiled_index_logit_bytes(rows, columns)
 
 
 def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
@@ -619,7 +670,9 @@ def run_dsv41_csa2_index_topk(
     ``launch_logits``, ``select_rows`` and ``select_blocks`` then take a
     window (``packed``/``window``) and the selections are the same.
     """
-    if _two_level_route(page_table, index_cache, topk, process_group, launch_logits):
+    if _two_level_route(
+        page_table, index_cache, candidate_blocks, topk, process_group, launch_logits
+    ):
         return run_dsv41_csa2_index_topk_two_level(
             index_q,
             weights,

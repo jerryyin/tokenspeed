@@ -7237,6 +7237,71 @@ def test_prefill_kernel_warmup_writes_no_cache_bytes():
     assert not arena.ne(0x5A).any()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_prefill_kernel_warmup_two_level_route(monkeypatch):
+    """With TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 the prefill warmup runs (its
+    65-candidate Reindex keeps the one-level path; on gfx950 its two Full
+    selections take the two-level path), and every index_topk call it makes
+    returns what the one-level path returns, slots included."""
+    from dataclasses import replace as dc_replace
+
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    backend = _backend("cuda", 2)
+    arena = backend.cache_pool.arena.buffer
+    arena.fill_(0x5A)
+    real_topk = dsv41.index_topk
+    real_two = gi.run_dsv41_csa2_index_topk_two_level
+    calls, routed = [], []
+
+    def recorded(*args, **kwargs):
+        before = len(routed)
+        result = real_topk(*args, **kwargs)
+        slots = kwargs.get("slots")
+        calls.append(
+            (
+                args,
+                kwargs,
+                [t.clone() for t in result],
+                None if slots is None else slots.out.clone(),
+                len(routed) - before,
+            )
+        )
+        return result
+
+    def counted(*args, **kwargs):
+        routed.append(args[3].shape)
+        return real_two(*args, **kwargs)
+
+    monkeypatch.setattr(dsv41, "index_topk", recorded)
+    monkeypatch.setattr(gi, "run_dsv41_csa2_index_topk_two_level", counted)
+    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    backend.warmup_prefill_kernels()
+    torch.cuda.synchronize()
+    assert not arena.ne(0x5A).any()
+    assert len(calls) == 3
+    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0")
+    for args, kwargs, got, got_slots, n_routed in calls:
+        kwargs = dict(kwargs)
+        if kwargs.get("slots") is not None:
+            kwargs["slots"] = dc_replace(
+                kwargs["slots"], out=torch.empty_like(kwargs["slots"].out)
+            )
+        if kwargs.get("index_metadata") is not None:
+            table, visible = args[3], args[4]
+            kwargs["index_metadata"] = dsv41.new_index_metadata(
+                table, visible, None, history_rows=(1,)
+            )
+        want = real_topk(*args, **kwargs)
+        for a, b in zip(got, want, strict=True):
+            assert torch.equal(a, b)
+        if got_slots is not None:
+            assert torch.equal(got_slots, kwargs["slots"].out)
+    if current_platform().is_cdna4:
+        assert [c[4] for c in calls] == [0, 1, 1]
+
+
 def _run_swa_prefill_layer0(
     backend,
     q,

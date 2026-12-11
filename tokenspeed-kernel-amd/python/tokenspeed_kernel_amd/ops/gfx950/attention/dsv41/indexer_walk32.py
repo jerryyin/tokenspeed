@@ -43,6 +43,7 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 __all__ = [
+    "cand32_supports",
     "dsv41_index_cand32_gfx950",
     "dsv41_index_walk32_gfx950",
     "gluon_dsv41_index_cand32_gfx950",
@@ -610,15 +611,24 @@ def gluon_dsv41_index_cand32_gfx950(
         scales = next_scales
 
 
+def cand32_supports(blocks: int) -> bool:
+    """Whether ``dsv41_index_cand32_gfx950`` scores ``blocks`` candidate blocks
+    a row: whole segments of min(_CAND_SEG_BLOCKS, blocks) blocks, a multiple
+    of 8 each (a multiple of 8 blocks up to 128, else of 128)."""
+    blocks = int(blocks)
+    seg = min(_CAND_SEG_BLOCKS, blocks)
+    return blocks > 0 and seg % 8 == 0 and blocks % seg == 0
+
+
 def dsv41_index_cand32_gfx950(values, scales, w, cache_2d, table, visible, candidates, logits):
     """Score the candidate blocks' keys of every row into ``logits``
     [T, 8 * blocks] FP32 (the per-row scorer's candidate contract) with the
     walk's 32x32x64 heads-in-M arithmetic."""
     rows = values.shape[0]
     blocks = int(candidates.shape[1])
-    seg = min(_CAND_SEG_BLOCKS, blocks)
-    if blocks % seg or seg % 8:
+    if not cand32_supports(blocks):
         raise ValueError("cand32 needs a multiple of 8 candidate blocks per segment")
+    seg = min(_CAND_SEG_BLOCKS, blocks)
     gluon_dsv41_index_cand32_gfx950[(rows, blocks // seg)](
         values,
         scales.view(torch.uint8),
