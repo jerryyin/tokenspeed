@@ -251,6 +251,7 @@ def gluon_dsv41_index_walk32_gfx950(
     ROWS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     PIN_NEWEST: gl.constexpr,
+    SEG_FIXED: gl.constexpr,
 ):
     """Block maxima of ``ROWS`` of a group of ``NN`` consecutive rows.
 
@@ -292,9 +293,15 @@ def gluon_dsv41_index_walk32_gfx950(
         tables = tables + (page_table + row.to(gl.int64) * table_stride,)
         outs = outs + (block_max + row.to(gl.int64) * block_stride,)
     tiles = (end + _TILE - 1) // _TILE
-    per_segment = (tiles + segments - 1) // segments
-    t0 = segment * per_segment
-    t1 = gl.minimum(tiles, t0 + per_segment)
+    if SEG_FIXED > 0:
+        # Segments of SEG_FIXED pages from the start (prefill windows): a
+        # group with a short history takes few workgroups.
+        t0 = segment * SEG_FIXED
+        t1 = gl.minimum(tiles, t0 + SEG_FIXED)
+    else:
+        per_segment = (tiles + segments - 1) // segments
+        t0 = segment * per_segment
+        t1 = gl.minimum(tiles, t0 + per_segment)
     if t0 >= t1:
         return
     layouts: gl.constexpr = _walk32_layouts(NUM_WARPS)
@@ -431,19 +438,27 @@ def dsv41_index_walk32_gfx950(
     *,
     pin_newest=False,
     segments=None,
+    seg_tiles=0,
 ):
     """Write ``block_max`` [T, >= ceil(capacity / 8)] FP32 block maxima of the
     packed queries (``_pack_index_q``: values [T, 32, 64] u8, scales [T, 32]
     int32 E8M0 words, w [T, 32] FP32). Rows are walked in groups of
     ``next_n`` consecutive rows that read keys once through the group's first
     page-table row (a decode request's rows); any grouping is exact, a row
-    whose page-table entries differ loads its own pages."""
+    whose page-table entries differ loads its own pages. ``seg_tiles`` > 0
+    walks fixed segments of that many pages from the start (prefill windows,
+    whose groups' histories grow with their rows) instead of splitting each
+    group's history evenly over the capacity's segments."""
     rows = values.shape[0]
     if cache_2d.shape[1] != 64 * 68:
         raise ValueError("walk32 reads 64-row pages of 68-byte MXFP4 rows")
     requests = triton.cdiv(rows, next_n)
     if segments is None:
-        segments = walk32_segments(table.shape[1], requests)
+        segments = (
+            triton.cdiv(int(table.shape[1]), int(seg_tiles))
+            if seg_tiles
+            else walk32_segments(table.shape[1], requests)
+        )
     per_group = walk32_rows(next_n)
     grid = (requests * (next_n // per_group), int(segments))
     gluon_dsv41_index_walk32_gfx950[grid](
@@ -464,6 +479,7 @@ def dsv41_index_walk32_gfx950(
         ROWS=per_group,
         NUM_WARPS=_WARPS,
         PIN_NEWEST=bool(pin_newest),
+        SEG_FIXED=int(seg_tiles),
         num_warps=_WARPS,
         enable_fp_fusion=walk32_fp_fusion(),
     )

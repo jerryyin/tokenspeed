@@ -66,7 +66,7 @@ def _walk32():
 def test_walk32_compiles_without_spills(pin, rows):
     walk = _walk32()
     fn = walk.gluon_dsv41_index_walk32_gfx950
-    constants = {"NN": _NEXT_N, "ROWS": rows, "NUM_WARPS": 2, "PIN_NEWEST": pin}
+    constants = {"NN": _NEXT_N, "ROWS": rows, "NUM_WARPS": 2, "PIN_NEWEST": pin, "SEG_FIXED": 0}
     pointers = {
         "q": "*u8",
         "q_scales": "*u8",
@@ -223,7 +223,7 @@ def reference_block_maxima(x):
     return ref, bound
 
 
-def run_walk(x, pin=False, segments=None):
+def run_walk(x, pin=False, segments=None, seg_tiles=0):
     walk = _walk32()
     rows = x["values"].shape[0]
     out = torch.full(
@@ -240,6 +240,7 @@ def run_walk(x, pin=False, segments=None):
         _NEXT_N,
         pin_newest=pin,
         segments=segments,
+        seg_tiles=seg_tiles,
     )
     return out
 
@@ -459,6 +460,20 @@ def test_two_level_selects_one_level_rows(kind):
     ratio, candidates, selection = _KINDS[kind]
     x = make_inputs(_SMALL, ratio, selection)
     print(kind, check_topk(x, candidates))
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_walk32_fixed_segments_match_even_split(ratio):
+    """seg_tiles (fixed 64-page segments, the prefill windows' walk) splits the
+    work differently but scores every block in one workgroup either way: the
+    block maxima are bit-identical to the even split's."""
+    _gpu()
+    x = make_inputs(_SMALL, ratio)
+    even = run_walk(x)
+    fixed = run_walk(x, seg_tiles=64)
+    nblocks = ((x["visible"].long() + 7) // 8).tolist()
+    for row, nb in enumerate(nblocks):
+        assert torch.equal(even[row, :nb], fixed[row, :nb]), f"row {row}"
 
 
 def test_cand32_logits_match_reference():
