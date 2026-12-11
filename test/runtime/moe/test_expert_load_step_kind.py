@@ -253,19 +253,143 @@ def test_the_executor_names_each_served_forwards_step_kind(
 ):
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
-    placement = _placement()
-    executor = SimpleNamespace(model_runner=SimpleNamespace(expert_placement=placement))
+    placement, draft = _placement(), _placement()
+    executor = SimpleNamespace(
+        model_runner=SimpleNamespace(expert_placement=placement),
+        _draft_model_runner=SimpleNamespace(expert_placement=draft),
+    )
     ctx = SimpleNamespace(
         forward_mode=mode,
         global_num_tokens=global_num_tokens,
         all_decode_or_idle=all_decode_or_idle,
     )
     ModelExecutor._begin_expert_load_step(executor, ctx)
-    assert placement._load_step_kind == kind
-    assert placement.forwards_by_step_kind[kind] == 1
+    # The draft's counters, recorded apart, take the step's kind too.
+    for counted in (placement, draft):
+        assert counted._load_step_kind == kind
+        assert counted.forwards_by_step_kind[kind] == 1
     # Without a placement, or without the split, nothing happens.
     for runner in (
         SimpleNamespace(expert_placement=None),
         SimpleNamespace(expert_placement=_placement(by_step_kind=False)),
     ):
-        ModelExecutor._begin_expert_load_step(SimpleNamespace(model_runner=runner), ctx)
+        ModelExecutor._begin_expert_load_step(
+            SimpleNamespace(model_runner=runner, _draft_model_runner=None), ctx
+        )
+
+
+@pytest.mark.parametrize(
+    "enable_eplb,recorder,redundant,supports_draft,built",
+    [
+        # The recorder counts a supporting draft apart, in a trivial placement.
+        (False, "stat", 0, True, True),
+        (False, "stat", 0, False, False),
+        # Target replicas would give the draft replicated slots: no draft count.
+        (False, "stat", 8, True, False),
+        (False, None, 0, True, False),
+        # Online EPLB keeps its own rule (--eplb-balance-draft).
+        (True, "stat", 0, True, True),
+    ],
+)
+def test_the_recorder_counts_a_supporting_draft_apart(
+    enable_eplb, recorder, redundant, supports_draft, built
+):
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class Draft(BaseCausalLM):
+        supports_expert_placement = True
+        supports_draft_eplb = supports_draft
+
+    args = SimpleNamespace(
+        ep_num_redundant_experts=redundant,
+        init_expert_location="trivial",
+        expert_distribution_recorder_mode=recorder,
+        ep_dispatch_algorithm="static",
+        all2all_backend="none",
+        enable_eplb=enable_eplb,
+        eplb_balance_draft=True if enable_eplb else None,
+        eplb_window_size=None,
+        eplb_rebalance_num_iterations=10,
+        mapping=Mapping(rank=0, world_size=2, moe_ep_size=2),
+    )
+    with (
+        mock.patch.object(
+            expert_location, "get_model_architecture", return_value=(Draft, "Draft")
+        ),
+        mock.patch.object(
+            expert_location.ModelConfigForExpertLocation,
+            "from_model_config",
+            return_value=expert_location.ModelConfigForExpertLocation(
+                num_layers=1, num_logical_experts=4
+            ),
+        ),
+        mock.patch.object(
+            ExpertLocationMetadata,
+            "init_trivial",
+            return_value=ExpertLocationMetadata.from_physical_to_logical_map(
+                torch.arange(4).repeat(1, 1),
+                4,
+                ep_size=2,
+                ep_rank=0,
+                ep_rank_nodes=(0, 0),
+            ),
+        ),
+    ):
+        placement = build_expert_placement(
+            args, SimpleNamespace(hf_config=None), draft=True
+        )
+    assert (placement is not None) == built
+    if built:
+        assert placement.physical_to_logical_map.tolist() == [[0, 1, 2, 3]]
+        assert placement.physical_load is not None
+        assert (placement.load_by_step_kind is not None) == (not enable_eplb)
+
+
+def test_the_dump_writes_the_drafts_record_beside_the_targets(tmp_path):
+    import contextlib
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+
+    target, draft = _placement(), _placement()
+    for placement, slots in ((target, [[0, 1]]), (draft, [[2, 3], [2, 3]])):
+        placement.begin_load_step(PREFILL)
+        _route(placement, slots)
+
+    class _DeviceModule:
+        @staticmethod
+        def stream(stream):
+            return contextlib.nullcontext()
+
+    handle = DeviceHandle(
+        SimpleNamespace(
+            device="cpu",
+            device_module=_DeviceModule(),
+            execution_stream="execution-stream",
+            complete_pending_drafting=lambda: None,
+            draft_model_runner=SimpleNamespace(expert_placement=draft),
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    expert_location.set_global_expert_location_metadata(target)
+    try:
+        path = tmp_path / f"p-TP0{expert_location.EXPERT_LOAD_RECORD_SUFFIX}"
+        record = handle.dump_expert_load(str(path))
+        saved = torch.load(
+            tmp_path / f"p-TP0{expert_location.DRAFT_EXPERT_LOAD_RECORD_SUFFIX}",
+            weights_only=True,
+        )
+        handle.reset_expert_load()
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert record["physical_count_by_step_kind"].tolist() == [
+        [[0, 0, 0, 0]],
+        [[1, 1, 0, 0]],
+    ]
+    assert saved["physical_count_by_step_kind"].tolist() == [
+        [[0, 0, 0, 0]],
+        [[0, 0, 2, 2]],
+    ]
+    # The directory scan --init-expert-location runs finds the target's record only.
+    assert sorted(p.name for p in tmp_path.glob("*.expert-load.pt")) == [path.name]
+    assert not draft.load_by_step_kind.any() and not draft.physical_load.any()
+    assert not target.load_by_step_kind.any() and not target.physical_load.any()
