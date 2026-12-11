@@ -164,6 +164,48 @@ def test_gfx950_dsv41_prefill_indexer_suite_sweeps_one_request_chunk():
         assert case.id.endswith(f"-c{chunk}-s{context - chunk}")
 
 
+def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
+    """The route grids: decode 1-160 requests x 6 rows at 1k-1M-token contexts (at most 2**24 tokens a
+    rank) at the served table capacities, each point on the one-level and the two-level registration
+    with one seed; prefill one request's chunk of 1-8,192 rows at starts 0 to 1M, its table as wide as
+    its compressed history, consumers only where the runtime selects from candidates."""
+    root = Path(__file__).parents[2] / "benchmarks" / "amd"
+    decode = load_suite(root / "gfx950-dsv41-dep8-indexer-route.json")
+    assert decode.suite_id == "amd-gfx950-dsv41-dep8-indexer-route"
+    points = {}
+    for case in decode.cases:
+        p = case.request.parameters
+        batch, context = p["batch"], p["context_length"]
+        assert 1 <= batch <= 160 and 1024 <= context <= 1 << 20
+        assert batch * context <= 1 << 24 and p["q_len_per_req"] == 6
+        assert p["query_chunk_size"] == min(8192, 6 * batch)
+        assert p["table_pages"] == (8192 if p["compress_ratio"] == 2 else 16384)
+        walk32 = case.id.endswith("-walk32")
+        assert case.request.registration == (
+            "gluon_dsv41_index_topk_walk32_gfx950"
+            if walk32
+            else "gluon_dsv41_index_topk_gfx950"
+        )
+        key = case.id.removesuffix("-walk32")
+        assert key.endswith(f"-b{batch}-t6-c{context}")
+        points.setdefault(key, set()).add((walk32, case.request.seed))
+    assert len(points) == 240
+    assert all(len(v) == 2 and len({s for _, s in v}) == 1 for v in points.values())
+
+    prefill = load_suite(root / "gfx950-dsv41-dep8-prefill-indexer-route.json")
+    assert prefill.suite_id == "amd-gfx950-dsv41-dep8-prefill-indexer-route"
+    assert len(prefill.cases) == 132
+    for case in prefill.cases:
+        p = case.request.parameters
+        rows, context, ratio = p["q_len_per_req"], int(p["context_lengths"]), p["compress_ratio"]
+        assert p["batch"] == 1 and p["shared_table"] is True and 1 <= rows <= 8192
+        assert p["query_chunk_size"] == min(8192, rows)
+        assert p["table_pages"] == -(-(context // ratio) // 64)
+        if p["selection"] == "reindex":
+            assert context // ratio > 2048 * 8
+        assert case.id.endswith(f"-r{rows}-s{context - rows}")
+
+
 def test_load_suite_includes_case_files(tmp_path):
     fragment_path = tmp_path / "operation.json"
     fragment_path.write_text(
