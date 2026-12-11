@@ -148,9 +148,12 @@ def test_decode_route_table(clean_env):
         assert _route(table, "source") == (bs == 1)
     # tables of at most 65,536 keys: the one-level select does not split
     assert not _route(torch.zeros((6, 1024), dtype=torch.int32), "source")
-    # one prefill row (a 1-row window's table is not broadcast)
-    assert _route(torch.zeros((1, 2048), dtype=torch.int32), "source")
-    assert not _route(torch.zeros((1, 2048), dtype=torch.int32), "dense")
+    # a one-row prefill window (its table row is not broadcast) at 65k-1M
+    # keys: the fused select's one workgroup loses to the split select
+    for pages in (1025, 2048, 16384):
+        for rows in range(1, 6):
+            assert not _route(torch.zeros((rows, pages), dtype=torch.int32), "source")
+    assert _route(torch.zeros((6, 1025), dtype=torch.int32), "source")
 
 
 def test_forcing_switches_take_precedence(clean_env):
