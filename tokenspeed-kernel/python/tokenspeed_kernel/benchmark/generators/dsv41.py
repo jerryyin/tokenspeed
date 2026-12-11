@@ -324,21 +324,26 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
-_SELECTED_KERNELS = ("default", "waves", "persistent")
+_SELECTED_KERNELS = ("default", "waves", "persistent", "fp8")
 
 
 def _with_selected_waves(
-    registration: str, invoke, persistent: bool = False, max_pieces=None
+    registration: str,
+    invoke,
+    persistent: bool = False,
+    max_pieces=None,
+    fp8: bool = False,
 ):
     """``invoke`` with the gfx950 selected attention's eight-wave kernel on
     (and, with ``persistent``, its persistent work-list mode, the last
-    round's rows split into at most ``max_pieces`` key ranges).
+    round's rows split into at most ``max_pieces`` key ranges; with ``fp8``,
+    its FP8 operand mode).
 
     Only the gfx950 registrations have that kernel; any other registration is
     not applicable. The switches are held while the call launches, so an
     eager warmup and a graph capture both record the chosen kernel.
     """
-    kind = "persistent" if persistent else "waves"
+    kind = "persistent" if persistent else "fp8" if fp8 else "waves"
     if not registration.endswith("_gfx950"):
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
@@ -348,6 +353,19 @@ def _with_selected_waves(
         use_selected_persistent,
         use_selected_waves,
     )
+
+    if fp8:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+            use_selected_fp8,
+        )
+
+        def invoke_fp8() -> object:
+            with use_selected_waves(True), use_selected_persistent(
+                False
+            ), use_selected_fp8(True):
+                return invoke()
+
+        return invoke_fp8
 
     def invoke_waves() -> object:
         with use_selected_waves(True), use_selected_persistent(persistent, max_pieces):
@@ -377,7 +395,9 @@ def prepare_dsv41_selected_attention(
     (``use_selected_waves``), so one suite times both kernels on one call;
     ``"persistent"`` runs that kernel's persistent work-list mode
     (``use_selected_persistent``), with ``persistent_max_pieces`` (default
-    the launcher's) key ranges at most for a row of the last round.
+    the launcher's) key ranges at most for a row of the last round;
+    ``"fp8"`` runs the eight-wave kernel's FP8 operand mode
+    (``use_selected_fp8``).
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
@@ -519,9 +539,13 @@ def prepare_dsv41_selected_attention(
         )
 
     chosen = invoke_rope if output_rope else invoke
-    if selected_kernel in ("waves", "persistent"):
+    if selected_kernel in ("waves", "persistent", "fp8"):
         chosen = _with_selected_waves(
-            spec.name, chosen, selected_kernel == "persistent", max_pieces
+            spec.name,
+            chosen,
+            selected_kernel == "persistent",
+            max_pieces,
+            selected_kernel == "fp8",
         )
 
     return PreparedBenchmark(
