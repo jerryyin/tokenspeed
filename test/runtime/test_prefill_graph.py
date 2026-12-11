@@ -1592,6 +1592,163 @@ class TestNarrowingPrefillGraphTest:
             assert ctx.input_num_tokens == 200
             assert ctx.global_num_tokens == [200, 6, 0, 64]
 
+    @pytest.mark.parametrize("placement", ["trivial", "permuted"])
+    def test_dp_stage_replay_maps_and_counts_routes_under_a_static_placement(
+        self, placement
+    ):
+        """A narrowed DP prefill replay with a static placement and load recording.
+
+        The captured stages run DeepSeek V4.1's own routed-expert entry
+        (``DeepseekV4MoE._forward_routed_experts``: the static map, then the
+        load counters) on router ids whose filler rows hold what a padded
+        replay's router writes for rows that are not tokens: the gfx950
+        sqrt-softplus top-k's id for a non-finite row (``n_routed_experts``),
+        and -1. The live rows must reach the experts as their placement's
+        slots and be counted once per stage; the filler rows must neither
+        fault the map gather nor be counted.
+        """
+        from tokenspeed.runtime.distributed.mapping import Mapping
+        from tokenspeed.runtime.layers.moe.topk import (
+            ExpertLocationDispatchInfo,
+            StandardTopKOutput,
+        )
+        from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+        from tokenspeed.runtime.moe.expert_load_rows import (
+            ExpertLoadRowMask,
+            LayerExpertLoad,
+        )
+
+        torch = self.torch
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA graph replay")
+        experts, top_k, bucket, decoder_bucket, encoded = 384, 6, 256, 128, 200
+        graph = self._dp_graph()
+        counts = torch.ones(2, dtype=torch.int32, device="cuda")
+        graph._dp_stage_live_counts = counts
+        mapping = Mapping(rank=0, world_size=4, attn_tp_size=1, moe_ep_size=4)
+        load_rows = ExpertLoadRowMask(mapping, local_rows=True)
+        load_rows.reserve(bucket, "cuda")
+        graph._expert_load_rows = load_rows
+        if placement == "trivial":
+            slot_experts = torch.arange(experts, dtype=torch.int32)
+        else:
+            slot_experts = torch.randperm(
+                experts, generator=torch.Generator().manual_seed(20261211)
+            ).to(torch.int32)
+        # The static map: the slot each logical expert is dispatched to.
+        slot_of = torch.empty_like(slot_experts)
+        slot_of[slot_experts.long()] = torch.arange(experts, dtype=torch.int32)
+        slot_of = slot_of.cuda()
+        physical_load = torch.zeros(experts, dtype=torch.int64, device="cuda")
+        dispatch = ExpertLocationDispatchInfo(
+            layer_id=0,
+            ep_dispatch_algorithm="static",
+            partial_logical_to_rank_dispatch_physical_map=slot_of,
+            partial_logical_to_all_physical_map=slot_of[:, None],
+            partial_logical_to_all_physical_map_num_valid=torch.ones_like(slot_of),
+            num_physical_experts=experts,
+            replica_dispatch=None,
+            load=LayerExpertLoad(physical_load, load_rows),
+        )
+        router_ids = torch.zeros((bucket, top_k), dtype=torch.int32, device="cuda")
+        weights = torch.full((bucket, top_k), 1.0 / top_k, device="cuda")
+        hidden = torch.zeros((bucket, 8), dtype=torch.bfloat16, device="cuda")
+        # The slots the experts received, per stage.
+        received = {
+            rows: torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+            for rows in (bucket, decoder_bucket)
+        }
+
+        def experts_call(*, hidden_states, topk_output, **kwargs):
+            received[hidden_states.shape[0]].copy_(topk_output.topk_ids)
+            return hidden_states
+
+        moe = SimpleNamespace(
+            eplb_routing=None, static_dispatch=dispatch, experts=experts_call
+        )
+
+        def route(rows):
+            DeepseekV4MoE._forward_routed_experts(
+                moe,
+                hidden[:rows],
+                StandardTopKOutput(weights[:rows], router_ids[:rows], None),
+                rows,
+                rows,
+                True,
+                x_quantized=None,
+                routing_staged=False,
+            )
+
+        saver = TorchMemorySaverAdapter.create(False, device="cuda")
+        encoder = self.mod.BreakableCapture(memory_saver_adapter=saver)
+        decoder = self.mod.BreakableCapture(memory_saver_adapter=saver)
+        with encoder:
+            route(bucket)
+        with decoder:
+            route(decoder_bucket)
+        torch.cuda.synchronize()
+        physical_load.zero_()
+        ctx = self._ctx(encoded)
+        ctx.global_num_tokens = [encoded, 6, 0, 64]
+        ctx.global_bs = [1, 1, 0, 1]
+        ctx.global_num_decodes = [0, 1, 0, 0]
+        ctx.all_decode_or_idle = False
+        rows = torch.arange(bucket, device="cuda")[:, None]
+        route_index = torch.arange(top_k, device="cuda")[None, :]
+        for step, live_rows in enumerate((100, 0, 6, 128)):
+            physical_load.zero_()
+            logical = ((rows * 7 + route_index * 61 + step * 13) % experts).to(
+                torch.int32
+            )
+            # Filler rows: the top-k's non-finite-row id, then -1.
+            filler = torch.where(route_index % 2 == 0, experts, -1).to(torch.int32)
+            router_ids.copy_(
+                torch.where(rows < encoded, logical, filler.expand(bucket, -1))
+            )
+            model, State = self._model(live_rows, [])
+            graph._narrowing = model
+            graph._encoders[bucket] = self.mod.CapturedEncoder(encoder, State(bucket))
+            graph._decoders[decoder_bucket] = self.mod.CapturedDecoder(
+                decoder,
+                State(decoder_bucket),
+                self.mod.CapturedForward(received[decoder_bucket].float(), []),
+            )
+
+            def decoder_ids():
+                # The decoder stage routes the narrowed rows: its live prefix,
+                # then filler.
+                router_ids[live_rows:decoder_bucket].copy_(
+                    filler.expand(decoder_bucket - live_rows, -1)
+                )
+
+            real_land = State.land_into
+            State.land_into = lambda self, dst: decoder_ids()
+            try:
+                graph._replay_narrowed(
+                    bucket,
+                    ctx,
+                    encoded,
+                    decoder_bucket=decoder_bucket,
+                    noted_waits_done=False,
+                )
+            finally:
+                State.land_into = real_land
+            torch.cuda.synchronize()
+            live_logical = torch.cat(
+                (logical[:encoded].flatten(), logical[:live_rows].flatten())
+            ).long()
+            expected = torch.bincount(slot_of[live_logical].long(), minlength=experts)
+            assert torch.equal(physical_load, expected), (placement, live_rows)
+            assert torch.equal(
+                received[bucket][:encoded], slot_of[logical[:encoded].long()]
+            )
+            assert torch.equal(
+                received[decoder_bucket][:live_rows],
+                slot_of[logical[:live_rows].long()],
+            )
+            assert load_rows.rows(bucket).all()
+            assert counts.tolist() == [1, 1]
+
 
 def _v41_graph_state(rows, device, *, optional=False):
     from tokenspeed.runtime.models.deepseek_v41 import V41RowState
