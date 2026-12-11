@@ -1016,6 +1016,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
