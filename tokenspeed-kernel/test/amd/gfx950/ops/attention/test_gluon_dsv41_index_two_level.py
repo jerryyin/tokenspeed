@@ -137,11 +137,11 @@ def test_row_order_compiles():
     m = _mod()
     asm, facts = _compile(
         m.gluon_dsv41_index_row_order_gfx950,
-        {"BLOCK": 64, "NUM_WARPS": 1},
+        {"BLOCK": m._ORDER_BLOCK, "NUM_WARPS": m._ORDER_WARPS},
         {"visible": "*i32", "order": "*i32"},
-        1,
+        m._ORDER_WARPS,
     )
-    assert facts["spills"] == 0
+    assert facts["spills"] == 0 and facts["scratch"] == 0
     print(f"row_order: {facts}")
 
 
@@ -333,20 +333,32 @@ def test_fused_select_is_exact(ratio, shape):
     print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
 
 
-@pytest.mark.parametrize("rows", [7, 540, 3000])
+@pytest.mark.parametrize("rows", [1, 7, 16, 17, 255, 256, 257, 540, 960, 3000, 8192])
 def test_row_order_is_longest_first(rows):
     """The fused select's row order: visible length descending, equal
-    lengths by row (torch's stable sort)."""
+    lengths by row (torch's stable sort), with the host's launch constants;
+    lengths past the capacity and negative ones rank as clamped."""
     _gpu()
     m = _mod()
     g = torch.Generator(device="cuda").manual_seed(rows)
     visible = torch.randint(0, 2000, (rows,), device="cuda", generator=g, dtype=torch.int32)
     visible[::5] = 77  # ties
+    visible[3::11] = 1999  # ties at the top
+    visible[4::13] = 5000  # past the capacity: ranks as 4096
+    visible[6::17] = -3  # ranks as 0
+    capacity = 4096
     order = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
-    m.gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, 64),)](
-        visible, order, rows, 1 << 20, BLOCK=64, NUM_WARPS=1, num_warps=1
+    m.gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, m._ORDER_BLOCK),)](
+        visible,
+        order,
+        rows,
+        capacity,
+        BLOCK=m._ORDER_BLOCK,
+        NUM_WARPS=m._ORDER_WARPS,
+        num_warps=m._ORDER_WARPS,
     )
-    want = torch.sort(visible.long(), descending=True, stable=True).indices
+    key = visible.long().clamp(0, capacity)
+    want = torch.sort(key, descending=True, stable=True).indices
     assert order.long().tolist() == want.tolist()
 
 

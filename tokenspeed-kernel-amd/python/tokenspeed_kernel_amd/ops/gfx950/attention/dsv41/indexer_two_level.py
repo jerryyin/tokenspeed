@@ -88,6 +88,8 @@ _KB = 1024  # most blocks rescored (LDS scores: 8 x _KB FP32)
 _SUPERSET = 768  # most blocks of a bucketed superset before an exact block select
 _TILES = 2  # 32-key MFMA tiles a wave rescores per step (the next step's in flight)
 _ORDER_ROWS = 8192  # most rows ordered longest first (O(rows) a row)
+_ORDER_BLOCK = 16  # rows a row-order workgroup ranks (4 a lane in each of its waves)
+_ORDER_WARPS = 4
 _TOKEN_WARPS = 16
 _TOKEN_E = 16  # a consumer row's 16384 candidate logits, 16 a thread
 
@@ -757,23 +759,29 @@ def gluon_dsv41_index_row_order_gfx950(
 ):
     """``order``: the rows by visible length descending (equal lengths by
     row). Workgroup g ranks rows g BLOCK ..: row j goes to rank #{k: v_k >
-    v_j} + #{k < j: v_k = v_j}, comparing 64 other rows a step."""
-    LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
+    v_j} + #{k < j: v_k = v_j}. A step compares the workgroup's rows with 256
+    others: the others lie along the lanes (4 consecutive a lane, one vector
+    load), the rows along each lane's registers and the waves, and the counts
+    stay in registers until one cross-lane sum at the end."""
+    LT: gl.constexpr = gl.BlockedLayout(
+        [BLOCK // NUM_WARPS, 4], [1, 64], [NUM_WARPS, 1], [1, 0]
+    )
     LR: gl.constexpr = gl.SliceLayout(1, LT)
     LC: gl.constexpr = gl.SliceLayout(0, LT)
     j = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout=LR)
     v = gl.minimum(gl.maximum(gl.load(visible + j, mask=j < rows, other=0), 0), capacity)
-    kk = gl.arange(0, 64, layout=LC)
-    rank = gl.zeros([BLOCK], gl.int32, layout=LR)
-    for c0 in range(0, rows, 64):
+    vj = gl.expand_dims(v, 1)
+    jj = gl.expand_dims(j, 1)
+    kk = gl.arange(0, 256, layout=LC)
+    count = gl.zeros([BLOCK, 256], gl.int32, layout=LT)
+    for c0 in range(0, rows, 256):
         k = c0 + kk
         other = gl.minimum(gl.maximum(gl.load(visible + k, mask=k < rows, other=0), 0), capacity)
-        before = (gl.expand_dims(other, 0) > gl.expand_dims(v, 1)) | (
-            (gl.expand_dims(other, 0) == gl.expand_dims(v, 1))
-            & (gl.expand_dims(k, 0) < gl.expand_dims(j, 1))
-        )
-        before = before & (gl.expand_dims(k, 0) < rows)
-        rank += gl.sum(before.to(gl.int32), axis=1)
+        ok = gl.expand_dims(other, 0)
+        kj = gl.expand_dims(k, 0)
+        before = ((ok > vj) | ((ok == vj) & (kj < jj))) & (kj < rows)
+        count += before.to(gl.int32)
+    rank = gl.sum(count, axis=1)
     gl.store(order + rank, j, mask=j < rows)
 
 
@@ -815,8 +823,14 @@ def dsv41_index_two_level_select_gfx950(
         "TOKENSPEED_TWO_LEVEL_LPT", "1"
     ) == "1":
         order = torch.empty((rows,), dtype=torch.int32, device=values.device)
-        gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, 64),)](
-            visible, order, rows, capacity, BLOCK=64, NUM_WARPS=1, num_warps=1
+        gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, _ORDER_BLOCK),)](
+            visible,
+            order,
+            rows,
+            capacity,
+            BLOCK=_ORDER_BLOCK,
+            NUM_WARPS=_ORDER_WARPS,
+            num_warps=_ORDER_WARPS,
         )
     else:
         order = torch.arange(rows, dtype=torch.int32, device=values.device)
