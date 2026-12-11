@@ -168,7 +168,8 @@ def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
     """The route grids: decode 1-160 requests x 6 rows at 1k-1M-token contexts (at most 2**24 tokens a
     rank) at the served table capacities, each point on the one-level and the two-level registration
     with one seed; prefill one request's chunk of 1-8,192 rows at starts 0 to 1M, its table as wide as
-    its compressed history, consumers only where the runtime selects from candidates."""
+    its compressed history, only where the runtime calls index_topk (more than index_topk keys;
+    consumers where it selects from candidates)."""
     root = Path(__file__).parents[2] / "benchmarks" / "amd"
     decode = load_suite(root / "gfx950-dsv41-dep8-indexer-route.json")
     assert decode.suite_id == "amd-gfx950-dsv41-dep8-indexer-route"
@@ -189,18 +190,19 @@ def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
         key = case.id.removesuffix("-walk32")
         assert key.endswith(f"-b{batch}-t6-c{context}")
         points.setdefault(key, set()).add((walk32, case.request.seed))
-    assert len(points) == 240
+    assert len(points) == 1020
     assert all(len(v) == 2 and len({s for _, s in v}) == 1 for v in points.values())
 
     prefill = load_suite(root / "gfx950-dsv41-dep8-prefill-indexer-route.json")
     assert prefill.suite_id == "amd-gfx950-dsv41-dep8-prefill-indexer-route"
-    assert len(prefill.cases) == 132
+    assert len(prefill.cases) == 511
     for case in prefill.cases:
         p = case.request.parameters
         rows, context, ratio = p["q_len_per_req"], int(p["context_lengths"]), p["compress_ratio"]
         assert p["batch"] == 1 and p["shared_table"] is True and 1 <= rows <= 8192
         assert p["query_chunk_size"] == min(8192, rows)
         assert p["table_pages"] == -(-(context // ratio) // 64)
+        assert context // ratio > 512
         if p["selection"] == "reindex":
             assert context // ratio > 2048 * 8
         assert case.id.endswith(f"-r{rows}-s{context - rows}")
