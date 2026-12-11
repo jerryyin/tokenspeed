@@ -397,6 +397,28 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
+        "dsv41_index_topk",
+        name="gluon_dsv41_index_topk_walk32_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_SIGNATURES,
+        traits=_GFX950_INDEX_TRAITS,
+        # Prototype (r2-idx-bench): never chosen by priority, only by name.
+        priority=Priority.REFERENCE,
+    )
+    def gluon_dsv41_index_topk_walk32_gfx950(*args, **kwargs):
+        from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+            run_dsv41_csa2_index_topk_two_level,
+        )
+
+        return run_dsv41_csa2_index_topk_two_level(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
         "dsv41_selected_attention",
         name="gluon_dsv41_selected_attention_gfx1250",
         solution="gluon",

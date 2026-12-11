@@ -1085,3 +1085,160 @@ def select_rows_gfx1250(logits, candidates, live_widths, topk, row_out, row_lens
     launch_gluon_dsv41_index_topk_select_gfx1250(
         logits, candidates, live_widths, topk, row_out, row_lens
     )
+
+
+def run_dsv41_csa2_index_topk_two_level(
+    index_q,
+    weights,
+    index_cache,
+    page_table,
+    visible_lens,
+    candidate_blocks,
+    topk,
+    candidate_topk,
+    candidate_block_size,
+    query_chunk_size,
+    score_chunk_size,
+    process_group,
+    out,
+    index_metadata,
+    slots=None,
+    *,
+    next_n=6,
+):
+    """Prototype two-level CSA2 selection on gfx950 (r2-idx-bench).
+
+    Dense and candidate-source layers: the walk32 block-maxima walk
+    (``dsv41_index_walk32_gfx950``, one key pass a request) writes each row's
+    8-row block maxima; ``select_rows_gfx950`` takes the best ``topk`` blocks
+    (at the candidate source then, from the same maxima with the newest block
+    pinned +inf, its ``candidate_topk`` candidate blocks); the per-row scorer
+    rescores the ``topk`` blocks' rows and ``select_rows_gfx950`` selects
+    ``topk`` among them. A row's best
+    ``topk`` rows lie in its best ``topk`` blocks, so the result is the
+    one-level selection up to the block maxima's rounding at the boundary.
+    Consumers (``candidate_blocks`` given) score their candidate blocks' rows
+    with the walk's arithmetic (``dsv41_index_cand32_gfx950``) and select as
+    the one-level path does. Rows are request-major, ``next_n`` a request.
+    """
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+        dsv41_index_cand32_gfx950,
+    )
+
+    if candidate_blocks is not None:
+        # Consumers: score the candidate blocks' rows with the walk's
+        # arithmetic, then select as the one-level path does.
+        out = _index_topk_outputs(
+            index_q,
+            weights,
+            index_cache,
+            page_table,
+            visible_lens,
+            candidate_blocks,
+            topk,
+            candidate_topk,
+            candidate_block_size,
+            query_chunk_size,
+            score_chunk_size,
+            process_group,
+            out,
+        )
+        row_out, row_lens, block_out, block_lens = out
+        tokens = page_table.shape[0]
+        cache_2d = index_cache.flatten(1)
+        if cache_2d.stride(1) != 1 or cache_2d.stride(0) % 16:
+            cache_2d = cache_2d.contiguous()
+        q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        values, scales, folded = _pack_index_q(q, w, block_lens)
+        visible = visible_lens.to(torch.int32).contiguous()
+        table = page_table if page_table.stride(1) == 1 else page_table.contiguous()
+        cand = candidate_blocks.to(torch.int32).contiguous()
+        logits = torch.empty(
+            (tokens, cand.shape[1] * 8), dtype=torch.float32, device=values.device
+        )
+        dsv41_index_cand32_gfx950(
+            values, scales, folded, cache_2d, table, visible, cand, logits
+        )
+        select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
+        if slots is not None:
+            write_global_slots(
+                row_out,
+                slots.positions,
+                slots.requests,
+                slots.table,
+                slots.ratio,
+                slots.pages,
+                slots.out,
+            )
+        return out
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+        dsv41_index_walk32_gfx950,
+    )
+
+    out = _index_topk_outputs(
+        index_q,
+        weights,
+        index_cache,
+        page_table,
+        visible_lens,
+        candidate_blocks,
+        topk,
+        candidate_topk,
+        candidate_block_size,
+        query_chunk_size,
+        score_chunk_size,
+        process_group,
+        out,
+    )
+    row_out, row_lens, block_out, block_lens = out
+    tokens = page_table.shape[0]
+    cache_2d = index_cache.flatten(1)
+    if cache_2d.stride(1) != 1 or cache_2d.stride(0) % 16:
+        cache_2d = cache_2d.contiguous()
+    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+    make_blocks = bool(candidate_topk)
+    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    visible = visible_lens.to(torch.int32).contiguous()
+    table = page_table if page_table.stride(1) == 1 else page_table.contiguous()
+    blocks = int(table.shape[1]) * _PAGE_SIZE // 8
+    block_max = torch.empty((tokens, blocks), dtype=torch.float32, device=values.device)
+    dsv41_index_walk32_gfx950(
+        values, scales, folded, cache_2d, table, visible, block_max, next_n
+    )
+    live_blocks = (visible + 7) // 8
+    # The rows to rescore: each row's best topk blocks by maximum, which hold
+    # its best topk rows.
+    k_blocks = int(topk)
+    chosen = torch.empty((tokens, k_blocks), dtype=torch.int32, device=values.device)
+    chosen_lens = torch.empty((tokens,), dtype=torch.int32, device=values.device)
+    select_rows_gfx950(block_max, None, live_blocks, k_blocks, chosen, chosen_lens)
+    if make_blocks:
+        # The source's candidates: the newest visible block, pinned +inf, and
+        # the best others by maximum.
+        rows = torch.arange(tokens, device=values.device)
+        newest = (live_blocks.long() - 1).clamp_min(0)
+        block_max[rows, newest] = torch.where(
+            visible > 0, float("inf"), block_max[rows, newest]
+        )
+        select_rows_gfx950(
+            block_max, None, live_blocks, int(candidate_topk), block_out, block_lens
+        )
+    logits = torch.empty(
+        (tokens, k_blocks * 8), dtype=torch.float32, device=values.device
+    )
+    launch_gfx950_logits(
+        values, scales, folded, cache_2d, table, visible, chosen, logits,
+        score_chunk_size,
+    )
+    select_rows_gfx950(logits, chosen, None, int(topk), row_out, row_lens)
+    if slots is not None:
+        write_global_slots(
+            row_out,
+            slots.positions,
+            slots.requests,
+            slots.table,
+            slots.ratio,
+            slots.pages,
+            slots.out,
+        )
+    return out
