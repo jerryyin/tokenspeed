@@ -139,6 +139,31 @@ def test_gfx950_suite_selects_exact_registrations():
     assert suite.default_measurement_blocks == 30
 
 
+def test_gfx950_dsv41_prefill_indexer_suite_sweeps_one_request_chunk():
+    """The served prefill indexer window: one request's chunk (a shared page-table row) at a start position,
+    whose table covers exactly its compressed history, at both index layer kinds."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-prefill-indexer.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-prefill-indexer"
+    assert len(suite.cases) == 18
+    for case in suite.cases:
+        parameters = case.request.parameters
+        chunk = parameters["q_len_per_req"]
+        context = int(parameters["context_lengths"])
+        ratio = parameters["compress_ratio"]
+        assert parameters["batch"] == 1 and parameters["shared_table"] is True
+        assert parameters["query_chunk_size"] == min(8192, chunk)
+        assert parameters["table_pages"] == -(-(context // ratio) // 64)
+        assert parameters["selection"] == ("full" if ratio == 2 else "full_candidates")
+        assert case.id.endswith(f"-c{chunk}-s{context - chunk}")
+
+
 def test_load_suite_includes_case_files(tmp_path):
     fragment_path = tmp_path / "operation.json"
     fragment_path.write_text(
