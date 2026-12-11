@@ -932,7 +932,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     (``--init-expert-location``): slot ``p`` holds logical expert ``perm[p]``,
     the loader fills each rank's slots from the experts the placement assigns
     them, and the router's logical ids are mapped to their slots before Petit
-    (``DeepseekV4MoE._placed_routes``). Petit's per-row results do not depend
+    (``DeepseekV4MoE.static_dispatch``). Petit's per-row results do not depend
     on the tile's other rows and its Combine sums a token's routes in top-k
     order, so the placed layer's output equals the trivial layer's bit for bit
     (eager, and on CUDA graph replay with refreshed routes, including routes
