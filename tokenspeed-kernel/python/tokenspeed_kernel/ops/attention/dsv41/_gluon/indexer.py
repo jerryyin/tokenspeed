@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41 import _inputs
@@ -1118,12 +1120,14 @@ def run_dsv41_csa2_index_topk_two_level(
     one-level scorer's logits only rows tied with the boundary within their
     rounding can differ. Consumers (``candidate_blocks`` given) score their
     candidate blocks' rows with the walk's arithmetic
-    (``dsv41_index_cand32_gfx950``) and select with the one-level selector.
-    Any row order is exact; decode
+    (``dsv41_index_cand32_gfx950``) and select with the one-level selector
+    (``dsv41_index_token_select_gfx950`` with
+    TOKENSPEED_DSV41_TOKEN_SELECT=two_level). Any row order is exact; decode
     rows (``next_n`` a request, request-major) read each key once per
     request.
     """
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
+        dsv41_index_token_select_gfx950,
         dsv41_index_two_level_select_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
@@ -1177,7 +1181,14 @@ def run_dsv41_csa2_index_topk_two_level(
         dsv41_index_cand32_gfx950(
             values, scales, folded, cache_2d, table, visible, cand, logits
         )
-        select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
+        if os.environ.get("TOKENSPEED_DSV41_TOKEN_SELECT", "select") == "two_level":
+            # Opt-in: the fused select's bucket + rank/radix select a row
+            # (r2-idx-build timed it slower than the one-level selector).
+            dsv41_index_token_select_gfx950(
+                logits, cand, int(topk), row_out, row_lens
+            )
+        else:
+            select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
     else:
         blocks = int(table.shape[1]) * _PAGE_SIZE // 8
         block_max = torch.empty(
