@@ -77,12 +77,13 @@ def _two_level_route(
       (``cand32_supports``; the prefill warm-up's 65 blocks are not one) and,
       with TOKENSPEED_DSV41_TOKEN_SELECT=two_level, that the token select
       holds;
-    - per-row tables only: scratch (Full: FP32 block maxima of every table
-      block; consumers: FP32 logits of every candidate row, both for all rows
-      at once) within the one-level path's peak, ``tiled_index_logit_bytes``,
-      so long contexts take no more memory than the runtime reserves. Prefill
-      windows (the opt-in prototype) are not held to it: an 8,192-row window
-      past about 147k compressed keys takes more than that peak.
+    - per-row tables: scratch (Full: FP32 block maxima of every table block;
+      consumers: FP32 logits of every candidate row, both for all rows at
+      once) within the one-level path's peak, ``tiled_index_logit_bytes``, so
+      long contexts take no more memory than the runtime reserves. Prefill
+      windows' Full calls run in row tiles within that peak
+      (``run_dsv41_csa2_index_topk_two_level``); their consumers are held to
+      it like decode's.
     """
     if launch_logits is not launch_gfx950_logits or process_group is not None:
         return False
@@ -130,7 +131,9 @@ def _two_level_route(
             if columns > dsv41_index_token_select_capacity():
                 return False
         scratch = rows * columns * 4
-    return shared or scratch <= tiled_index_logit_bytes(rows, columns)
+    return (shared and candidate_blocks is None) or scratch <= tiled_index_logit_bytes(
+        rows, columns
+    )
 
 
 def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
@@ -1301,29 +1304,46 @@ def run_dsv41_csa2_index_topk_two_level(
         else:
             select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
     else:
-        blocks = int(table.shape[1]) * _PAGE_SIZE // 8
+        columns = int(table.shape[1]) * _PAGE_SIZE
+        blocks = columns // 8
+        # Rows a tile: the FP32 block maxima of a tile's rows within the
+        # one-level path's peak scratch (tiled_index_logit_bytes), whole
+        # groups of next_n rows. Decode calls reach here only when all rows
+        # fit (_two_level_route); a long prefill window runs in tiles.
+        tile = tiled_index_logit_bytes(tokens, columns) // (blocks * 4)
+        tile = max(next_n, tile // next_n * next_n)
         block_max = torch.empty(
-            (tokens, blocks), dtype=torch.float32, device=values.device
+            (min(tile, tokens), blocks), dtype=torch.float32, device=values.device
         )
-        dsv41_index_walk32_gfx950(
-            values, scales, folded, cache_2d, table, visible, block_max, next_n,
-            # A prefill window (shared table): fixed 64-page segments.
-            seg_tiles=64 if table.stride(0) == 0 else 0,
-        )
-        dsv41_index_two_level_select_gfx950(
-            values,
-            scales,
-            folded,
-            cache_2d,
-            table,
-            visible,
-            block_max,
-            row_out[:, : int(topk)],
-            row_lens,
-            block_out if make_blocks else None,
-            block_lens if make_blocks else None,
-            min(int(candidate_topk), blocks),
-        )
+        for start in range(0, tokens, tile):
+            end = min(start + tile, tokens)
+            maxima = block_max[: end - start]
+            dsv41_index_walk32_gfx950(
+                values[start:end],
+                scales[start:end],
+                folded[start:end],
+                cache_2d,
+                table[start:end],
+                visible[start:end],
+                maxima,
+                next_n,
+                # A prefill window (shared table): fixed 64-page segments.
+                seg_tiles=64 if table.stride(0) == 0 else 0,
+            )
+            dsv41_index_two_level_select_gfx950(
+                values[start:end],
+                scales[start:end],
+                folded[start:end],
+                cache_2d,
+                table[start:end],
+                visible[start:end],
+                maxima,
+                row_out[start:end, : int(topk)],
+                row_lens[start:end],
+                block_out[start:end] if make_blocks else None,
+                block_lens[start:end] if make_blocks else None,
+                min(int(candidate_topk), blocks),
+            )
     if slots is not None:
         write_global_slots(
             row_out,

@@ -313,6 +313,37 @@ def test_served_prefill_variant_selects_qtile_rows(start, ratio, other, monkeypa
     print(f"served {other} s{start} r{ratio}: {stats}")
 
 
+# (start, chunk, ratio): windows whose block maxima for all rows at once
+# exceed the one-level path's peak scratch, so the two-level path runs them
+# in row tiles (two and two).
+_TILED = [(1040384, 4096, 2), (262144, 8192, 1)]
+
+
+@pytest.mark.parametrize("start,chunk,ratio", _TILED)
+def test_two_level_window_past_the_peak_runs_in_row_tiles(
+    start, chunk, ratio, monkeypatch
+):
+    """The two-level path keeps a long window's FP32 block maxima within
+    tiled_index_logit_bytes by walking and selecting it in row tiles; the
+    sets equal the qtile path's (ties within the bound counted)."""
+    _gpu()
+    from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+        tiled_index_logit_bytes,
+    )
+
+    selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
+    x = make_window(start, chunk, ratio, selection)
+    columns = x["page_table"].shape[1] * 64
+    peak = tiled_index_logit_bytes(chunk, columns)
+    tile = peak // (columns // 8 * 4) // 6 * 6
+    assert chunk * (columns // 8) * 4 > peak and 1 < -(-chunk // tile) <= 4
+    stats = check_sets(x, candidates, monkeypatch, "two_level")
+    assert stats["rows_equal"] + stats["rows_tie"] == chunk
+    if candidates:
+        assert stats["candidate_rows_equal"] == chunk
+    print(f"two_level tiles of {tile} rows, s{start} c{chunk} r{ratio}: {stats}")
+
+
 def test_prefill_two_level_route_is_opt_in(monkeypatch):
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
@@ -333,7 +364,8 @@ def test_prefill_two_level_route_is_opt_in(monkeypatch):
     assert not route(torch.zeros((1, 0), dtype=torch.int32).expand(8, -1))
     assert not route(shared, topk=0) and not route(shared, topk=513)
     # a served window past the one-level peak (8,192 rows at start 294,912,
-    # ratio 2: 2,368 pages) stays routed: prefill windows are not held to it
+    # ratio 2: 2,368 pages) stays routed: the two-level path runs it in row
+    # tiles whose block maxima stay within that peak
     assert route(torch.zeros((1, 2368), dtype=torch.int32).expand(8192, -1))
     monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0")
     monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
