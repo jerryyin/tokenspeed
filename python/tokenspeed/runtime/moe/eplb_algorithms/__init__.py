@@ -22,7 +22,7 @@ from enum import Enum, auto
 
 import torch
 
-from tokenspeed.runtime.moe.eplb_algorithms import deepseek
+from tokenspeed.runtime.moe.eplb_algorithms import deepseek, vector_lpt
 
 
 class EplbAlgorithm(Enum):
@@ -31,6 +31,11 @@ class EplbAlgorithm(Enum):
     # ``deepseek`` followed by pairwise exchanges between each layer's
     # busiest GPU and the others (``deepseek.refine_packing``).
     deepseek_refined = auto()
+    # Longest processing time first over each layer's loads as separate
+    # objectives (``vector_lpt``): the leading dimension of the load holds
+    # them (decode-only and prefill-carrying steps), where the ``deepseek``
+    # variants sum it.
+    vector_lpt = auto()
 
 
 def rebalance_experts(
@@ -54,6 +59,13 @@ def rebalance_experts(
             num_gpus=num_physical_experts // num_local_physical_experts,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_hierarchical,
             refine=algorithm == EplbAlgorithm.deepseek_refined,
+        )
+
+    if algorithm == EplbAlgorithm.vector_lpt:
+        return vector_lpt.rebalance_experts(
+            objectives=tokens_per_expert,
+            num_replicas=num_physical_experts,
+            num_gpus=num_physical_experts // num_local_physical_experts,
         )
 
     raise NotImplementedError

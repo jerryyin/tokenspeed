@@ -668,9 +668,10 @@ def test_compute_placement_maps_is_host_only_and_init_by_eplb_wraps_it():
     assert phy2log.device.type == "cpu" and log2phy.device.type == "cpu"
     for layer in range(2):
         assert sorted(set(phy2log[layer].tolist())) == list(range(8))
+    # [K, layers, logical] loads (step kinds) are taken; a fourth dim is not.
     with pytest.raises(ValueError, match="logical_count must be"):
         expert_location.compute_placement_maps(
-            load.unsqueeze(0),
+            load.unsqueeze(0).unsqueeze(0),
             num_physical_experts=12,
             ep_size=4,
             num_groups=None,
