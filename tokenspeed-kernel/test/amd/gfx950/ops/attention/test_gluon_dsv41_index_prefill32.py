@@ -185,18 +185,20 @@ def reference_logits(x):
     return torch.where(live, ref, -torch.inf), torch.where(live, bound, 0)
 
 
-def score(x, scorer, monkeypatch):
-    """The shared-table scorer's logits (NaN where it writes nothing)."""
+def score(x, scorer, monkeypatch, rows=slice(None)):
+    """The shared-table scorer's logits of ``rows`` (NaN where it writes
+    nothing). One launch addresses its logits with int32 offsets, so a caller
+    scores a long window's rows a slice at a time."""
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
     monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", scorer)
-    rows = x["values"].shape[0]
+    values = x["values"][rows]
     out = torch.full(
-        (rows, x["page_table"].shape[1] * 64), float("nan"), device="cuda"
+        (values.shape[0], x["page_table"].shape[1] * 64), float("nan"), device="cuda"
     )
     gi.launch_gfx950_logits(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], None, out, 256,
+        values, x["scales"][rows], x["folded"][rows], x["cache_2d"],
+        x["page_table"][rows], x["visible"][rows], None, out, 256,
     )
     return out
 
@@ -234,7 +236,6 @@ def check_sets(x, candidates, monkeypatch, other="prefill32"):
     in keys that tie with the row's 512th qtile logit within the bound."""
     one, one_n, one_b, one_bn = select(x, "qtile", candidates, monkeypatch)
     two, two_n, two_b, two_bn = select(x, other, candidates, monkeypatch)
-    logits = score(x, "qtile", monkeypatch)
     assert torch.equal(one_n, two_n)
     stats = {"rows": one.shape[0], "rows_equal": 0, "rows_tie": 0, "keys_swapped": 0}
     for row in range(one.shape[0]):
@@ -244,7 +245,7 @@ def check_sets(x, candidates, monkeypatch, other="prefill32"):
             stats["rows_equal"] += 1
             continue
         vis = int(x["visible"][row])
-        lg = logits[row, :vis]
+        lg = score(x, "qtile", monkeypatch, slice(row, row + 1))[0, :vis]
         kth = lg.topk(min(512, vis)).values[-1]
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (lg[diff] - kth).abs().double()
