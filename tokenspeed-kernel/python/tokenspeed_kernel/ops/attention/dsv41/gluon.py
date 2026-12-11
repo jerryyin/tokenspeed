@@ -85,7 +85,13 @@ if current_platform().is_amd:
                 format_signature(
                     q=dense_tensor_format(torch.bfloat16),
                     kv=dense_tensor_format(torch.bfloat16),
-                )
+                ),
+                # The opt-in E4M3 workspace (TOKENSPEED_DSV41_PREFILL_FP8=1)
+                # takes the FP8-dot kernel of dense_prefill_fp8.py.
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    kv=dense_tensor_format(torch.float8_e4m3fn),
+                ),
             }
         ),
         priority=Priority.SPECIALIZED,
