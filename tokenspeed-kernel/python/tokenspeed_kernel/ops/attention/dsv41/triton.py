@@ -276,6 +276,7 @@ def _gather_kernel(
     SCALE_BYTES: tl.constexpr,
     FORMAT: tl.constexpr,
     GATHER: tl.constexpr,
+    FP8_OUT: tl.constexpr = False,
 ):
     # A batch's gathered history can pass 2**31 / D output rows (the prefill
     # workspace near a 1M-token context), so the row offset is 64-bit.
@@ -369,7 +370,12 @@ def _gather_kernel(
                 value,
                 word.to(tl.bfloat16, bitcast=True).to(tl.float32),
             )
-    tl.store(O + row * OS0 + d * OS1, tl.where(valid, value, 0.0))
+    value = tl.where(valid, value, 0.0)
+    if FP8_OUT:
+        # E4M3 workspace rows (unit scale): round to nearest even, saturating
+        # at +-448 as E4M3FN has no infinity.
+        value = tl.clamp(value, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(O + row * OS0 + d * OS1, value)
 
 
 def _layout(cache_format):
@@ -464,8 +470,8 @@ def _gather(cache, slots, cache_format, out):
     _same_device(cache, (slots, out))
     shape = (*slots.shape, dim) if slots is not None else (cache.shape[0], dim)
     dtype = torch.bfloat16 if out is None else out.dtype
-    if dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError("dequantized output must be BF16 or FP32")
+    if dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn):
+        raise ValueError("dequantized output must be BF16, FP32 or E4M3")
     out = _output(out, shape, dtype, cache.device)
     if slots is not None:
         _integers(slots, slots.shape, "slots")
@@ -488,6 +494,7 @@ def _gather(cache, slots, cache_format, out):
             SCALE_BYTES=_scale_bytes(cache_format),
             FORMAT=cache_format,
             GATHER=slots is not None,
+            FP8_OUT=dtype == torch.float8_e4m3fn,
             num_warps=4,
         )
     return out
