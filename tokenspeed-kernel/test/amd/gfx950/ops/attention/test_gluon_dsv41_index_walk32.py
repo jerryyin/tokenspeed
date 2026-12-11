@@ -89,7 +89,7 @@ def test_walk32_compiles_without_spills(pin, rows):
     compiled = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
-        options={"num_warps": 2, "enable_fp_fusion": False},
+        options={"num_warps": 2, "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1"},
     )
     asm = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
@@ -131,7 +131,7 @@ def test_cand32_compiles_without_spills():
     compiled = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
-        options={"num_warps": 2, "enable_fp_fusion": False},
+        options={"num_warps": 2, "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1"},
     )
     asm = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
@@ -356,7 +356,8 @@ def check_topk(x, candidates=0):
         if a == b:
             stats["rows_equal"] += 1
             continue
-        kth = logits[row].topk(max(1, min(512, int(live[row])))).values[-1]
+        live = int((logits[row] > -torch.inf).sum())
+        kth = logits[row].topk(max(1, min(512, live))).values[-1]
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (logits[row, diff] - kth).abs().double()
         scale = logits[row, diff].abs().double().max() + kth.abs().double()

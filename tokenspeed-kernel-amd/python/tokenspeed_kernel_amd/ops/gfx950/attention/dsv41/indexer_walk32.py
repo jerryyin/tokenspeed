@@ -118,10 +118,15 @@ def _walk32_query(
 
 
 @gluon.jit
-def _walk32_page(table_row, tile, num_pages):
-    """Physical page of logical page ``tile`` (ids outside the cache: page 0)."""
-    page = gl.load(table_row + tile).to(gl.int64)
-    return gl.where((page >= 0) & (page < num_pages), page, 0)
+def _walk32_page(table_row, tile):
+    """The page-table entry of logical page ``tile`` (raw: -1 or out of range
+    marks no page, whose keys score -inf as the per-row scorer's do)."""
+    return gl.load(table_row + tile)
+
+
+@gluon.jit
+def _walk32_page_ok(page, num_pages):
+    return (page >= 0) & (page < num_pages)
 
 
 @gluon.jit
@@ -129,11 +134,13 @@ def _walk32_keys(
     cache,
     page,
     page_stride_bytes,
+    num_pages,
     dot_b_layout: gl.constexpr,
     b_scale_layout: gl.constexpr,
 ):
-    """The 64 keys of physical ``page``: codes [64, 64] (dims x keys) and
-    scales [64 keys, 4]."""
+    """The 64 keys of page-table entry ``page`` (no page: page 0, scored
+    -inf by the caller): codes [64, 64] (dims x keys) and scales [64 keys, 4]."""
+    page = gl.where((page >= 0) & (page < num_pages), page, 0).to(gl.int64)
     base = cache + page * page_stride_bytes
     dims = gl.arange(0, _PACKED, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
     keys = gl.arange(0, _TILE, layout=gl.SliceLayout(0, dot_b_layout))[None, :]
@@ -154,23 +161,17 @@ def _max_nan(a, b):
 
 
 @gluon.jit
-def _walk32_row(
-    block_max,
-    block_stride,
-    row,
-    live_row,
-    seen,
-    tile,
-    codes,
-    scales,
-    query,
-    query_scales,
-    head_weights,
-    mfma_layout: gl.constexpr,
-    PIN_NEWEST: gl.constexpr,
-):
-    """Score one tile for one row and store its 8 block maxima."""
-    zero = gl.zeros([_HEADS, _TILE], dtype=gl.float32, layout=mfma_layout)
+def walk32_logits(codes, scales, query, query_scales, head_weights, mfma_layout: gl.constexpr):
+    """sum_h w_h relu(q_h . k) of one row's 32 heads (``query``: [32, 64]
+    E2M1 codes, ``query_scales`` E8M0, ``head_weights`` [32] FP32) with a
+    tile's keys (``codes`` [64, N], ``scales`` [N, 4]): [N] FP32 in
+    SliceLayout(0, mfma_layout). Every kernel that scores a key for the
+    two-level selection calls this, so a key gets the same bits in the walk's
+    block maxima and in the select's rescoring (the layout's warps only
+    split N; a lane's 16 heads and the lane ^ 32 exchange do not change)."""
+    zero = gl.zeros(
+        [_HEADS, codes.type.shape[1]], dtype=gl.float32, layout=mfma_layout
+    )
     heads = gl.amd.cdna4.mfma_scaled(
         a=query,
         a_scale=query_scales,
@@ -181,9 +182,29 @@ def _walk32_row(
         acc=zero,
     )
     heads = gl.maximum(heads, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    logits = gl.sum(heads * head_weights[:, None], axis=0)
+    return gl.sum(heads * head_weights[:, None], axis=0)
+
+
+@gluon.jit
+def _walk32_row(
+    row_max,
+    seen,
+    page_ok,
+    tile,
+    store_mask,
+    codes,
+    scales,
+    query,
+    query_scales,
+    head_weights,
+    mfma_layout: gl.constexpr,
+    PIN_NEWEST: gl.constexpr,
+):
+    """Score one tile for one row and buffer-store its 8 block maxima at
+    ``row_max`` (the row's block_max row)."""
+    logits = walk32_logits(codes, scales, query, query_scales, head_weights, mfma_layout)
     columns = tile * _TILE + gl.arange(0, _TILE, layout=gl.SliceLayout(0, mfma_layout))
-    logits = gl.where(columns < seen, logits, -float("inf"))
+    logits = gl.where((columns < seen) & page_ok, logits, -float("inf"))
     maxima = gl.reduce(gl.reshape(logits, [_TILE // 8, 8]), 1, _max_nan)
     block = tile * (_TILE // 8) + gl.arange(
         0, _TILE // 8, layout=maxima.type.layout
@@ -191,10 +212,11 @@ def _walk32_row(
     if PIN_NEWEST:
         # The candidate source keeps each row's newest block: +inf ranks it first.
         maxima = gl.where(block == (seen - 1) // 8, float("inf"), maxima)
-    gl.store(
-        block_max + row.to(gl.int64) * block_stride + block,
-        maxima,
-        mask=(block < (seen + 7) // 8) & live_row,
+    gl.amd.cdna4.buffer_store(
+        stored_value=maxima,
+        ptr=row_max,
+        offsets=block,
+        mask=(block < (seen + 7) // 8) & store_mask,
     )
 
 
@@ -226,14 +248,18 @@ def gluon_dsv41_index_walk32_gfx950(
     NUM_WARPS: gl.constexpr,
     PIN_NEWEST: gl.constexpr,
 ):
-    """Block maxima of ``ROWS`` of the ``NN`` rows of a request.
+    """Block maxima of ``ROWS`` of a group of ``NN`` consecutive rows.
 
-    Workgroup (g, s) scores rows request * NN + (g % groups) * ROWS + r,
-    r < ROWS, of request g // groups (groups = NN / ROWS), over segment s of
-    the request's history; every row of a request reads the page-table row of
-    the request's first row. Block j of row q (keys [8 j, 8 j + 8)) gets the
-    largest logit among its keys below ``visible[q]`` (-inf for none), for
-    j < ceil(visible[q] / 8); later columns of ``block_max`` are untouched.
+    Workgroup (g, s) scores rows group * NN + (g % groups) * ROWS + r,
+    r < ROWS, of row group g // groups (groups = NN / ROWS), over segment s of
+    the group's longest history. Keys are loaded once a workgroup through the
+    page-table row of the group's first row (a decode request's rows share
+    it); a row whose own page-table entry differs for a page (rows of other
+    requests in the group) loads that page for itself, so any row grouping is
+    exact. Block j of row q (keys [8 j, 8 j + 8)) gets the largest logit among
+    its keys below ``visible[q]`` whose page-table entry is a page of the
+    cache (-inf for none), for j < ceil(visible[q] / 8); later columns of
+    ``block_max`` are untouched.
     """
     GROUPS: gl.constexpr = NN // ROWS
     request = gl.program_id(0) // GROUPS
@@ -246,7 +272,9 @@ def gluon_dsv41_index_walk32_gfx950(
     end = 0
     seen = ()
     live = ()
-    # The segment split follows the request's longest row, as every group's.
+    tables = ()
+    outs = ()
+    # The segment split follows the group's longest row, as every workgroup's.
     for r in gl.static_range(NN):
         row = gl.minimum(head_row + r, rows - 1)
         count = gl.minimum(gl.maximum(gl.load(visible + row), 0), capacity)
@@ -257,6 +285,8 @@ def gluon_dsv41_index_walk32_gfx950(
         count = gl.where(first + r < rows, count, 0)
         seen = seen + (count,)
         live = live + (first + r < rows,)
+        tables = tables + (page_table + row.to(gl.int64) * table_stride,)
+        outs = outs + (block_max + row.to(gl.int64) * block_stride,)
     tiles = (end + _TILE - 1) // _TILE
     per_segment = (tiles + segments - 1) // segments
     t0 = segment * per_segment
@@ -284,37 +314,85 @@ def gluon_dsv41_index_walk32_gfx950(
         )
     table_row = page_table + head_row.to(gl.int64) * table_stride
     # Page ids are read two pages ahead and keys one page ahead, so neither
-    # lookup waits in front of the MFMAs.
-    page = _walk32_page(table_row, t0, num_pages)
-    next_page = _walk32_page(table_row, gl.minimum(t0 + 1, t1 - 1), num_pages)
+    # lookup waits in front of the MFMAs; the first page's keys are in
+    # flight while the rows' tables are compared.
+    page = _walk32_page(table_row, t0)
+    next_page = _walk32_page(table_row, gl.minimum(t0 + 1, t1 - 1))
     codes, scales = _walk32_keys(
-        index_k_cache, page, page_stride_bytes, dot_b_layout, b_scale_layout
+        index_k_cache, page, page_stride_bytes, num_pages, dot_b_layout,
+        b_scale_layout,
     )
-    for tile in range(t0, t1):
-        later_page = _walk32_page(table_row, gl.minimum(tile + 2, t1 - 1), num_pages)
-        next_codes, next_scales = _walk32_keys(
-            index_k_cache, next_page, page_stride_bytes, dot_b_layout, b_scale_layout
-        )
-        for r in gl.static_range(ROWS):
-            query, query_scales, head_weights = queries[r]
-            _walk32_row(
-                block_max,
-                block_stride,
-                first + r,
-                live[r],
-                seen[r],
-                tile,
-                codes,
-                scales,
-                query,
-                query_scales,
-                head_weights,
-                mfma_layout,
-                PIN_NEWEST,
+    # Rows share the group's keys when their page-table entries over this
+    # segment equal the first row's (a decode request's rows always do).
+    L1: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    shared = 1
+    for r in gl.static_range(ROWS):
+        for c0 in range(t0, t1, 64):
+            col = c0 + gl.arange(0, 64, layout=L1)
+            a = gl.load(table_row + col, mask=col < t1, other=0)
+            b = gl.load(tables[r] + col, mask=col < t1, other=0)
+            shared = shared & gl.min((a == b).to(gl.int32), 0)
+    if shared != 0:
+        for tile in range(t0, t1):
+            later_page = _walk32_page(table_row, gl.minimum(tile + 2, t1 - 1))
+            next_codes, next_scales = _walk32_keys(
+                index_k_cache, next_page, page_stride_bytes, num_pages,
+                dot_b_layout, b_scale_layout,
             )
-        codes = next_codes
-        scales = next_scales
-        next_page = later_page
+            page_ok = _walk32_page_ok(page, num_pages)
+            for r in gl.static_range(ROWS):
+                query, query_scales, head_weights = queries[r]
+                _walk32_row(
+                    outs[r],
+                    seen[r],
+                    page_ok,
+                    tile,
+                    live[r],
+                    codes,
+                    scales,
+                    query,
+                    query_scales,
+                    head_weights,
+                    mfma_layout,
+                    PIN_NEWEST,
+                )
+            codes = next_codes
+            scales = next_scales
+            page = next_page
+            next_page = later_page
+    else:
+        # Rows of other requests in the group: each row reads its own pages.
+        for tile in range(t0, t1):
+            for r in gl.static_range(ROWS):
+                query, query_scales, head_weights = queries[r]
+                own = _walk32_page(tables[r], tile)
+                own_codes, own_scales = _walk32_keys(
+                    index_k_cache, own, page_stride_bytes, num_pages,
+                    dot_b_layout, b_scale_layout,
+                )
+                _walk32_row(
+                    outs[r],
+                    seen[r],
+                    _walk32_page_ok(own, num_pages),
+                    tile,
+                    live[r],
+                    own_codes,
+                    own_scales,
+                    query,
+                    query_scales,
+                    head_weights,
+                    mfma_layout,
+                    PIN_NEWEST,
+                )
+
+
+def walk32_fp_fusion() -> bool:
+    """Whether the kernels that score keys for the two-level selection (the
+    walk, cand32, the fused select's rescoring) contract the head sum's
+    multiply-adds into FMAs: all of them or none, so a key keeps the same
+    bits in each (TOKENSPEED_WALK32_FMA=1; default off, the per-row
+    scorer's unfused arithmetic)."""
+    return os.environ.get("TOKENSPEED_WALK32_FMA", "0") == "1"
 
 
 def walk32_segments(table_width: int, requests: int) -> int:
@@ -352,14 +430,14 @@ def dsv41_index_walk32_gfx950(
 ):
     """Write ``block_max`` [T, >= ceil(capacity / 8)] FP32 block maxima of the
     packed queries (``_pack_index_q``: values [T, 32, 64] u8, scales [T, 32]
-    int32 E8M0 words, w [T, 32] FP32); rows are request-major, ``next_n`` a
-    request, and a request's rows share the page-table row of its first."""
+    int32 E8M0 words, w [T, 32] FP32). Rows are walked in groups of
+    ``next_n`` consecutive rows that read keys once through the group's first
+    page-table row (a decode request's rows); any grouping is exact, a row
+    whose page-table entries differ loads its own pages."""
     rows = values.shape[0]
-    if rows % next_n:
-        raise ValueError("walk32 needs whole requests of next_n rows")
     if cache_2d.shape[1] != 64 * 68:
         raise ValueError("walk32 reads 64-row pages of 68-byte MXFP4 rows")
-    requests = rows // next_n
+    requests = triton.cdiv(rows, next_n)
     if segments is None:
         segments = walk32_segments(table.shape[1], requests)
     per_group = walk32_rows(next_n)
@@ -383,22 +461,7 @@ def dsv41_index_walk32_gfx950(
         NUM_WARPS=_WARPS,
         PIN_NEWEST=bool(pin_newest),
         num_warps=_WARPS,
-        enable_fp_fusion=False,
-    )
-
-
-@gluon.jit
-def _walk32_heads(codes, scales, query, query_scales, mfma_layout: gl.constexpr):
-    """One row's 32 head dot products with a tile's 64 keys (2 K steps)."""
-    zero = gl.zeros([_HEADS, _TILE], dtype=gl.float32, layout=mfma_layout)
-    return gl.amd.cdna4.mfma_scaled(
-        a=query,
-        a_scale=query_scales,
-        a_format="e2m1",
-        b=codes,
-        b_scale=scales,
-        b_format="e2m1",
-        acc=zero,
+        enable_fp_fusion=walk32_fp_fusion(),
     )
 
 
@@ -533,9 +596,7 @@ def gluon_dsv41_index_cand32_gfx950(
             table_stride, vis, page_stride_bytes, num_pages, table_width,
             dot_b_layout, b_scale_layout,
         )
-        heads = _walk32_heads(codes, scales, query, query_scales, mfma_layout)
-        heads = gl.maximum(heads, 0.0, propagate_nan=tl.PropagateNan.ALL)
-        scores = gl.sum(heads * head_weights[:, None], axis=0)
+        scores = walk32_logits(codes, scales, query, query_scales, head_weights, mfma_layout)
         # Liveness in the output layout: the same block lookups, cached.
         page, slot, live = _cand32_rows(
             candidates, page_table, row, b0 + t * 8, cand_stride, table_stride,
@@ -577,5 +638,5 @@ def dsv41_index_cand32_gfx950(values, scales, w, cache_2d, table, visible, candi
         SEG_BLOCKS=seg,
         NUM_WARPS=_WARPS,
         num_warps=_WARPS,
-        enable_fp_fusion=False,
+        enable_fp_fusion=walk32_fp_fusion(),
     )
