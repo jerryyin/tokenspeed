@@ -2369,20 +2369,29 @@ class ModelExecutor:
         """Tell expert load counters split by step kind this forward's kind.
 
         Only served forwards reach here: idle forwards, warm-up and capture
-        never change the kind (their rows are not counted either). A no-op
-        without such counters (``--expert-distribution-recorder-mode``).
+        never change the kind (their rows are not counted either). The
+        draft's counters, when recorded apart, take the step's kind too. A
+        no-op without such counters (``--expert-distribution-recorder-mode``).
         """
-        placement = self.model_runner.expert_placement
-        if placement is None or placement.load_by_step_kind is None:
+        draft = self._draft_model_runner
+        placements = [
+            placement
+            for placement in (
+                self.model_runner.expert_placement,
+                None if draft is None else draft.expert_placement,
+            )
+            if placement is not None and placement.load_by_step_kind is not None
+        ]
+        if not placements:
             return
         mode = ctx.forward_mode
-        placement.begin_load_step(
-            expert_load_step_kind(
-                is_decode_or_idle=mode is None or mode.is_decode_or_idle(),
-                dp_gathered=ctx.global_num_tokens is not None,
-                all_decode_or_idle=ctx.all_decode_or_idle,
-            )
+        kind = expert_load_step_kind(
+            is_decode_or_idle=mode is None or mode.is_decode_or_idle(),
+            dp_gathered=ctx.global_num_tokens is not None,
+            all_decode_or_idle=ctx.all_decode_or_idle,
         )
+        for placement in placements:
+            placement.begin_load_step(kind)
 
     def _log_dp_sampling_route(self, bs: int, ctx: ForwardContext) -> None:
         runtime = self.dp_sampling_runtime_config

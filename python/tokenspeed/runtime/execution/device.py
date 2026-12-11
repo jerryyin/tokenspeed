@@ -198,6 +198,8 @@ from tokenspeed.runtime.execution.types import (
 )
 from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
 from tokenspeed.runtime.moe.expert_location import (
+    DRAFT_EXPERT_LOAD_RECORD_SUFFIX,
+    EXPERT_LOAD_RECORD_SUFFIX,
     ExpertLoadSnapshot,
     get_global_expert_location_metadata,
     preserve_expert_load_for_warmup,
@@ -1425,9 +1427,12 @@ class DeviceHandle:
         """
         self.settle()
         placement = _recording_expert_placement()
+        draft = _recording_draft_expert_placement(self._executor)
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             placement.reset_load()
+            if draft is not None:
+                draft.reset_load()
 
     def dump_expert_load(self, path: str) -> dict[str, torch.Tensor | int]:
         """Write this rank's expert load counted since the last reset to ``path``.
@@ -1441,21 +1446,44 @@ class DeviceHandle:
         summed where they are consumed (``merge_expert_load_records``, which
         ``--init-expert-location <dir>`` applies).
 
+        When the draft's load is recorded too (its own placement under the
+        recorder), its record goes beside this one, ``path`` with
+        ``DRAFT_EXPERT_LOAD_RECORD_SUFFIX`` for ``EXPERT_LOAD_RECORD_SUFFIX``.
+
         Args:
             path: Destination ``.pt`` file; parent directories are created.
 
         Returns:
-            The saved record.
+            The saved (target) record.
         """
         self.settle()
         placement = _recording_expert_placement()
+        draft = _recording_draft_expert_placement(self._executor)
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load dump"):
                 physical = placement.physical_load.cpu()
                 record = placement.load_record(physical)
+                draft_record = (
+                    None
+                    if draft is None
+                    else draft.load_record(draft.physical_load.cpu())
+                )
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(record, path)
+        if draft_record is not None:
+            stem = (
+                path[: -len(EXPERT_LOAD_RECORD_SUFFIX)]
+                if path.endswith(EXPERT_LOAD_RECORD_SUFFIX)
+                else path
+            )
+            draft_path = stem + DRAFT_EXPERT_LOAD_RECORD_SUFFIX
+            torch.save(draft_record, draft_path)
+            logger.info(
+                f"Expert load: {int(draft_record['physical_count'].sum())} draft "
+                f"routes counted on EP rank {draft_record['ep_rank']} written to "
+                f"{draft_path}"
+            )
         return record
 
     def snapshot_expert_load(self, *, draft: bool) -> ExpertLoadSnapshot:
@@ -1781,6 +1809,19 @@ class DeviceHandle:
         ):
             models.append(draft_runner.model)
         return models
+
+
+def _recording_draft_expert_placement(executor: ModelExecutor):
+    """The draft's placement when its load is recorded apart, else None.
+
+    Online EPLB owns the draft's counters; only the recorder's split counters
+    (``load_by_step_kind``) are reset and dumped with the target's.
+    """
+    runner = getattr(executor, "draft_model_runner", None)
+    placement = None if runner is None else runner.expert_placement
+    if placement is None or placement.load_by_step_kind is None:
+        return None
+    return placement
 
 
 def _recording_expert_placement():

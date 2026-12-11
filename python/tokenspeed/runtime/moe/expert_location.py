@@ -85,6 +85,7 @@ from tokenspeed.runtime.utils.server_args import (
 )
 
 __all__ = [
+    "DRAFT_EXPERT_LOAD_RECORD_SUFFIX",
     "EXPERT_LOAD_RECORD_SUFFIX",
     "ExpertLoadSnapshot",
     "ExpertLocationMetadata",
@@ -113,6 +114,9 @@ logger = logging.getLogger(__name__)
 # File suffix of the per-rank load record the EXPERT_LOAD profile activity
 # writes; a directory given to --init-expert-location is scanned for it.
 EXPERT_LOAD_RECORD_SUFFIX = ".expert-load.pt"
+# The draft's record beside it (its own experts and layers), which that scan
+# does not match.
+DRAFT_EXPERT_LOAD_RECORD_SUFFIX = ".draft-expert-load.pt"
 
 
 @dataclass(frozen=True)
@@ -1034,6 +1038,22 @@ def expert_load_recording_enabled() -> bool:
     return placement is not None and placement.physical_load is not None
 
 
+def _draft_placement_requested(server_args: ServerArgs) -> bool:
+    """Whether a draft that supports it gets a placement of its own.
+
+    Online EPLB balances the draft unless ``--no-eplb-balance-draft``. Without
+    it, the load recorder counts the draft's routes apart from the target's
+    in a trivial placement, while the target's placement is a permutation
+    (no redundant experts, which would also give the draft replicated slots).
+    """
+    if server_args.enable_eplb:
+        return server_args.eplb_balance_draft is not False
+    return (
+        server_args.expert_distribution_recorder_mode is not None
+        and server_args.ep_num_redundant_experts == 0
+    )
+
+
 def build_expert_placement(
     server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
 ) -> ExpertLocationMetadata | None:
@@ -1050,12 +1070,13 @@ def build_expert_placement(
         server_args: Serving options that control placement and load recording.
         model_config: Configuration for the runner whose placement is built.
         draft: Build a separate trivial placement for a supported draft with
-            online draft EPLB enabled, or return None if that path is disabled
-            or unsupported. When false, use the target's configured placement.
+            online draft EPLB enabled, or with load recording over a
+            permutation (``_draft_placement_requested``), or return None if
+            that path is disabled or unsupported. When false, use the target's
+            configured placement.
     """
     if not expert_placement_requested(server_args) or (
-        draft
-        and (not server_args.enable_eplb or server_args.eplb_balance_draft is False)
+        draft and not _draft_placement_requested(server_args)
     ):
         return None
     # Deferred: the model base imports the MoE layers, whose router imports
@@ -1067,7 +1088,7 @@ def build_expert_placement(
     if draft:
         if not (is_causal_lm and model_class.supports_draft_eplb):
             return None
-        if server_args.eplb_balance_draft is None:
+        if server_args.enable_eplb and server_args.eplb_balance_draft is None:
             raise ValueError(
                 f"{architecture} supports draft EPLB. With --enable-eplb, pass "
                 "--eplb-balance-draft or --no-eplb-balance-draft explicitly."
