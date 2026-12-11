@@ -1487,3 +1487,93 @@ def test_selected_fp8_matches_emulation_and_reference(
         out = rotated
     if live is not None:
         assert torch.count_nonzero(out[live:]).item() == 0
+
+
+# Probes of the FP8 mode on hand-built selections (r2-attn-fp8's
+# test_fp8_probe.py): one-hot rows (each key a single dimension, so a wrong
+# dimension, byte order or key position shows as a misplaced value) and
+# random rows, on the SWA and on the global cache, against the mode's
+# quantization in FP32 with no sink.
+
+_PROBE_DIMS = [0, 5, 31, 32, 127, 128, 200, 255, 256, 300, 383, 384, 450, 500, 510, 511]
+
+
+def _probe_rows(n, kind, generator):
+    if kind == "onehot":
+        x = torch.zeros((n, 512))
+        for k in range(n):
+            x[k, _PROBE_DIMS[k % len(_PROBE_DIMS)]] = 1.0
+        return x.bfloat16()
+    return torch.randn((n, 512), generator=generator).bfloat16()
+
+
+def _probe_segment(fmt, rows, positions, tokens, width, device):
+    """Every token selects key i (row i of the cache) at slot positions[i]."""
+    cache = _arena_cache(rows.to(device), fmt, 512 if fmt == "swa" else 256)
+    slots = torch.full((tokens, width), -1, dtype=torch.int64)
+    for i, p in enumerate(positions):
+        slots[:, p] = i
+    lens = torch.full((tokens,), max(positions) + 1, dtype=torch.int32)
+    return cache, slots.to(device), lens.to(device), fmt
+
+
+@pytest.mark.parametrize("fmt", ["swa", "global"])
+@pytest.mark.parametrize(
+    ("kind", "positions"),
+    [
+        ("onehot", [0]),
+        ("random", [0]),
+        ("onehot", list(range(16))),
+        ("onehot", [0, 63, 64, 127]),
+        ("random", list(range(64))),
+        ("random", list(range(128))),
+    ],
+)
+def test_selected_fp8_probes_match_emulation(fmt, kind, positions):
+    """GPU only: the FP8 mode on one-hot and random keys at chosen slot
+    positions (one key; a tile of 16; the tile edges 63/64 and 127; one and
+    two full 64-key tiles), on the SWA cache alone or on the global cache
+    beside an empty SWA segment, 192 query rows, no sink, against the FP32
+    softmax of the E4M3 queries (_fp8_queries) and the E4M3-rounded keys and
+    values: relative Frobenius error below 0.07 (P's E4M3 rounding is at most
+    2^-4 of a weight, about 3 % rms; the rest is FP32 order). The message
+    carries the error and head 0's expected and kernel dimensions."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    tokens = 192
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device="cpu").manual_seed(5)
+    rows = _probe_rows(len(positions), kind, generator)
+    q = torch.randn((tokens, 64, 512), generator=generator).bfloat16().to(device)
+    sink = torch.full((64,), -torch.inf, device=device)
+    if fmt == "swa":
+        segments = [_probe_segment("swa", rows, positions, tokens, 128, device)]
+    else:
+        empty = _probe_segment("swa", rows[:1], [0], tokens, 128, device)
+        empty[2].zero_()
+        segments = [
+            empty,
+            _probe_segment("global", rows, positions, tokens, 512, device),
+        ]
+    with selected.use_selected_fp8(True):
+        out = _launch_selected(q, sink, segments, True, None).float()
+    cache, slots, lens, f = segments[-1]
+    kv = _e4m3(dsv41.cache_gather(cache, slots, f, None).float())
+    valid = (torch.arange(slots.shape[1], device=device) < lens[:, None]) & (slots >= 0)
+    logits = torch.bmm(_fp8_queries(q).float(), kv.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(~valid[:, None], -torch.inf)
+    weights = logits.softmax(-1)
+    expected = torch.bmm(weights, kv)
+    error = (out - expected).abs()
+    relative = float(error.norm() / expected.norm())
+    dims = (expected[0, 0].abs() > 0).nonzero().flatten().tolist()[:16]
+    kernel_dims = (out[0, 0].abs() > 1e-3).nonzero().flatten().tolist()[:16]
+    assert relative < 0.07, (
+        f"{fmt} {kind} {len(positions)} keys: rel {relative:.4g} max "
+        f"{float(error.max()):.4g}; head 0 expected dims {dims} values "
+        f"{[round(float(expected[0, 0, d]), 4) for d in dims]}; kernel dims "
+        f"{kernel_dims} values {[round(float(out[0, 0, d]), 4) for d in kernel_dims]}"
+    )
