@@ -2284,14 +2284,19 @@ def dsv41_index_logits_gfx950(
     cand = table if candidates is None else candidates
     scale_dim = 4
     if candidates is None and table.stride(0) == 0:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
             dsv41_index_prefill32_gfx950,
             prefill32_enabled,
         )
 
-        if prefill32_enabled():
+        if prefill32_enabled() or (
+            indexer_route.prefill_route_auto()
+            and indexer_route.prefill_scorer32(queries, width)
+        ):
             # Opt-in: rows a workgroup and KV splits with the walk's 32x32x64
-            # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32).
+            # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
+            # or TOKENSPEED_DSV41_PREFILL_ROUTE=auto at the tile's shape).
             dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, logits)
             return
         # Every query reads the same page table row: score four queries per CTA.

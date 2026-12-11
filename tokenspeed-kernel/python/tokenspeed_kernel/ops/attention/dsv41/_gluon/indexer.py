@@ -55,8 +55,9 @@ _TWO_LEVEL_MAX_ROWS = 4096
 # TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the shared-table calls (prefill
 # windows, one request's rows; at most V41_INDEXER_MAX_QUERY_CHUNK rows a call)
 # there too: the walk reads each key once for three consecutive rows and the
-# fused select reads block maxima instead of a [rows, history] logits row.
-# Off by default (prototype, r2-idx-prefill).
+# fused select reads block maxima instead of a [rows, history] logits row;
+# TOKENSPEED_DSV41_PREFILL_ROUTE=auto only by shape
+# (indexer_route.prefill_two_level). Off by default.
 _TWO_LEVEL_PREFILL_MAX_ROWS = 8192
 
 
@@ -77,10 +78,12 @@ def _two_level_route(
     - either a row per query (decode and verify) with 1 to
       _TWO_LEVEL_MAX_ROWS rows and TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1, or
       TOKENSPEED_DSV41_INDEX_ROUTE=auto and a shape
-      ``indexer_route.decode_two_level`` takes (``candidate_topk`` > 0 marks
-      the candidate source); or one broadcast row (stride 0: a prefill
-      window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows and
-      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1;
+      ``indexer_route.decode_two_level`` takes; or one broadcast row (stride
+      0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows and
+      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, or
+      TOKENSPEED_DSV41_PREFILL_ROUTE=auto and a shape
+      ``indexer_route.prefill_two_level`` takes (``candidate_topk`` > 0 marks
+      the candidate source);
     - 1 <= topk <= 512 (the fused select's capacity);
     - consumers: a candidate width cand32 scores in whole segments
       (``cand32_supports``; the prefill warm-up's 65 blocks are not one) and,
@@ -114,7 +117,10 @@ def _two_level_route(
     if shared:
         if not 0 < rows <= _TWO_LEVEL_PREFILL_MAX_ROWS:
             return False
-        if os.environ.get("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0") != "1":
+        if os.environ.get("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0") != "1" and not (
+            indexer_route.prefill_route_auto()
+            and indexer_route.prefill_two_level(kind, rows, keys)
+        ):
             return False
     else:
         if not 0 < rows <= _TWO_LEVEL_MAX_ROWS:

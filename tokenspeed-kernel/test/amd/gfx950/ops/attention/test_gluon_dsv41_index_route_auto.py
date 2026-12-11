@@ -18,20 +18,25 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""TOKENSPEED_DSV41_INDEX_ROUTE=auto.
+"""TOKENSPEED_DSV41_INDEX_ROUTE=auto and TOKENSPEED_DSV41_PREFILL_ROUTE=auto.
 
-Without a GPU: the switch is off by default, the forcing switch takes
-precedence, and the route's decisions over the shapes of the decode route
-grid (gfx950-dsv41-dep8-indexer-route.json) equal the table below, which the
-grid's measurements gave (r2-idx-route).
+Without a GPU: the switches are off by default, the forcing switches take
+precedence, and the routes' decisions over the shapes of the route grids
+(gfx950-dsv41-dep8-indexer-route.json, gfx950-dsv41-dep8-prefill-indexer-route.json)
+equal the tables below, which the grids' measurements gave (r2-idx-route).
 
 On a gfx950 GPU, at the crossover shapes (each side of every corner of the
-table), the routed call's outputs equal the one-level path's bit for bit (the
-exact top-512 sets, ascending and -1 padded, their counts and the source's
-candidate blocks).
+tables), the routed call's outputs equal the one-level path's: decode calls bit for
+bit (the exact top-512 sets, ascending and -1 padded, their counts and the
+source's candidate blocks); prefill windows have the qtile path's top-512
+sets, counts and candidate blocks, keys tied with a row's 512th logit within
+2**-17 of their magnitude allowed and counted (the two-level selection and
+prefill32 round their sums differently from qtile).
 """
 
 from __future__ import annotations
+
+import os
 
 import pytest
 import torch
@@ -41,6 +46,7 @@ pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optio
 
 _ENVS = (
     "TOKENSPEED_DSV41_INDEX_ROUTE",
+    "TOKENSPEED_DSV41_PREFILL_ROUTE",
     "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
     "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
     "TOKENSPEED_DSV41_PREFILL_SCORER",
@@ -94,11 +100,13 @@ def _route(table, kind, topk=512):
 
 def test_switches_default_off(clean_env):
     ir = _ir()
-    assert not ir.index_route_auto()
+    assert not ir.index_route_auto() and not ir.prefill_route_auto()
     for kind in _PAGES:
         for bs in (1, 22, 90, 160):
             table = torch.zeros((bs * _NEXT_N, _PAGES[kind]), dtype=torch.int32)
             assert not _route(table, kind)
+        shared = torch.zeros((1, 16384), dtype=torch.int32).expand(8192, -1)
+        assert not _route(shared, kind)
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "on")
     with pytest.raises(ValueError):
         _ir().index_route_auto()
@@ -151,10 +159,90 @@ def test_forcing_switches_take_precedence(clean_env):
     assert not _route(table, "dense")
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
     assert _route(table, "dense")
-    # the decode route leaves prefill windows (a broadcast table row) alone
-    clean_env.delenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL")
-    shared = torch.zeros((1, 16384), dtype=torch.int32).expand(8192, -1)
-    assert not _route(shared, "source")
+    shared = torch.zeros((1, 64), dtype=torch.int32).expand(16, -1)
+    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
+    assert not _route(shared, "dense")
+    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
+    assert _route(shared, "dense")
+
+
+# Prefill windows of the route grid under TOKENSPEED_DSV41_PREFILL_ROUTE=auto:
+# t the two-level selection, p prefill32 + the radix select, o qtile + the radix
+# select, - not an index_topk call (at most 512 keys, or a consumer the runtime
+# scores as a full scan). Rows 2 .. 8192 (powers of two) down, starts across.
+_STARTS = (0, 2048, 4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072,
+           196608, 262144, 524288, 1040384)
+_ROWS = (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+_PREFILL_TABLE = {
+    # ratio 2 full scan: keys = (start + rows) / 2
+    ("dense", 2): """
+        -ooooooooooooo
+        -ooooooooooooo
+        -ooooooooooott
+        -oooooooooottt
+        -oooooooooottt
+        -oooooooottttt
+        -ooooooppttttt
+        -ooooppppttttt
+        -ooopppppttttt
+        -ppppppppttttt
+        pppppppptttttt
+        pppppppptttttt
+        pppppppptttttt""",
+    # ratio 1 candidate source: keys = start + rows
+    ("source", 1): """
+        -ooooooooooooo
+        -ooooooooooooo
+        -oooooootttttt
+        -oooooootttttt
+        -oooootttttttt
+        -oooottttttttt
+        -oooottttttttt
+        -ooopttttttttt
+        -ooppttttttttt
+        pppppttttttttt
+        pppppttttttttt
+        pppppttttttttt
+        pppppttttttttt""",
+}
+
+
+def _expected(kind, ratio):
+    rows = [r.strip() for r in _PREFILL_TABLE[(kind, ratio)].strip().splitlines()]
+    return {(r, s): row[i] for r, row in zip(_ROWS, rows) for i, s in enumerate(_STARTS)}
+
+
+def _decide(kind, rows, start, ratio):
+    ir = _ir()
+    keys = -(-((start + rows) // ratio) // 64) * 64
+    if keys <= 512:
+        return "-"
+    if ir.prefill_two_level(kind, rows, keys):
+        return "t"
+    return "p" if ir.prefill_scorer32(rows, keys) else "o"
+
+
+def test_prefill_route_table_literal_matches_rules():
+    """The literal tables above are the rules' decisions."""
+    for (kind, ratio) in _PREFILL_TABLE:
+        want = _expected(kind, ratio)
+        for (rows, start), mark in want.items():
+            assert _decide(kind, rows, start, ratio) == mark, (kind, rows, start)
+
+
+def test_prefill_route_through_two_level_route(clean_env):
+    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
+    for (kind, ratio) in _PREFILL_TABLE:
+        for (rows, start), mark in _expected(kind, ratio).items():
+            if mark == "-":
+                continue
+            pages = -(-((start + rows) // ratio) // 64)
+            shared = torch.zeros((1, pages), dtype=torch.int32).expand(rows, -1)
+            assert _route(shared, kind) == (mark == "t"), (kind, rows, start)
+    # consumers: from 72 rows, whatever the history
+    for rows in (2, 64, 72, 128, 8192):
+        shared = torch.zeros((1, 300), dtype=torch.int32).expand(rows, -1)
+        assert _route(shared, "consumer") == (rows >= 72)
 
 
 # ----------------------------------------------------------------- GPU checks
@@ -264,3 +352,92 @@ def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
     assert routed == int(bs in _DECODE_TWO_LEVEL[kind]), (kind, bs)
     _assert_equal(f"{kind} bs {bs}", auto, one)
     print(f"{kind} bs {bs}: routed={routed}, lengths {int(one[1].min())}..{int(one[1].max())}, equal")
+
+
+def _prefill_logits(x):
+    """The qtile scorer's logits of a window (the one-level reference)."""
+    gi = _gi()
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as _gi_mod
+
+    values, scales, folded = _gi_mod._pack_index_q(x["index_q"], x["weights"])
+    rows = values.shape[0]
+    out = torch.full((rows, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
+    os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
+    os.environ.pop("TOKENSPEED_DSV41_PREFILL_ROUTE", None)
+    gi.launch_gfx950_logits(
+        values, scales, folded, x["index_cache"].flatten(1), x["page_table"],
+        x["visible"], None, out, 256,
+    )
+    return out
+
+
+def _assert_sets(name, got, want, x):
+    """Equal counts and candidate blocks; top-512 sets equal or differing only
+    in keys tied with the row's 512th qtile logit within 2**-17 (counted)."""
+    assert torch.equal(got[1], want[1]), f"{name}: counts differ"
+    if x["candidate_topk"]:
+        rows = got[2].shape[0]
+        for r in range(rows):
+            a = set(got[2][r, : int(got[3][r])].tolist())
+            b = set(want[2][r, : int(want[3][r])].tolist())
+            assert a == b, f"{name}: candidate blocks of row {r} differ"
+    if torch.equal(got[0], want[0]):
+        return 0
+    logits = _prefill_logits(x)
+    ties = 0
+    for r in (got[0] != want[0]).any(1).nonzero().flatten().tolist():
+        n = int(want[1][r])
+        a = set(got[0][r, :n].tolist())
+        b = set(want[0][r, :n].tolist())
+        if a == b:
+            continue
+        vis = int(x["visible"][r])
+        lg = logits[r, :vis]
+        kth = lg.topk(min(512, vis)).values[-1]
+        diff = torch.tensor(sorted(a ^ b), device="cuda")
+        gap = (lg[diff] - kth).abs().double()
+        scale = lg[diff].abs().double().max() + kth.abs().double()
+        assert bool((gap <= 2.0**-17 * scale + 1e-30).all()), f"{name}: row {r} not a boundary tie"
+        ties += 1
+    return ties
+
+
+# (kind, rows, start, expected decision): each side of every prefill corner
+_PREFILL_POINTS = [
+    ("dense", 8, 524288, "t"), ("dense", 4, 524288, "o"), ("dense", 8, 262144, "o"),
+    ("dense", 16, 262144, "t"), ("dense", 16, 196608, "o"),
+    ("dense", 64, 131072, "t"), ("dense", 32, 131072, "o"), ("dense", 64, 98304, "o"),
+    ("dense", 2048, 98304, "t"), ("dense", 2048, 65536, "p"),
+    ("dense", 1024, 2048, "p"), ("dense", 512, 2048, "o"),
+    ("dense", 512, 16384, "p"), ("dense", 256, 32768, "p"), ("dense", 256, 16384, "o"),
+    ("dense", 128, 65536, "p"), ("dense", 128, 49152, "o"),
+    ("source", 8, 98304, "t"), ("source", 8, 65536, "o"), ("source", 4, 1040384, "o"),
+    ("source", 32, 49152, "t"), ("source", 16, 49152, "o"),
+    ("source", 64, 32768, "t"), ("source", 64, 16384, "o"),
+    ("source", 1024, 16384, "p"), ("source", 512, 8192, "p"), ("source", 256, 8192, "o"),
+    ("consumer", 64, 32768, "o"), ("consumer", 128, 32768, "t"),
+    # block maxima past the one-level peak: the two-level path's row tiles
+    ("dense", 4096, 1040384, "t"), ("source", 8192, 262144, "t"),
+]
+
+
+@pytest.mark.parametrize("kind,rows,start,mark", _PREFILL_POINTS)
+@torch.inference_mode()
+def test_prefill_crossovers_match_one_level(kind, rows, start, mark, monkeypatch):
+    """Under auto, a window has the qtile path's top-512 sets, counts and
+    candidate blocks (the two-level selection and prefill32 round their sums
+    differently: keys tied with the 512th logit within the bound are allowed
+    and counted)."""
+    _gpu()
+    calls = _spy(monkeypatch)
+    ratio = _KINDS[kind][0]
+    pages = -(-((start + rows) // ratio) // 64)
+    x = _inputs(kind, [start + rows], rows, pages, 9300 + rows, shared=True)
+    assert _decide(kind, rows, start, ratio) == mark or kind == "consumer"
+    before = len(calls)
+    auto = _run(x, {"TOKENSPEED_DSV41_PREFILL_ROUTE": "auto"}, monkeypatch)
+    routed = len(calls) - before
+    one = _run(x, {}, monkeypatch)
+    assert routed == int(mark == "t"), (kind, rows, start)
+    ties = _assert_sets(f"{kind} r{rows} s{start}", auto, one, x)
+    print(f"{kind} r{rows} s{start}: {mark}, routed={routed}, tie rows {ties}")
