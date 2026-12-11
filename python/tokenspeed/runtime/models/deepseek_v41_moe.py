@@ -265,6 +265,27 @@ def check_v41_expert_placement(
             )
 
 
+def _routable_logical_ids(
+    topk_ids: torch.Tensor, dispatch: ExpertLocationDispatchInfo
+) -> torch.Tensor:
+    """The router's ids clamped into the static map's logical range.
+
+    A padded prefill-graph replay under attention DP routes only its live
+    rows (Gluon Petit's and MegaMoE's ``(live, padded)`` pair), so the filler
+    rows past them are never dispatched, and the load counters skip them
+    (``ExpertLoadRowMask``), but the router still selects experts for them.
+    Their inputs are not real tokens (the previous layer's MoE leaves its
+    filler output rows unwritten), and for a non-finite row the gfx950
+    sqrt-softplus top-k writes ``n_routed_experts`` as every id. The static
+    map gather would read past the map's end for such an id (a device-side
+    index assert in ``index_elementwise_kernel`` that killed a DEP8 server's
+    first replay with load recording on). Clamping keeps every real id and
+    gives a filler row an id the gather can read; nothing consumes it.
+    """
+    num_logical = dispatch.partial_logical_to_all_physical_map.shape[0]
+    return topk_ids.clamp(0, num_logical - 1)
+
+
 class DeepseekV4MoE(nn.Module):
     def __init__(
         self,
@@ -575,7 +596,8 @@ class DeepseekV4MoE(nn.Module):
             routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
         elif self.static_dispatch is not None:
             ids = topk_ids_logical_to_physical(
-                topk_output.topk_ids, self.static_dispatch
+                _routable_logical_ids(topk_output.topk_ids, self.static_dispatch),
+                self.static_dispatch,
             )
             record_expert_load(self.static_dispatch.load, ids)
             topk_output = topk_output._replace(topk_ids=ids)
