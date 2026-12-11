@@ -90,7 +90,9 @@ def compute_placement_maps(
 
     Args:
         logical_count: ``[layers, logical]`` routes per logical expert, on the
-            host.
+            host, or ``[K, layers, logical]``: ``K`` loads of the same layers
+            (step kinds), which ``vector_lpt`` balances as separate
+            objectives and the ``deepseek`` variants sum.
         num_physical_experts: Slots per layer, ``P = E + R``.
         ep_size: Ranks the slots are spread over.
         num_groups: The model's expert groups, or None.
@@ -104,19 +106,22 @@ def compute_placement_maps(
     """
     if logical_count.device.type != "cpu":
         raise ValueError("compute_placement_maps runs on host tensors only")
-    if logical_count.ndim != 2:
+    if logical_count.ndim not in (2, 3):
         raise ValueError(
-            f"logical_count must be [layers, logical], got {tuple(logical_count.shape)}"
+            "logical_count must be [layers, logical] or [K, layers, logical], "
+            f"got {tuple(logical_count.shape)}"
         )
     if ep_size <= 0 or num_physical_experts % ep_size:
         raise ValueError(
             f"{num_physical_experts} physical experts do not divide over ep_size={ep_size}"
         )
-    num_logical_experts = logical_count.shape[1]
+    num_logical_experts = logical_count.shape[-1]
     physical_to_logical_map, logical_to_all_physical_map, _ = (
         eplb_algorithms.rebalance_experts(
-            # The algorithm sums recording windows over its leading dim.
-            tokens_per_expert=logical_count.unsqueeze(0),
+            # The leading dim holds recording windows or objectives.
+            tokens_per_expert=(
+                logical_count if logical_count.ndim == 3 else logical_count.unsqueeze(0)
+            ),
             num_physical_experts=num_physical_experts,
             num_local_physical_experts=num_physical_experts // ep_size,
             num_groups=num_groups,
