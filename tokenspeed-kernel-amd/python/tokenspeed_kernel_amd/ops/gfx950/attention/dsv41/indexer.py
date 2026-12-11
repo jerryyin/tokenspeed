@@ -2284,6 +2284,16 @@ def dsv41_index_logits_gfx950(
     cand = table if candidates is None else candidates
     scale_dim = 4
     if candidates is None and table.stride(0) == 0:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+            dsv41_index_prefill32_gfx950,
+            prefill32_enabled,
+        )
+
+        if prefill32_enabled():
+            # Opt-in: rows a workgroup and KV splits with the walk's 32x32x64
+            # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32).
+            dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, logits)
+            return
         # Every query reads the same page table row: score four queries per CTA.
         grid = (triton.cdiv(queries, 4), triton.cdiv(width, chunk_n))
         gluon_dsv41_index_qtile_gfx950[grid](

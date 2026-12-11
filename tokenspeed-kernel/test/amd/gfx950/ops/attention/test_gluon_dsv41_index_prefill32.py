@@ -1,0 +1,302 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The opt-in gfx950 prefill32 scorer of shared-table (prefill window) rows.
+
+TOKENSPEED_DSV41_PREFILL_SCORER=prefill32 scores a prefill window with rows a
+workgroup and KV splits in the walk's 32x32x64 heads-in-M arithmetic instead
+of the 4-query qtile scorer. Its logits are checked against an FP64 reference
+of the same arithmetic (exact E2M1 x E8M0 products, relu, head weights, head
+sum) within 2**-17 of the key's sum_h |w_h| relu(q_h . k), the walk32 test's
+bound (FP32 rounding of the MFMA's 128-product sums and the 32-head sum); its
+top-512 rows (and the candidate source's 2,048 blocks) against the default
+qtile path: every row's set must be equal, except rows whose differing keys
+tie with the row's 512th logit within that bound (both scorers round the head
+sum differently, so either may pick any of the tied keys).
+
+``TOKENSPEED_PREFILL32_SERVED=1`` adds the set comparison at the served chunk
+(8,192 rows at positions 147,456 and 294,912).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+
+import pytest
+import torch
+
+pytest.importorskip("tokenspeed_triton")
+pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
+
+from tokenspeed_kernel._triton import gluon, triton  # noqa: E402
+
+_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+_REL_TOL = 2.0**-17
+
+
+def _walk32():
+    return pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32"
+    )
+
+
+# ----------------------------------------------------------------- compile (no GPU)
+
+
+@pytest.mark.parametrize("rows", [3, 4])
+def test_prefill32_compiles_without_spills(rows):
+    walk = _walk32()
+    fn = walk.gluon_dsv41_index_prefill32_gfx950
+    constants = {"ROWS": rows, "SEG_TILES": 64, "NUM_WARPS": 2}
+    pointers = {
+        "q": "*u8",
+        "q_scales": "*u8",
+        "weights": "*fp32",
+        "index_k_cache": "*u8",
+        "visible": "*i32",
+        "page_table": "*i32",
+        "logits": "*fp32",
+    }
+    signature = {n: "i32" for n in fn.arg_names if n not in constants}
+    signature.update(pointers)
+    attrs = {
+        (fn.arg_names.index(n),): [["tt.divisibility", 16]]
+        for n in signature
+        if signature[n].startswith("*") or n == "page_stride_bytes"
+    }
+    source = gluon._runtime.GluonASTSource(
+        fn, signature, constexprs=constants, attrs=attrs
+    )
+    compiled = triton.compile(
+        source,
+        target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
+        options={"num_warps": 2, "enable_fp_fusion": False},
+    )
+    asm = compiled.asm["amdgcn"]
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert re.search(r"\.vgpr_spill_count:\s+0\b", asm)
+    assert re.search(r"; ScratchSize: 0\b", asm)
+    vgprs = int(re.search(r"; NumVgprs: (\d+)", asm).group(1))
+    occupancy = int(re.search(r"; Occupancy: (\d+)", asm).group(1))
+    print(f"prefill32 rows={rows}: {vgprs} VGPRs, occupancy {occupancy}")
+    if os.environ.get("PREFILL32_ASM_DIR"):
+        with open(
+            os.path.join(os.environ["PREFILL32_ASM_DIR"], f"prefill32-rows{rows}.s"), "w"
+        ) as f:
+            f.write(asm)
+
+
+def test_prefill32_is_opt_in(monkeypatch):
+    walk = _walk32()
+    monkeypatch.delenv("TOKENSPEED_DSV41_PREFILL_SCORER", raising=False)
+    assert not walk.prefill32_enabled()
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", "prefill32")
+    assert walk.prefill32_enabled()
+
+
+# ----------------------------------------------------------------- GPU checks
+
+
+def _gpu():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    arch = torch.cuda.get_device_properties(0).gcnArchName
+    if "gfx950" not in arch:
+        pytest.skip("gfx950 only")
+
+
+def make_window(start, chunk, ratio, selection="full", seed=7401):
+    """One request's prefill window (the prefill suite's inputs,
+    generators.dsv41.index_topk_inputs with shared_table): ``chunk`` rows at
+    positions start .. start + chunk - 1, the table as wide as the request's
+    compressed history; packed as the gfx950 scorers read them."""
+    from tokenspeed_kernel.benchmark.generators import dsv41 as gen
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    config = gen._DSV41Config("dsv41_flash_tp4", 64, 128, 512, 32, 8, 2048)
+    table_pages = -(-((start + chunk) // ratio) // 64)
+    x = gen.index_topk_inputs(
+        config, [start + chunk], chunk, ratio, selection, table_pages, seed,
+        shared_table=True,
+    )
+    values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"])
+    x.update(values=values, scales=scales, folded=folded)
+    x["cache_2d"] = x["index_cache"].flatten(1)
+    return x
+
+
+def _decode(codes, scale_bytes):
+    """E2M1 codes [..., 64] u8 and E8M0 scales [..., 4] u8 -> FP64 [..., 128]."""
+    lut = torch.tensor(
+        _E2M1 + [-v for v in _E2M1], dtype=torch.float64, device=codes.device
+    )
+    lo = lut[(codes & 15).long()]
+    hi = lut[(codes >> 4).long()]
+    vals = torch.stack((lo, hi), dim=-1).flatten(-2)
+    scale = torch.exp2(scale_bytes.to(torch.float64) - 127.0)
+    return (vals.unflatten(-1, (4, 32)) * scale[..., None]).flatten(-2)
+
+
+def reference_logits(x):
+    """FP64 logits [rows, width] (-inf at and past a row's visible count) and
+    the bound S (sum_h |w_h| relu(q_h . k)) of every column."""
+    values, scales, folded = x["values"], x["scales"], x["folded"]
+    cache, table, visible = x["cache_2d"], x["page_table"], x["visible"]
+    rows = values.shape[0]
+    q = _decode(values, scales.view(torch.uint8).reshape(rows, 32, 4))
+    w = folded.to(torch.float64)
+    width = table.shape[1] * 64
+    ref = torch.full((rows, width), -torch.inf, dtype=torch.float64, device=q.device)
+    bound = torch.zeros((rows, width), dtype=torch.float64, device=q.device)
+    pages = table[0].long()
+    for p0 in range(0, pages.numel(), 64):
+        data = cache[pages[p0 : p0 + 64]]
+        k = _decode(data[:, : 64 * 64].reshape(-1, 64), data[:, 64 * 64 :].reshape(-1, 4))
+        cols = slice(p0 * 64, p0 * 64 + k.shape[0])
+        for r0 in range(0, rows, 256):
+            rr = slice(r0, r0 + 256)
+            dots = torch.einsum("rhd,nd->rhn", q[rr], k).clamp_min(0)
+            ref[rr, cols] = (dots * w[rr, :, None]).sum(1)
+            bound[rr, cols] = (dots * w[rr, :, None].abs()).sum(1)
+    col = torch.arange(width, device=q.device)
+    live = col[None, :] < visible.long()[:, None]
+    return torch.where(live, ref, -torch.inf), torch.where(live, bound, 0)
+
+
+def score(x, scorer, monkeypatch):
+    """The shared-table scorer's logits (NaN where it writes nothing)."""
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", scorer)
+    rows = x["values"].shape[0]
+    out = torch.full(
+        (rows, x["page_table"].shape[1] * 64), float("nan"), device="cuda"
+    )
+    gi.launch_gfx950_logits(
+        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+        x["visible"], None, out, 256,
+    )
+    return out
+
+
+def select(x, scorer, candidates, monkeypatch):
+    """run_dsv41_csa2_index_topk's outputs with ``scorer``."""
+    from tokenspeed_kernel.ops.attention.dsv41 import gluon as gb  # noqa: F401
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", scorer)
+    rows = x["values"].shape[0]
+    out = (
+        torch.empty((rows, 512), dtype=torch.int32, device="cuda"),
+        torch.empty((rows,), dtype=torch.int32, device="cuda"),
+        torch.empty((rows, candidates), dtype=torch.int32, device="cuda"),
+        torch.empty((rows,), dtype=torch.int32, device="cuda"),
+    )
+    gi.run_dsv41_csa2_index_topk(
+        x["index_q"], x["weights"], x["index_cache"], x["page_table"],
+        x["visible"], None, 512, candidates, 8, min(8192, rows), 256, None, out,
+        None,
+        launch_logits=gi.launch_gfx950_logits,
+        select_rows=gi.select_rows_gfx950,
+        select_blocks=gi.select_blocks_gfx950,
+        legacy_tiles=False,
+    )
+    return [t.clone() for t in out]
+
+
+def check_sets(x, candidates, monkeypatch):
+    """qtile's and prefill32's top-512 sets per row: equal, or differing only
+    in keys that tie with the row's 512th qtile logit within the bound."""
+    one, one_n, one_b, one_bn = select(x, "qtile", candidates, monkeypatch)
+    two, two_n, two_b, two_bn = select(x, "prefill32", candidates, monkeypatch)
+    logits = score(x, "qtile", monkeypatch)
+    assert torch.equal(one_n, two_n)
+    stats = {"rows": one.shape[0], "rows_equal": 0, "rows_tie": 0, "keys_swapped": 0}
+    for row in range(one.shape[0]):
+        a = set(one[row, : int(one_n[row])].tolist())
+        b = set(two[row, : int(two_n[row])].tolist())
+        if a == b:
+            stats["rows_equal"] += 1
+            continue
+        vis = int(x["visible"][row])
+        lg = logits[row, :vis]
+        kth = lg.topk(min(512, vis)).values[-1]
+        diff = torch.tensor(sorted(a ^ b), device="cuda")
+        gap = (lg[diff] - kth).abs().double()
+        scale = lg[diff].abs().double().max() + kth.abs().double()
+        assert bool((gap <= _REL_TOL * scale + 1e-30).all()), (
+            f"row {row}: {len(a ^ b) // 2} keys differ, not boundary ties"
+        )
+        stats["rows_tie"] += 1
+        stats["keys_swapped"] += len(a - b)
+    if candidates:
+        stats["candidate_rows_equal"] = sum(
+            int(
+                set(one_b[r, : int(one_bn[r])].tolist())
+                == set(two_b[r, : int(two_bn[r])].tolist())
+            )
+            for r in range(one.shape[0])
+        )
+    return stats
+
+
+# (start, chunk, ratio): a first chunk, partial row groups, several KV splits.
+_WINDOWS = [(0, 300, 2), (70000, 257, 2), (20000, 1000, 1), (4096, 4099, 1)]
+
+
+@pytest.mark.parametrize("start,chunk,ratio", _WINDOWS)
+def test_prefill32_logits_match_reference(start, chunk, ratio, monkeypatch):
+    _gpu()
+    x = make_window(start, chunk, ratio)
+    got = score(x, "prefill32", monkeypatch)
+    ref, bound = reference_logits(x)
+    vis = x["visible"].long()
+    col = torch.arange(got.shape[1], device="cuda")
+    written = col[None, :] < ((vis + 7) // 8 * 8)[:, None]
+    g = got.double()
+    assert not torch.isnan(g[written]).any(), "a column below the block end unwritten"
+    assert torch.isnan(g[~written]).all(), "a column past the block end written"
+    both_inf = torch.isinf(g) & torch.isinf(ref) & (g == ref)
+    err = torch.where(both_inf, 0.0, (g - ref).abs())[written]
+    assert bool((err <= _REL_TOL * bound[written] + 1e-30).all()), "logits off"
+    live = col[None, :] < vis[:, None]
+    worst = float(((g - ref).abs()[live] / (bound[live] + 1e-30)).max())
+    equal = int((g[live] == ref[live].float().double()).sum())
+    print(f"prefill32 s{start} c{chunk} r{ratio}: {int(live.sum())} logits, "
+          f"max err/S {worst:.3g}, {equal} bit-equal")
+
+
+@pytest.mark.parametrize("start,chunk,ratio", _WINDOWS)
+def test_prefill32_selects_qtile_rows(start, chunk, ratio, monkeypatch):
+    _gpu()
+    selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
+    x = make_window(start, chunk, ratio, selection)
+    print(f"s{start} c{chunk} r{ratio}: {check_sets(x, candidates, monkeypatch)}")
+
+
+@pytest.mark.parametrize("start,ratio", [(147456, 2), (294912, 2), (147456, 1)])
+def test_served_prefill32_selects_qtile_rows(start, ratio, monkeypatch):
+    _gpu()
+    if os.environ.get("TOKENSPEED_PREFILL32_SERVED") != "1":
+        pytest.skip("TOKENSPEED_PREFILL32_SERVED not set")
+    selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
+    x = make_window(start, 8192, ratio, selection)
+    print(f"served s{start} r{ratio}: {check_sets(x, candidates, monkeypatch)}")
