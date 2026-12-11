@@ -446,6 +446,37 @@ def test_dsv41_selected_persistent_holds_both_switches_while_invoking() -> None:
     ) == before
 
 
+def test_dsv41_selected_fp8_needs_a_gfx950_registration() -> None:
+    with pytest.raises(BenchmarkCaseError, match="'fp8' needs a gfx950"):
+        dsv41_generator._with_selected_waves(
+            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, fp8=True
+        )
+
+
+def test_dsv41_selected_fp8_holds_the_switches_while_invoking() -> None:
+    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    def state():
+        return (
+            selected._waves_default,
+            selected._persistent_default,
+            selected._fp8_default,
+        )
+
+    before = state()
+    seen = []
+    with selected.use_selected_persistent(True):
+        invoke = dsv41_generator._with_selected_waves(
+            "gluon_dsv41_selected_attention_rope_gfx950",
+            lambda: seen.append(state()) or "out",
+            fp8=True,
+        )
+        assert invoke() == "out"
+    assert seen == [(True, False, True)]
+    assert state() == before
+
+
 @pytest.mark.parametrize(
     "parameters",
     [
