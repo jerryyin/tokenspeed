@@ -1220,8 +1220,7 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
     part_row = (xcd * per_xcd + j).to(tl.int64)
 
     # The ring (it holds the next item's first tiles while an item stores)
-    # and the slot lists as [TILES, 64] views of flat buffers (one load and
-    # one store a list) are kept for every item.
+    # is kept for every item.
     flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     flat3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
     kv_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
@@ -1229,14 +1228,12 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
     )
     ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], flat3)
     ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], flat2)
-    swa_flat = gl.allocate_shared_memory(gl.int32, [SWA_TILES * 64], flat)
-    swa_ids = swa_flat.reinterpret(gl.int32, [SWA_TILES, 64], flat)
+    # Two slot-list buffers: an item's lists while the next item's load.
+    swa_lists = gl.allocate_shared_memory(gl.int32, [2, SWA_TILES * 64], flat)
     if HAS_GLOBAL:
-        global_flat = gl.allocate_shared_memory(gl.int32, [GLOBAL_TILES * 64], flat)
-        global_ids = global_flat.reinterpret(gl.int32, [GLOBAL_TILES, 64], flat)
+        global_lists = gl.allocate_shared_memory(gl.int32, [2, GLOBAL_TILES * 64], flat)
     else:
-        global_flat = swa_flat
-        global_ids = swa_ids
+        global_lists = swa_lists
     sink = gl.load(attn_sink + gl.arange(0, 64, layout=gl.SliceLayout(1, _MFMA))).to(
         gl.float32
     )
@@ -1259,7 +1256,7 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
     )
     tiles = gl.where(items > 0, tiles, 0)
     _stage_into(
-        swa_flat,
+        swa_lists.index(0),
         swa_slots,
         row.to(tl.int64) * swa_slot_stride,
         gl.where(items > 0, swa_bound, 0),
@@ -1269,7 +1266,7 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
     )
     if HAS_GLOBAL:
         _stage_into(
-            global_flat,
+            global_lists.index(0),
             global_slots,
             row.to(tl.int64) * global_slot_stride,
             gl.where(items > 0, global_bound, 0),
@@ -1288,10 +1285,10 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
         _row_first_tiles(
             swa_cache,
             swa_page_stride,
-            swa_ids,
+            swa_lists.index(0).reinterpret(gl.int32, [SWA_TILES, 64], flat),
             global_cache,
             global_page_stride,
-            global_ids,
+            global_lists.index(0).reinterpret(gl.int32, [GLOBAL_TILES, 64], flat),
             tiles,
             tile_begin,
             swa_tiles,
@@ -1307,6 +1304,11 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             item, full_rounds, pieces, per_xcd, j
         )
         single = num_pieces == 1
+        parity = item % 2
+        swa_ids = swa_lists.index(parity).reinterpret(gl.int32, [SWA_TILES, 64], flat)
+        global_ids = global_lists.index(parity).reinterpret(
+            gl.int32, [GLOBAL_TILES, 64], flat
+        )
         # The BF16 tile and the max exchange, per item: the stores' layout
         # conversions reuse their LDS after the tile loop.
         kv_shared = gl.allocate_shared_memory(
@@ -1320,6 +1322,50 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             gl.store(slot, row)
             gl.store(slot + 1, part_row.to(gl.int32))
             gl.store(slot + 2, pieces)
+        # The next item's row, lengths and slot lists, into the other
+        # buffers before this item's tile loop: their waits come while this
+        # item's first two tiles load, which the tile loop waits for anyway,
+        # and before this item's stores.
+        has_next = item + 1 < items
+        next_rank, next_piece, next_pieces = _persistent_item(
+            item + 1, full_rounds, pieces, per_xcd, j
+        )
+        next_row = gl.minimum(
+            gl.sum(
+                (counts.load(rows_layout) <= first + next_rank).to(gl.int32), axis=0
+            ),
+            tokens - 1,
+        )
+        next_swa_tiles, next_begin, next_tiles, swa_bound, global_bound = _row_extent(
+            swa_lens,
+            global_lens,
+            next_row,
+            next_piece,
+            next_pieces,
+            swa_width,
+            global_width,
+            HAS_GLOBAL,
+        )
+        next_tiles = gl.where(has_next, next_tiles, 0)
+        _stage_into(
+            swa_lists.index(1 - parity),
+            swa_slots,
+            next_row.to(tl.int64) * swa_slot_stride,
+            gl.where(has_next, swa_bound, 0),
+            swa_width,
+            swa_capacity,
+            SWA_TILES,
+        )
+        if HAS_GLOBAL:
+            _stage_into(
+                global_lists.index(1 - parity),
+                global_slots,
+                next_row.to(tl.int64) * global_slot_stride,
+                gl.where(has_next, global_bound, 0),
+                global_width,
+                global_capacity,
+                GLOBAL_TILES,
+            )
         max_value, denominator, acc0, acc1, acc2, acc3 = _row_state(sink, single)
         if tiles > 0:
             max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles(
@@ -1351,49 +1397,10 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
                 SWA_TILES,
                 GLOBAL_TILES,
             )
-        # The next item's row, slot lists and queries load before this item's
-        # stores (every wave read this item's slot lists before the last
-        # tile's max barrier), so their waits do not wait for the stores.
-        has_next = item + 1 < items
-        next_rank, next_piece, next_pieces = _persistent_item(
-            item + 1, full_rounds, pieces, per_xcd, j
-        )
-        next_row = gl.minimum(
-            gl.sum(
-                (counts.load(rows_layout) <= first + next_rank).to(gl.int32), axis=0
-            ),
-            tokens - 1,
-        )
-        next_swa_tiles, next_begin, next_tiles, swa_bound, global_bound = _row_extent(
-            swa_lens,
-            global_lens,
-            next_row,
-            next_piece,
-            next_pieces,
-            swa_width,
-            global_width,
-            HAS_GLOBAL,
-        )
-        next_tiles = gl.where(has_next, next_tiles, 0)
-        _stage_into(
-            swa_flat,
-            swa_slots,
-            next_row.to(tl.int64) * swa_slot_stride,
-            gl.where(has_next, swa_bound, 0),
-            swa_width,
-            swa_capacity,
-            SWA_TILES,
-        )
-        if HAS_GLOBAL:
-            _stage_into(
-                global_flat,
-                global_slots,
-                next_row.to(tl.int64) * global_slot_stride,
-                gl.where(has_next, global_bound, 0),
-                global_width,
-                global_capacity,
-                GLOBAL_TILES,
-            )
+        # The next queries load while this item stores; the next slot lists
+        # were stored before the tile loop's barriers, and every wave's ring
+        # reads ended at the last tile's barrier, so the next item's first
+        # two tiles follow the stores without another barrier.
         q0, q1, q2, q3 = _row_queries(
             q,
             next_row,
@@ -1403,26 +1410,6 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             num_heads,
             next_tiles,
         )
-        # The next slot lists are visible and the ring is free: the next
-        # item's first two tiles load while this item stores.
-        gl.barrier()
-        if next_tiles > 0:
-            _row_first_tiles(
-                swa_cache,
-                swa_page_stride,
-                swa_ids,
-                global_cache,
-                global_page_stride,
-                global_ids,
-                next_tiles,
-                next_begin,
-                next_swa_tiles,
-                ring_values,
-                ring_scales,
-                HAS_GLOBAL,
-                SWA_TILES,
-                GLOBAL_TILES,
-            )
         _row_store(
             out,
             part_stats,
@@ -1448,6 +1435,27 @@ def gluon_dsv41_selected_attention_persistent_gfx950(
             ROPE_DIM,
             False,
         )
+        if next_tiles > 0:
+            _row_first_tiles(
+                swa_cache,
+                swa_page_stride,
+                swa_lists.index(1 - parity).reinterpret(
+                    gl.int32, [SWA_TILES, 64], flat
+                ),
+                global_cache,
+                global_page_stride,
+                global_lists.index(1 - parity).reinterpret(
+                    gl.int32, [GLOBAL_TILES, 64], flat
+                ),
+                next_tiles,
+                next_begin,
+                next_swa_tiles,
+                ring_values,
+                ring_scales,
+                HAS_GLOBAL,
+                SWA_TILES,
+                GLOBAL_TILES,
+            )
         row = next_row
         tiles = next_tiles
         tile_begin = next_begin
