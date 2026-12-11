@@ -543,6 +543,8 @@ def _record_launches(monkeypatch, selected, selected_waves, compile_kernels=Fals
         (selected, "gluon_dsv41_selected_attention_gfx950"),
         (selected, "gluon_dsv41_selected_attention_reduce_gfx950"),
         (selected_waves, "gluon_dsv41_selected_attention_waves_gfx950"),
+        (selected_waves, "gluon_dsv41_selected_attention_persistent_gfx950"),
+        (selected, "gluon_dsv41_selected_attention_tail_reduce_gfx950"),
     ):
         kernel = getattr(module, name)
         monkeypatch.setattr(
@@ -816,6 +818,349 @@ def test_selected_waves_no_recompile_across_rows():
     ):
         for rows in (1, 5, 17, 24, 96, 252, 258, 498, 510, 516, 522):
             run(rows)
+    torch.cuda.synchronize()
+
+
+# The eight-wave kernel's opt-in persistent work-list mode
+# (gluon_dsv41_selected_attention_persistent_gfx950 + the tail reduce).
+
+
+def test_selected_persistent_switch_is_off_by_default():
+    selected, _ = _gfx950_selected()
+    import os
+
+    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_PERSISTENT", "0") == "1"
+    assert selected._persistent_default is expected
+    with selected.use_selected_persistent(True, 2):
+        assert (selected._persistent_default, selected._persistent_pieces) == (True, 2)
+        with selected.use_selected_persistent(False):
+            assert selected._persistent_default is False
+            assert selected._persistent_pieces == selected._PERSISTENT_MAX_PIECES
+        assert (selected._persistent_default, selected._persistent_pieces) == (True, 2)
+    assert selected._persistent_default is expected
+    with pytest.raises(ValueError, match="max_pieces"):
+        with selected.use_selected_persistent(True, 17):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("rows", "heads", "with_global", "persistent", "expected"),
+    [
+        # A fixed grid of 256 workgroups whatever the rows, then the reduce of
+        # the split rows' 128 slots.
+        (768, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
+        (705, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
+        (6, 64, True, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
+        (705, 64, False, True, [("persistent", (256,)), ("tail", (128, 4, 8))]),
+        # Two 64-head blocks, or more rows than the live-row count stages:
+        # the eight-wave grid; switch off: the eight-wave grid.
+        (24, 128, True, True, [("waves", (24, 5, 2)), ("reduce", (24, 8, 8))]),
+        (2049, 64, True, True, [("waves", (2049, 1, 1))]),
+        (705, 64, True, False, [("waves", (705, 1, 1))]),
+    ],
+)
+def test_selected_persistent_dispatch(
+    monkeypatch, rows, heads, with_global, persistent, expected
+):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(rows, heads, with_global, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, persistent=persistent
+    )
+    short = {
+        "gluon_dsv41_selected_attention_persistent_gfx950": "persistent",
+        "gluon_dsv41_selected_attention_tail_reduce_gfx950": "tail",
+        "gluon_dsv41_selected_attention_waves_gfx950": "waves",
+        "gluon_dsv41_selected_attention_reduce_gfx950": "reduce",
+    }
+    assert [(short[name], tuple(grid)) for name, grid, _, _ in launches] == expected
+    for name, _, kwargs, _ in launches:
+        if short[name] == "persistent":
+            assert kwargs["num_warps"] == 8
+            assert (kwargs["XCDS"], kwargs["MAX_ROWS"]) == (8, 2048)
+            assert kwargs["HAS_GLOBAL"] is with_global
+
+
+def test_selected_persistent_switch_selects_kernel(monkeypatch):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(705, 64, True, True)
+    with selected.use_selected_persistent(True):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, waves=True)
+        # The persistent mode is the eight-wave kernel's: without it, nothing.
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, waves=False
+        )
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, persistent=False
+    )
+    assert [name for name, _, _, _ in launches] == [
+        "gluon_dsv41_selected_attention_persistent_gfx950",
+        "gluon_dsv41_selected_attention_tail_reduce_gfx950",
+        "gluon_dsv41_selected_attention_gfx950",
+        "gluon_dsv41_selected_attention_waves_gfx950",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope"),
+    [(705, True, True), (705, False, True), (768, True, False)],
+)
+def test_selected_persistent_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope
+):
+    """Compiled for gfx950 without a device: at most 256 registers a wave (8
+    waves fill 2 a SIMD), LDS within 160 KiB with the live-row counts, the
+    tile loop's one-tile wait (vmcnt(5)), and the tail reduce compiles."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope = _host_decode_args(rows, 64, with_global, with_rope)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, persistent=True
+    )
+    (name, _, _, compiled), (tail_name, _, _, tail) = launches
+    assert name == "gluon_dsv41_selected_attention_persistent_gfx950"
+    assert tail_name == "gluon_dsv41_selected_attention_tail_reduce_gfx950"
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "s_waitcnt vmcnt(5)" in asm
+    assert tail.asm["amdgcn"]
+
+
+def _persistent_split_rows(live, max_pieces, ctas=256, xcds=8):
+    """A host model of the persistent mode's plan: {row: pieces} of the rows
+    its last round splits (XCD x owns live ranks [x U, x U + n_x); its W
+    workgroups take whole rows, then T tail rows split W // T ways)."""
+    ranks = [row for row, alive in enumerate(live) if alive]
+    per_xcd, units = ctas // xcds, -(-len(ranks) // xcds)
+    split = {}
+    for xcd in range(xcds):
+        first = xcd * units
+        mine = min(max(len(ranks) - first, 0), units)
+        full = max(mine - 1, 0) // per_xcd
+        tail = mine - full * per_xcd
+        pieces = max(min(per_xcd // max(tail, 1), max_pieces), 1)
+        if pieces > 1:
+            for t in range(tail):
+                split[ranks[first + full * per_xcd + t]] = pieces
+    return split
+
+
+def _persistent_shape(tokens, with_global, with_rope, live=None, dead_every=None):
+    return pytest.param(
+        tokens,
+        with_global,
+        with_rope,
+        live,
+        dead_every,
+        id=f"{tokens}-{'global' if with_global else 'swa'}"
+        f"-{'rope' if with_rope else 'plain'}"
+        + (f"-live{live}" if live else "")
+        + (f"-dead{dead_every}" if dead_every else ""),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "with_global", "with_rope", "live", "dead_every"),
+    [
+        # The eight-wave tests' 64-head shapes.
+        _persistent_shape(6, True, True),
+        _persistent_shape(24, True, False),
+        _persistent_shape(48, False, True),
+        _persistent_shape(192, True, True),
+        _persistent_shape(252, True, True),
+        _persistent_shape(522, True, True),
+        _persistent_shape(768, True, True, 498),
+        _persistent_shape(768, False, True, 498),
+        # The served live-row classes (live / launched rows).
+        _persistent_shape(361, True, True, 222),
+        _persistent_shape(668, True, True, 460),
+        _persistent_shape(705, True, True, 588),
+        _persistent_shape(705, False, True, 588),
+        # The row sweep's step points, padded.
+        _persistent_shape(256, True, True, 250),
+        _persistent_shape(510, True, True, 498),
+        _persistent_shape(516, True, True, 516),
+        _persistent_shape(768, True, True, 700),
+        _persistent_shape(810, True, True, 705),
+        # Rows with no key between live rows (the plan ranks live rows).
+        _persistent_shape(705, True, True, None, 7),
+    ],
+)
+def test_selected_persistent_matches_reference_and_eight_wave(
+    tokens, with_global, with_rope, live, dead_every
+):
+    """GPU only: the persistent mode against the gathered torch softmax and
+    the eight-wave grid, at the eight-wave tests' tolerances. A row neither
+    launch splits runs the same row pass, so it must be bit-identical; a row
+    the persistent mode's last round splits (``_persistent_split_rows``)
+    merges FP32 partials in the reduce, within one BF16 rounding. Rows with
+    no key are zero."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 17)
+    if not with_global:
+        segments = segments[:1]
+    dead = torch.zeros(tokens, dtype=torch.bool)
+    if live is not None:
+        dead[live:] = True
+    if dead_every is not None:
+        dead[::dead_every] = True
+    for _, slots, lens, _ in segments:
+        slots[dead.to(device)] = -1
+        lens[dead.to(device)] = 0
+    q, sink = _padded_query(tokens, 64, 64, device, 19)
+    rope = None
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        angles = torch.randn(
+            (tokens + 5, 32), dtype=torch.float32, generator=generator
+        ).to(device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
+    expected = _gather_softmax(q, sink, segments).bfloat16()
+    with selected.use_selected_persistent(True):
+        # NaN-filled outputs: every row must be written.
+        out = torch.full_like(q, float("nan"))
+        _launch_selected_into(q, sink, segments, out, None)
+        rotated = None
+        if rope is not None:
+            rotated = torch.full_like(q, float("nan"))
+            _launch_selected_into(q, sink, segments, rotated, rope)
+    waves = _launch_selected(q, sink, segments, True, None)
+    torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
+    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.001)
+    lens = sum(seg[2].cpu() for seg in segments)
+    alive = (lens > 0).tolist()
+    max_tiles = 2 + (8 if with_global else 0)
+    split = _persistent_split_rows(alive, min(16, max_tiles))
+    waves_splits = selected._splits(tokens, 1, max_tiles)
+    if waves_splits == 1:
+        same = torch.tensor([row not in split for row in range(tokens)])
+        assert torch.equal(out[same.to(device)], waves[same.to(device)])
+    assert torch.count_nonzero(out[~torch.tensor(alive).to(device)]).item() == 0
+    if rope is not None:
+        rotated_waves = _launch_selected(q, sink, segments, True, rope)
+        torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
+        expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
+        _assert_rope_pairs_close(rotated, expected, 64, rtol=0.008, atol=0.004)
+        _assert_rope_pairs_close(rotated, rotated_waves, 64, rtol=0.008, atol=0.001)
+        if waves_splits == 1:
+            assert torch.equal(rotated[same.to(device)], rotated_waves[same.to(device)])
+
+
+def _launch_selected_into(q, sink, segments, out, rope):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    (swa, swa_slots, swa_lens, _), *rest = segments
+    glob, global_slots, global_lens = (rest[0][:3]) if rest else (None, None, None)
+    return selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        swa,
+        swa_slots,
+        swa_lens,
+        glob,
+        global_slots,
+        global_lens,
+        sink,
+        512**-0.5,
+        out,
+        256,
+        None,
+        None,
+        None,
+        **(rope or {}),
+        waves=True,
+    )
+
+
+@pytest.mark.parametrize("max_pieces", [1, 2, 3])
+def test_selected_persistent_pieces_bound_keeps_results(max_pieces):
+    """GPU only: the class-3 call (588 live / 705 rows) with the last round's
+    split rows bounded to 1, 2 or 3 key ranges, against the eight-wave grid."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(705, device, 41)
+    for _, slots, lens, _ in segments:
+        slots[588:] = -1
+        lens[588:] = 0
+    q, sink = _padded_query(705, 64, 64, device, 43)
+    with selected.use_selected_persistent(True, max_pieces):
+        out = _launch_selected(q, sink, segments, True, None)
+    waves = _launch_selected(q, sink, segments, True, None)
+    torch.testing.assert_close(out, waves, rtol=0.008, atol=0.001)
+    alive = (sum(seg[2].cpu() for seg in segments) > 0).tolist()
+    split = _persistent_split_rows(alive, max_pieces)
+    assert bool(split) is (max_pieces > 1)
+    same = torch.tensor([row not in split for row in range(705)]).to(device)
+    assert torch.equal(out[same], waves[same])
+
+
+def test_selected_persistent_graph_replays_other_live_rows():
+    """GPU only: one captured launch (fixed grid) replayed after the live rows
+    change on the device writes each replay's rows, as the eager call does."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(705, device, 47)
+    lens_full = [seg[2].clone() for seg in segments]
+    q, sink = _padded_query(705, 64, 64, device, 53)
+    out = torch.empty_like(q)
+
+    def set_live(live):
+        for (_, _, lens, _), full in zip(segments, lens_full):
+            lens.copy_(full)
+            lens[live:] = 0
+
+    with selected.use_selected_persistent(True):
+        set_live(705)
+        _launch_selected_into(q, sink, segments, out, None)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _launch_selected_into(q, sink, segments, out, None)
+        for live in (588, 222, 516, 705):
+            set_live(live)
+            out.fill_(float("nan"))
+            graph.replay()
+            eager = _launch_selected_into(q, sink, segments, torch.empty_like(q), None)
+            torch.cuda.synchronize()
+            assert torch.equal(out, eager), live
+
+
+def test_selected_persistent_no_recompile_across_rows():
+    """GPU only: row counts (split or not, padded or not) reuse one compiled
+    persistent kernel and one tail reduce."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, selected_waves = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(768, device, 23)
+    q, sink = _padded_query(768, 64, 64, device, 29)
+
+    def run(rows):
+        cut = [(c, s[:rows], n[:rows], f) for c, s, n, f in segments]
+        _launch_selected(q[:rows], sink, cut, True, None)
+
+    with selected.use_selected_persistent(True):
+        for rows in (6, 768):
+            run(rows)
+        with assert_no_triton_compile(
+            selected_waves.gluon_dsv41_selected_attention_persistent_gfx950,
+            selected.gluon_dsv41_selected_attention_tail_reduce_gfx950,
+        ):
+            for rows in (1, 5, 17, 24, 96, 252, 258, 498, 510, 516, 522, 705):
+                run(rows)
     torch.cuda.synchronize()
 
 
