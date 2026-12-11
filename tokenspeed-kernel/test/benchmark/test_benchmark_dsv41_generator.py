@@ -296,3 +296,29 @@ def test_dsv41_selected_waves_holds_the_switch_while_invoking() -> None:
     assert invoke() == "out"
     assert seen == [True, True]
     assert selected._waves_default is before
+
+
+@pytest.mark.parametrize("contexts", [[200, 700, 130], "200,700,130"])
+def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts):
+    """context_lengths (a list, or a suite's comma string) sets each request's
+    context: its last q_len_per_req positions, its own pages after the null
+    page, -1 past them; uniform contexts keep the context_length layout."""
+    if not torch.cuda.is_available():
+        pytest.skip("the generator builds device tensors")
+    config = dsv41_generator._resolve_config(
+        _request("dsv41_index_topk", {"batch": 3, "context_lengths": contexts})
+    )
+    lens = dsv41_generator._context_lengths(
+        {"context_lengths": contexts}, 3
+    )
+    assert lens == [200, 700, 130]
+    x = dsv41_generator.index_topk_inputs(config, lens, 2, 2, "full", 8, 42)
+    assert x["positions"].tolist() == [198, 199, 698, 699, 128, 129]
+    assert x["visible"].tolist() == [99, 100, 349, 350, 64, 65]
+    # pages: ceil(100 / 64) = 2, ceil(350 / 64) = 6, ceil(65 / 64) = 2 after page 0
+    assert x["page_table"][0].tolist() == [1, 2, -1, -1, -1, -1, -1, -1]
+    assert x["page_table"][2].tolist() == [3, 4, 5, 6, 7, 8, -1, -1]
+    assert x["page_table"][4].tolist() == [9, 10, -1, -1, -1, -1, -1, -1]
+    assert x["index_cache"].shape[0] == 11
+    with pytest.raises(BenchmarkCaseError, match="context_lengths"):
+        dsv41_generator._context_lengths({"context_lengths": [1, 2]}, 3)

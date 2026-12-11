@@ -48,6 +48,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "index_topk_inputs",
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
     "prepare_dsv41_dense_prefill",
@@ -625,6 +626,111 @@ def prepare_dsv41_dense_prefill(
     )
 
 
+def _context_lengths(parameters: dict[str, Any], batch: int) -> list[int]:
+    """Each request's context: ``context_lengths`` (one per request, the served
+    step's spread; a comma-separated string in a suite, whose lists expand into
+    cases) or ``context_length`` for every request."""
+    contexts = parameters.get("context_lengths")
+    if contexts is None:
+        return [_positive(parameters, "context_length")] * batch
+    if isinstance(contexts, str):
+        try:
+            contexts = [int(c) for c in contexts.split(",")]
+        except ValueError:
+            raise _invalid("DSV4.1 context_lengths must hold one positive integer a request")
+    if (
+        not isinstance(contexts, (list, tuple))
+        or len(contexts) != batch
+        or any(
+            not isinstance(c, int) or isinstance(c, bool) or c <= 0 for c in contexts
+        )
+    ):
+        raise _invalid("DSV4.1 context_lengths must hold one positive integer a request")
+    return list(contexts)
+
+
+def index_topk_inputs(
+    config: _DSV41Config,
+    contexts: list[int],
+    q_len_per_req: int,
+    ratio: int,
+    selection: str,
+    table_pages: int,
+    seed: int,
+    *,
+    shared_table: bool = False,
+) -> dict[str, Any]:
+    """The tensors of one V4.1 indexer call (``prepare_dsv41_index_topk``).
+
+    Request r has ``contexts[r]`` tokens and its last ``q_len_per_req``
+    positions query; its ``contexts[r] // ratio`` compressed rows fill its own
+    pages after the null page 0, and its page-table row holds them then -1 up
+    to ``table_pages`` columns. Importable so a kernel test or bench builds the
+    same inputs the suite times.
+    """
+    batch = len(contexts)
+    if min(contexts) < q_len_per_req:
+        raise _invalid("DSV4.1 context_length must cover the query tokens")
+    generator = _generator(seed)
+    offsets = torch.arange(q_len_per_req, dtype=torch.int64, device="cuda")
+    ctx = torch.tensor(contexts, dtype=torch.int64, device="cuda")
+    positions = (ctx[:, None] - q_len_per_req + offsets[None, :]).reshape(-1)
+    requests = torch.arange(batch, dtype=torch.int64, device="cuda").repeat_interleave(
+        q_len_per_req
+    )
+    tokens = positions.numel()
+    index_q = _randn((tokens, config.index_heads, _INDEX_HEAD_DIM), generator=generator)
+    weights = _randn((tokens, config.index_heads), generator=generator).mul_(
+        config.index_weight_scale
+    )
+    pages = [math.ceil(c // ratio / _PAGE_ROWS) for c in contexts]
+    # Page zero is the null page; request r owns pages[r] live pages.
+    first = [1 + sum(pages[:r]) for r in range(batch)]
+    index_cache = _filled_cache(
+        "index", (1 + sum(pages)) * _PAGE_ROWS, generator=generator
+    )
+    column = torch.arange(table_pages, dtype=torch.int32, device="cuda")
+    request_pages = torch.tensor(pages, dtype=torch.int32, device="cuda")
+    request_first = torch.tensor(first, dtype=torch.int32, device="cuda")
+    request_tables = torch.where(
+        column[None, :] < request_pages[:, None],
+        request_first[:, None] + column[None, :],
+        -1,
+    )
+    if shared_table:
+        # Canonical prefill windows score one request: the runtime broadcasts
+        # that request's page table row over the window's queries.
+        if batch != 1:
+            raise _invalid("DSV4.1 shared_table requires a single request")
+        page_table = request_tables[:1].expand(tokens, -1)
+    else:
+        page_table = request_tables[requests].contiguous()
+    visible = ((positions + 1) // ratio).to(torch.int32)
+    candidate_blocks = None
+    candidate_topk = 0
+    if selection == "reindex":
+        candidate_blocks, _ = spread_rows(
+            (visible + config.candidate_block_size - 1) // config.candidate_block_size,
+            config.candidate_topk_blocks,
+        )
+    elif selection == "full_candidates":
+        candidate_topk = min(
+            config.candidate_topk_blocks,
+            table_pages * _PAGE_ROWS // config.candidate_block_size,
+        )
+    return {
+        "index_q": index_q,
+        "weights": weights,
+        "index_cache": index_cache,
+        "page_table": page_table,
+        "visible": visible,
+        "positions": positions,
+        "requests": requests,
+        "candidate_blocks": candidate_blocks,
+        "candidate_topk": candidate_topk,
+    }
+
+
 def prepare_dsv41_index_topk(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -644,7 +750,8 @@ def prepare_dsv41_index_topk(
     parameters = request.parameters
     batch = _positive(parameters, "batch")
     q_len_per_req = _positive(parameters, "q_len_per_req")
-    context_length = _positive(parameters, "context_length")
+    contexts = _context_lengths(parameters, batch)
+    context_length = max(contexts)
     ratio = _implemented_value(
         "compress_ratio", parameters["compress_ratio"], _IMPLEMENTED_COMPRESS_RATIOS
     )
@@ -670,48 +777,24 @@ def prepare_dsv41_index_topk(
             "native_indexer": False,
         },
     )
-
-    generator = _generator(request.seed)
-    positions, requests = _query_positions(batch, q_len_per_req, context_length)
-    tokens = positions.numel()
-    index_q = _randn((tokens, config.index_heads, _INDEX_HEAD_DIM), generator=generator)
-    weights = _randn((tokens, config.index_heads), generator=generator).mul_(
-        config.index_weight_scale
+    inputs = index_topk_inputs(
+        config,
+        contexts,
+        q_len_per_req,
+        ratio,
+        selection,
+        table_pages,
+        request.seed,
+        shared_table=parameters.get("shared_table", False),
     )
-    # Page zero is the null page; each request owns history_pages live pages.
-    index_cache = _filled_cache(
-        "index", (1 + batch * history_pages) * _PAGE_ROWS, generator=generator
-    )
-    column = torch.arange(table_pages, dtype=torch.int32, device="cuda")
-    request_tables = torch.where(
-        column[None, :] < history_pages,
-        1
-        + torch.arange(batch, dtype=torch.int32, device="cuda")[:, None] * history_pages
-        + column[None, :],
-        -1,
-    )
-    if parameters.get("shared_table", False):
-        # Canonical prefill windows score one request: the runtime broadcasts
-        # that request's page table row over the window's queries.
-        if batch != 1:
-            raise _invalid("DSV4.1 shared_table requires a single request")
-        page_table = request_tables[:1].expand(tokens, -1)
-    else:
-        page_table = request_tables[requests].contiguous()
-    visible = ((positions + 1) // ratio).to(torch.int32)
-
-    candidate_blocks = None
-    candidate_topk = 0
-    if selection == "reindex":
-        candidate_blocks, _ = spread_rows(
-            (visible + config.candidate_block_size - 1) // config.candidate_block_size,
-            config.candidate_topk_blocks,
-        )
-    elif selection == "full_candidates":
-        candidate_topk = min(
-            config.candidate_topk_blocks,
-            table_pages * _PAGE_ROWS // config.candidate_block_size,
-        )
+    index_q = inputs["index_q"]
+    weights = inputs["weights"]
+    index_cache = inputs["index_cache"]
+    page_table = inputs["page_table"]
+    visible = inputs["visible"]
+    candidate_blocks = inputs["candidate_blocks"]
+    candidate_topk = inputs["candidate_topk"]
+    tokens = visible.numel()
     out = (
         torch.empty((tokens, config.index_topk), dtype=torch.int32, device="cuda"),
         torch.empty((tokens,), dtype=torch.int32, device="cuda"),
@@ -757,6 +840,7 @@ def prepare_dsv41_index_topk(
             "batch": batch,
             "q_len_per_req": q_len_per_req,
             "context_length": context_length,
+            "context_lengths": ",".join(str(c) for c in contexts),
             "compress_ratio": ratio,
             "selection": selection,
             "table_pages": table_pages,
