@@ -45,9 +45,12 @@ from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 __all__ = [
     "cand32_supports",
     "dsv41_index_cand32_gfx950",
+    "dsv41_index_prefill32_gfx950",
     "dsv41_index_walk32_gfx950",
     "gluon_dsv41_index_cand32_gfx950",
+    "gluon_dsv41_index_prefill32_gfx950",
     "gluon_dsv41_index_walk32_gfx950",
+    "prefill32_enabled",
     "walk32_segments",
 ]
 
@@ -646,6 +649,191 @@ def dsv41_index_cand32_gfx950(values, scales, w, cache_2d, table, visible, candi
         int(cache_2d.shape[0]),
         int(table.shape[1]),
         SEG_BLOCKS=seg,
+        NUM_WARPS=_WARPS,
+        num_warps=_WARPS,
+        enable_fp_fusion=walk32_fp_fusion(),
+    )
+
+
+# Prefill windows (one request's rows sharing a page-table row): vLLM's prefill
+# scorer arrangement, aiter's paged_mxfp4_mqa_logits (MIT): a workgroup scores
+# _PREFILL_ROWS consecutive rows against a KV split of _PREFILL_SEG_TILES
+# 64-key pages of their causal history, loading each page once for its rows,
+# with the walk's 32x32x64 heads-in-M arithmetic, and writes FP32 logits.
+_PREFILL_ROWS = 3
+_PREFILL_SEG_TILES = 64
+
+
+def prefill32_enabled() -> bool:
+    """TOKENSPEED_DSV41_PREFILL_SCORER=prefill32 routes the gfx950 shared-table
+    (prefill window) scorer to ``dsv41_index_prefill32_gfx950``; default the
+    4-query ``gluon_dsv41_index_qtile_gfx950``."""
+    return os.environ.get("TOKENSPEED_DSV41_PREFILL_SCORER", "qtile") == "prefill32"
+
+
+@gluon.jit
+def _prefill32_store(
+    logits, row, logits_stride, tile, seen, limit, page_ok, live, scores, layout: gl.constexpr
+):
+    """One row's 64 logits of ``tile``: the score below ``seen`` (-inf on a
+    missing page), -inf up to the end of the last visible 8-key block (block
+    selection reads blocks whole), nothing past it or past ``limit``."""
+    columns = tile * _TILE + gl.arange(0, _TILE, layout=layout)
+    gl.store(
+        logits + row.to(gl.int64) * logits_stride + columns,
+        gl.where(page_ok & (columns < seen), scores, -float("inf")),
+        mask=live & (columns < (seen + 7) // 8 * 8) & (columns < limit),
+    )
+
+
+@gluon.jit(
+    do_not_specialize=(
+        "queries",
+        "logits_stride",
+        "num_pages",
+        "table_width",
+        "limit",
+    ),
+)
+def gluon_dsv41_index_prefill32_gfx950(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    visible,
+    page_table: tl.const,
+    logits,
+    queries,
+    logits_stride,
+    page_stride_bytes,
+    num_pages,
+    table_width,
+    limit,
+    ROWS: gl.constexpr,
+    SEG_TILES: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Logits of rows [ROWS g, ROWS g + ROWS) (g = program_id(0)) over pages
+    [SEG_TILES s, SEG_TILES (s + 1)) (s = program_id(1)) of the one page-table
+    row they share; a workgroup past its rows' longest visible history exits.
+    Column c < visible[row] gets sum_h w_h relu(q_h . k_c) (``walk32_logits``,
+    the same bits as the walk and cand32), -inf where its page is missing."""
+    first = gl.program_id(0) * ROWS
+    t0 = gl.program_id(1) * SEG_TILES
+    capacity = gl.minimum(table_width * _PAGE, limit)
+    end = 0
+    seen = ()
+    live = ()
+    for r in gl.static_range(ROWS):
+        row = gl.minimum(first + r, queries - 1)
+        count = gl.minimum(gl.maximum(gl.load(visible + row), 0), capacity)
+        count = gl.where(first + r < queries, count, 0)
+        end = gl.maximum(end, count)
+        seen = seen + (count,)
+        live = live + (first + r < queries,)
+    t1 = gl.minimum(t0 + SEG_TILES, (end + _TILE - 1) // _TILE)
+    if t0 >= t1:
+        return
+    layouts: gl.constexpr = _walk32_layouts(NUM_WARPS)
+    mfma_layout: gl.constexpr = layouts[0]
+    dot_a_layout: gl.constexpr = layouts[1]
+    dot_b_layout: gl.constexpr = layouts[2]
+    a_scale_layout: gl.constexpr = layouts[3]
+    b_scale_layout: gl.constexpr = layouts[4]
+    out_layout: gl.constexpr = gl.SliceLayout(0, mfma_layout)
+    queries_ = ()
+    for r in gl.static_range(ROWS):
+        queries_ = queries_ + (
+            _walk32_query(
+                q,
+                q_scales,
+                weights,
+                gl.minimum(first + r, queries - 1),
+                mfma_layout,
+                dot_a_layout,
+                a_scale_layout,
+            ),
+        )
+    # Page ids two pages ahead, keys one page ahead (as the walk).
+    page = _walk32_page(page_table, t0)
+    next_page = _walk32_page(page_table, gl.minimum(t0 + 1, t1 - 1))
+    codes, scales = _walk32_keys(
+        index_k_cache, page, page_stride_bytes, num_pages, dot_b_layout,
+        b_scale_layout,
+    )
+    for tile in range(t0, t1):
+        later_page = _walk32_page(page_table, gl.minimum(tile + 2, t1 - 1))
+        next_codes, next_scales = _walk32_keys(
+            index_k_cache, next_page, page_stride_bytes, num_pages, dot_b_layout,
+            b_scale_layout,
+        )
+        page_ok = _walk32_page_ok(page, num_pages)
+        for r in gl.static_range(ROWS):
+            query, query_scales, head_weights = queries_[r]
+            scores = walk32_logits(
+                codes, scales, query, query_scales, head_weights, mfma_layout
+            )
+            _prefill32_store(
+                logits,
+                gl.minimum(first + r, queries - 1),
+                logits_stride,
+                tile,
+                seen[r],
+                limit,
+                page_ok,
+                live[r],
+                scores,
+                out_layout,
+            )
+        codes = next_codes
+        scales = next_scales
+        page = next_page
+        next_page = later_page
+
+
+def prefill32_rows() -> int:
+    """Rows a prefill32 workgroup scores (TOKENSPEED_DSV41_PREFILL32_ROWS
+    overrides _PREFILL_ROWS, for tuning)."""
+    return int(os.environ.get("TOKENSPEED_DSV41_PREFILL32_ROWS", _PREFILL_ROWS))
+
+
+def prefill32_seg_tiles() -> int:
+    """64-key pages a prefill32 workgroup walks at most
+    (TOKENSPEED_DSV41_PREFILL32_SEG_TILES overrides _PREFILL_SEG_TILES)."""
+    return int(os.environ.get("TOKENSPEED_DSV41_PREFILL32_SEG_TILES", _PREFILL_SEG_TILES))
+
+
+def dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, logits):
+    """``dsv41_index_logits_gfx950``'s shared-table contract (every row reads
+    page-table row 0 of ``table``; ``logits`` [T, width] FP32: every column
+    below a row's visible count written, -inf on a missing page, -inf up to the
+    end of its last 8-key block, nothing else) with the walk's arithmetic:
+    grid (row groups, KV splits)."""
+    queries, width = logits.shape
+    if cache_2d.shape[1] != 64 * 68:
+        raise ValueError("prefill32 reads 64-row pages of 68-byte MXFP4 rows")
+    if not queries or not width:
+        return
+    rows = prefill32_rows()
+    seg = prefill32_seg_tiles()
+    tiles = triton.cdiv(min(int(table.shape[1]) * 64, width), 64)
+    grid = (triton.cdiv(queries, rows), max(1, triton.cdiv(tiles, seg)))
+    gluon_dsv41_index_prefill32_gfx950[grid](
+        values,
+        scales.view(torch.uint8),
+        w,
+        cache_2d,
+        visible,
+        table,
+        logits,
+        queries,
+        logits.stride(0),
+        int(cache_2d.stride(0)),
+        int(cache_2d.shape[0]),
+        int(table.shape[1]),
+        width,
+        ROWS=rows,
+        SEG_TILES=seg,
         NUM_WARPS=_WARPS,
         num_warps=_WARPS,
         enable_fp_fusion=walk32_fp_fusion(),
