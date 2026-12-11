@@ -76,6 +76,8 @@ def _cand32_width(blocks):
 def _route(monkeypatch, rows=1, pages=9, blocks=None, topk=512, **kw):
     gi = _gi()
     monkeypatch.setenv(_ROUTE, kw.pop("env", "1"))
+    # prefill windows' own switch (a broadcast table row below stays decode's)
+    monkeypatch.delenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", raising=False)
     table = kw.pop("table", None)
     if table is None:
         table = torch.zeros((rows, pages), dtype=kw.pop("dtype", torch.int32))
