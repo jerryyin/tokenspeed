@@ -51,6 +51,12 @@ _QUERY_CHUNK_CAP = 256
 # sweep of short contexts and few rows shows no loss against the one-level
 # path.
 _TWO_LEVEL_MAX_ROWS = 4096
+# TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the shared-table calls (prefill
+# windows, one request's rows; at most V41_INDEXER_MAX_QUERY_CHUNK rows a call)
+# there too: the walk reads each key once for three consecutive rows and the
+# fused select reads block maxima instead of a [rows, history] logits row.
+# Off by default (prototype, r2-idx-prefill).
+_TWO_LEVEL_PREFILL_MAX_ROWS = 8192
 
 
 def _two_level_route(
@@ -60,36 +66,48 @@ def _two_level_route(
     keeps the one-level path (which also raises on invalid arguments):
 
     - gfx950 scoring of local heads into 64-row pages of 68-byte rows;
-    - an int32 page table with a row per query (no broadcast prefill row), 1
-      to _TWO_LEVEL_MAX_ROWS rows and at least one page;
+    - an int32 page table with at least one page;
+    - either a row per query (decode and verify) with
+      TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 and 1 to _TWO_LEVEL_MAX_ROWS rows, or
+      one broadcast row (stride 0: a prefill window) with
+      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 and 1 to
+      _TWO_LEVEL_PREFILL_MAX_ROWS rows;
     - 1 <= topk <= 512 (the fused select's capacity);
     - consumers: a candidate width cand32 scores in whole segments
       (``cand32_supports``; the prefill warm-up's 65 blocks are not one) and,
       with TOKENSPEED_DSV41_TOKEN_SELECT=two_level, that the token select
       holds;
-    - scratch (Full: FP32 block maxima of every table block; consumers: FP32
-      logits of every candidate row, both for all rows at once) within the
-      one-level path's peak, ``tiled_index_logit_bytes``, so long contexts
-      take no more memory than the runtime reserves.
+    - per-row tables only: scratch (Full: FP32 block maxima of every table
+      block; consumers: FP32 logits of every candidate row, both for all rows
+      at once) within the one-level path's peak, ``tiled_index_logit_bytes``,
+      so long contexts take no more memory than the runtime reserves. Prefill
+      windows (the opt-in prototype) are not held to it: an 8,192-row window
+      past about 147k compressed keys takes more than that peak.
     """
-    if (
-        os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") != "1"
-        or launch_logits is not launch_gfx950_logits
-        or process_group is not None
-    ):
+    if launch_logits is not launch_gfx950_logits or process_group is not None:
         return False
     if not (
         index_cache.ndim == 3
         and tuple(index_cache.shape[1:]) == (_PAGE_SIZE, 68)
         and page_table.ndim == 2
         and page_table.dtype == torch.int32
-        and page_table.stride(0) != 0
-        and 0 < page_table.shape[0] <= _TWO_LEVEL_MAX_ROWS
         and page_table.shape[1] > 0
         and 1 <= int(topk) <= 512
     ):
         return False
     rows = int(page_table.shape[0])
+    shared = page_table.stride(0) == 0
+    if shared:
+        if not (
+            os.environ.get("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0") == "1"
+            and 0 < rows <= _TWO_LEVEL_PREFILL_MAX_ROWS
+        ):
+            return False
+    elif not (
+        os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") == "1"
+        and 0 < rows <= _TWO_LEVEL_MAX_ROWS
+    ):
+        return False
     if candidate_blocks is None:
         columns = int(page_table.shape[1]) * _PAGE_SIZE
         scratch = rows * (columns // 8) * 4
@@ -112,7 +130,7 @@ def _two_level_route(
             if columns > dsv41_index_token_select_capacity():
                 return False
         scratch = rows * columns * 4
-    return scratch <= tiled_index_logit_bytes(rows, columns)
+    return shared or scratch <= tiled_index_logit_bytes(rows, columns)
 
 
 def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:

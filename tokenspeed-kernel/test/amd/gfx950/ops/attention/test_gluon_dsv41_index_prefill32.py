@@ -31,7 +31,11 @@ qtile path: every row's set must be equal, except rows whose differing keys
 tie with the row's 512th logit within that bound (both scorers round the head
 sum differently, so either may pick any of the tied keys).
 
-``TOKENSPEED_PREFILL32_SERVED=1`` adds the set comparison at the served chunk
+TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the same windows to the decode
+build's two-level selection (walk32 block maxima, fused select with rescoring);
+its sets are checked against the qtile path the same way.
+
+``TOKENSPEED_PREFILL32_SERVED=1`` adds the set comparisons at the served chunk
 (8,192 rows at positions 147,456 and 294,912).
 """
 
@@ -198,11 +202,14 @@ def score(x, scorer, monkeypatch):
 
 
 def select(x, scorer, candidates, monkeypatch):
-    """run_dsv41_csa2_index_topk's outputs with ``scorer``."""
+    """run_dsv41_csa2_index_topk's outputs with ``scorer`` (qtile, prefill32, or
+    two_level: the two-level route)."""
     from tokenspeed_kernel.ops.attention.dsv41 import gluon as gb  # noqa: F401
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", scorer)
+    two = scorer == "two_level"
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1" if two else "0")
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", "qtile" if two else scorer)
     rows = x["values"].shape[0]
     out = (
         torch.empty((rows, 512), dtype=torch.int32, device="cuda"),
@@ -222,11 +229,11 @@ def select(x, scorer, candidates, monkeypatch):
     return [t.clone() for t in out]
 
 
-def check_sets(x, candidates, monkeypatch):
-    """qtile's and prefill32's top-512 sets per row: equal, or differing only
+def check_sets(x, candidates, monkeypatch, other="prefill32"):
+    """qtile's and ``other``'s top-512 sets per row: equal, or differing only
     in keys that tie with the row's 512th qtile logit within the bound."""
     one, one_n, one_b, one_bn = select(x, "qtile", candidates, monkeypatch)
-    two, two_n, two_b, two_bn = select(x, "prefill32", candidates, monkeypatch)
+    two, two_n, two_b, two_bn = select(x, other, candidates, monkeypatch)
     logits = score(x, "qtile", monkeypatch)
     assert torch.equal(one_n, two_n)
     stats = {"rows": one.shape[0], "rows_equal": 0, "rows_tie": 0, "keys_swapped": 0}
@@ -284,19 +291,50 @@ def test_prefill32_logits_match_reference(start, chunk, ratio, monkeypatch):
           f"max err/S {worst:.3g}, {equal} bit-equal")
 
 
+@pytest.mark.parametrize("other", ["prefill32", "two_level"])
 @pytest.mark.parametrize("start,chunk,ratio", _WINDOWS)
-def test_prefill32_selects_qtile_rows(start, chunk, ratio, monkeypatch):
+def test_prefill_variant_selects_qtile_rows(start, chunk, ratio, other, monkeypatch):
     _gpu()
     selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
     x = make_window(start, chunk, ratio, selection)
-    print(f"s{start} c{chunk} r{ratio}: {check_sets(x, candidates, monkeypatch)}")
+    stats = check_sets(x, candidates, monkeypatch, other)
+    print(f"{other} s{start} c{chunk} r{ratio}: {stats}")
 
 
+@pytest.mark.parametrize("other", ["prefill32", "two_level"])
 @pytest.mark.parametrize("start,ratio", [(147456, 2), (294912, 2), (147456, 1)])
-def test_served_prefill32_selects_qtile_rows(start, ratio, monkeypatch):
+def test_served_prefill_variant_selects_qtile_rows(start, ratio, other, monkeypatch):
     _gpu()
     if os.environ.get("TOKENSPEED_PREFILL32_SERVED") != "1":
         pytest.skip("TOKENSPEED_PREFILL32_SERVED not set")
     selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
     x = make_window(start, 8192, ratio, selection)
-    print(f"served s{start} r{ratio}: {check_sets(x, candidates, monkeypatch)}")
+    stats = check_sets(x, candidates, monkeypatch, other)
+    print(f"served {other} s{start} r{ratio}: {stats}")
+
+
+def test_prefill_two_level_route_is_opt_in(monkeypatch):
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    cache = torch.empty((2, 64, 68), dtype=torch.uint8)
+    shared = torch.zeros((1, 4), dtype=torch.int32).expand(8, -1)
+    paged = torch.zeros((8, 4), dtype=torch.int32)
+    route = lambda t, topk=512: gi._two_level_route(  # noqa: E731
+        t, cache, None, topk, None, gi.launch_gfx950_logits
+    )
+    for var in ("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"):
+        monkeypatch.delenv(var, raising=False)
+    assert not route(shared) and not route(paged)
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
+    assert route(shared) and not route(paged)
+    assert not route(torch.zeros((1, 4), dtype=torch.int32).expand(8193, -1))
+    # the shapes the kernels serve bound prefill windows too
+    assert not route(torch.zeros((1, 4), dtype=torch.int64).expand(8, -1))
+    assert not route(torch.zeros((1, 0), dtype=torch.int32).expand(8, -1))
+    assert not route(shared, topk=0) and not route(shared, topk=513)
+    # a served window past the one-level peak (8,192 rows at start 294,912,
+    # ratio 2: 2,368 pages) stays routed: prefill windows are not held to it
+    assert route(torch.zeros((1, 2368), dtype=torch.int32).expand(8192, -1))
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0")
+    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    assert route(paged) and not route(shared)
