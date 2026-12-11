@@ -63,7 +63,14 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _store_all_heads_chunk,
 )
 
-__all__ = ["gluon_dsv41_selected_attention_waves_gfx950", "WAVES_NUM_WARPS"]
+__all__ = [
+    "gluon_dsv41_selected_attention_persistent_gfx950",
+    "gluon_dsv41_selected_attention_waves_gfx950",
+    "PERSISTENT_CTAS",
+    "PERSISTENT_MAX_ROWS",
+    "PERSISTENT_XCDS",
+    "WAVES_NUM_WARPS",
+]
 
 # Two waves per SIMD; each must stay within 256 registers.
 WAVES_NUM_WARPS = 8
@@ -377,8 +384,8 @@ def _waves_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(launch_metadata=_waves_metadata)
-def gluon_dsv41_selected_attention_waves_gfx950(
+@gluon.jit
+def _waves_row(
     q,
     swa_cache,
     swa_slots,
@@ -390,33 +397,42 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     out,
     part_stats,
     part_acc,
-    part_active,
-    stride_q_t: tl.int64,
-    stride_q_h: tl.int64,
-    swa_page_stride: tl.int64,
-    swa_slot_stride: tl.int64,
+    active_flag,
+    token_idx,
+    split_idx,
+    num_splits,
+    part_row,
+    head_base,
+    stride_q_t,
+    stride_q_h,
+    swa_page_stride,
+    swa_slot_stride,
     swa_width,
-    global_page_stride: tl.int64,
-    global_slot_stride: tl.int64,
+    global_page_stride,
+    global_slot_stride,
     global_width,
-    stride_o_t: tl.int64,
-    stride_o_h: tl.int64,
-    softmax_scale: tl.float32,
+    stride_o_t,
+    stride_o_h,
+    softmax_scale,
     swa_capacity,
     global_capacity,
     num_heads,
     rope_positions,
     rope_cos_sin,
-    stride_rope: tl.int64,
+    stride_rope,
     HAS_GLOBAL: gl.constexpr,
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    STORE_ACTIVE: gl.constexpr,
 ):
-    # Program (t, s, b): query row t, the s-th share of its selected tiles
-    # (SWA first, then global; the four-wave kernel's split rule) and the
-    # 64-head block b. One split adds the sink and writes the output;
-    # otherwise it writes the FP32 partials the reduce kernel merges.
+    """One work item: query row ``token_idx``, the ``split_idx``-th of
+    ``num_splits`` shares of its selected tiles (SWA first, then global; the
+    four-wave kernel's split rule) and the 64 heads from ``head_base``. One
+    split adds the sink and writes the output; otherwise it writes the FP32
+    partials of partial row ``part_row`` that the reduce kernel merges (and,
+    with ``STORE_ACTIVE``, split 0 marks the row's 16-head groups active at
+    ``active_flag``)."""
     BLOCK_M: gl.constexpr = 64
     TILE_K: gl.constexpr = 64
     HEAD_DIM: gl.constexpr = 512
@@ -463,10 +479,6 @@ def gluon_dsv41_selected_attention_waves_gfx950(
         [[512, 16]], [TILE_K, HEAD_DIM], [1, 0]
     )
 
-    token_idx = gl.program_id(axis=0)
-    split_idx = gl.program_id(axis=1)
-    num_splits = gl.num_programs(axis=1)
-    head_base = gl.program_id(axis=2) * BLOCK_M
     single = num_splits == 1
     swa_len = gl.minimum(gl.maximum(gl.load(swa_lens + token_idx), 0), swa_width)
     swa_tiles = gl.cdiv(swa_len, TILE_K)
@@ -678,7 +690,6 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
             * stride_rope
         )
-    part_row = (token_idx * num_splits + split_idx).to(tl.int64)
     out_heads = head_base + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, out_layout))
     out_base = out + token_idx.to(tl.int64) * stride_o_t
     denominator = gl.convert_layout(gl.sum(denominator, axis=1), head_layout)
@@ -687,14 +698,10 @@ def gluon_dsv41_selected_attention_waves_gfx950(
         stats = part_stats + (part_row * num_heads + score_heads) * 2
         gl.store(stats, max_value, mask=valid_heads)
         gl.store(stats + 1, denominator, mask=valid_heads)
-        if split_idx == 0:
-            # Every 16-head group is computed: the reduce merges all four.
-            gl.store(
-                part_active
-                + token_idx * gl.num_programs(axis=2)
-                + gl.program_id(axis=2),
-                15,
-            )
+        if STORE_ACTIVE:
+            if split_idx == 0:
+                # Every 16-head group is computed: the reduce merges all four.
+                gl.store(active_flag, 15)
     _store_all_heads_chunk(
         acc0,
         scale,
@@ -759,3 +766,330 @@ def gluon_dsv41_selected_attention_waves_gfx950(
         ROPE_DIM,
         out_layout,
     )
+
+
+@gluon.jit(launch_metadata=_waves_metadata)
+def gluon_dsv41_selected_attention_waves_gfx950(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    attn_sink,
+    out,
+    part_stats,
+    part_acc,
+    part_active,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    swa_page_stride: tl.int64,
+    swa_slot_stride: tl.int64,
+    swa_width,
+    global_page_stride: tl.int64,
+    global_slot_stride: tl.int64,
+    global_width,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    softmax_scale: tl.float32,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    # Program (t, s, b): query row t, the s-th share of its selected tiles
+    # (SWA first, then global; the four-wave kernel's split rule) and the
+    # 64-head block b. One split adds the sink and writes the output;
+    # otherwise it writes the FP32 partials the reduce kernel merges.
+    token_idx = gl.program_id(axis=0)
+    split_idx = gl.program_id(axis=1)
+    num_splits = gl.num_programs(axis=1)
+    _waves_row(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        out,
+        part_stats,
+        part_acc,
+        part_active + token_idx * gl.num_programs(axis=2) + gl.program_id(axis=2),
+        token_idx,
+        split_idx,
+        num_splits,
+        (token_idx * num_splits + split_idx).to(tl.int64),
+        gl.program_id(axis=2) * 64,
+        stride_q_t,
+        stride_q_h,
+        swa_page_stride,
+        swa_slot_stride,
+        swa_width,
+        global_page_stride,
+        global_slot_stride,
+        global_width,
+        stride_o_t,
+        stride_o_h,
+        softmax_scale,
+        swa_capacity,
+        global_capacity,
+        num_heads,
+        rope_positions,
+        rope_cos_sin,
+        stride_rope,
+        HAS_GLOBAL,
+        SWA_TILES,
+        GLOBAL_TILES,
+        ROPE_DIM,
+        True,
+    )
+
+
+# The persistent work-list mode (opt-in): PERSISTENT_CTAS workgroups over
+# PERSISTENT_XCDS chiplets (32 CUs each on MI355X); one eight-wave
+# workgroup fills a CU (LDS-bound), so the grid is one wave of the GPU.
+PERSISTENT_XCDS = 8
+PERSISTENT_CTAS = 256
+# Rows of the live-row prefix count staged in LDS, 512 at a time.
+PERSISTENT_MAX_ROWS = 2048
+
+
+@gluon.jit
+def _live_rows(
+    swa_lens,
+    global_lens,
+    rows,
+    tokens,
+    swa_width,
+    global_width,
+    HAS_GLOBAL: gl.constexpr,
+):
+    """1 for each row of ``rows`` (< ``tokens``) with a selected key, else 0:
+    exactly the rows ``_waves_row`` attends (more than zero tiles)."""
+    in_range = rows < tokens
+    swa_len = gl.load(swa_lens + rows, mask=in_range, other=0)
+    live = gl.minimum(gl.maximum(swa_len, 0), swa_width) > 0
+    if HAS_GLOBAL:
+        global_len = gl.load(global_lens + rows, mask=in_range, other=0)
+        live = live | (gl.minimum(gl.maximum(global_len, 0), global_width) > 0)
+    return (live & in_range).to(gl.int32)
+
+
+def _persistent_metadata(grid, kernel, args):
+    tokens = args["tokens"]
+    heads = args["num_heads"]
+    swa_width = args["swa_width"]
+    global_width = args["global_width"] if args["HAS_GLOBAL"] else 0
+    return {
+        "name": kernel.name,
+        "flops16": 4 * tokens * heads * (swa_width + global_width) * 512,
+        "bytes": tokens
+        * (swa_width * (528 + 4) + global_width * (288 + 4) + heads * 512 * 4),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_persistent_metadata, do_not_specialize=["tokens", "max_pieces"]
+)
+def gluon_dsv41_selected_attention_persistent_gfx950(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    attn_sink,
+    out,
+    part_stats,
+    part_acc,
+    tail_entries,
+    tokens,
+    max_pieces,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    swa_page_stride: tl.int64,
+    swa_slot_stride: tl.int64,
+    swa_width,
+    global_page_stride: tl.int64,
+    global_slot_stride: tl.int64,
+    global_width,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    softmax_scale: tl.float32,
+    swa_capacity,
+    global_capacity,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    XCDS: gl.constexpr,
+    MAX_ROWS: gl.constexpr,
+):
+    """The eight-wave row pass on a persistent grid over the live rows only.
+
+    The grid is fixed by the launcher (XCDS x W workgroups, W per XCD), so a
+    captured graph replays it whatever rows are live. Every workgroup counts
+    the live rows (rows with a selected key) from the lengths on the device,
+    and keeps their running count in LDS to map a live rank to its row.
+
+    As the amd-kernels persistent decode (``host.plan_wgs``) does, workgroup
+    b runs on XCD x = b % XCDS as its j = b // XCDS-th, and XCD x owns the
+    contiguous live ranks [x U, x U + n_x) with U = cdiv(live, XCDS), so
+    consecutive rows (one request's draft rows, which share most keys) share
+    one L2. Within an XCD the W workgroups take whole rows round by round
+    (rank x U + r W + j); the last round's T rows split into
+    k = min(W // T, max_pieces) key ranges each (the split rule of the
+    row pass), so a round of few rows uses the XCD's idle CUs. The k pieces
+    of a split row write FP32 partials at rows x W + j (one a workgroup) and
+    its first piece records (row, first partial row, k) in ``tail_entries``
+    slot x (W / 2) + t; every other slot is written (-1, 0, 0) each launch.
+    ``gluon_dsv41_selected_attention_tail_reduce_gfx950`` merges them. Rows
+    with no key are written as zeros, as the row pass does.
+    """
+    CHUNK: gl.constexpr = 512
+    chunk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
+    out_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [8, 1], [1, 0])
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    block = gl.program_id(axis=0)
+    per_xcd = gl.num_programs(axis=0) // XCDS
+    xcd = block % XCDS
+    j = block // XCDS
+    chunks = gl.cdiv(tokens, CHUNK)
+
+    # The running live-row count, row by row (rows past `tokens` never count).
+    counts = gl.allocate_shared_memory(gl.int32, [MAX_ROWS // CHUNK, CHUNK], flat)
+    live_total = block * 0
+    for c in range(0, chunks):
+        rows = c * CHUNK + gl.arange(0, CHUNK, layout=chunk_layout)
+        live = _live_rows(
+            swa_lens, global_lens, rows, tokens, swa_width, global_width, HAS_GLOBAL
+        )
+        running = gl.cumsum(live, axis=0) + live_total
+        counts.index(c).store(gl.where(rows < tokens, running, 2147483647))
+        live_total += gl.sum(live, axis=0)
+    gl.barrier()
+
+    units = gl.cdiv(live_total, XCDS)
+    first = xcd * units
+    mine = gl.minimum(gl.maximum(live_total - first, 0), units)
+    full_rounds = gl.maximum(mine - 1, 0) // per_xcd
+    tail_rows = mine - full_rounds * per_xcd
+    pieces = gl.minimum(per_xcd // gl.maximum(tail_rows, 1), max_pieces)
+    pieces = gl.maximum(pieces, 1)
+    tail_items = tail_rows * pieces
+    items = full_rounds + (j < tail_items).to(gl.int32)
+    split_tail = pieces > 1
+    slots = per_xcd // 2
+    entry_base = tail_entries + (xcd * slots) * 4
+    if j < slots:
+        if (pieces == 1) | (j >= tail_rows):
+            gl.store(entry_base + j * 4, -1)
+            gl.store(entry_base + j * 4 + 1, 0)
+            gl.store(entry_base + j * 4 + 2, 0)
+    part_row = (xcd * per_xcd + j).to(tl.int64)
+
+    for item in range(0, items):
+        tail = item == full_rounds
+        rank = first + gl.where(
+            tail, full_rounds * per_xcd + j // pieces, item * per_xcd + j
+        )
+        piece = gl.where(tail, j % pieces, 0)
+        num_pieces = gl.where(tail, pieces, 1)
+        # The rank-th live row: the rows whose running count is <= rank.
+        row = rank * 0
+        for c in range(0, chunks):
+            running = counts.index(c).load(chunk_layout)
+            row += gl.sum((running <= rank).to(gl.int32), axis=0)
+        if tail & split_tail & (piece == 0):
+            slot = entry_base + (j // pieces) * 4
+            gl.store(slot, row)
+            gl.store(slot + 1, part_row.to(gl.int32))
+            gl.store(slot + 2, pieces)
+        _waves_row(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            attn_sink,
+            out,
+            part_stats,
+            part_acc,
+            tail_entries,
+            row,
+            piece,
+            num_pieces,
+            part_row,
+            0,
+            stride_q_t,
+            stride_q_h,
+            swa_page_stride,
+            swa_slot_stride,
+            swa_width,
+            global_page_stride,
+            global_slot_stride,
+            global_width,
+            stride_o_t,
+            stride_o_h,
+            softmax_scale,
+            swa_capacity,
+            global_capacity,
+            num_heads,
+            rope_positions,
+            rope_cos_sin,
+            stride_rope,
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+            ROPE_DIM,
+            False,
+        )
+
+    # Rows with no selected key get zeros (the row pass's output for them).
+    heads = gl.arange(0, 64, layout=gl.SliceLayout(1, out_layout))
+    dims = gl.arange(0, 128, layout=gl.SliceLayout(0, out_layout))
+    zeros = gl.zeros([64, 128], dtype=gl.bfloat16, layout=out_layout)
+    for t in range(block, tokens, gl.num_programs(axis=0)):
+        dead = (
+            gl.sum(
+                _live_rows(
+                    swa_lens,
+                    global_lens,
+                    t + gl.arange(0, 1, layout=gl.SliceLayout(1, out_layout)),
+                    tokens,
+                    swa_width,
+                    global_width,
+                    HAS_GLOBAL,
+                ),
+                axis=0,
+            )
+            == 0
+        )
+        if dead:
+            base = (
+                out
+                + t.to(tl.int64) * stride_o_t
+                + heads[:, None].to(tl.int64) * stride_o_h
+                + dims[None, :]
+            )
+            mask = (heads < num_heads)[:, None]
+            gl.store(base, zeros, mask=mask)
+            gl.store(base + 128, zeros, mask=mask)
+            gl.store(base + 256, zeros, mask=mask)
+            gl.store(base + 384, zeros, mask=mask)

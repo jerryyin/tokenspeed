@@ -51,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_spars
 __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
     "selected_waves_plan",
+    "use_selected_persistent",
     "use_selected_waves",
 ]
 
@@ -75,6 +76,13 @@ _WAVES_ENV = "TOKENSPEED_DSV41_SELECTED_WAVES"
 _WAVES_MAX_SWA_TILES = 4
 _WAVES_MAX_GLOBAL_TILES = 16
 _waves_default = os.environ.get(_WAVES_ENV, "0") == "1"
+# The eight-wave kernel's opt-in persistent mode (selected_waves.py,
+# gluon_dsv41_selected_attention_persistent_gfx950): a fixed grid over the
+# live rows, the last round's rows split into at most this many key ranges.
+_PERSISTENT_ENV = "TOKENSPEED_DSV41_SELECTED_PERSISTENT"
+_PERSISTENT_MAX_PIECES = 16
+_persistent_default = os.environ.get(_PERSISTENT_ENV, "0") == "1"
+_persistent_pieces = _PERSISTENT_MAX_PIECES
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -88,6 +96,25 @@ def selected_waves_plan(heads, swa_width, global_width):
     if swa_tiles > _WAVES_MAX_SWA_TILES or global_tiles > _WAVES_MAX_GLOBAL_TILES:
         return None
     return swa_tiles, global_tiles
+
+
+@contextlib.contextmanager
+def use_selected_persistent(enabled, max_pieces=None):
+    """Make eight-wave launches that pass no ``persistent`` run (or not) in
+    the persistent work-list mode inside the block, with the last round's
+    rows split into at most ``max_pieces`` key ranges (default 16); the
+    default is ``TOKENSPEED_DSV41_SELECTED_PERSISTENT`` at import (off unless
+    "1"). It applies only where the eight-wave kernel runs."""
+    global _persistent_default, _persistent_pieces
+    if max_pieces is not None and not 1 <= max_pieces <= _MAX_SPLITS:
+        raise ValueError(f"max_pieces must be in [1, {_MAX_SPLITS}]")
+    saved = _persistent_default, _persistent_pieces
+    _persistent_default = bool(enabled)
+    _persistent_pieces = _PERSISTENT_MAX_PIECES if max_pieces is None else max_pieces
+    try:
+        yield
+    finally:
+        _persistent_default, _persistent_pieces = saved
 
 
 @contextlib.contextmanager
@@ -1354,36 +1381,38 @@ def _split_state(part_stats, part_count, rows, heads, num_heads, mask, active):
     return split_max, split_sum
 
 
-@gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
-def gluon_dsv41_selected_attention_reduce_gfx950(
+@gluon.jit
+def _reduce_splits(
     part_stats,
     part_acc,
     part_row_sum,
     part_count,
-    part_active,
     attn_sink,
     out,
-    stride_o_t: tl.int64,
-    stride_o_h: tl.int64,
-    num_heads,
+    token_idx,
+    row_base,
     num_splits,
-    head_blocks,
+    active,
+    stride_o_t,
+    stride_o_h,
+    num_heads,
     rope_positions,
     rope_cos_sin,
-    stride_rope: tl.int64,
+    stride_rope,
     BLOCK_H: gl.constexpr,
-    HEAD_GROUPS: gl.constexpr,
     MAX_SPLITS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     DIM_BLOCK: gl.constexpr,
     ROPE_DIM: gl.constexpr,
 ):
-    """Merge one token's split partials for 16 heads and ``DIM_BLOCK`` dims,
-    adding the sink once.
+    """Merge token ``token_idx``'s ``num_splits`` partial rows from
+    ``row_base`` for this program's 16 heads and ``DIM_BLOCK`` dims, adding
+    the sink once.
 
-    Zero-query heads use frame 0, weight ``count`` and value ``row_sum`` for
-    every split, which is exactly their all-zero-score softmax state. Splits
-    are merged four at a time so their loads are in flight together.
+    Zero-query heads (not ``active``) use frame 0, weight ``count`` and value
+    ``row_sum`` for every split, which is exactly their all-zero-score softmax
+    state. Splits are merged four at a time so their loads are in flight
+    together.
     """
     CHUNK: gl.constexpr = 4
     layout: gl.constexpr = gl.BlockedLayout(
@@ -1391,23 +1420,18 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     )
     stat_layout: gl.constexpr = gl.SliceLayout(2, layout)
     out_layout: gl.constexpr = gl.SliceLayout(0, layout)
-    token_idx = gl.program_id(axis=0)
     group_idx = gl.program_id(axis=1)
     dim_base = gl.program_id(axis=2) * DIM_BLOCK
     heads = group_idx * BLOCK_H + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
     )
     valid_head = heads < num_heads
-    active_bits = gl.load(
-        part_active + token_idx * head_blocks + group_idx // HEAD_GROUPS
-    )
-    active = ((active_bits >> (group_idx % HEAD_GROUPS)) & 1) != 0
     sink = gl.load(attn_sink + heads, mask=valid_head, other=0.0).to(gl.float32)
     splits = gl.arange(0, MAX_SPLITS, layout=gl.SliceLayout(1, stat_layout))
     split_max, _ = _split_state(
         part_stats,
         part_count,
-        token_idx * num_splits + splits,
+        row_base + splits,
         heads,
         num_heads,
         (splits < num_splits)[:, None] & valid_head[None, :],
@@ -1429,7 +1453,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
         if start < num_splits:
             split = start + chunk
             valid = (split < num_splits)[:, None] & valid_head[None, :]
-            rows = token_idx * num_splits + split
+            rows = row_base + split
             chunk_max, chunk_sum = _split_state(
                 part_stats, part_count, rows, heads, num_heads, valid, active
             )
@@ -1479,6 +1503,121 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
         result,
         mask=(out_heads < num_heads)[:, None],
     )
+
+
+@gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
+def gluon_dsv41_selected_attention_reduce_gfx950(
+    part_stats,
+    part_acc,
+    part_row_sum,
+    part_count,
+    part_active,
+    attn_sink,
+    out,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    num_heads,
+    num_splits,
+    head_blocks,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    BLOCK_H: gl.constexpr,
+    HEAD_GROUPS: gl.constexpr,
+    MAX_SPLITS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    DIM_BLOCK: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """Merge one token's split partials (rows token * num_splits + split)
+    for 16 heads and ``DIM_BLOCK`` dims (``_reduce_splits``)."""
+    token_idx = gl.program_id(axis=0)
+    group_idx = gl.program_id(axis=1)
+    active_bits = gl.load(
+        part_active + token_idx * head_blocks + group_idx // HEAD_GROUPS
+    )
+    active = ((active_bits >> (group_idx % HEAD_GROUPS)) & 1) != 0
+    _reduce_splits(
+        part_stats,
+        part_acc,
+        part_row_sum,
+        part_count,
+        attn_sink,
+        out,
+        token_idx,
+        token_idx * num_splits,
+        num_splits,
+        active,
+        stride_o_t,
+        stride_o_h,
+        num_heads,
+        rope_positions,
+        rope_cos_sin,
+        stride_rope,
+        BLOCK_H,
+        MAX_SPLITS,
+        HEAD_DIM,
+        DIM_BLOCK,
+        ROPE_DIM,
+    )
+
+
+def _selected_attention_tail_reduce_metadata(grid, kernel, args):
+    return {
+        "name": kernel.name,
+        "bytes": grid[0] * args["num_heads"] * _HEAD_DIM * 6,
+    }
+
+
+@gluon.jit(launch_metadata=_selected_attention_tail_reduce_metadata)
+def gluon_dsv41_selected_attention_tail_reduce_gfx950(
+    part_stats,
+    part_acc,
+    tail_entries,
+    attn_sink,
+    out,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    num_heads,
+    rope_positions,
+    rope_cos_sin,
+    stride_rope: tl.int64,
+    BLOCK_H: gl.constexpr,
+    MAX_SPLITS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    DIM_BLOCK: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """The persistent eight-wave mode's split rows: program (e, g, d) merges
+    the row of ``tail_entries`` slot e, (row, first partial row, pieces), or
+    does nothing for a slot of row -1 (``_reduce_splits``; every head of an
+    eight-wave partial is computed)."""
+    entry = tail_entries + gl.program_id(axis=0) * 4
+    token_idx = gl.load(entry)
+    if token_idx >= 0:
+        _reduce_splits(
+            part_stats,
+            part_acc,
+            part_stats,
+            tail_entries,
+            attn_sink,
+            out,
+            token_idx,
+            gl.load(entry + 1),
+            gl.load(entry + 2),
+            True,
+            stride_o_t,
+            stride_o_h,
+            num_heads,
+            rope_positions,
+            rope_cos_sin,
+            stride_rope,
+            BLOCK_H,
+            MAX_SPLITS,
+            HEAD_DIM,
+            DIM_BLOCK,
+            ROPE_DIM,
+        )
 
 
 def _output(out, shape, dtype, device):
@@ -1537,6 +1676,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     rope_cos_sin=None,
     *,
     waves=None,
+    persistent=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
@@ -1547,7 +1687,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     ``waves=True`` (or ``None`` with ``TOKENSPEED_DSV41_SELECTED_WAVES=1`` /
     ``use_selected_waves(True)``) runs the eight-wave DMA-ring kernel of
     ``selected_waves.py`` where ``selected_waves_plan`` allows it; it uses the
-    same split rule and reduce kernel.
+    same split rule and reduce kernel. ``persistent=True`` (or ``None`` with
+    ``TOKENSPEED_DSV41_SELECTED_PERSISTENT=1`` / ``use_selected_persistent``)
+    runs that kernel's persistent work-list mode where
+    ``selected_persistent_applies`` allows it.
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
@@ -1698,6 +1841,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_positions,
             rope_cos_sin,
             plan,
+            _persistent_default if persistent is None else persistent,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -1824,6 +1968,7 @@ def _launch_waves(
     rope_positions,
     rope_cos_sin,
     plan,
+    persistent=False,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
@@ -1836,6 +1981,29 @@ def _launch_waves(
     max_tiles = triton.cdiv(swa_slots_i.shape[1], _TILE_K) + triton.cdiv(
         global_width, _TILE_K
     )
+    if persistent and selected_persistent_applies(tokens, heads):
+        return _launch_persistent(
+            q,
+            swa_cache,
+            swa_slots_i,
+            swa_lens_i,
+            global_cache_u8,
+            global_slots_i,
+            global_lens_i,
+            global_width,
+            global_capacity,
+            global_page_stride,
+            global_slot_stride,
+            has_global,
+            sink,
+            scale,
+            out,
+            rope,
+            rope_positions,
+            rope_cos_sin,
+            plan,
+            min(_persistent_pieces, max_tiles),
+        )
     splits = _splits(tokens, head_blocks, max_tiles)
     if splits > 1:
         part_stats = torch.empty(
@@ -1916,4 +2084,125 @@ def _launch_waves(
             ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
             num_warps=4,
         )
+    return out
+
+
+def selected_persistent_applies(tokens, heads):
+    """Whether the eight-wave kernel's persistent mode serves this launch: one
+    64-head block and at most ``PERSISTENT_MAX_ROWS`` query rows (the live-row
+    count it stages in LDS)."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
+        PERSISTENT_MAX_ROWS,
+    )
+
+    return heads == 64 and 1 <= tokens <= PERSISTENT_MAX_ROWS
+
+
+def _launch_persistent(
+    q,
+    swa_cache,
+    swa_slots_i,
+    swa_lens_i,
+    global_cache_u8,
+    global_slots_i,
+    global_lens_i,
+    global_width,
+    global_capacity,
+    global_page_stride,
+    global_slot_stride,
+    has_global,
+    sink,
+    scale,
+    out,
+    rope,
+    rope_positions,
+    rope_cos_sin,
+    plan,
+    max_pieces,
+):
+    """The eight-wave kernel's persistent mode: PERSISTENT_CTAS workgroups
+    whatever the rows (graph-safe), then the reduce of the rows its last
+    round split (``tail_entries`` slots; a slot of row -1 does nothing)."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
+        PERSISTENT_CTAS,
+        PERSISTENT_MAX_ROWS,
+        PERSISTENT_XCDS,
+        WAVES_NUM_WARPS,
+        gluon_dsv41_selected_attention_persistent_gfx950,
+    )
+
+    tokens, heads = q.shape[0], q.shape[1]
+    # One FP32 partial row a workgroup; a split row has at most half an XCD's
+    # workgroups, so an XCD has at most per_xcd / 2 split rows.
+    part_stats = torch.empty(
+        (PERSISTENT_CTAS, heads, 2), dtype=torch.float32, device=q.device
+    )
+    part_acc = torch.empty(
+        (PERSISTENT_CTAS, heads, _HEAD_DIM), dtype=torch.float32, device=q.device
+    )
+    tail_slots = PERSISTENT_CTAS // 2
+    tail_entries = torch.empty((tail_slots, 4), dtype=torch.int32, device=q.device)
+    swa_tiles, global_tiles = plan
+    gluon_dsv41_selected_attention_persistent_gfx950[(PERSISTENT_CTAS,)](
+        q,
+        swa_cache,
+        swa_slots_i,
+        swa_lens_i,
+        global_cache_u8,
+        global_slots_i,
+        global_lens_i,
+        sink,
+        out,
+        part_stats,
+        part_acc,
+        tail_entries,
+        tokens,
+        max_pieces,
+        q.stride(0),
+        q.stride(1),
+        swa_cache.stride(0),
+        swa_slots_i.stride(0),
+        swa_slots_i.shape[1],
+        global_page_stride,
+        global_slot_stride,
+        global_width,
+        out.stride(0),
+        out.stride(1),
+        scale,
+        swa_cache.shape[0] * _PAGE_ROWS,
+        global_capacity,
+        heads,
+        rope_positions if rope else swa_lens_i,
+        rope_cos_sin if rope else sink,
+        rope_cos_sin.stride(0) if rope else 0,
+        HAS_GLOBAL=has_global,
+        SWA_TILES=swa_tiles,
+        GLOBAL_TILES=global_tiles,
+        ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        XCDS=PERSISTENT_XCDS,
+        MAX_ROWS=PERSISTENT_MAX_ROWS,
+        num_warps=WAVES_NUM_WARPS,
+        num_stages=1,
+    )
+    gluon_dsv41_selected_attention_tail_reduce_gfx950[
+        (tail_slots, triton.cdiv(heads, _BLOCK_H), _HEAD_DIM // _REDUCE_DIM_BLOCK)
+    ](
+        part_stats,
+        part_acc,
+        tail_entries,
+        sink,
+        out,
+        out.stride(0),
+        out.stride(1),
+        heads,
+        rope_positions if rope else swa_lens_i,
+        rope_cos_sin if rope else sink,
+        rope_cos_sin.stride(0) if rope else 0,
+        BLOCK_H=_BLOCK_H,
+        MAX_SPLITS=_MAX_SPLITS,
+        HEAD_DIM=_HEAD_DIM,
+        DIM_BLOCK=_REDUCE_DIM_BLOCK,
+        ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        num_warps=4,
+    )
     return out
