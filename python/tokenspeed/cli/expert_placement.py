@@ -30,6 +30,13 @@ expert-load part of the wait at an EP collective is that excess on the
 critical path. ``--out`` writes the derived ``physical_to_logical_map``,
 which ``--init-expert-location`` then pins exactly.
 
+Records split by step kind (decode-only and prefill-carrying steps, as the
+recorder writes them without online EPLB) are previewed per objective too:
+per layer, each kind's busiest rank over its mean rank before and after.
+``--objectives 2d --algorithm vector_lpt`` plans with the two kinds as two
+objectives, as vLLM's static DeepSeek V4.1 plan does (``akr_eplb_plan --mode
+2d``); ``all`` plans their sum and ``decode`` the decode steps alone.
+
 ``--synthetic-lognormal SIGMA`` plans a lognormal per-expert load instead, to
 size a placement's effect before any load is recorded. ``--evaluate PLAN.pt``
 weighs a given placement (an ``--out`` file, e.g. one planned from another
@@ -40,6 +47,8 @@ of their rank loads (how well one load stands for the other).
 
     ts expert-placement --records /tmp/expert-load --algorithm deepseek_refined \\
         --out /tmp/plan.pt
+    ts expert-placement --records /tmp/expert-load --algorithm vector_lpt \\
+        --objectives 2d --out /tmp/plan.pt
     ts expert-placement --synthetic-lognormal 1.5 --layers 40 --experts 384 \\
         --ep-size 8 --seed 0 --algorithm deepseek_refined
 """
@@ -57,6 +66,10 @@ import torch
 
 from tokenspeed.runtime.moe.eplb_algorithms import EplbAlgorithm
 from tokenspeed.runtime.moe.placement_maps import compute_placement_maps
+
+
+# --objectives, as vLLM's akr_eplb_plan names its modes.
+OBJECTIVES = ("all", "2d", "decode")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -94,6 +107,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="A second record set (files or directories) of the same layers "
         "and ranks: per layer, the same busiest rank or not and the correlation "
         "of the two sets' rank loads.",
+    )
+    parser.add_argument(
+        "--objectives",
+        choices=OBJECTIVES,
+        default="all",
+        help="The load the placement is derived from: all (the records' "
+        "total), 2d (decode-only and prefill-carrying steps as two objectives; "
+        "records split by step kind; vector_lpt balances both, the deepseek "
+        "variants their sum) or decode (decode-only steps).",
     )
     parser.add_argument(
         "--redundant-experts",
@@ -304,6 +326,33 @@ def agreement(first: dict, second: dict) -> list[LayerAgreement]:
     return rows
 
 
+def planned_load(merged: dict, objectives: str) -> torch.Tensor:
+    """The load ``--objectives`` plans: ``[layers, E]``, or ``[2, layers, E]`` for 2d."""
+    if objectives == "all":
+        return merged["logical_count"]
+    by_kind = merged.get("logical_count_by_step_kind")
+    if by_kind is None:
+        raise SystemExit(
+            f"--objectives {objectives} needs records split by step kind "
+            "(logical_count_by_step_kind: a recorder without --enable-eplb "
+            "writes them); these records hold only their total"
+        )
+    return by_kind if objectives == "2d" else by_kind[0]
+
+
+def objective_balance(
+    merged: dict, before: torch.Tensor, after: torch.Tensor, ep_size: int
+) -> dict[str, list[LayerBalance]]:
+    """Per step kind of split records, the per-layer balance; empty without a split."""
+    by_kind = merged.get("logical_count_by_step_kind")
+    if by_kind is None:
+        return {}
+    return {
+        kind: balance(count, before, after, ep_size)
+        for kind, count in zip(merged["step_kinds"], by_kind)
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     """Derive (or take) the placement, print its balance and write it with ``--out``."""
     if (args.algorithm is None) == (args.evaluate is None):
@@ -317,6 +366,7 @@ def run(args: argparse.Namespace) -> int:
             raise SystemExit("--layers, --experts and --seed describe a synthetic load")
         merged = _records(args.records)
         logical_count = merged["logical_count"]
+        planned = planned_load(merged, args.objectives)
         before = merged["physical_to_logical_map"]
         ep_size = merged["ep_size"]
         if args.ep_size is not None and args.ep_size != ep_size:
@@ -326,12 +376,16 @@ def run(args: argparse.Namespace) -> int:
             raise SystemExit(
                 "--synthetic-lognormal needs --ep-size, --layers, --experts, --seed"
             )
+        if args.objectives != "all":
+            raise SystemExit("a synthetic load has one objective: --objectives all")
+        merged = {}
         logical_count = synthetic_load(
             args.synthetic_lognormal, args.layers, args.experts, args.seed
         )
+        planned = logical_count
         ep_size = args.ep_size
         before = torch.arange(args.experts).repeat(args.layers, 1)
-    num_physical = logical_count.shape[1] + args.redundant_experts
+    num_physical = logical_count.shape[-1] + args.redundant_experts
     start = time.perf_counter()
     if args.evaluate is not None:
         after = torch.load(args.evaluate, weights_only=True)["physical_to_logical_map"]
@@ -342,7 +396,7 @@ def run(args: argparse.Namespace) -> int:
             )
     else:
         after, _ = compute_placement_maps(
-            logical_count,
+            planned,
             num_physical_experts=num_physical,
             ep_size=ep_size,
             num_groups=None,
@@ -351,7 +405,11 @@ def run(args: argparse.Namespace) -> int:
         )
     seconds = time.perf_counter() - start
     rows = balance(logical_count, before, after, ep_size)
-    summary = summarize(rows) | {"plan_seconds": seconds}
+    summary = summarize(rows) | {
+        "plan_seconds": seconds,
+        "objectives": args.objectives,
+    }
+    per_kind = objective_balance(merged, before, after, ep_size)
     agreeing = None
     if args.compare_records is not None:
         agreeing = agreement(merged, _records(args.compare_records))
@@ -366,6 +424,15 @@ def run(args: argparse.Namespace) -> int:
         doc = {"rows": [asdict(row) for row in rows], "summary": summary}
         if agreeing is not None:
             doc["agreement"] = [asdict(row) for row in agreeing]
+        if per_kind:
+            doc["step_kinds"] = {
+                kind: {
+                    "rows": [asdict(row) for row in kind_rows],
+                    "summary": summarize(kind_rows),
+                    "forwards": int(merged["forwards_by_step_kind"][index]),
+                }
+                for index, (kind, kind_rows) in enumerate(per_kind.items())
+            }
         print(json.dumps(doc))
         return 0
     print("layer  before   after   bound  hottest  busiest rank before/after")
@@ -382,6 +449,29 @@ def run(args: argparse.Namespace) -> int:
         f"{summary['excess_removed']:.4f}; planned in {seconds:.2f} s"
     )
     print(f"routes per layer: min {summary['routes_min']} max {summary['routes_max']}")
+    if per_kind:
+        kinds = list(per_kind)
+        print(
+            "per step kind, busiest/mean rank load before -> after "
+            f"(planned on --objectives {args.objectives}):"
+        )
+        print("layer  " + "  ".join(f"{kind:>17s}" for kind in kinds))
+        for layer, kind_rows in enumerate(zip(*per_kind.values())):
+            print(
+                f"{layer:5d}  "
+                + "  ".join(f"{r.before:6.4f} -> {r.after:6.4f}" for r in kind_rows)
+            )
+        for index, (kind, kind_rows) in enumerate(per_kind.items()):
+            kind_summary = summarize(kind_rows)
+            print(
+                f"{kind} steps ({int(merged['forwards_by_step_kind'][index])} "
+                f"forwards, {sum(r.routes for r in kind_rows)} routes): "
+                f"busiest/mean mean over {kind_summary['layers']} layers "
+                f"{kind_summary['mean_before']:.4f} -> {kind_summary['mean_after']:.4f} "
+                f"(bound {kind_summary['mean_bound']:.4f}; max "
+                f"{kind_summary['max_before']:.4f} -> {kind_summary['max_after']:.4f}); "
+                f"excess removed {kind_summary['excess_removed']:.4f}"
+            )
     if agreeing is not None:
         print(
             f"against --compare-records: same busiest rank in "

@@ -207,3 +207,127 @@ def test_a_given_plan_is_weighed_and_two_record_sets_compared(tmp_path, capsys):
     for argv in ([], ["--algorithm", "deepseek", "--evaluate", str(plan)]):
         with pytest.raises(SystemExit, match="--algorithm to derive"):
             expert_placement.main(["--records", str(first), *argv])
+
+
+def _write_split_records(directory, decode, prefill):
+    """Two ranks' records split by step kind (``[layers, experts]`` per kind)."""
+    layers, experts = decode[0].shape
+    for rank in range(2):
+        placement = ExpertLocationMetadata.from_physical_to_logical_map(
+            torch.arange(experts).repeat(layers, 1),
+            experts,
+            ep_size=2,
+            ep_rank=rank,
+            ep_rank_nodes=(0, 0),
+        )
+        placement.physical_load = torch.zeros(layers, experts, dtype=torch.int64)
+        placement.load_by_step_kind = torch.stack([decode[rank], prefill[rank]])
+        placement.forwards_by_step_kind = [3, 1]
+        torch.save(
+            placement.load_record(placement.physical_load),
+            directory / f"run-DP{rank}{EXPERT_LOAD_RECORD_SUFFIX}",
+        )
+
+
+def test_two_objectives_balance_each_step_kind_and_are_previewed_per_kind(
+    tmp_path, capsys
+):
+    # 1 layer, 4 experts over EP2. Decode steps load expert 0, prefill steps
+    # experts 2 and 3; each rank recorded half of every count.
+    decode = [torch.tensor([[3, 1, 1, 0]]), torch.tensor([[3, 1, 0, 1]])]
+    prefill = [torch.tensor([[1, 0, 2, 2]]), torch.tensor([[0, 1, 2, 2]])]
+    _write_split_records(tmp_path, decode, prefill)
+    plan = tmp_path / "plan.pt"
+    report = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(tmp_path),
+            "--algorithm",
+            "vector_lpt",
+            "--objectives",
+            "2d",
+            "--out",
+            str(plan),
+            "--json",
+        )
+    )
+    # vLLM's 2d objective (test_eplb_algorithm's hand-worked case): experts
+    # 0 and 3 on rank 0, 1 and 2 on rank 1.
+    pinned = torch.load(plan, weights_only=True)["physical_to_logical_map"]
+    assert pinned.tolist() == [[0, 3, 1, 2]]
+    kinds = report["step_kinds"]
+    assert list(kinds) == ["decode", "prefill"]
+    assert kinds["decode"]["forwards"] == 6 and kinds["prefill"]["forwards"] == 2
+    # Trivial: decode ranks 8/2, prefill 2/8; planned: decode 7/3, prefill 5/5.
+    (decode_row,) = kinds["decode"]["rows"]
+    (prefill_row,) = kinds["prefill"]["rows"]
+    assert decode_row["before"] == pytest.approx(1.6)
+    assert decode_row["after"] == pytest.approx(1.4)
+    assert prefill_row["before"] == pytest.approx(1.6)
+    assert prefill_row["after"] == pytest.approx(1.0)
+    assert decode_row["busiest_before"] == 0 and prefill_row["busiest_before"] == 1
+    assert report["summary"]["objectives"] == "2d"
+    # The same records planned on their sum balance the total, not the kinds.
+    report = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(tmp_path),
+            "--algorithm",
+            "vector_lpt",
+            "--json",
+        )
+    )
+    (decode_row,) = report["step_kinds"]["decode"]["rows"]
+    assert report["rows"][0]["after"] == pytest.approx(1.0)
+    assert decode_row["after"] == pytest.approx(1.6)
+    # The text preview names every kind's balance before and after.
+    out = _run(
+        capsys,
+        "--records",
+        str(tmp_path),
+        "--algorithm",
+        "vector_lpt",
+        "--objectives",
+        "2d",
+    )
+    assert "per step kind, busiest/mean rank load before -> after" in out
+    assert "decode steps (6 forwards, 10 routes)" in out
+    assert "prefill steps (2 forwards, 10 routes)" in out
+    assert "1.6000 -> 1.4000  1.6000 -> 1.0000" in out
+
+
+def test_two_objectives_need_records_split_by_step_kind(tmp_path, capsys):
+    _write_records(tmp_path, [torch.ones(1, 4, dtype=torch.int64)] * 2, 2)
+    for objectives in ("2d", "decode"):
+        with pytest.raises(SystemExit, match="split by step kind"):
+            expert_placement.main(
+                [
+                    "--records",
+                    str(tmp_path),
+                    "--algorithm",
+                    "vector_lpt",
+                    "--objectives",
+                    objectives,
+                ]
+            )
+    with pytest.raises(SystemExit, match="one objective"):
+        expert_placement.main(
+            [
+                "--synthetic-lognormal",
+                "1.0",
+                "--layers",
+                "1",
+                "--experts",
+                "8",
+                "--ep-size",
+                "2",
+                "--seed",
+                "0",
+                "--algorithm",
+                "vector_lpt",
+                "--objectives",
+                "2d",
+            ]
+        )
