@@ -354,21 +354,20 @@ def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
     print(f"{kind} bs {bs}: routed={routed}, lengths {int(one[1].min())}..{int(one[1].max())}, equal")
 
 
-def _prefill_logits(x):
-    """The qtile scorer's logits of a window (the one-level reference)."""
+def _prefill_logits(x, row):
+    """The qtile scorer's logits of one row of a window (the one-level
+    reference; a row at a time keeps the launch's int32 offsets in range)."""
     gi = _gi()
-    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as _gi_mod
-
-    values, scales, folded = _gi_mod._pack_index_q(x["index_q"], x["weights"])
-    rows = values.shape[0]
-    out = torch.full((rows, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
+    r = slice(row, row + 1)
+    values, scales, folded = gi._pack_index_q(x["index_q"][r], x["weights"][r])
+    out = torch.full((1, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_ROUTE", None)
     gi.launch_gfx950_logits(
-        values, scales, folded, x["index_cache"].flatten(1), x["page_table"],
-        x["visible"], None, out, 256,
+        values, scales, folded, x["index_cache"].flatten(1), x["page_table"][r],
+        x["visible"][r], None, out, 256,
     )
-    return out
+    return out[0]
 
 
 def _assert_sets(name, got, want, x):
@@ -383,7 +382,6 @@ def _assert_sets(name, got, want, x):
             assert a == b, f"{name}: candidate blocks of row {r} differ"
     if torch.equal(got[0], want[0]):
         return 0
-    logits = _prefill_logits(x)
     ties = 0
     for r in (got[0] != want[0]).any(1).nonzero().flatten().tolist():
         n = int(want[1][r])
@@ -392,7 +390,7 @@ def _assert_sets(name, got, want, x):
         if a == b:
             continue
         vis = int(x["visible"][r])
-        lg = logits[r, :vis]
+        lg = _prefill_logits(x, r)[:vis]
         kth = lg.topk(min(512, vis)).values[-1]
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (lg[diff] - kth).abs().double()
