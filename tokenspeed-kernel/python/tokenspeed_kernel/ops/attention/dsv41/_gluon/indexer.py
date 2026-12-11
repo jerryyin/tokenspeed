@@ -42,6 +42,28 @@ _PAGE_SIZE = 64
 # API chunks; gfx950 sizes tiles by TOKENSPEED_PREFILL_INDEX_LOGITS_MB instead.
 _LOGITS_BUDGET_BYTES = 32 << 20
 _QUERY_CHUNK_CAP = 256
+# TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes gfx950 calls with per-row page
+# tables (decode and verify; prefill windows share one row) of at most this
+# many rows to run_dsv41_csa2_index_topk_two_level. Off by default until a
+# sweep of short contexts and few rows shows no loss against the one-level
+# path.
+_TWO_LEVEL_MAX_ROWS = 4096
+
+
+def _two_level_route(page_table, index_cache, topk, process_group, launch_logits) -> bool:
+    return (
+        os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") == "1"
+        and launch_logits is launch_gfx950_logits
+        and process_group is None
+        and index_cache.ndim == 3
+        and index_cache.shape[2] == 68
+        and page_table.ndim == 2
+        and page_table.stride(0) != 0
+        and 0 < page_table.shape[0] <= _TWO_LEVEL_MAX_ROWS
+        and int(topk) <= 512
+    )
+
+
 def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
     """Fit as many queries as possible in one bounded FP32 logits tile.
 
@@ -597,6 +619,24 @@ def run_dsv41_csa2_index_topk(
     ``launch_logits``, ``select_rows`` and ``select_blocks`` then take a
     window (``packed``/``window``) and the selections are the same.
     """
+    if _two_level_route(page_table, index_cache, topk, process_group, launch_logits):
+        return run_dsv41_csa2_index_topk_two_level(
+            index_q,
+            weights,
+            index_cache,
+            page_table,
+            visible_lens,
+            candidate_blocks,
+            topk,
+            candidate_topk,
+            candidate_block_size,
+            query_chunk_size,
+            score_chunk_size,
+            process_group,
+            out,
+            index_metadata,
+            slots,
+        )
     request_ids = None
     # A host bound on the rows' packed logits, from the metadata (or None).
     visible_total = None

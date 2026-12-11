@@ -392,6 +392,50 @@ def test_token_select_sorts_unordered_candidates():
     print(check_token_select_exact(x))
 
 
+def test_caller_route_matches_two_level(monkeypatch):
+    """TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes run_dsv41_csa2_index_topk
+    (the registered gfx950 path) to the two-level path, outputs and slots
+    unchanged in shape; unset, the one-level path runs."""
+    _gpu()
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+
+    w = _walk_tests()
+    for ratio, cands, selection in ((2, 0, "full"), (1, 2048, "full_candidates"),
+                                    (1, 0, "reindex")):
+        x = w.make_inputs(_SMALL, ratio, selection)
+        res = {}
+        for env in ("0", "1"):
+            monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", env)
+            rows = x["values"].shape[0]
+            out = (
+                torch.empty((rows, 512), dtype=torch.int32, device="cuda"),
+                torch.empty((rows,), dtype=torch.int32, device="cuda"),
+                torch.empty((rows, cands), dtype=torch.int32, device="cuda"),
+                torch.empty((rows,), dtype=torch.int32, device="cuda"),
+            )
+            gi.run_dsv41_csa2_index_topk(
+                x["index_q"], x["weights"], x["index_cache"], x["page_table"],
+                x["visible"], x["candidate_blocks"], 512, cands, 8, 256, 256,
+                None, out, None,
+                launch_logits=gi.launch_gfx950_logits,
+                select_rows=gi.select_rows_gfx950,
+                select_blocks=gi.select_blocks_gfx950,
+                legacy_tiles=False,
+            )
+            res[env] = [t.clone() for t in out]
+        two = [t.clone() for t in res["1"]]
+        out = tuple(torch.empty_like(t) for t in two)
+        gi.run_dsv41_csa2_index_topk_two_level(
+            x["index_q"], x["weights"], x["index_cache"], x["page_table"],
+            x["visible"], x["candidate_blocks"], 512, cands, 8, 256, 256,
+            None, out, None,
+        )
+        for a, b in zip(two, out):
+            assert torch.equal(a, b)
+        assert torch.equal(res["0"][1], res["1"][1])
+        print(selection, "routed == two-level; one-level counts equal")
+
+
 def _served():
     path = os.environ.get("TOKENSPEED_WALK32_CONTEXTS")
     if not path:
