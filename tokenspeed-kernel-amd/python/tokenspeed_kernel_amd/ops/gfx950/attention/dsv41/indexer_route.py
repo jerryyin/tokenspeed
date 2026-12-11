@@ -20,17 +20,25 @@
 
 """Shape routes of the gfx950 DeepSeek V4.1 CSA2 indexer (opt-in).
 
-``TOKENSPEED_DSV41_INDEX_ROUTE=auto`` (default off) chooses the indexer path
-of a decode or verify call (a page-table row a query) by its shape, from
-crossovers measured on one MI355X over every decode shape a DEP8 rank sends
-(the route grid gfx950-dsv41-dep8-indexer-route.json): the two-level path is
-taken only where it was no slower than the one-level path (scorer + radix
-select) at every context of the grid. Under CUDA graphs the path is fixed per
-captured batch size, so the route sees the rows, the layer kind and the
-table width, never the live contexts (``decode_two_level``).
+Two switches, one a phase, default off, choose the indexer path of a call by
+its shape, from crossovers measured on one MI355X over every shape a DEP8
+rank sends (the route grids gfx950-dsv41-dep8-indexer-route.json and
+gfx950-dsv41-dep8-prefill-indexer-route.json): a path is taken only where it
+was no slower than the one-level path (scorer + radix select) at every point
+of the grid around it.
 
-The forcing switch TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 keeps its meaning and
-takes precedence. Pure Python: no GPU needed to ask.
+- ``TOKENSPEED_DSV41_INDEX_ROUTE=auto``: decode and verify calls (a page-table
+  row a query). Under CUDA graphs the path is fixed per captured batch size,
+  so the route sees the rows, the layer kind and the table width, never the
+  live contexts (``decode_two_level``).
+- ``TOKENSPEED_DSV41_PREFILL_ROUTE=auto``: prefill windows (one request's
+  rows sharing a page-table row as wide as its history): the two-level
+  selection (``prefill_two_level``) or, on the one-level path, the prefill32
+  scorer (``prefill_scorer32``) by rows and history keys.
+
+The forcing switches (TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1,
+TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, TOKENSPEED_DSV41_PREFILL_SCORER=prefill32)
+keep their meaning and take precedence. Pure Python: no GPU needed to ask.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ from __future__ import annotations
 import os
 
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
+PREFILL_ROUTE_ENV = "TOKENSPEED_DSV41_PREFILL_ROUTE"
 
 # Layer kinds as the route sees them.
 DENSE = "dense"  # full scan, no candidate output (the ratio-2 layers)
@@ -65,6 +74,11 @@ def _auto(name: str) -> bool:
 def index_route_auto() -> bool:
     """Whether TOKENSPEED_DSV41_INDEX_ROUTE=auto (decode and verify calls)."""
     return _auto(INDEX_ROUTE_ENV)
+
+
+def prefill_route_auto() -> bool:
+    """Whether TOKENSPEED_DSV41_PREFILL_ROUTE=auto (prefill windows)."""
+    return _auto(PREFILL_ROUTE_ENV)
 
 
 def layer_kind(candidate_blocks, candidate_topk) -> str:
@@ -96,3 +110,43 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
             rows <= _SPLIT_SELECT_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
         ) or rows > int(tile_rows)
     return False
+
+
+# Prefill windows: (fewest rows, fewest history keys) corners from which a
+# path is taken; the grid's rows are powers of two, its keys follow the
+# chunk's start (0 to 1,040,384 tokens).
+_PREFILL_TWO_LEVEL = {
+    DENSE: ((8, 262144), (16, 131072), (64, 65536), (2048, 49152)),
+    SOURCE: ((8, 98304), (32, 49152), (64, 32768)),
+}
+# prefill32 instead of the qtile scorer on the one-level path (fewer rows
+# split the history over too few workgroups).
+_PREFILL32 = ((1024, 0), (512, 8192), (256, 16384), (128, 32768))
+
+
+def _at_corner(rows: int, keys: int, corners) -> bool:
+    return any(rows >= r and keys >= k for r, k in corners)
+
+
+def prefill_two_level(kind: str, rows: int, keys: int) -> bool:
+    """Whether a prefill window of ``rows`` rows whose table holds ``keys``
+    compressed keys (its width) takes the two-level selection:
+
+    - consumer: from CONSUMER_MIN_ROWS rows, as decode;
+    - dense: 8+ rows and 262,144+ keys, 16+ and 131,072+, 64+ and 65,536+, or
+      2,048+ and 49,152+;
+    - source: 8+ rows and 98,304+ keys, 32+ and 49,152+, or 64+ and 32,768+.
+    """
+    rows, keys = int(rows), int(keys)
+    if rows < 1:
+        return False
+    if kind == CONSUMER:
+        return rows >= CONSUMER_MIN_ROWS
+    return _at_corner(rows, keys, _PREFILL_TWO_LEVEL[kind])
+
+
+def prefill_scorer32(rows: int, keys: int) -> bool:
+    """Whether the one-level path scores a prefill window's tile of ``rows``
+    rows over ``keys`` columns with prefill32 instead of the qtile scorer:
+    1,024+ rows, 512+ and 8,192+ keys, 256+ and 16,384+, or 128+ and 32,768+."""
+    return _at_corner(int(rows), int(keys), _PREFILL32)
