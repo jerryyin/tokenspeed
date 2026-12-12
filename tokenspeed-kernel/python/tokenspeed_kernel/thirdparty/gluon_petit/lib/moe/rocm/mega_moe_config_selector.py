@@ -227,3 +227,27 @@ class MegaMoEStage1M64W8Config(DeviceTemplate):
             if Base.kSolution.stage1_buffering == FusedMoEStage1Buffering.kDoubleBuffer
             else OnestageFusedMoEStage1SingleBufferOp
         )(self.Stage1Tiles)
+
+
+class MegaMoEStage2M64Config(DeviceTemplate):
+    """Stage 2 pairing an expert's adjacent 32-row blocks (opt-in, decode).
+
+    Replaces only the stage-2 kernel's config: stage 1 and the combine keep
+    the base config, and so do the pool layout (32-row sorted-token blocks),
+    the W2 tile (32 x 256 per MFMA pass) and the epilogue. A stage-2 ticket
+    takes up to two adjacent blocks of one expert (64 rows) and one 256-column
+    W2 tile, and streams that tile's 256 x kInterDim MXFP4 slice once for
+    both blocks; an expert with at most 32 rows in the pair runs the base
+    32-row ticket. Each block keeps its own accumulators and the base
+    sequence of scaled MFMAs, bias, route weight and BF16 conversion, so
+    every output row equals the base stage 2's bit for bit.
+    """
+
+    def __init__(self, Base):
+        self.__dict__.update(Base.__dict__)
+        self._key = Base.cache_key
+        assert Base.kGroupN == 256 and Base.kStage2GroupM == 32
+        assert Base.kNumWarps == 4 and Base.kSortedTokenBlock == 32
+        self.kStage2PairBlocks = True
+        # Stage-1 and stage-2 tile fields are the base's objects, not rebuilt.
+        assert self.W13 is Base.W13 and self.Stage2Tiles is Base.Stage2Tiles

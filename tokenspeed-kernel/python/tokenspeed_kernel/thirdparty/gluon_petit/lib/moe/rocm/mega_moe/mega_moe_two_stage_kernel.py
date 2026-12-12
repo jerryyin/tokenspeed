@@ -90,11 +90,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.kStage1TileCount = self.kInterDim // Config.kStage1GroupN
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
+        # Stage 2 pairing an expert's adjacent 32-row blocks (opt-in): a pair
+        # ticket stages both blocks' inputs, one block's after the other's.
+        self.kStage2PairBlocks = getattr(Config, "kStage2PairBlocks", False)
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
             self.Stage2Epilogue.kShmWords,
-            self.Stage2Input.kInputShmWords,
+            self.Stage2Input.kInputShmWords * (2 if self.kStage2PairBlocks else 1),
         )
         self.kUnionWords = max(self.kComputeWords, self.TokenDispatch.kShmWords, 1)
         self.kWorkIdWord = 0 if self.kOverlapStage1WorkId else self.kUnionWords
@@ -326,6 +329,103 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
 
     @device_method
+    def RunStage2Pair(
+        self,
+        workspace,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        work,
+        tid,
+        wid,
+        wtid,
+    ):
+        """RunStage2 for two adjacent 32-row blocks of one expert (33-64 rows).
+
+        Each W2 K-stage is loaded once and multiplied into both blocks'
+        accumulators; each block's accumulators see the same scaled MFMAs in
+        the same order as its own RunStage2 ticket, and its epilogue is that
+        ticket's, so every row's output is bit-identical to the 32-row path.
+        """
+        kBlockRows: l.constexpr = self.kRoutesPerBlock
+        kBlockShmWords: l.constexpr = self.Stage2Input.kInputShmWords
+        pool_base = work.pool_block * kBlockRows
+        weights = self.W2Weights.Initialize(
+            w2, scales_w2, work.expert_idx, work.tile, 0
+        )
+        tiles = self.Stage2Tiles.Construct(weights.w2_, tid)
+        tiles = self.Stage2Tiles.InitializeBias(
+            tiles, w2_bias, work.expert_idx, work.tile
+        )
+        accum0 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        accum1 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        self.WaitL2Block(workspace, work.pool_block, tid)
+        self.WaitL2Block(workspace, work.pool_block + 1, tid)
+        row, vector = (
+            tid // self.Stage2Input.kVectorsPerRow,
+            tid % self.Stage2Input.kVectorsPerRow,
+        )
+        value_voffset = (pool_base + row) * (self.kInterDim // 2) + vector * 16
+        value_voffset1 = value_voffset + kBlockRows * (self.kInterDim // 2)
+        value_soffset = self.Workspace.L2TokenBufferOffset(0)
+        scale_voffset = pool_base * self.Stage2Input.kScaleCols
+        scale_voffset1 = scale_voffset + kBlockRows * self.Stage2Input.kScaleCols
+        scale_soffset = self.Workspace.L2ScaleBufferOffset()
+        tile_col = work.tile * self.Config.kGroupN
+        context0 = Context(workspace, pool_base, l.minimum(work.work_m, kBlockRows))
+        context1 = Context(workspace, pool_base + kBlockRows, work.work_m - kBlockRows)
+        route_weights0 = self.Stage2Epilogue.LoadRouteWeights(context0, wtid)
+        route_weights1 = self.Stage2Epilogue.LoadRouteWeights(context1, wtid)
+        bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
+        shm1 = shm + kBlockShmWords
+        for tile_k in l.static_range(self.kK256Tiles):
+            stage: l.constexpr
+            stage = tile_k & 1
+            prefetched0 = self.Stage2Input.LoadTile(
+                workspace.local_,
+                value_voffset,
+                value_soffset,
+                scale_voffset,
+                scale_soffset,
+                tile_k,
+                True,
+                wtid,
+                BufferResource.kSC1Bit,
+            )
+            prefetched1 = self.Stage2Input.LoadTile(
+                workspace.local_,
+                value_voffset1,
+                value_soffset,
+                scale_voffset1,
+                scale_soffset,
+                tile_k,
+                True,
+                wtid,
+                BufferResource.kSC1Bit,
+            )
+            self.Stage2Input.StoreLds(shm, prefetched0.value, stage, tid)
+            self.Stage2Input.StoreLds(shm1, prefetched1.value, stage, tid)
+            tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
+            l.barrier()
+            input_regs0 = self.Stage2Input.ReadLds(shm, stage, prefetched0.scale, wtid)
+            accum0 = self.Stage2Tiles.Matmul(tiles, accum0, input_regs0, stage, wtid)
+            input_regs1 = self.Stage2Input.ReadLds(
+                shm1, stage, prefetched1.scale, wtid
+            )
+            accum1 = self.Stage2Tiles.Matmul(tiles, accum1, input_regs1, stage, wtid)
+        l.barrier()
+        accum0 = self.Stage2Epilogue.Apply(accum0, bias, route_weights0)
+        self.Stage2Epilogue.WriteShm(shm, accum0, wid, wtid)
+        l.barrier()
+        self.Stage2Epilogue.WriteBack(context0, shm, tile_col, wid, wtid)
+        l.barrier()
+        accum1 = self.Stage2Epilogue.Apply(accum1, bias, route_weights1)
+        self.Stage2Epilogue.WriteShm(shm, accum1, wid, wtid)
+        l.barrier()
+        self.Stage2Epilogue.WriteBack(context1, shm, tile_col, wid, wtid)
+
+    @device_method
     def ComputeStage1Only(
         self,
         workspace,
@@ -387,29 +487,69 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     ):
         stage2_id = sm_id
         valid = l.full((), True, l.int1)
-        while valid:
-            valid, work = self.Scheduler.GetStage2Work(scheduler, wtid, stage2_id)
-            if valid:
-                work = Work(
-                    work.phase,
-                    amdgcn_readfirstlane(work.expert_idx),
-                    amdgcn_readfirstlane(work.pool_block),
-                    amdgcn_readfirstlane(work.pool_row),
-                    amdgcn_readfirstlane(work.work_m),
-                    amdgcn_readfirstlane(work.tile),
+        if self.kStage2PairBlocks:
+            while valid:
+                valid, work = self.Scheduler.GetStage2PairWork(
+                    scheduler, wtid, stage2_id
                 )
-                self.RunStage2(
-                    workspace,
-                    shm,
-                    w2,
-                    scales_w2,
-                    w2_bias,
-                    work,
-                    tid,
-                    wid,
-                    wtid,
-                )
-                stage2_id += self.kStage2GridBlocks
+                if valid:
+                    work = Work(
+                        work.phase,
+                        amdgcn_readfirstlane(work.expert_idx),
+                        amdgcn_readfirstlane(work.pool_block),
+                        amdgcn_readfirstlane(work.pool_row),
+                        amdgcn_readfirstlane(work.work_m),
+                        amdgcn_readfirstlane(work.tile),
+                    )
+                    if work.work_m > self.kRoutesPerBlock:
+                        self.RunStage2Pair(
+                            workspace,
+                            shm,
+                            w2,
+                            scales_w2,
+                            w2_bias,
+                            work,
+                            tid,
+                            wid,
+                            wtid,
+                        )
+                    else:
+                        self.RunStage2(
+                            workspace,
+                            shm,
+                            w2,
+                            scales_w2,
+                            w2_bias,
+                            work,
+                            tid,
+                            wid,
+                            wtid,
+                        )
+                    stage2_id += self.kStage2GridBlocks
+        else:
+            while valid:
+                valid, work = self.Scheduler.GetStage2Work(scheduler, wtid, stage2_id)
+                if valid:
+                    work = Work(
+                        work.phase,
+                        amdgcn_readfirstlane(work.expert_idx),
+                        amdgcn_readfirstlane(work.pool_block),
+                        amdgcn_readfirstlane(work.pool_row),
+                        amdgcn_readfirstlane(work.work_m),
+                        amdgcn_readfirstlane(work.tile),
+                    )
+                    self.RunStage2(
+                        workspace,
+                        shm,
+                        w2,
+                        scales_w2,
+                        w2_bias,
+                        work,
+                        tid,
+                        wid,
+                        wtid,
+                    )
+                    stage2_id += self.kStage2GridBlocks
 
     @device_method
     def RunStage1Kernel(

@@ -3,7 +3,8 @@
 Each wave polls its expert counts, prefix-sums the required token blocks, then
 maps a logical ticket to an expert, token block, and projection tile. Stage one
 produces quantized intermediates; stage two consumes the same block ordering.
-The M64 helpers pair adjacent blocks without crossing an expert boundary.
+The M64 helpers pair adjacent blocks without crossing an expert boundary;
+GetStage2PairWork does the same for stage two's opt-in 64-row tickets.
 """
 
 from enum import IntEnum
@@ -259,3 +260,51 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         )
         return self.GetWork(state, wtid, total_blocks * self.kLinear1Tiles + stage2_id)
+
+    @device_method
+    def GetStage2PairWork(self, state, wtid, stage2_id):
+        """Map a stage-two ticket to up to two adjacent blocks of one expert.
+
+        Tickets run pair-major: ``stage2_id // kLinear2Tiles`` is the pair of
+        32-row blocks (an expert's blocks 2p and 2p + 1, never crossing an
+        expert), the remainder the W2 column tile. ``work_m`` is the pair's
+        rows, up to 64; returns false after the last pair's last tile.
+        """
+        wtid = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        kPairRows: l.constexpr = 2 * self.kSortedTokenBlock
+        target_pair = stage2_id // self.kLinear2Tiles
+        tile = stage2_id % self.kLinear2Tiles
+        preceding_pairs = l.full((), 0, l.uint32)
+        for i in l.static_range(self.kNumExpertsPerLane):
+            lane_tokens, lane_base = state.expert_metadata_[i]
+            active = i * 64 + wtid < self.kNumExpertsPerRank
+            lane_pairs = l.where(active, (lane_tokens + kPairRows - 1) // kPairRows, 0)
+            inclusive = wave_inclusive_sum(lane_pairs)
+            pair_base = preceding_pairs + inclusive - lane_pairs
+            matches = (
+                amdgcn_ballot(
+                    active
+                    & (pair_base <= target_pair)
+                    & (target_pair < pair_base + lane_pairs)
+                )
+                & self.kExpertLaneMask
+            )
+            matches = first(matches)
+            if matches != 0:
+                expert = amdgcn_ctz64(matches)
+                tokens = first(group_gather(lane_tokens, expert, 64))
+                block_base = first(group_gather(lane_base, expert, 64))
+                pair_in_expert = target_pair - first(group_gather(pair_base, expert, 64))
+                pool_block = block_base + 2 * pair_in_expert
+                return True, Work(
+                    l.full((), 1, l.uint32),
+                    i * 64 + expert,
+                    pool_block,
+                    pool_block * self.kSortedTokenBlock,
+                    l.minimum(kPairRows, tokens - pair_in_expert * kPairRows),
+                    tile,
+                )
+            preceding_pairs += first(group_gather(inclusive, 63, 64))
+        return False, self.EmptyWork()

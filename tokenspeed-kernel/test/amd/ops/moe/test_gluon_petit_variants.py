@@ -27,6 +27,13 @@ import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
 
+@pytest.fixture(autouse=True)
+def _stage2_m64_off(monkeypatch):
+    # The enumerations below are the default path's: pin
+    # TOKENSPEED_PETIT_STAGE2_M64 off whatever the environment sets.
+    monkeypatch.setattr(_launch_module(), "kStage2M64MaxTokens", 0)
+
+
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
     # DSv4.1 Flash (384 experts, top 6) and its DSpark draft (128, top 3).
     return pk.MegaMoeConfig(
@@ -78,3 +85,53 @@ def test_routes_beyond_2gb_are_compiled() -> None:
     counts = (0, 1, 2, 480, 481, 512, 513, 1008, 1009)
     assert config.variant_token_counts() == counts
     assert config.variant_token_counts(reduce_routes=False) == (*counts, 34953, 34960)
+
+
+def _launch_module():
+    import sys
+
+    import lib.moe.rocm.mega_moe as forwarding
+
+    return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
+
+
+def test_stage2_m64_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_STAGE2_M64=N: calls of 1..N rows a rank launch the
+    # paired stage 2, a variant of its own that startup must compile.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    monkeypatch.setattr(module, "kStage2M64MaxTokens", 0)
+    base_counts = config.variant_token_counts()
+    base_keys = {n: config.variant_key(n) for n in (0, 1, 466, 582, 1024, 1025)}
+    assert all("s2m64" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kStage2M64MaxTokens", 1024)
+    for n, key in base_keys.items():
+        paired = 0 < n <= 1024
+        expected = (key[0], key[1] + ("/s2m64" if paired else ""), *key[2:])
+        assert config.variant_key(n) == expected
+    counts = config.variant_token_counts()
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n) for n in counts}
+    assert {config.variant_key(n) for n in range(0, 4097, 13)} <= keys
+
+
+def test_stage2_m64_kernels_replace_stage2_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            b1, b2, bc = adapter.Kernels(True, m64, w8, True)
+            s1, s2, sc = adapter.Kernels(True, m64, w8, True, stage2_m64=True)
+            assert s1.cache_key == b1.cache_key and sc.cache_key == bc.cache_key
+            assert s2.cache_key != b2.cache_key
+            assert s2.kStage2PairBlocks and not b2.kStage2PairBlocks
+            # Stage 2 waits on stage 1's arrival masks and reads its 32-row pool.
+            assert s2.kStage1TileCount == b2.kStage1TileCount
+            assert s2.kSortedTokenBlock == b2.kSortedTokenBlock == 32
+            assert s2.kStage2GridBlocks == b2.kStage2GridBlocks
+            assert s2.Scheduler.kLinear2Tiles == b2.Scheduler.kLinear2Tiles
+            # Both blocks' staged inputs fit the base's LDS union.
+            assert s2.kComputeWords >= 2 * s2.Stage2Input.kInputShmWords
+            assert s2.kShmWords == b2.kShmWords
+            assert s2.Stage2Tiles is b2.Stage2Tiles

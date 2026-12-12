@@ -1,5 +1,6 @@
 """Native MegaMoE solution registry, launch validation, and input quantizer."""
 
+import os
 from dataclasses import dataclass
 from functools import cache
 
@@ -25,6 +26,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEConfigSelector,
     MegaMoEStage1M64W4Config,
     MegaMoEStage1M64W8Config,
+    MegaMoEStage2M64Config,
     kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
     kMegaMoETwoStageMxFp4KimiSituSolutionId,
     kMegaMoETwoStageMxFp4SiluSolutionId,
@@ -57,6 +59,22 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+
+
+def _stage2_m64_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_STAGE2_M64=N`` (read once at import): calls of at
+    most N rows a rank launch stage 2 pairing each expert's adjacent 32-row
+    blocks (``MegaMoEStage2M64Config``), so a W2 tile is streamed once per 64
+    rows of an expert instead of once per 32. Stage 1 and the combine keep
+    their configs; the outputs are bit-identical. Unset or 0 (the default)
+    launches exactly the old kernels on every call."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_M64", "0") or 0)
+    if value < 0:
+        raise ValueError(f"TOKENSPEED_PETIT_STAGE2_M64 must be >= 0; got {value}")
+    return value
+
+
+kStage2M64MaxTokens = _stage2_m64_max_tokens()
 
 
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
@@ -186,16 +204,17 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes):
+    def Kernels(self, external, m64, w8, reduce_routes, stage2_m64=False):
         Config = self.Config
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
             if w8
             else MegaMoEStage1M64W4Config(Config) if m64 else Config
         )
+        Stage2 = MegaMoEStage2M64Config(Config) if stage2_m64 else Config
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
-            MegaMoETwoStageCommComputeKernel(Config, external),
+            MegaMoETwoStageCommComputeKernel(Stage2, external),
             MegaMoECombineKernel(Config, reduce_routes),
         )
 
@@ -226,6 +245,11 @@ class MegaMoESolutionAdapter:
         C = self.Config
         return num_tokens >= C.kM64MinTokens, num_tokens >= C.kM64W8MinTokens
 
+    def Stage2M64(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank pairs stage 2's blocks:
+        ``TOKENSPEED_PETIT_STAGE2_M64`` set to at least that count (decode)."""
+        return 0 < num_tokens <= kStage2M64MaxTokens
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels, or with ``compile_only`` only compile them.
 
@@ -250,8 +274,14 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
+        # Only a call the switch pairs names stage2_m64, so off keeps the old
+        # Kernels cache entries and kernels.
+        stage2_kw = {"stage2_m64": True} if self.Stage2M64(p.num_tokens) else {}
         stage1, stage2, combine = self.Kernels(
-            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
+            external_input_count == 3,
+            *self.Stage1Tile(p.num_tokens),
+            p.reduce_routes,
+            **stage2_kw,
         )
         from lib.streams import native_stream
 
@@ -340,6 +370,16 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
         raise ValueError("unsupported MegaMoE solution_id")
     m64, w8 = adapter.Stage1Tile(int(num_tokens))
     return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
+
+
+def MegaMoEStage2Tile(solution_id, num_tokens):
+    """Name the stage-2 tile one rank launches for ``num_tokens`` rows: ``m64``
+    (an expert's adjacent 32-row blocks paired, TOKENSPEED_PETIT_STAGE2_M64)
+    or ``m32``."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return "m64" if adapter.Stage2M64(int(num_tokens)) else "m32"
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

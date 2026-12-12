@@ -433,9 +433,12 @@ class MegaMoeConfig:
         geometry = _select_mega_moe_producer_geometry(
             self.num_experts, self.activation_function, num_tokens
         )
-        tile = ops.mega_moe_stage1_tile(
-            self._solution_id_for_tokens(num_tokens), num_tokens
-        )
+        solution_id = self._solution_id_for_tokens(num_tokens)
+        tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
+        # TOKENSPEED_PETIT_STAGE2_M64 pairs stage 2's blocks on calls up to its
+        # row count: those compile their own stage-2 kernel.
+        if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "m64":
+            tile += "/s2m64"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
