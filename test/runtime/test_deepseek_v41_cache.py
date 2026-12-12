@@ -7148,6 +7148,23 @@ def test_gpu_e4m3_rows_prefill_fp8_workspace(e4m3_rows, monkeypatch, layer):
     test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer)
 
 
+@pytest.mark.parametrize("layer", [0, 20])
+def test_gpu_e4m3_rows_query_rope_cache_matches_rotated_query(
+    e4m3_rows, monkeypatch, layer
+):
+    """The fused query and output RoPE (TOKENSPEED_DSV41_FUSED_ATTN_ROPE) over
+    E4M3 rows, with the FP8 mode's opt-in steps on in decode (the six decode
+    switches): as test_gpu_query_rope_cache_matches_rotated_query over the
+    V4.1 rows, bit-identical to the separate RoPE with no rope_inplace launch
+    on the fused side."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    early = selected.use_selected_fp8_early_loads(True)
+    branch = selected.use_selected_fp8_branch_dma(True)
+    with early, branch:
+        test_gpu_query_rope_cache_matches_rotated_query(monkeypatch, layer)
+
+
 @pytest.mark.parametrize("verify_width", [1, 5])
 def test_gpu_e4m3_rows_decode_capture_replay(e4m3_rows, verify_width):
     """Decode capture and replay over E4M3 rows (two heads: the portable

@@ -378,3 +378,64 @@ def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
         results[name] = float((actual.float() - exact).norm() / exact.norm())
     assert results["e4m3"] <= results["v41"], results
     assert results["e4m3"] <= 0.1, results
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "requests, ratio",
+    [("4000:64,100:37", 2), ("7872:128,0:300", 1), ("200:96,9000:160", 0)],
+)
+def test_fp8_prefill_fused_rope_over_e4m3_cache_rows(
+    requests: str, ratio: int
+) -> None:
+    """GPU only: the FP8 prefill over a workspace gathered from E4M3 cache rows
+    (TOKENSPEED_DSV41_KV_E4M3=1) with the fused query and output RoPE
+    (TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1): selected_attention_qo_rope against
+    rope_inplace(q), the attention and rope_inplace(out) bit for bit, q left
+    unrotated; and the attention on the rotated query against the reference
+    over the workspace's values (_check: P's bound, cosine >= 0.995)."""
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(97)
+    pairs = [tuple(int(x) for x in r.split(":")) for r in requests.split(",")]
+    layout = prefill_batch_layout(pairs, 128, 512, ratio, device)
+    indices, positions = layout["indices"], layout["positions"]
+    tokens, width = indices.shape
+    rows = layout["workspace_rows"]
+    q = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device, generator=g)
+    sink = torch.randn(64, dtype=torch.float32, device=device, generator=g)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    scale = 512**-0.5
+    bf16_rows = torch.randn((rows, 512), device=device, generator=g).to(torch.bfloat16)
+    slots = torch.arange(rows, device=device)
+    pages = (rows + 63) // 64
+
+    def workspace(fmt):
+        cache = torch.zeros((pages, 64, 512), dtype=torch.uint8, device=device)
+        dsv41.cache_scatter(bf16_rows, cache, slots, fmt)
+        out = torch.empty((rows, 512), dtype=torch.float8_e4m3fn, device=device)
+        return dsv41.cache_gather(cache, slots, fmt, out)
+
+    # History rows from the global cache, the batch's SWA keys from the SWA
+    # cache, as the backend fills the workspace.
+    history = layout["workspace_history_rows"]
+    kv8 = workspace("global_e4m3")
+    if history < rows:
+        kv8[history:] = workspace("swa_e4m3")[history:]
+    forward, inverse = _rope_tables(int(positions.max()) + 1, device)
+    rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
+    assert not torch.equal(rotated[..., -64:], q[..., -64:])
+    plain = dsv41.selected_attention(
+        rotated, None, None, None, None, None, None, sink, scale, None, tokens,
+        None, kv8[:, None, :], indices, lse=None,
+    )  # fmt: skip
+    _check(plain, rotated, kv8, indices, lens, sink, scale)
+    expected = dsv41.rope_inplace(plain.clone(), positions, inverse, None)
+    assert not torch.equal(plain[..., -64:], expected[..., -64:])
+    query = q.clone()
+    actual = dsv41.selected_attention_qo_rope(
+        query, None, None, None, None, None, None, sink, scale, None,
+        kv8[:, None, :], indices, positions, forward, inverse,
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    assert torch.equal(actual, expected)
+    assert torch.equal(query, q)
