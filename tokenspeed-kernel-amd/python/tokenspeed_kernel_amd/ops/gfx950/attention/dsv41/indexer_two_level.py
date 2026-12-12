@@ -80,7 +80,6 @@ __all__ = [
     "gluon_dsv41_index_two_level_gfx950",
 ]
 
-_BINS = 2048  # buckets and radix digits (11 bits)
 _WARPS = 16
 _BLOCK_E = 8  # block maxima a thread holds: 8 x 64 x 16 = 8192 blocks resident
 _KB = 1024  # most blocks rescored (LDS scores: 8 x _KB FP32)

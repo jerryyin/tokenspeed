@@ -857,20 +857,6 @@ def _launch_selected_into(q, sink, segments, out, rope):
     )
 
 
-def _row_shape(tokens, with_global, with_rope, live=None, dead_every=None):
-    return pytest.param(
-        tokens,
-        with_global,
-        with_rope,
-        live,
-        dead_every,
-        id=f"{tokens}-{'global' if with_global else 'swa'}"
-        f"-{'rope' if with_rope else 'plain'}"
-        + (f"-live{live}" if live else "")
-        + (f"-dead{dead_every}" if dead_every else ""),
-    )
-
-
 # The default (non-opt-in) kernel alone against the torch reference on the
 # eight-wave tests' shapes and tolerances, so a tolerance failure there can be
 # placed on the kernel each tree serves by default.
@@ -1377,7 +1363,17 @@ def test_selected_fp8_early_loads_compiles_at_two_waves_a_simd(
 
 
 def _fp8_variant_shape(tokens, with_global, with_rope, live=None, dead_every=None):
-    return _row_shape(tokens, with_global, with_rope, live, dead_every)
+    return pytest.param(
+        tokens,
+        with_global,
+        with_rope,
+        live,
+        dead_every,
+        id=f"{tokens}-{'global' if with_global else 'swa'}"
+        f"-{'rope' if with_rope else 'plain'}"
+        + (f"-live{live}" if live else "")
+        + (f"-dead{dead_every}" if dead_every else ""),
+    )
 
 
 _FP8_VARIANT_SHAPES = [
