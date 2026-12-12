@@ -166,6 +166,7 @@ def MegaMoe(
     input_topk_weights=None,
     *,
     compile_only,
+    input_bf16=False,
 ):
     """Launch MegaMoE; return reduced rows or, without reduction, the routes.
 
@@ -241,10 +242,19 @@ def MegaMoe(
             external_count in (0, 3),
             "external MegaMoE inputs must be provided together",
         )
-        if external_count == 3:
+        _check(
+            not input_bf16 or external_count == 3,
+            "BF16 MegaMoE inputs must be external",
+        )
+        if external_count == 3 and input_bf16:
+            # Stage 1's producer blocks quantize the BF16 rows themselves.
+            CheckTensor(input_tokens, torch.bfloat16, device, "input_tokens")
+            _check(
+                input_tokens.shape == (num_tokens, info.hidden_size),
+                "BF16 input_tokens must be [num_tokens, hidden_size]",
+            )
+        elif external_count == 3:
             CheckTensorDeviceAndType(input_tokens, torch.uint8, device, "input_tokens")
-            CheckTensor(input_topk_ids, torch.int32, device, "input_topk_ids")
-            CheckTensor(input_topk_weights, torch.float32, device, "input_topk_weights")
             _check(
                 input_tokens.shape == (num_tokens, info.hidden_size // 2),
                 "input_tokens must be [num_tokens, hidden_size / 2]",
@@ -253,6 +263,9 @@ def MegaMoe(
                 input_tokens.stride() == (info.input_token_bytes, 1),
                 "input_tokens rows must include aligned scale storage",
             )
+        if external_count == 3:
+            CheckTensor(input_topk_ids, torch.int32, device, "input_topk_ids")
+            CheckTensor(input_topk_weights, torch.float32, device, "input_topk_weights")
             _check(
                 input_topk_ids.shape == (num_tokens, info.topk),
                 "input_topk_ids must be [num_tokens, topk]",
@@ -281,6 +294,7 @@ def MegaMoe(
             heap.rank,
             reduce_routes,
             torch.cuda.current_stream(device),
+            bool(input_bf16),
         )
         CheckKernelStatus(MegaMoECompute(params, solution_id, compile_only), "MegaMoE")
     return out

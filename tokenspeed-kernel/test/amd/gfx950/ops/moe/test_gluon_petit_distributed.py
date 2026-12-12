@@ -1231,6 +1231,7 @@ def _petit_launch_module():
 # lib.moe.rocm.mega_moe) or in TokenSpeed's caller ("caller", gluon.py).
 _PETIT_SWITCHES = {
     "direct": ("caller", "_PETIT_DIRECT_ROUTES"),  # DIRECT_ROUTES
+    "fused": ("caller", "_PETIT_FUSED_QUANT"),  # FUSED_QUANT row bound
 }
 
 
@@ -1262,10 +1263,13 @@ def _decode_variants(capacity: int) -> dict:
     """test_distributed_petit_decode_variants_bit_exact's variants: name ->
     every field of _PETIT_SWITCHES ("default" every switch off, each other
     variant its fields on top). Row bounds take ``capacity`` (every call)."""
-    off = dict(direct=False)
+    c = capacity
+    off = dict(direct=False, fused=0)
     on = {
         "default": {},
         "direct_routes": dict(direct=True),
+        "fused_quant": dict(fused=c),
+        "direct_fused_quant": dict(direct=True, fused=c),
     }
     return {name: {**off, **fields} for name, fields in on.items()}
 
@@ -1279,13 +1283,17 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     """The opt-in decode variants change no output bit.
 
     TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
-    instead of copies of them) must equal the default path bit for bit: eager,
-    deferred routes, a captured graph replayed at (1, 1) and as a padded
+    instead of copies of them) and TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
+    dispatch quantizes the BF16 rows it pushes instead of a separate quantize
+    launch), alone and together, must equal the default path bit for bit:
+    eager, deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, a served decode step's mean live and DP-maximum rows) are drawn from
     the recorded decode load, with dense random weights (every product
     nonzero) and with the sparse weights of the exact reference, which the
-    default and the variants must also pass.
+    default and the variants must also pass. The inputs include an all-zero
+    row, an all-zero 32-value group and a row scaled by 2^-100, which the
+    quantizer encodes specially.
     """
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -1339,6 +1347,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 .reshape(count, profile.hidden)
                 .to(torch.bfloat16)
             )
+            if count >= 3:
+                x[0] = 0
+                x[1, 96:128] = 0
+                x[2] = (x[2].float() * 2.0**-100).to(torch.bfloat16)
             ids, weights = _served_decode_routing(count, rank, profile, device, 0)
             for kind, layer in layers.items():
                 outputs = {}
@@ -1353,6 +1365,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
                         assert direct_inputs is not None
+                        assert petit._fused_quant_tokens(
+                            x[:count], count, profile.hidden
+                        )
 
                     def call(rows, ids_now, weights_now, do_finalize=True):
                         out = kernel_moe_apply(
