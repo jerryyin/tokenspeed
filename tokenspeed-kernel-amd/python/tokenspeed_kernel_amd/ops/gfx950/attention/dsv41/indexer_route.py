@@ -126,9 +126,11 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
     - source: one request's 6 rows at a table wider than 65,536 keys, where
       the one-level select splits each row, or more rows than one one-level
       tile holds;
-    - dense: never. At 2-160 requests the two-level path is 1.2-1.6x the
-      one-level one at contexts up to 16k tokens and wins only from about
-      64k; a captured graph cannot tell them apart.
+    - dense: whenever the two-level path's short rows are on
+      (``two_level_short_keys``): rows of up to 16,384 keys then select from
+      the walk's token logits, and the path is no slower than the one-level
+      one at 1-160 requests and contexts 1k-1M (r3-idx). Without them it
+      lost 1.2-1.6x at contexts up to 32k tokens, so: never.
     """
     rows = int(rows)
     if rows < 1:
@@ -139,7 +141,7 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
         return (
             rows == _ONE_REQUEST_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
         ) or rows > int(tile_rows)
-    return False
+    return two_level_short_keys() >= SHORT_MAX
 
 
 # Prefill windows: (fewest rows, fewest history keys) corners from which a
