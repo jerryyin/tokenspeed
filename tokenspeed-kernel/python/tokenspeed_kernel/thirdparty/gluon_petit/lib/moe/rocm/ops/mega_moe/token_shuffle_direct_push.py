@@ -5,6 +5,7 @@ from typing import NamedTuple
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
+    amdgcn_ballot,
     lds_load,
     lds_load_masked,
     lds_store_masked,
@@ -19,6 +20,7 @@ from lib.moe.rocm.comm.barrier import (
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.token_shuffle_common import TokenShuffleCommon
+from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from lib.tal.device import DeviceTemplate, device_method
 from lib.tal.tensor_ops import (
     atomic_add,
@@ -53,12 +55,35 @@ class DirectPushState(NamedTuple):
 
 
 class DirectPushTokenShuffle(DeviceTemplate):
-    def __init__(self, Config, kExternalInputs):
-        self._key = (Config.cache_key, kExternalInputs)
+    """Dispatch: count routes, plan destination pools and push payload rows.
+
+    kInputBf16 (with kExternalInputs, opt-in) takes the caller's BF16 token
+    rows: while they wait for the owner's plan, the producer blocks quantize
+    them into the workspace's input rows exactly as MegaMoEQuantizeMxFp4Kernel
+    does (QuantizeLocalRows), publish a flag each, and push those rows once
+    every producer's flag is up, so the pushed rows are the bytes the separate
+    quantize launch would have written. The flags take the first words of the
+    workspace's top-k id rows, which this mode leaves to the caller's ids.
+    """
+
+    def __init__(self, Config, kExternalInputs, kInputBf16=False):
+        self._key = (Config.cache_key, kExternalInputs) + (
+            ("input_bf16",) if kInputBf16 else ()
+        )
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
         self.kExternalInputs = kExternalInputs
+        self.kInputBf16 = kInputBf16
+        self.kHiddenSize = Config.kHiddenSize
+        if kInputBf16:
+            # Only rows whose scale bytes need no padding: the packed row is
+            # then exactly values and scales (DeepSeek V4.1: 2,560 + 160).
+            assert kExternalInputs and Config.kHiddenSize % 512 == 0
+            assert (
+                Config.kInputTokenBytes
+                == Config.kHiddenSize // 2 + Config.kHiddenSize // 32
+            )
         self.kNumSMs, self.kThreads, self.kTopK = (
             Config.kNumSMs,
             Config.kThreads,
@@ -100,8 +125,11 @@ class DirectPushTokenShuffle(DeviceTemplate):
         ids = MakeBufferResource(null, 0)
         weights = MakeBufferResource(null, 0)
         if self.kExternalInputs:
+            # kInputBf16: BF16 rows of kHiddenSize values, quantized when pushed.
             tokens = MakeBufferResource(
-                input_tokens, num_tokens * self.kInputTokenBytes
+                input_tokens,
+                num_tokens
+                * (self.kHiddenSize * 2 if self.kInputBf16 else self.kInputTokenBytes),
             )
             ids = MakeBufferResource(input_topk_ids, num_tokens * self.kTopK * 4)
             weights = MakeBufferResource(
@@ -155,6 +183,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.PopulateSendCounters(state, tid, parity, expected)
             self.BuildDestinationPlan(state, tid, wid, wtid, parity, expected)
         elif block <= self.kProducerBlocks:
+            if self.kInputBf16:
+                self.QuantizeLocalRows(state, block - 1, tid)
             self.WaitForOwnerAdmission(state, epoch, tid)
             self.PushPayload(
                 state,
@@ -335,7 +365,17 @@ class DirectPushTokenShuffle(DeviceTemplate):
         for vec_base in range(0, self.kRowVecs, vec_stride):
             vec = vec_base + vec_lane
             valid = vec < self.kRowVecs
-            if self.kExternalInputs:
+            if self.kInputBf16:
+                # Rows other producer blocks quantized in this launch.
+                value = load_words(
+                    state.workspace_.local_,
+                    source_row + vec * 16,
+                    0,
+                    4,
+                    self.kPeerCoherent,
+                    valid,
+                )
+            elif self.kExternalInputs:
                 value = load_words(
                     state.input_tokens_,
                     source_token * self.kInputTokenBytes + vec * 16,
@@ -398,6 +438,136 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.kSystemStore,
             header_owner,
         )
+
+    @device_method
+    def QuantizeLocalRows(self, state, producer_slot, tid):
+        """Quantize this producer block's share of the BF16 rows into the
+        workspace's MXFP4 input rows, then publish the block's flag.
+
+        Each lane takes one 32-value group (rows x groups flattened), with
+        MegaMoEQuantizeMxFp4Kernel's loads, maximum, scale encoding and
+        packing in the same order: 16 value bytes at ``group * 16`` of the
+        row and the scale byte at ``kHiddenSize / 2 + group``, four lanes'
+        scale bytes a word.
+        """
+        kGroups: l.constexpr = self.kHiddenSize // 32
+        kValueBytes: l.constexpr = self.kHiddenSize // 2
+        kSourceRowBytes: l.constexpr = self.kHiddenSize * 2
+        rows = (l.full((), 0, l.uint32) + state.num_tokens_).to(l.uint32)
+        first_row = rows * producer_slot // self.kProducerBlocks
+        end_row = rows * (producer_slot + 1) // self.kProducerBlocks
+        end_item = end_row * kGroups
+        input_rows = self.Workspace.InputTokensOffset()
+        for item_base in range(first_row * kGroups, end_item, self.kThreads):
+            item = item_base + tid
+            valid = item < end_item
+            row, group = item // kGroups, item % kGroups
+            values = ()
+            for chunk in l.static_range(4):
+                words = load_words(
+                    state.input_tokens_,
+                    row * kSourceRowBytes + group * 64 + chunk * 16,
+                    0,
+                    4,
+                    BufferResource.kNone,
+                    valid,
+                )
+                pairs = ()
+                for i in l.static_range(4):
+                    pairs += (
+                        (
+                            (words[i] << 16).to(l.float32, bitcast=True),
+                            (words[i] & 0xFFFF0000).to(l.float32, bitcast=True),
+                        ),
+                    )
+                values += (
+                    (pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1]),
+                    (pairs[2][0], pairs[2][1], pairs[3][0], pairs[3][1]),
+                )
+            max_abs = l.full(item.shape, 0.0, l.float32, item.type.layout)
+            for vector in l.static_range(8):
+                max_abs = l.maximum(
+                    max_abs, NativeMxFp4Quantization.MaximumAbs(values[vector])
+                )
+            required_bits = (max_abs * (1.0 / 6.0)).to(l.uint32, bitcast=True)
+            scale_byte = (required_bits >> 23) & 0xFF
+            scale_byte += (
+                (scale_byte < 0xFF) & ((required_bits & 0x7FFFFF) != 0)
+            ).to(l.uint32)
+            scale_byte = l.where(max_abs == 0, 0, scale_byte)
+            scale_bits = l.where(max_abs == 0, 127, scale_byte) << 23
+            scale = MxFp4Scale(scale_byte, scale_bits.to(l.float32, bitcast=True))
+            packed = NativeMxFp4Quantization.Pack(values, scale, 8)
+            nonzero = max_abs != 0
+            row_offset = input_rows + row * self.kInputTokenBytes
+            store_words(
+                state.workspace_.local_,
+                row_offset + group * 16,
+                0,
+                (
+                    l.where(nonzero, packed[0], 0),
+                    l.where(nonzero, packed[1], 0),
+                    l.where(nonzero, packed[2], 0),
+                    l.where(nonzero, packed[3], 0),
+                ),
+                4,
+                self.kDeviceStore,
+                valid,
+            )
+            # Groups run four to a quad of lanes within one row (kGroups and
+            # kThreads are multiples of 4).
+            scale_word = (
+                group_gather(scale_byte, 0, 4)
+                | (group_gather(scale_byte, 1, 4) << 8)
+                | (group_gather(scale_byte, 2, 4) << 16)
+                | (group_gather(scale_byte, 3, 4) << 24)
+            )
+            store_words(
+                state.workspace_.local_,
+                row_offset + kValueBytes + group,
+                0,
+                scale_word,
+                1,
+                self.kDeviceStore,
+                valid & ((group & 3) == 0),
+            )
+        complete_scoped_vmem()
+        l.barrier()
+        store_words(
+            state.workspace_.local_,
+            self.Workspace.InputTokenTopKExpertIDOffset() + producer_slot * 4,
+            0,
+            state.current_epoch_ | 0x80000000,
+            1,
+            self.kDeviceStore,
+            tid == 0,
+        )
+
+    @device_method
+    def WaitForQuantizedRows(self, state):
+        """Wait until every producer block published this launch's flag."""
+        lane = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        target = state.current_epoch_ | 0x80000000
+        for i in l.static_range((self.kProducerBlocks + 63) // 64):
+            slot = i * 64 + lane
+            active = slot < self.kProducerBlocks
+            pending = active
+            while first(amdgcn_ballot(pending)) != 0:
+                # Every active lane reloads its flag: a masked load reads 0.
+                flag = load_words(
+                    state.workspace_.local_,
+                    self.Workspace.InputTokenTopKExpertIDOffset() + slot * 4,
+                    0,
+                    1,
+                    self.kPeerCoherent,
+                    active,
+                )
+                pending = active & (flag != target)
+                if first(amdgcn_ballot(pending)) != 0:
+                    _native_call("s.sleep.1", "void", (), (), False)
+        l.barrier()
 
     @device_method
     def PopulateSendCounters(self, state, tid, parity, expected):
@@ -653,6 +823,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             expected.to(l.int32),
         )
         l.barrier()
+        if self.kInputBf16:
+            self.WaitForQuantizedRows(state)
         if kDispatchBlocks == 56 and kDispatchBlocks >= self.kNumRanks:
             kProducersPerDestination: l.constexpr = kDispatchBlocks // self.kNumRanks
             destination_producer = producer_slot // self.kNumRanks

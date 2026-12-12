@@ -59,6 +59,10 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+    # input_tokens holds BF16 rows that stage 1's producer blocks quantize
+    # into the workspace's input rows (TOKENSPEED_PETIT_FUSED_QUANT) instead
+    # of MXFP4-packed rows; it needs external top-k ids and weights.
+    input_bf16: bool = False
 
 
 def _stage2_m64_max_tokens() -> int:
@@ -204,7 +208,9 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes, stage2_m64=False):
+    def Kernels(
+        self, external, m64, w8, reduce_routes, stage2_m64=False, input_bf16=False
+    ):
         Config = self.Config
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
@@ -212,8 +218,9 @@ class MegaMoESolutionAdapter:
             else MegaMoEStage1M64W4Config(Config) if m64 else Config
         )
         Stage2 = MegaMoEStage2M64Config(Config) if stage2_m64 else Config
+        stage1_kw = {"kInputBf16": True} if input_bf16 else {}
         return (
-            MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
+            MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Stage2, external),
             MegaMoECombineKernel(Config, reduce_routes),
         )
@@ -277,6 +284,10 @@ class MegaMoESolutionAdapter:
         # Only a call the switch pairs names stage2_m64, so off keeps the old
         # Kernels cache entries and kernels.
         stage2_kw = {"stage2_m64": True} if self.Stage2M64(p.num_tokens) else {}
+        if p.input_bf16:
+            if external_input_count != 3:
+                return kFusedMoEErrorInvalidArgument
+            stage2_kw["input_bf16"] = True
         stage1, stage2, combine = self.Kernels(
             external_input_count == 3,
             *self.Stage1Tile(p.num_tokens),

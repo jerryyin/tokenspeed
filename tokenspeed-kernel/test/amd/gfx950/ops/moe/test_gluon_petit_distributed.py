@@ -1421,15 +1421,19 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     """The opt-in decode variants change no output bit.
 
     TOKENSPEED_PETIT_STAGE2_M64 (stage 2 pairing an expert's adjacent 32-row
-    blocks, so W2 streams once per 64 rows) and TOKENSPEED_PETIT_DIRECT_ROUTES
-    (Stage1 reads the router's ids and weights instead of copies of them),
-    alone and together, must equal the default path bit for bit: eager,
+    blocks, so W2 streams once per 64 rows), TOKENSPEED_PETIT_DIRECT_ROUTES
+    (Stage1 reads the router's ids and weights instead of copies of them) and
+    TOKENSPEED_PETIT_FUSED_QUANT (Stage1's dispatch quantizes the BF16 rows it
+    pushes instead of a separate quantize launch), alone and together, must
+    equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
     recorded decode load, with dense random weights (every product nonzero)
     and with the sparse weights of the exact reference, which the default and
-    the variants must also pass.
+    the variants must also pass. The inputs include an all-zero row, an
+    all-zero 32-value group and a row scaled by 2^-100, which the quantizer
+    encodes specially.
     """
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -1453,14 +1457,20 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         layers[kind] = layer
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
-    # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES)
+    # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES,
+    # TOKENSPEED_PETIT_FUSED_QUANT row bound)
     variants = {
-        "default": (0, False),
-        "stage2_m64": (capacity, False),
-        "direct_routes": (0, True),
-        "stage2_m64+direct_routes": (capacity, True),
+        "default": (0, False, 0),
+        "stage2_m64": (capacity, False, 0),
+        "direct_routes": (0, True, 0),
+        "fused_quant": (0, False, capacity),
+        "all": (capacity, True, capacity),
     }
-    initial = (module.kStage2M64MaxTokens, petit._PETIT_DIRECT_ROUTES)
+    initial = (
+        module.kStage2M64MaxTokens,
+        petit._PETIT_DIRECT_ROUTES,
+        petit._PETIT_FUSED_QUANT,
+    )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
 
@@ -1489,15 +1499,20 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 .reshape(count, profile.hidden)
                 .to(torch.bfloat16)
             )
+            if count >= 3:
+                x[0] = 0
+                x[1, 96:128] = 0
+                x[2] = (x[2].float() * 2.0**-100).to(torch.bfloat16)
             ids, weights = _served_decode_routing(count, rank, profile, device, 0)
             bins = _stage2_tickets(ids, profile, ws, rank)
             print(f"[decode-variants] rank {rank} {profile_name} {case} {bins}")
             for kind, layer in layers.items():
                 outputs = {}
                 workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
-                for name, (m64_rows, direct) in variants.items():
+                for name, (m64_rows, direct, fused) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
+                    petit._PETIT_FUSED_QUANT = fused
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -1508,6 +1523,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
                         assert direct_inputs is not None
+                        assert petit._fused_quant_tokens(
+                            x[:count], count, profile.hidden
+                        )
 
                     def call(rows, ids_now, weights_now, do_finalize=True):
                         out = kernel_moe_apply(
@@ -1587,5 +1605,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 all_ranks(check)
                 dist.barrier()
     finally:
-        module.kStage2M64MaxTokens, petit._PETIT_DIRECT_ROUTES = initial
+        (
+            module.kStage2M64MaxTokens,
+            petit._PETIT_DIRECT_ROUTES,
+            petit._PETIT_FUSED_QUANT,
+        ) = initial
     assert pair.tolist() == [1, 1]
