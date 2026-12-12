@@ -5456,6 +5456,62 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8eb-qsep",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 90,
+          "live_rows": 539,
+          "query_rows": 676,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "separate"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7006
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8eb-qfused",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 90,
+          "live_rows": 539,
+          "query_rows": 676,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "fused"
+        },
+        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7006
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8-qsep",
       "comparison_epoch": 1,
       "definition": {
@@ -5496,6 +5552,62 @@
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
           "selected_kernel": "fp8",
+          "query_rope": "fused"
+        },
+        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8eb-qsep",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 37,
+          "live_rows": 222,
+          "query_rows": 361,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "separate"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8eb-qfused",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 37,
+          "live_rows": 222,
+          "query_rows": 361,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
           "query_rope": "fused"
         },
         "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
@@ -5560,6 +5672,62 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8eb-qsep",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 77,
+          "live_rows": 460,
+          "query_rows": 668,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "separate"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8eb-qfused",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 77,
+          "live_rows": 460,
+          "query_rows": 668,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "fused"
+        },
+        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8-qsep",
       "comparison_epoch": 1,
       "definition": {
@@ -5600,6 +5768,62 @@
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
           "selected_kernel": "fp8",
+          "query_rope": "fused"
+        },
+        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8eb-qsep",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 98,
+          "live_rows": 588,
+          "query_rows": 705,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
+          "query_rope": "separate"
+        },
+        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
+        "cold_cache": true,
+        "seed": 7007
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8eb-qfused",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_selected_attention",
+        "parameters": {
+          "batch": 98,
+          "live_rows": 588,
+          "query_rows": 705,
+          "q_len_per_req": 6,
+          "context_length": 196608,
+          "compress_ratio": [0, 1, 2],
+          "output_rope": true,
+          "selected_kernel": "fp8",
+          "fp8_early_loads": true,
+          "fp8_branch_dma": true,
           "query_rope": "fused"
         },
         "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
