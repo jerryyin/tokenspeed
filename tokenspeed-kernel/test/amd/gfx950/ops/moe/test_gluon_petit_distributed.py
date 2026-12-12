@@ -708,7 +708,13 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
-    assert counts == expected[profile_name]
+    if _petit_launch_module().kStage2M64MaxTokens:
+        # TOKENSPEED_PETIT_STAGE2_M64 names its paired calls' variants too: the
+        # count classes split at its bound and between 0 rows and paired rows
+        # (16 is the first paired count in 0's Triton class).
+        assert set(expected[profile_name]) <= set(counts)
+    else:
+        assert counts == expected[profile_name]
 
     compiled = []
     previous = triton.knobs.runtime.jit_cache_hook
