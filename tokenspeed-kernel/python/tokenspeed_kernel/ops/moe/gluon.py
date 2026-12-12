@@ -3879,25 +3879,36 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     """
     if workspace.variants_compiled:
         return
-    inputs = [workspace.inputs]
+    base = workspace.inputs
+    routes = [(base.expert_ids, base.expert_weights)]
     if _PETIT_DIRECT_ROUTES:
         # The router's ids and weights are their own small allocations, a
         # different pointer class from the workspace rows' (Triton on AMD
         # specializes a tensor argument by its storage's size): compile
         # Stage1 for them too.
-        ids = workspace.inputs.expert_ids
-        inputs.append(
-            type(workspace.inputs)(
-                tokens=workspace.inputs.tokens,
-                scales=workspace.inputs.scales,
-                expert_ids=torch.empty_like(ids, memory_format=torch.contiguous_format),
-                expert_weights=torch.empty(
-                    ids.shape, dtype=torch.float32, device=ids.device
-                ),
+        ids = base.expert_ids
+        routes.append(
+            (
+                torch.empty(ids.shape, dtype=torch.int32, device=ids.device),
+                torch.empty(ids.shape, dtype=torch.float32, device=ids.device),
             )
         )
+    combos = [(base.tokens, base.scales, False, route) for route in routes]
+    if _PETIT_FUSED_QUANT:
+        # Stage1 quantizing BF16 rows itself is its own Stage1 kernel, which
+        # takes the router's ids and weights.
+        rows = (base.tokens.shape[0], state.profile.model_dim)
+        token_rows = torch.empty(rows, dtype=torch.bfloat16, device=base.tokens.device)
+        ids = base.expert_ids
+        small = (
+            torch.empty(ids.shape, dtype=torch.int32, device=ids.device),
+            torch.empty(ids.shape, dtype=torch.float32, device=ids.device),
+        )
+        if not _PETIT_DIRECT_ROUTES:
+            combos.append((base.tokens, base.scales, False, small))
+        combos.append((token_rows, None, True, small))
     with triton_compile_hooks_paused():
-        for views in inputs:
+        for token_rows, scales, input_bf16, (ids, weights) in combos:
             workspace.config.compile_variants(
                 workspace.heap,
                 state.w13_weight,
@@ -3906,7 +3917,13 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
                 state.w2_scale,
                 w13_bias=state.w13_bias,
                 w2_bias=state.w2_bias,
-                inputs=views,
+                inputs=type(base)(
+                    tokens=token_rows,
+                    scales=scales,
+                    expert_ids=ids,
+                    expert_weights=weights,
+                ),
+                **({"input_bf16": True} if input_bf16 else {}),
             )
     workspace.variants_compiled = True
 
@@ -3948,6 +3965,43 @@ def _direct_route_inputs(
         scales=inputs.scales,
         expert_ids=topk_ids,
         expert_weights=topk_weights,
+    )
+
+
+def _petit_fused_quant() -> int:
+    """``TOKENSPEED_PETIT_FUSED_QUANT=N`` (read once at import): a finalized
+    Petit call of at most N rows a rank (decode) whose router ids and weights
+    Stage1 reads directly
+    (``_direct_route_inputs``, as with TOKENSPEED_PETIT_DIRECT_ROUTES) hands
+    its BF16 rows to Stage1 too: Stage1's producer blocks quantize them into
+    the workspace's input rows with the arithmetic of Petit's quantize kernel
+    while they wait for the dispatch plan, so the layer launches no
+    preparation kernel at all. The rows Stage1 pushes are the same bytes, so
+    the outputs are bit-identical. Otherwise, and off (the default), the call
+    quantizes in its own launch as before. Larger calls keep the quantize
+    launch, which spreads over the whole GPU while Stage1's producers are a
+    fraction of it."""
+    import os
+
+    value = int(os.environ.get("TOKENSPEED_PETIT_FUSED_QUANT", "0") or 0)
+    if value < 0:
+        raise ValueError(f"TOKENSPEED_PETIT_FUSED_QUANT must be >= 0; got {value}")
+    return value
+
+
+_PETIT_FUSED_QUANT = _petit_fused_quant()
+
+
+def _fused_quant_tokens(x: torch.Tensor, num_tokens: int, model_dim: int) -> bool:
+    """Whether Stage1 can quantize ``x`` itself: BF16 ``[num_tokens, model_dim]``
+    rows, contiguous, 16-byte aligned, storage within 2 GiB (the pointer
+    class ``_compile_variants`` compiles for this path)."""
+    return (
+        x.dtype == torch.bfloat16
+        and tuple(x.shape) == (num_tokens, model_dim)
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and x.untyped_storage().nbytes() <= 2**31 - 1
     )
 
 
@@ -4148,9 +4202,22 @@ def gluon_petit_mxfp4_megamoe_apply(
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
         _zero_filler_rows(output, num_tokens)
     direct = None
-    if num_tokens and do_finalize and _PETIT_DIRECT_ROUTES:
+    if num_tokens and do_finalize and (_PETIT_DIRECT_ROUTES or _PETIT_FUSED_QUANT):
         direct = _direct_route_inputs(inputs, topk_ids, topk_weights)
-    if direct is not None:
+    input_bf16 = False
+    if direct is not None and num_tokens <= _PETIT_FUSED_QUANT:
+        x = x.contiguous()
+        input_bf16 = _fused_quant_tokens(x, num_tokens, profile.model_dim)
+    if input_bf16:
+        # Stage1 quantizes the rows itself; its producers' flags take the
+        # workspace's id rows, which the router's ids leave free.
+        inputs = type(inputs)(
+            tokens=x,
+            scales=None,
+            expert_ids=direct.expert_ids,
+            expert_weights=direct.expert_weights,
+        )
+    elif direct is not None:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs = direct
     elif num_tokens:
@@ -4189,6 +4256,7 @@ def gluon_petit_mxfp4_megamoe_apply(
         w2_bias=state.w2_bias,
         out=output,
         inputs=inputs,
+        **({"input_bf16": True} if input_bf16 else {}),
     )
 
 

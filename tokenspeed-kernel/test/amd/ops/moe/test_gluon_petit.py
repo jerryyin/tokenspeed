@@ -701,6 +701,7 @@ def test_apply_hands_router_routes_to_stage1_when_switched(
             "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
         ),
         mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_DIRECT_ROUTES", switch),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_FUSED_QUANT", 0),
     ):
         gluon_petit_mxfp4_megamoe_apply(
             plan={},
@@ -754,3 +755,80 @@ def test_direct_route_inputs_take_only_the_layout_stage1_reads() -> None:
     assert unaligned.is_contiguous() and unaligned.data_ptr() % 16
     assert _direct_route_inputs(inputs, unaligned, weights) is None
     assert _direct_route_inputs(inputs, ids[:, :3], weights) is None
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> None:
+    """TOKENSPEED_PETIT_FUSED_QUANT: a finalized call whose router ids and
+    weights Stage1 can read directly launches no quantize and passes its BF16
+    rows and those tensors to Stage1 (``run(..., input_bf16=True)``), with or
+    without DIRECT_ROUTES; other ids (int64 here) quantize and copy as before."""
+    profile = _Profile(
+        name="test",
+        num_experts=8,
+        top_k=2,
+        model_dim=64,
+        logical_intermediate=32,
+        inter_dim=32,
+        has_bias=False,
+        activation="silu",
+    )
+    rows = 3
+    inputs = _import_petit_kernel().MegaMoeInputViews(
+        tokens=torch.zeros((4, 32), dtype=torch.uint8),
+        scales=torch.zeros((4, 2), dtype=torch.uint8),
+        expert_ids=torch.zeros((4, 2), dtype=torch.int32),
+        expert_weights=torch.zeros((4, 2), dtype=torch.float32),
+    )
+    config = mock.Mock(max_tokens_per_rank=4)
+    config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
+    workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
+    layer = SimpleNamespace(
+        _moe_backend_state=_GluonPetitState(
+            profile=profile,
+            w13_weight=torch.empty(0),
+            w2_weight=torch.empty(0),
+            w13_scale=torch.empty(0),
+            w2_scale=torch.empty(0),
+            w13_bias=None,
+            w2_bias=None,
+        )
+    )
+    x = torch.randn((rows, profile.model_dim)).to(torch.bfloat16)
+    ids = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=ids_dtype)
+    weights = torch.tensor([[0.5, 0.5], [0.25, 0.75], [1.0, 0.0]])
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
+        ),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_DIRECT_ROUTES", direct),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_FUSED_QUANT", rows),
+    ):
+        gluon_petit_mxfp4_megamoe_apply(
+            plan={},
+            x=x,
+            w=layer,
+            router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=rows,
+            max_num_tokens_per_gpu=rows,
+            do_finalize=True,
+            enable_pdl=False,
+            low_latency=None,
+            overlap_fn=None,
+        )
+    passed = config.run.call_args.kwargs["inputs"]
+    assert torch.equal(passed.expert_ids.long(), ids.long())
+    assert torch.equal(passed.expert_weights, weights)
+    if ids_dtype == torch.int32:
+        config.quantize.assert_not_called()
+        assert config.run.call_args.kwargs["input_bf16"] is True
+        assert passed.tokens is x and passed.scales is None
+        assert passed.expert_ids is ids and passed.expert_weights is weights
+    else:
+        config.quantize.assert_called_once()
+        assert "input_bf16" not in config.run.call_args.kwargs
+        assert passed.tokens.data_ptr() == inputs.tokens.data_ptr()
+        assert passed.expert_ids.data_ptr() == inputs.expert_ids.data_ptr()

@@ -476,6 +476,7 @@ class MegaMoeConfig:
         w13_bias: torch.Tensor | None,
         w2_bias: torch.Tensor | None,
         inputs: MegaMoeInputViews,
+        input_bf16: bool = False,
     ) -> None:
         """Compile, without launching, every kernel variant this rank can launch.
 
@@ -485,7 +486,8 @@ class MegaMoeConfig:
         nothing is a collective, no buffer is written, and ranks may call this
         independently. Compiles hit Triton's cache after the first process.
         A count whose output exceeds 2 GiB allocates that output for the
-        compile and frees it afterwards.
+        compile and frees it afterwards. ``input_bf16`` compiles the launches
+        ``run(..., input_bf16=True)`` makes with BF16 ``inputs.tokens``.
         """
         for reduce in (True, False):
             for num_tokens in self.variant_token_counts(reduce_routes=reduce):
@@ -519,6 +521,7 @@ class MegaMoeConfig:
                     out=out,
                     inputs=views,
                     compile_only=True,
+                    input_bf16=input_bf16,
                 )
 
     @property
@@ -578,7 +581,14 @@ class MegaMoeConfig:
         w2_bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         inputs: MegaMoeInputViews | None = None,
+        input_bf16: bool = False,
     ) -> torch.Tensor:
+        """Run the reduced MegaMoE. ``input_bf16``: ``inputs.tokens`` holds the
+        BF16 ``[num_tokens, model_dim]`` rows themselves (no scales), which
+        stage 1's producer blocks quantize as ``quantize`` would, so the
+        separate quantize launch is not needed; the output is bit-identical.
+        The producers' flags take the first words of the workspace's top-k id
+        rows, so ``inputs`` must bring its own ids and weights."""
         return self._launch(
             heap,
             w13,
@@ -592,6 +602,7 @@ class MegaMoeConfig:
             out=out,
             inputs=inputs,
             compile_only=False,
+            input_bf16=input_bf16,
         )
 
     def run_routes(
@@ -642,6 +653,7 @@ class MegaMoeConfig:
         out: torch.Tensor | None,
         inputs: MegaMoeInputViews | None,
         compile_only: bool,
+        input_bf16: bool = False,
     ) -> torch.Tensor:
         num_tokens = int(num_tokens)
         if num_tokens < 0 or num_tokens > self.max_tokens_per_rank:
@@ -658,7 +670,19 @@ class MegaMoeConfig:
         input_tokens = None
         input_topk_ids = None
         input_topk_weights = None
-        if inputs is not None:
+        if input_bf16 and (
+            inputs is None
+            or inputs.tokens.dtype != torch.bfloat16
+            or inputs.tokens.shape != (num_tokens, self.model_dim)
+        ):
+            raise ValueError("BF16 inputs must be [num_tokens, model_dim] rows")
+        if input_bf16:
+            if inputs.expert_ids.dtype != torch.int32:
+                raise ValueError("input_topk_ids has invalid dtype")
+            input_tokens = inputs.tokens
+            input_topk_ids = inputs.expert_ids
+            input_topk_weights = inputs.expert_weights
+        elif inputs is not None:
             if self.activation is not MegaMoeActivation.mxfp4:
                 raise ValueError("external inputs require MXFP4 activation")
             if inputs.scales is None:
@@ -694,4 +718,5 @@ class MegaMoeConfig:
             input_topk_ids,
             input_topk_weights,
             compile_only=compile_only,
+            **({"input_bf16": True} if input_bf16 else {}),
         )

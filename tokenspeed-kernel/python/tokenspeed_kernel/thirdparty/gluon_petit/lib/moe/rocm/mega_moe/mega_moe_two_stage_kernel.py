@@ -53,8 +53,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     the same stream and workspace on every rank, including ranks with no tokens.
     """
 
-    def __init__(self, Config, kExternalInputs):
-        self._key = (Config.cache_key, kExternalInputs)
+    def __init__(self, Config, kExternalInputs, kInputBf16=False):
+        # kInputBf16 (opt-in): the external token rows are BF16 and the
+        # producer blocks quantize them (DirectPushTokenShuffle).
+        self._key = (Config.cache_key, kExternalInputs) + (
+            ("input_bf16",) if kInputBf16 else ()
+        )
         self.Config = Config
         for field in (
             "Input",
@@ -73,7 +77,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
-        self.TokenDispatch = DirectPushTokenShuffle(Config, kExternalInputs)
+        self.TokenDispatch = DirectPushTokenShuffle(Config, kExternalInputs, kInputBf16)
         for field in (
             "kNumWarps",
             "kThreads",

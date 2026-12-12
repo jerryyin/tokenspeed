@@ -58,6 +58,10 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+    # input_tokens holds BF16 rows that stage 1's producer blocks quantize
+    # into the workspace's input rows (TOKENSPEED_PETIT_FUSED_QUANT) instead
+    # of MXFP4-packed rows; it needs external top-k ids and weights.
+    input_bf16: bool = False
 
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -205,15 +209,16 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes):
+    def Kernels(self, external, m64, w8, reduce_routes, input_bf16=False):
         Config = self.Config
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
             if w8
             else MegaMoEStage1M64W4Config(Config) if m64 else Config
         )
+        stage1_kw = {"kInputBf16": True} if input_bf16 else {}
         return (
-            MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
+            MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Config, external),
             MegaMoECombineKernel(Config, reduce_routes),
         )
@@ -269,8 +274,18 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
+        # Only a call a switch takes names its keyword, so off keeps the old
+        # Kernels cache entries and kernels.
+        stage2_kw = {}
+        if p.input_bf16:
+            if external_input_count != 3:
+                return kFusedMoEErrorInvalidArgument
+            stage2_kw["input_bf16"] = True
         stage1, stage2, combine = self.Kernels(
-            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
+            external_input_count == 3,
+            *self.Stage1Tile(p.num_tokens),
+            p.reduce_routes,
+            **stage2_kw,
         )
         from lib.streams import native_stream
 
