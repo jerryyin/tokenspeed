@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The gfx950 fused two-level select and the consumers' token select.
+"""The gfx950 fused two-level select.
 
 References, all exact: the selection is checked against a torch selection of
 the same logits the kernel selects from (the walk's arithmetic, recomputed by
@@ -146,23 +146,6 @@ def test_row_order_compiles():
     )
     assert facts["spills"] == 0 and facts["scratch"] == 0
     print(f"row_order: {facts}")
-
-
-@pytest.mark.parametrize("warps", [16])
-def test_token_select_compiles_without_spills(warps):
-    m = _mod()
-    constants = {"NUM_WARPS": warps, "E": m._TOKEN_E, "TOPK_CAP": 512}
-    pointers = {
-        "logits": "*fp32",
-        "candidates": "*i32",
-        "row_out": "*i32",
-        "row_lens": "*i32",
-    }
-    asm, facts = _compile(
-        m.gluon_dsv41_index_token_select_gfx950, constants, pointers, warps
-    )
-    assert facts["spills"] == 0 and facts["scratch"] == 0
-    print(f"token_select warps={warps}: {facts}")
 
 
 # ----------------------------------------------------------------- GPU checks
@@ -308,39 +291,6 @@ def check_fused_exact(x, candidates=0, short=0, walk_order=False):
     return stats
 
 
-def check_token_select_exact(x):
-    """The consumers' token select against an exact torch selection of the
-    same cand32 logits."""
-    m = _mod()
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
-        dsv41_index_cand32_gfx950,
-    )
-
-    cand = x["candidate_blocks"].to(torch.int32).contiguous()
-    rows = cand.shape[0]
-    logits = torch.empty((rows, cand.shape[1] * 8), dtype=torch.float32, device="cuda")
-    dsv41_index_cand32_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], cand, logits,
-    )
-    row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
-    row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
-    m.dsv41_index_token_select_gfx950(logits, cand, 512, row_out, row_lens)
-    c = torch.arange(logits.shape[1], device="cuda")
-    pos = cand.long()[:, c // 8] * 8 + c % 8
-    # Column order is position order for ascending candidate lists; rank
-    # by column, then map, so ties go to the lower column.
-    cols = c[None, :].expand(rows, -1)
-    ref_cols = _exact_top(logits, cols, 512)
-    for row in range(rows):
-        want = sorted(pos[row, ref_cols[row]].tolist())
-        n = int(row_lens[row])
-        assert n == len(want), f"row {row}: count {n} != {len(want)}"
-        assert row_out[row, :n].tolist() == want, f"row {row}: rows differ"
-        assert bool((row_out[row, n:] == -1).all())
-    return {"rows": rows, "rows_exact": rows}
-
-
 _SMALL = [70, 700, 4100, 9000, 20000, 33333]
 # Rows past the resident width (8192 blocks): streamed chunks.
 _LONG = [70, 140000, 300000, 600]
@@ -452,48 +402,6 @@ def test_row_order_is_longest_first(rows):
     assert order.long().tolist() == want.tolist()
 
 
-def test_token_select_is_exact():
-    _gpu()
-    w = _walk_tests()
-    x = w.make_inputs(_SMALL, 1, "reindex")
-    print(check_token_select_exact(x))
-
-
-@pytest.mark.parametrize("levels", [3, 40, 4000])
-def test_token_select_ties_go_to_lower_columns(levels):
-    """Logits of few distinct values: the boundary bucket holds thousands of
-    equal or close keys (the radix select over the row, not the LDS ranking);
-    the selection is still the exact one, equal logits to the lower column."""
-    _gpu()
-    m = _mod()
-    rows, blocks = 24, 2048
-    g = torch.Generator(device="cuda").manual_seed(levels)
-    logits = (torch.randint(0, levels, (rows, blocks * 8), device="cuda", generator=g)
-              .float() / levels - 0.5)
-    logits[:, ::97] = -torch.inf
-    cand = torch.arange(blocks, dtype=torch.int32, device="cuda")[None, :].repeat(rows, 1) * 3
-    row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
-    row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
-    m.dsv41_index_token_select_gfx950(logits, cand, 512, row_out, row_lens)
-    c = torch.arange(blocks * 8, device="cuda")
-    cols = c[None, :].expand(rows, -1)
-    ref = _exact_top(logits, cols, 512)
-    pos = cand.long()[:, c // 8] * 8 + c % 8
-    for row in range(rows):
-        want = sorted(pos[row, ref[row]].tolist())
-        assert int(row_lens[row]) == len(want)
-        assert row_out[row, : len(want)].tolist() == want, f"row {row}"
-
-
-def test_token_select_sorts_unordered_candidates():
-    """A candidate list in descending block order still yields ascending ids."""
-    _gpu()
-    w = _walk_tests()
-    x = w.make_inputs(_SMALL, 1, "reindex")
-    x["candidate_blocks"] = x["candidate_blocks"].flip(1).contiguous()
-    print(check_token_select_exact(x))
-
-
 def test_caller_route_matches_two_level(monkeypatch):
     """TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes run_dsv41_csa2_index_topk
     (the registered gfx950 path) to the two-level path, outputs and slots
@@ -562,10 +470,3 @@ def test_served_short_rows_select_exact(ratio):
     stats = check_fused_exact(x, 0 if ratio == 2 else 2048, short=16384, walk_order=True)
     stats["short_rows"] = int((x["visible"].long() <= (16384 if ratio == 2 else 8192)).sum())
     print(f"served short ratio {ratio}:", stats)
-
-
-def test_served_token_select_is_exact():
-    _gpu()
-    w = _walk_tests()
-    x = w.make_inputs(_served(), 1, "reindex")
-    print("served consumer:", check_token_select_exact(x))
