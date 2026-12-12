@@ -454,6 +454,14 @@ def _gfx950_selected():
     return selected, selected_waves
 
 
+def _gfx950_device():
+    """``_gfx950_selected`` for a case that launches on the GPU: it skips
+    first without a device (a CPU stand-in that reports gfx950 has none)."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    return _gfx950_selected()
+
+
 @pytest.mark.parametrize(
     ("heads", "swa_width", "global_width", "plan"),
     [
@@ -746,9 +754,7 @@ def test_selected_waves_matches_reference_and_four_wave(
     checked elementwise on the plain launch, the RoPE launch against
     rope_inplace of that plain output, and the rotated tail against the rotated
     reference pair by pair (_assert_rope_pairs_close)."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(tokens, device, 17)
     if not with_global:
@@ -794,9 +800,7 @@ def test_selected_waves_matches_reference_and_four_wave(
 def test_selected_waves_no_recompile_across_rows():
     """GPU only: row counts (split or not, padded or not) reuse one compiled
     eight-wave kernel and one reduce."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, selected_waves = _gfx950_selected()
+    selected, selected_waves = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(768, device, 23)
     q, sink = _padded_query(768, 64, 64, device, 29)
@@ -1115,9 +1119,7 @@ def test_selected_fp8_matches_emulation_and_reference(
     worst cosine, relative error and largest bound use as a JSON line there.
     Rows without keys stay zero; the RoPE launch rotates the plain launch's
     output as rope_inplace does."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(tokens, device, 17)
     if not with_global:
@@ -1237,9 +1239,7 @@ def test_selected_fp8_probes_match_emulation(fmt, kind, positions):
     values: relative Frobenius error below 0.07 (P's E4M3 rounding is at most
     2^-4 of a weight, about 3 % rms; the rest is FP32 order). The message
     carries the error and head 0's expected and kernel dimensions."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
     tokens = 192
@@ -1406,9 +1406,7 @@ def _assert_fp8_variants_bit_identical(
     """GPU: each FP8 variant's output equals the FP8 mode's bit for bit
     (NaN-filled outputs, every row written; rows without keys zero), with
     and without the RoPE epilogue."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(tokens, device, 17)
     if not with_global:
@@ -1490,9 +1488,7 @@ def test_selected_fp8_early_loads_is_bit_identical(
 def _assert_fp8_variant_graph_replays(variant):
     """GPU: a captured launch of the variant replayed after the live rows
     change on the device equals the eager FP8 mode bit for bit."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(705, device, 47)
     lens_full = [seg[2].clone() for seg in segments]
@@ -1533,9 +1529,7 @@ def test_selected_fp8_early_loads_graph_replays_other_live_rows():
 def _assert_fp8_variant_no_recompile(variant):
     """GPU: row counts (split or not, padded or not) reuse one compiled
     variant kernel."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, selected_waves = _gfx950_selected()
+    selected, selected_waves = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(768, device, 23)
     q, sink = _padded_query(768, 64, 64, device, 29)
@@ -1733,9 +1727,7 @@ def test_selected_query_rope_matches_separate_rope(
     the output RoPE on, in each kernel the launcher picks: bit-identical, rows
     without keys zero, and q unchanged where the kernel rotates it in its
     prologue (the eight-wave grid kernel in both operand modes)."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(tokens, device, 61)
     if not with_global:
@@ -1799,9 +1791,7 @@ def _assert_query_rope_graph_replays(fp8, steps, e4m3=False):
     """GPU: the graph check above, with the FP8 mode's opt-in ``steps``
     (``early``, ``branch``) switched on for both the fused and the separate
     call; ``e4m3``: over the same rows as E4M3 cache rows."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     tokens = 705
     segments = _decode_inputs(tokens, device, 73)
@@ -1897,9 +1887,7 @@ def test_selected_fp8_steps_query_rope_matches_separate_rope(
     rope_inplace(q) before the same launch without query_cos_sin, with and
     without the steps, output RoPE on: bit-identical (NaN-filled outputs),
     rows without keys zero, q unchanged by the fused call."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _decode_inputs(tokens, device, 61)
     if not with_global:
@@ -2180,9 +2168,7 @@ def test_selected_e4m3_matches_emulation_and_reference(
     left). Rows without keys stay zero; the output RoPE equals rope_inplace
     on the plain output. With DSV41_FP8_ACCURACY_OUT set, each case appends
     its measured accuracy as a JSON line there (``"cache": "e4m3"``)."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(tokens, device, 17))
     if not with_global:
@@ -2257,9 +2243,7 @@ def test_selected_e4m3_against_the_fp8_mode_on_v41_rows(tokens, with_global, liv
     on SWA-only layers the two agree to 0.1 % of their error. The outputs
     differ by that rounding. With
     DSV41_FP8_ACCURACY_OUT set, the case appends both errors as a JSON line."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    selected, _ = _gfx950_selected()
+    selected, _ = _gfx950_device()
     device = torch.device("cuda:0")
     generator = torch.Generator(device="cpu").manual_seed(61)
     swa_rows = torch.randn((256, 512), generator=generator).bfloat16().to(device)
@@ -2348,9 +2332,7 @@ def test_selected_e4m3_against_the_fp8_mode_on_v41_rows(tokens, with_global, liv
 @pytest.mark.parametrize("with_global", [True, False])
 def test_selected_e4m3_early_loads_are_bit_identical(with_global):
     """GPU only: the early loads change no output bit over E4M3 rows."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(705, device, 17))
     if not with_global:
@@ -2369,9 +2351,7 @@ def test_selected_e4m3_portable_shapes_match_reference(heads):
     """GPU only: heads that are not whole 64-head blocks read E4M3 rows
     through the portable gather and dense attention (BF16 operands: the
     E4M3 rows are exact in BF16), against the exact reference."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(24, device, 17))
     q, sink = _padded_query(24, heads, heads, device, 19)
@@ -2383,9 +2363,7 @@ def test_selected_e4m3_portable_shapes_match_reference(heads):
 def test_selected_e4m3_graph_replays_other_live_rows():
     """GPU only: a captured launch over E4M3 rows replayed after the live
     rows change on the device equals the eager launch bit for bit."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(705, device, 47))
     lens_full = [seg[2].clone() for seg in segments]
@@ -2416,9 +2394,7 @@ def test_selected_e4m3_graph_replays_other_live_rows():
 
 def test_selected_e4m3_no_recompile_across_rows():
     """GPU only: row counts (split or not) reuse one compiled kernel."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _, selected_waves = _gfx950_selected()
+    _, selected_waves = _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(768, device, 23))
     q, sink = _padded_query(768, 64, 64, device, 29)
@@ -2544,9 +2520,7 @@ def test_selected_e4m3_query_rope_matches_separate_rope(
     against the FP8 mode without the steps, output RoPE on: bit-identical
     (NaN-filled outputs), rows without keys zero, q unchanged by the fused
     call."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(tokens, device, 17))
     if not with_global:
@@ -2589,9 +2563,7 @@ def test_selected_e4m3_query_rope_portable_rotates_in_place(heads, kwargs):
     rotates q in place (rope_inplace) before the portable gather and dense
     attention: the output equals that path on the rotated query bit for
     bit."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    _gfx950_selected()
+    _gfx950_device()
     device = torch.device("cuda:0")
     segments = _e4m3_segments(_decode_inputs(24, device, 17))
     q, sink = _padded_query(24, heads, heads, device, 19)
