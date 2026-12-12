@@ -134,7 +134,16 @@ def _two_level_route(
             return False
     if candidate_blocks is None:
         columns = int(page_table.shape[1]) * _PAGE_SIZE
-        scratch = rows * (columns // 8) * 4
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
+            two_level_short_keys,
+        )
+
+        # Block maxima and the short rows' token logits (two_level_short_keys).
+        short = two_level_short_keys(kind == indexer_route.SOURCE)
+        if shared and columns > short:
+            short = 0  # a prefill window takes short rows only when all are short
+        short = min(short, columns)
+        scratch = rows * (columns // 8 + short) * 4
     else:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
             cand32_supports,
@@ -1272,6 +1281,8 @@ def run_dsv41_csa2_index_topk_two_level(
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
         dsv41_index_token_select_gfx950,
         dsv41_index_two_level_select_gfx950,
+        two_level_short_keys,
+        walk_writes_order,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
         dsv41_index_cand32_gfx950,
@@ -1335,18 +1346,43 @@ def run_dsv41_csa2_index_topk_two_level(
     else:
         columns = int(table.shape[1]) * _PAGE_SIZE
         blocks = columns // 8
-        # Rows a tile: the FP32 block maxima of a tile's rows within the
-        # one-level path's peak scratch (tiled_index_logit_bytes), whole
-        # groups of next_n rows. Decode calls reach here only when all rows
-        # fit (_two_level_route); a long prefill window runs in tiles.
-        tile = tiled_index_logit_bytes(tokens, columns) // (blocks * 4)
-        tile = max(next_n, tile // next_n * next_n)
+        # Rows of few keys (two_level_short_keys): the walk also writes their
+        # keys' logits and the select reads those instead of rescoring; the
+        # buffer is as wide as a short row can be here.
+        short = two_level_short_keys(make_blocks)
+        if table.stride(0) == 0 and columns > short:
+            # A prefill window (consecutive positions, its table as wide as
+            # its last row's history) takes short rows only when all of them
+            # are short: one whose first rows alone are short pays the token
+            # buffer for them and gains less (r3-idx's prefill grid).
+            short = 0
+        width = min(short, columns)
+        # Rows a tile: the FP32 block maxima (and short rows' logits) of a
+        # tile's rows within the one-level path's peak scratch
+        # (tiled_index_logit_bytes), whole groups of next_n rows. Decode
+        # calls reach here only when all rows fit (_two_level_route); a long
+        # prefill window runs in tiles.
+        tile = tiled_index_logit_bytes(tokens, columns) // ((blocks + width) * 4)
+        # All rows in one tile when they fit (the token logits can fill the
+        # one-level peak to the row); else whole groups of next_n rows.
+        tile = tokens if tile >= tokens else max(next_n, tile // next_n * next_n)
         block_max = torch.empty(
             (min(tile, tokens), blocks), dtype=torch.float32, device=values.device
+        )
+        shared = table.stride(0) == 0
+        tokens_buf = (
+            torch.empty((min(tile, tokens), width), dtype=torch.float32, device=values.device)
+            if short
+            else None
         )
         for start in range(0, tokens, tile):
             end = min(start + tile, tokens)
             maxima = block_max[: end - start]
+            order = (
+                torch.empty((end - start,), dtype=torch.int32, device=values.device)
+                if walk_writes_order(end - start, shared)
+                else None
+            )
             dsv41_index_walk32_gfx950(
                 values[start:end],
                 scales[start:end],
@@ -1357,7 +1393,10 @@ def run_dsv41_csa2_index_topk_two_level(
                 maxima,
                 next_n,
                 # A prefill window (shared table): fixed 64-page segments.
-                seg_tiles=64 if table.stride(0) == 0 else 0,
+                seg_tiles=64 if shared else 0,
+                tokens=None if tokens_buf is None else tokens_buf[: end - start],
+                order=order,
+                short_keys=short,
             )
             dsv41_index_two_level_select_gfx950(
                 values[start:end],
@@ -1372,6 +1411,9 @@ def run_dsv41_csa2_index_topk_two_level(
                 block_out[start:end] if make_blocks else None,
                 block_lens[start:end] if make_blocks else None,
                 min(int(candidate_topk), blocks),
+                tokens=None if tokens_buf is None else tokens_buf[: end - start],
+                order=order,
+                short_keys=short,
             )
     if slots is not None:
         write_global_slots(

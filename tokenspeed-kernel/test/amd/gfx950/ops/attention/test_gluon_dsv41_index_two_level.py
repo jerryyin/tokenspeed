@@ -101,7 +101,8 @@ def _compile(fn, constants, pointers, num_warps):
 @pytest.mark.parametrize("warps,e", [(16, 8), (8, 8)])
 @pytest.mark.parametrize("tiles", [1, 2])
 @pytest.mark.parametrize("emit", [False, True])
-def test_two_level_compiles_without_spills(emit, tiles, warps, e):
+@pytest.mark.parametrize("short", [0, 8192, 16384])
+def test_two_level_compiles_without_spills(emit, tiles, warps, e, short):
     m = _mod()
     constants = {
         "EMIT_CANDIDATES": emit,
@@ -110,6 +111,7 @@ def test_two_level_compiles_without_spills(emit, tiles, warps, e):
         "KB": m._KB,
         "SUPERSET": m._SUPERSET,
         "TILES": tiles,
+        "SHORT": short,
     }
     pointers = {
         "q": "*u8",
@@ -124,13 +126,14 @@ def test_two_level_compiles_without_spills(emit, tiles, warps, e):
         "cand_out": "*i32",
         "cand_lens": "*i32",
         "order": "*i32",
+        "tokens": "*fp32",
     }
     asm, facts = _compile(
         m.gluon_dsv41_index_two_level_gfx950, constants, pointers, warps
     )
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
     assert facts["spills"] == 0 and facts["scratch"] == 0
-    print(f"two_level emit={emit} tiles={tiles} warps={warps} E={e}: {facts}")
+    print(f"two_level emit={emit} tiles={tiles} warps={warps} E={e} short={short}: {facts}")
 
 
 def test_row_order_compiles():
@@ -229,11 +232,28 @@ def _walk_logits(x):
     return logits
 
 
-def _run_fused(x, candidates=0):
+def _run_fused(x, candidates=0, short=0, walk_order=False):
+    """The walk then the fused select; ``short`` > 0: the walk also writes
+    the token logits of rows of at most ``short`` keys and the select reads
+    them; ``walk_order``: the walk's launch writes the row order."""
     m = _mod()
     w = _walk_tests()
+    walk = w._walk32()
     rows = x["values"].shape[0]
-    block_max = w.run_walk(x)
+    block_max = torch.full(
+        (rows, x["page_table"].shape[1] * 8), float("nan"), device="cuda"
+    )
+    width = min(short, x["page_table"].shape[1] * 64)
+    tokens = (
+        torch.full((rows, width), float("nan"), device="cuda") if short else None
+    )
+    order = (
+        torch.full((rows,), -1, dtype=torch.int32, device="cuda") if walk_order else None
+    )
+    walk.dsv41_index_walk32_gfx950(
+        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+        x["visible"], block_max, _NEXT_N, tokens=tokens, order=order, short_keys=short,
+    )
     row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
     row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
     cand_out = cand_lens = None
@@ -243,15 +263,18 @@ def _run_fused(x, candidates=0):
     m.dsv41_index_two_level_select_gfx950(
         x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
         x["visible"], block_max, row_out, row_lens, cand_out, cand_lens, candidates,
+        tokens=tokens, order=order, short_keys=short,
     )
     return block_max, row_out, row_lens, cand_out, cand_lens
 
 
-def check_fused_exact(x, candidates=0):
+def check_fused_exact(x, candidates=0, short=0, walk_order=False):
     """The fused select against exact torch selections of the walk's own
     logits; the rescored logits' block maxima against the walk's maxima,
     bit for bit. Returns counts."""
-    block_max, row_out, row_lens, cand_out, cand_lens = _run_fused(x, candidates)
+    block_max, row_out, row_lens, cand_out, cand_lens = _run_fused(
+        x, candidates, short, walk_order
+    )
     logits = _walk_logits(x)
     rows, width = logits.shape
     nb = ((x["visible"].long().clamp(0, width) + 7) // 8).tolist()
@@ -331,6 +354,73 @@ def test_fused_select_is_exact(ratio, shape):
     contexts = _SMALL if shape == "small" else _LONG
     x = w.make_inputs(contexts, ratio, "full" if ratio == 2 else "full_candidates")
     print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
+
+
+# Visible keys around the short-row limits (512 = topk; 8,192 = one resident
+# chunk and the candidate source's limit; 16,384 = two streamed chunks, the
+# largest SHORT), as contexts: ratio 2 sees (position + 1) // 2 keys.
+_SHORT_EDGES = {
+    2: [6, 7, 200, 1020, 1024, 1026, 1030, 2000, 16380, 16384, 16386, 16390,
+        24000, 32762, 32768, 32770, 32776, 40000],
+    1: [6, 9, 509, 512, 515, 1000, 8190, 8192, 8195, 8200, 16380, 16384, 16390,
+        30000],
+}
+
+
+@pytest.mark.parametrize("short", [8192, 16384])
+@pytest.mark.parametrize("walk_order", [False, True])
+@pytest.mark.parametrize("ratio", [2, 1])
+def test_short_rows_select_exact(ratio, walk_order, short):
+    """Rows of at most ``short`` keys selected from the walk's token logits
+    (TOKENSPEED_DSV41_TWO_LEVEL_SHORT's path; the candidate source's rows up
+    to 8,192 keys) select exactly the torch top-512 of the walk's logits,
+    and every output equals the block path's bit for bit; rows above the
+    limit take the block path in the same launch."""
+    _gpu()
+    w = _walk_tests()
+    x = w.make_inputs(_SHORT_EDGES[ratio], ratio, "full" if ratio == 2 else "full_candidates")
+    cands = 0 if ratio == 2 else 2048
+    stats = check_fused_exact(x, cands, short=short, walk_order=walk_order)
+    short_out = _run_fused(x, cands, short=short, walk_order=walk_order)[1:]
+    long_out = _run_fused(x, cands)[1:]
+    for a, b in zip(short_out, long_out):
+        if a is not None:
+            assert torch.equal(a, b)
+    vis = x["visible"].long()
+    limit = short if ratio == 2 else min(short, 8192)
+    stats["short_rows"] = int((vis <= limit).sum())
+    stats["streamed_rows"] = int(((vis > 8192) & (vis <= limit)).sum())
+    stats["all_live_rows"] = int((vis <= 512).sum())
+    print(f"short {short} ratio {ratio} walk_order={walk_order}:", stats, "short == block path")
+
+
+@pytest.mark.parametrize("rows", [6, 12, 96, 540, 960, 3000])
+def test_walk_row_order_is_longest_first(rows):
+    """The row order the walk's launch writes (extra programs) equals the
+    row-order kernel's: torch's stable sort of the clamped lengths,
+    descending; the walk's maxima are unchanged by it."""
+    _gpu()
+    w = _walk_tests()
+    walk = w._walk32()
+    g = torch.Generator().manual_seed(rows)
+    contexts = torch.randint(6, 3000, (rows // _NEXT_N,), generator=g).tolist()
+    contexts[::4] = [contexts[0]] * len(contexts[::4])  # ties
+    x = w.make_inputs(contexts, 2, "full")
+    n = x["values"].shape[0]
+    order = torch.full((n,), -1, dtype=torch.int32, device="cuda")
+    block_max = torch.full((n, x["page_table"].shape[1] * 8), float("nan"), device="cuda")
+    walk.dsv41_index_walk32_gfx950(
+        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+        x["visible"], block_max, _NEXT_N, order=order,
+    )
+    capacity = x["page_table"].shape[1] * 64
+    key = x["visible"].long().clamp(0, capacity)
+    want = torch.sort(key, descending=True, stable=True).indices
+    assert order.long().tolist() == want.tolist()
+    ref = w.run_walk(x)
+    nb = (key + 7) // 8
+    for row in range(n):
+        assert torch.equal(block_max[row, : nb[row]], ref[row, : nb[row]])
 
 
 @pytest.mark.parametrize("rows", [1, 7, 16, 17, 255, 256, 257, 540, 960, 3000, 8192])
@@ -461,6 +551,17 @@ def test_served_fused_select_is_exact(ratio):
     w = _walk_tests()
     x = w.make_inputs(_served(), ratio, "full" if ratio == 2 else "full_candidates")
     print(f"served ratio {ratio}:", check_fused_exact(x, 0 if ratio == 2 else 2048))
+
+
+@pytest.mark.parametrize("ratio", [2, 1])
+def test_served_short_rows_select_exact(ratio):
+    """The served step with the short-row path and the walk's row order."""
+    _gpu()
+    w = _walk_tests()
+    x = w.make_inputs(_served(), ratio, "full" if ratio == 2 else "full_candidates")
+    stats = check_fused_exact(x, 0 if ratio == 2 else 2048, short=16384, walk_order=True)
+    stats["short_rows"] = int((x["visible"].long() <= (16384 if ratio == 2 else 8192)).sum())
+    print(f"served short ratio {ratio}:", stats)
 
 
 def test_served_token_select_is_exact():

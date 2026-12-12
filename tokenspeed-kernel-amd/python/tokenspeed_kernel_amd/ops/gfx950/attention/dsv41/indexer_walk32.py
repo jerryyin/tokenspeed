@@ -70,6 +70,9 @@ _SEG_TILES = 64
 # key read twice, mostly from L2) leave 119 VGPRs and 4 waves a SIMD, against
 # 194 and 2 for all 6; 3 timed best of 2, 3 and 6 (r2-idx-bench).
 _ROWS = 3
+# Rows a row-order program ranks when the walk launch also writes the
+# two-level select's row order (``order``).
+_ORDER_BLOCK = 16
 
 
 @gluon.constexpr_function
@@ -203,12 +206,26 @@ def _walk32_row(
     head_weights,
     mfma_layout: gl.constexpr,
     PIN_NEWEST: gl.constexpr,
+    tok_row,
+    SHORT: gl.constexpr,
 ):
     """Score one tile for one row and buffer-store its 8 block maxima at
-    ``row_max`` (the row's block_max row)."""
+    ``row_max`` (the row's block_max row); with SHORT > 0 a row of at most
+    SHORT visible keys also stores its keys' logits at ``tok_row``."""
     logits = walk32_logits(codes, scales, query, query_scales, head_weights, mfma_layout)
     columns = tile * _TILE + gl.arange(0, _TILE, layout=gl.SliceLayout(0, mfma_layout))
     logits = gl.where((columns < seen) & page_ok, logits, -float("inf"))
+    if SHORT > 0:
+        # The masked logits the maxima reduce (same bits): a short row's
+        # select reads them instead of rescoring its blocks. A uniform
+        # branch, so a long row's tiles run no store code.
+        if seen <= SHORT:
+            gl.amd.cdna4.buffer_store(
+                stored_value=logits,
+                ptr=tok_row,
+                offsets=columns,
+                mask=(columns < seen) & store_mask,
+            )
     maxima = gl.reduce(gl.reshape(logits, [_TILE // 8, 8]), 1, _max_nan)
     block = tile * (_TILE // 8) + gl.arange(
         0, _TILE // 8, layout=maxima.type.layout
@@ -231,6 +248,7 @@ def _walk32_row(
         "block_stride",
         "num_pages",
         "table_width",
+        "tok_stride",
     ),
 )
 def gluon_dsv41_index_walk32_gfx950(
@@ -252,6 +270,11 @@ def gluon_dsv41_index_walk32_gfx950(
     NUM_WARPS: gl.constexpr,
     PIN_NEWEST: gl.constexpr,
     SEG_FIXED: gl.constexpr,
+    tokens,
+    tok_stride,
+    order,
+    SHORT: gl.constexpr,
+    ORDER_BLOCK: gl.constexpr,
 ):
     """Block maxima of ``ROWS`` of a group of ``NN`` consecutive rows.
 
@@ -265,20 +288,42 @@ def gluon_dsv41_index_walk32_gfx950(
     its keys below ``visible[q]`` whose page-table entry is a page of the
     cache (-inf for none), for j < ceil(visible[q] / 8); later columns of
     ``block_max`` are untouched.
+
+    SHORT > 0: a row of at most SHORT visible keys also writes the logit of
+    each of its visible keys (the bits its block maxima reduce) at
+    ``tokens[q, key]`` (row stride ``tok_stride``). ORDER_BLOCK > 0: the
+    first row of programs along axis 1 writes the two-level select's row
+    order (``_row_order_rank``, ORDER_BLOCK rows a program) into ``order``,
+    so the order takes no launch of its own; the walk's segments are the
+    rows after it. They are dispatched before every walking workgroup, so
+    the walk's workgroups keep their placement on the CUs.
     """
     GROUPS: gl.constexpr = NN // ROWS
-    request = gl.program_id(0) // GROUPS
-    group = gl.program_id(0) % GROUPS
+    capacity = table_width * _PAGE
     segment = gl.program_id(1)
     segments = gl.num_programs(1)
+    if ORDER_BLOCK > 0:
+        if segment == 0:
+            if gl.program_id(0) < (rows + ORDER_BLOCK - 1) // ORDER_BLOCK:
+                _row_order_rank(
+                    visible, order, rows, capacity, gl.program_id(0),
+                    ORDER_BLOCK, NUM_WARPS,
+                )
+            return
+        segment = segment - 1
+        segments = segments - 1
+        if gl.program_id(0) >= (rows + NN - 1) // NN * GROUPS:
+            return
+    request = gl.program_id(0) // GROUPS
+    group = gl.program_id(0) % GROUPS
     head_row = request * NN
     first = head_row + group * ROWS
-    capacity = table_width * _PAGE
     end = 0
     seen = ()
     live = ()
     tables = ()
     outs = ()
+    toks = ()
     # The segment split follows the group's longest row, as every workgroup's.
     for r in gl.static_range(NN):
         row = gl.minimum(head_row + r, rows - 1)
@@ -292,6 +337,7 @@ def gluon_dsv41_index_walk32_gfx950(
         live = live + (first + r < rows,)
         tables = tables + (page_table + row.to(gl.int64) * table_stride,)
         outs = outs + (block_max + row.to(gl.int64) * block_stride,)
+        toks = toks + (tokens + row.to(gl.int64) * tok_stride,)
     tiles = (end + _TILE - 1) // _TILE
     if SEG_FIXED > 0:
         # Segments of SEG_FIXED pages from the start (prefill windows): a
@@ -366,6 +412,8 @@ def gluon_dsv41_index_walk32_gfx950(
                     head_weights,
                     mfma_layout,
                     PIN_NEWEST,
+                    toks[r],
+                    SHORT,
                 )
             codes = next_codes
             scales = next_scales
@@ -394,7 +442,47 @@ def gluon_dsv41_index_walk32_gfx950(
                     head_weights,
                     mfma_layout,
                     PIN_NEWEST,
+                    toks[r],
+                    SHORT,
                 )
+
+
+@gluon.jit
+def _row_order_rank(
+    visible,
+    order,
+    rows,
+    capacity,
+    g,
+    BLOCK: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """``order``: the rows by visible length descending (equal lengths by
+    row), written for rows g BLOCK .. g BLOCK + BLOCK - 1: row j goes to rank
+    #{k: v_k > v_j} + #{k < j: v_k = v_j}. A step compares the block's rows
+    with 256 others: the others lie along the lanes (4 consecutive a lane,
+    one vector load), the rows along each lane's registers and the waves, and
+    the counts stay in registers until one cross-lane sum at the end."""
+    LT: gl.constexpr = gl.BlockedLayout(
+        [BLOCK // NUM_WARPS, 4], [1, 64], [NUM_WARPS, 1], [1, 0]
+    )
+    LR: gl.constexpr = gl.SliceLayout(1, LT)
+    LC: gl.constexpr = gl.SliceLayout(0, LT)
+    j = g * BLOCK + gl.arange(0, BLOCK, layout=LR)
+    v = gl.minimum(gl.maximum(gl.load(visible + j, mask=j < rows, other=0), 0), capacity)
+    vj = gl.expand_dims(v, 1)
+    jj = gl.expand_dims(j, 1)
+    kk = gl.arange(0, 256, layout=LC)
+    count = gl.zeros([BLOCK, 256], gl.int32, layout=LT)
+    for c0 in range(0, rows, 256):
+        k = c0 + kk
+        other = gl.minimum(gl.maximum(gl.load(visible + k, mask=k < rows, other=0), 0), capacity)
+        ok = gl.expand_dims(other, 0)
+        kj = gl.expand_dims(k, 0)
+        before = ((ok > vj) | ((ok == vj) & (kj < jj))) & (kj < rows)
+        count += before.to(gl.int32)
+    rank = gl.sum(count, axis=1)
+    gl.store(order + rank, j, mask=j < rows)
 
 
 def walk32_fp_fusion() -> bool:
@@ -439,6 +527,9 @@ def dsv41_index_walk32_gfx950(
     pin_newest=False,
     segments=None,
     seg_tiles=0,
+    tokens=None,
+    order=None,
+    short_keys=0,
 ):
     """Write ``block_max`` [T, >= ceil(capacity / 8)] FP32 block maxima of the
     packed queries (``_pack_index_q``: values [T, 32, 64] u8, scales [T, 32]
@@ -448,7 +539,15 @@ def dsv41_index_walk32_gfx950(
     whose page-table entries differ loads its own pages. ``seg_tiles`` > 0
     walks fixed segments of that many pages from the start (prefill windows,
     whose groups' histories grow with their rows) instead of splitting each
-    group's history evenly over the capacity's segments."""
+    group's history evenly over the capacity's segments.
+
+    ``tokens`` [>= T, >= min(short_keys, the table's keys)] FP32: rows of at
+    most ``short_keys`` visible keys also get every visible key's logit there
+    (the bits their block maxima reduce); ``short_keys`` is a compile-time
+    constant of the walk (one value a server), the buffer's width is not. ``order`` [T] int32: the same launch
+    also writes the two-level select's row order (longest first,
+    ``dsv41_index_two_level_select_gfx950``'s ``order``) from extra
+    programs."""
     rows = values.shape[0]
     if cache_2d.shape[1] != 64 * 68:
         raise ValueError("walk32 reads 64-row pages of 68-byte MXFP4 rows")
@@ -460,7 +559,26 @@ def dsv41_index_walk32_gfx950(
             else walk32_segments(table.shape[1], requests)
         )
     per_group = walk32_rows(next_n)
-    grid = (requests * (next_n // per_group), int(segments))
+    short = 0
+    if tokens is not None:
+        short = int(short_keys)
+        if (
+            tokens.dtype != torch.float32
+            or tokens.stride(1) != 1
+            or tokens.shape[0] < rows
+            or short < 1
+            or tokens.shape[1] < min(short, int(table.shape[1]) * 64)
+        ):
+            raise ValueError(
+                "tokens must be FP32 [>= rows, >= min(short_keys, capacity)], unit inner stride"
+            )
+    walkers = requests * (next_n // per_group)
+    grid = (walkers, int(segments))
+    if order is not None:
+        if order.dtype != torch.int32 or order.shape[0] != rows:
+            raise ValueError("order must be int32 [rows]")
+        # One more row of programs along axis 1, first: the row order.
+        grid = (max(walkers, triton.cdiv(rows, _ORDER_BLOCK)), int(segments) + 1)
     gluon_dsv41_index_walk32_gfx950[grid](
         values,
         scales.view(torch.uint8),
@@ -480,6 +598,11 @@ def dsv41_index_walk32_gfx950(
         NUM_WARPS=_WARPS,
         PIN_NEWEST=bool(pin_newest),
         SEG_FIXED=int(seg_tiles),
+        tokens=block_max if tokens is None else tokens,
+        tok_stride=0 if tokens is None else tokens.stride(0),
+        order=block_max if order is None else order,
+        SHORT=short,
+        ORDER_BLOCK=_ORDER_BLOCK if order is not None else 0,
         num_warps=_WARPS,
         enable_fp_fusion=walk32_fp_fusion(),
     )

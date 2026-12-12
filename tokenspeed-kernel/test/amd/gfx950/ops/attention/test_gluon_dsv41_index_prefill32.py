@@ -334,15 +334,59 @@ def test_two_level_window_past_the_peak_runs_in_row_tiles(
 
     selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
     x = make_window(start, chunk, ratio, selection)
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route import (
+        two_level_short_keys,
+    )
+
     columns = x["page_table"].shape[1] * 64
     peak = tiled_index_logit_bytes(chunk, columns)
-    tile = peak // (columns // 8 * 4) // 6 * 6
+    # a row's block maxima and its short-row token logits (rows of at most
+    # two_level_short_keys keys select from those)
+    short = min(two_level_short_keys(candidates > 0), columns)
+    tile = peak // ((columns // 8 + short) * 4) // 6 * 6
     assert chunk * (columns // 8) * 4 > peak and 1 < -(-chunk // tile) <= 4
     stats = check_sets(x, candidates, monkeypatch, "two_level")
     assert stats["rows_equal"] + stats["rows_tie"] == chunk
     if candidates:
         assert stats["candidate_rows_equal"] == chunk
     print(f"two_level tiles of {tile} rows, s{start} c{chunk} r{ratio}: {stats}")
+
+
+# (start, chunk, ratio): windows whose rows are all short (2-chunk and 1-chunk
+# token logits) and windows with only their first rows short or none.
+_SHORT_WINDOWS = [(32768, 8, 2), (8192, 512, 2), (0, 8192, 2), (8192, 8, 1), (2048, 2048, 1),
+                  (49152, 8, 2), (73728, 2048, 1)]
+
+
+@pytest.mark.parametrize("start,chunk,ratio", _SHORT_WINDOWS)
+def test_two_level_short_rows_window_runs_in_one_tile(start, chunk, ratio, monkeypatch):
+    """A prefill window that fits the one-level peak with its rows' token
+    logits runs in one tile (one walk), and its short rows select exactly
+    what the block path selects (TOKENSPEED_DSV41_TWO_LEVEL_SHORT=0), bit for
+    bit; a window whose table is wider than the short limit (s32768 r2,
+    s8192 r1: only the first rows short; s49152 r2, s73728 r1: none) takes no
+    token buffer and walks exactly as with short rows off."""
+    _gpu()
+    import tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 as w32
+
+    selection, candidates = ("full", 0) if ratio == 2 else ("full_candidates", 2048)
+    x = make_window(start, chunk, ratio, selection)
+    calls = []
+    real = w32.dsv41_index_walk32_gfx950
+
+    def counted(*args, **kwargs):
+        calls.append(int(args[0].shape[0]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(w32, "dsv41_index_walk32_gfx950", counted)
+    monkeypatch.delenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", raising=False)
+    short = select(x, "two_level", candidates, monkeypatch)
+    assert calls == [chunk], calls
+    monkeypatch.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
+    block = select(x, "two_level", candidates, monkeypatch)
+    for i, (a, b) in enumerate(zip(short, block)):
+        assert torch.equal(a, b), f"output {i}"
+    print(f"short rows window s{start} c{chunk} r{ratio}: one tile, equal to the block path")
 
 
 def test_prefill_two_level_route_is_opt_in(monkeypatch):

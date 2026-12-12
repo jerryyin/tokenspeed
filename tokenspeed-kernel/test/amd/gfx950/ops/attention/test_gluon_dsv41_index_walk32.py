@@ -63,10 +63,19 @@ def _walk32():
 
 @pytest.mark.parametrize("rows", [6, 3])
 @pytest.mark.parametrize("pin", [False, True])
-def test_walk32_compiles_without_spills(pin, rows):
+@pytest.mark.parametrize("short,order", [(0, 0), (16384, 16)])
+def test_walk32_compiles_without_spills(pin, rows, short, order):
     walk = _walk32()
     fn = walk.gluon_dsv41_index_walk32_gfx950
-    constants = {"NN": _NEXT_N, "ROWS": rows, "NUM_WARPS": 2, "PIN_NEWEST": pin, "SEG_FIXED": 0}
+    constants = {
+        "NN": _NEXT_N,
+        "ROWS": rows,
+        "NUM_WARPS": 2,
+        "PIN_NEWEST": pin,
+        "SEG_FIXED": 0,
+        "SHORT": short,
+        "ORDER_BLOCK": order,
+    }
     pointers = {
         "q": "*u8",
         "q_scales": "*u8",
@@ -75,6 +84,8 @@ def test_walk32_compiles_without_spills(pin, rows):
         "visible": "*i32",
         "page_table": "*i32",
         "block_max": "*fp32",
+        "tokens": "*fp32",
+        "order": "*i32",
     }
     signature = {n: "i32" for n in fn.arg_names if n not in constants}
     signature.update(pointers)
@@ -97,9 +108,12 @@ def test_walk32_compiles_without_spills(pin, rows):
     assert re.search(r"; ScratchSize: 0\b", asm)
     vgprs = int(re.search(r"; NumVgprs: (\d+)", asm).group(1))
     occupancy = int(re.search(r"; Occupancy: (\d+)", asm).group(1))
-    print(f"walk32 rows={rows} pin={pin}: {vgprs} VGPRs, occupancy {occupancy}")
+    print(
+        f"walk32 rows={rows} pin={pin} short={short} order={order}: {vgprs} VGPRs, "
+        f"occupancy {occupancy}"
+    )
     if os.environ.get("WALK32_ASM_DIR"):
-        name = f"walk32-rows{rows}-pin{int(pin)}.s"
+        name = f"walk32-rows{rows}-pin{int(pin)}-short{short}-order{order}.s"
         with open(os.path.join(os.environ["WALK32_ASM_DIR"], name), "w") as f:
             f.write(asm)
 
