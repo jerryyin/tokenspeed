@@ -115,20 +115,28 @@ def test_switches_default_off(clean_env):
 
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
 # at under TOKENSPEED_DSV41_INDEX_ROUTE=auto, measured at the served tables:
-# dense never (1.43-1.66x at 2-160 requests and contexts to 16k; 1.05x at one
-# request of 1M tokens), the source at one request and from 22 (132 rows, more
-# than one one-level tile of 128 rows), consumers from 12 (72 rows).
+# dense at every size with the two-level path's short rows (the default,
+# TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384; r3-idx: no slower than one-level at
+# 1-160 requests, contexts 1k-1M), never without them (1.43-1.66x at 2-160
+# requests and contexts to 16k; 1.05x at one request of 1M tokens); the
+# source at one request and from 22 (132 rows, more than one one-level tile
+# of 128 rows), consumers from 12 (72 rows).
 _DECODE_TWO_LEVEL = {
-    "dense": set(),
+    "dense": set(_BATCHES),
     "source": {1} | set(range(22, 161)),
     "consumer": set(range(12, 161)),
 }
 
 
-def test_decode_route_table(clean_env):
+@pytest.mark.parametrize("short", ["", "16384", "8192", "0"])
+def test_decode_route_table(clean_env, short):
     ir = _ir()
     gi = _gi()
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", short)
+    expected = dict(_DECODE_TWO_LEVEL)
+    if short not in ("", "16384"):
+        expected["dense"] = set()
     for kind, pages in _PAGES.items():
         got = set()
         for bs in _BATCHES:
@@ -141,7 +149,7 @@ def test_decode_route_table(clean_env):
             ), (kind, bs)
             if routed:
                 got.add(bs)
-        assert got == _DECODE_TWO_LEVEL[kind], kind
+        assert got == expected[kind], kind
     # a 64K-token table (1,026 pages at ratio 1): one one-level tile holds
     # every decode size; one request still takes the two-level path there
     for bs in _BATCHES:
@@ -173,6 +181,7 @@ def test_short_keys_switch(clean_env):
 
 def test_forcing_switches_take_precedence(clean_env):
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
     table = torch.zeros((60, 8192), dtype=torch.int32)
     assert not _route(table, "dense")
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
@@ -341,9 +350,9 @@ def _assert_equal(name, got, want):
             raise AssertionError(f"{name}: output {i} differs in rows {bad[:16]} ({len(bad)})")
 
 
-# (kind, batch): each side of the decode crossovers
+# (kind, batch): each side of the decode crossovers (dense: every size)
 _DECODE_POINTS = [
-    ("dense", 1), ("dense", 2),
+    ("dense", 1), ("dense", 2), ("dense", 90),
     ("source", 1), ("source", 2), ("source", 21), ("source", 22),
     ("consumer", 11), ("consumer", 12),
 ]
@@ -362,6 +371,11 @@ def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
     if bs > 6:
         contexts = [int(c) for c in torch.randint(1024, 400_000, (bs,), generator=g)]
         contexts[::5] = [1024] * len(contexts[::5])
+    if kind == "dense" and bs > 6:
+        # rows on both sides of the short rows' limits (512, 8,192 and
+        # 16,384 keys at ratio 2)
+        edges = [1030, 16380, 16390, 32760, 32768, 32780, 24000, 9000]
+        contexts[1::3] = [edges[i % len(edges)] for i in range(len(contexts[1::3]))]
     x = _inputs(kind, contexts, _NEXT_N, _PAGES[kind], 9200 + bs)
     before = len(calls)
     auto = _run(x, {"TOKENSPEED_DSV41_INDEX_ROUTE": "auto"}, monkeypatch)
