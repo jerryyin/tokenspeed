@@ -651,6 +651,42 @@ def test_dep8_decode_suite_pairs_fp8_steps_query_rope_cases() -> None:
         )
 
 
+def test_dep8_decode_suite_pairs_e4m3_query_rope_cases() -> None:
+    """Each served decode case over E4M3 cache rows (``-fp8kv``) has a
+    separate- and a fused-query-RoPE twin on the same seed and parameters, so
+    the six decode switches (E4M3 rows and the fused RoPE) are timed against
+    the five (``-fp8eb-qfused``) and against E4M3 rows with the separate RoPE;
+    only the fused one names the qo_rope registration."""
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+
+    suite = load_suite(
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-decode.json"
+    )
+    cases = {case.id: case for case in suite.cases}
+    twins = [i for i in cases if "-t6-rope-fp8kv-q" in i]
+    assert len(twins) == 4 * 2 * 3
+    for case_id in twins:
+        case = cases[case_id]
+        base = cases[case_id.replace("-qsep", "").replace("-qfused", "")]
+        five = cases[case_id.replace("-fp8kv-", "-fp8eb-")]
+        fused = "-qfused" in case_id
+        params = dict(case.request.parameters)
+        assert params.pop("query_rope") == ("fused" if fused else "separate")
+        assert params == dict(base.request.parameters)
+        assert params["cache_format"] == "e4m3"
+        assert params["fp8_early_loads"] is True
+        assert case.request.seed == base.request.seed == five.request.seed
+        assert case.request.registration == five.request.registration == (
+            "gluon_dsv41_selected_attention_qo_rope_gfx950"
+            if fused
+            else "gluon_dsv41_selected_attention_rope_gfx950"
+        )
+
 @pytest.mark.parametrize(
     "parameters",
     [
