@@ -2243,7 +2243,10 @@ def test_selected_fp8_steps_query_rope_matches_separate_rope(
         return out
 
     rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
-    assert not torch.equal(rotated[..., -64:], q[..., -64:])
+    if live != 0:
+        # Every row a padding row (position -1, table row 0) rotates by the
+        # identity; any other shape has rows the RoPE changes.
+        assert not torch.equal(rotated[..., -64:], q[..., -64:])
     four = launch(rotated, variant, None)
     fp8_mode = launch(rotated, (), None)
     query = q.clone()
