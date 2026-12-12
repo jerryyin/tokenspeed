@@ -477,6 +477,64 @@ def test_dsv41_selected_fp8_holds_the_switches_while_invoking() -> None:
     assert state() == before
 
 
+def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
+    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    def state():
+        return (
+            selected._waves_default,
+            selected._persistent_default,
+            selected._fp8_default,
+            selected._fp8_early_loads_default,
+            selected._fp8_branch_dma_default,
+        )
+
+    before = state()
+    seen = []
+    with selected.use_selected_persistent(True):
+        for early, branch in ((True, False), (True, True), (False, True)):
+            invoke = dsv41_generator._with_selected_waves(
+                "gluon_dsv41_selected_attention_rope_gfx950",
+                lambda: seen.append(state()) or "out",
+                fp8=True,
+                fp8_early_loads=early,
+                fp8_branch_dma=branch,
+            )
+            assert invoke() == "out"
+    assert seen == [
+        (True, False, True, True, False),
+        (True, False, True, True, True),
+        (True, False, True, False, True),
+    ]
+    assert state() == before
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"selected_kernel": "waves", "fp8_early_loads": True},
+        {"selected_kernel": "waves", "fp8_branch_dma": True},
+        {"selected_kernel": "fp8", "fp8_early_loads": 1},
+        {"selected_kernel": "fp8", "fp8_branch_dma": "yes"},
+    ],
+)
+def test_dsv41_selected_fp8_steps_are_checked(parameters) -> None:
+    request = _request(
+        "dsv41_selected_attention",
+        {
+            "local_heads": 64,
+            "batch": 2,
+            "q_len_per_req": 6,
+            "context_length": 4096,
+            "compress_ratio": 2,
+            **parameters,
+        },
+    )
+    with pytest.raises(BenchmarkCaseError, match="must be a boolean"):
+        dsv41_generator.prepare_dsv41_selected_attention(request, None)
+
+
 @pytest.mark.parametrize(
     "parameters",
     [
