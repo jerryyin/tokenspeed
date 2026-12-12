@@ -424,6 +424,12 @@ def prepare_dsv41_selected_attention(
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
+    ``query_rope`` (with ``output_rope``) times the query's RoPE with the
+    call: ``"separate"`` launches ``rope_inplace`` on the query before the
+    attention (the default serving path), ``"fused"`` calls
+    ``dsv41_selected_attention_qo_rope`` (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE``),
+    whose attention rotates the query in its prologue; the case's
+    registration names that op's kernel.
     """
 
     config = _resolve_config(request)
@@ -475,10 +481,23 @@ def prepare_dsv41_selected_attention(
                 f"DSV4.1 {name} must be a boolean, true only with selected_kernel 'fp8'"
             )
         fp8_steps[name] = value
+    query_rope = parameters.get("query_rope")
+    if query_rope not in (None, "separate", "fused") or (
+        query_rope is not None and not output_rope
+    ):
+        raise _invalid(
+            "DSV4.1 query_rope must be 'separate' or 'fused', with output_rope"
+        )
     spec, kernel = _select(
         request,
         platform,
-        "dsv41_selected_attention_rope" if output_rope else "dsv41_selected_attention",
+        (
+            "dsv41_selected_attention_qo_rope"
+            if query_rope == "fused"
+            else "dsv41_selected_attention_rope"
+            if output_rope
+            else "dsv41_selected_attention"
+        ),
         {"x": torch.bfloat16},
         {} if output_rope else {"flashmla_eligible": False},
     )
@@ -551,6 +570,42 @@ def prepare_dsv41_selected_attention(
                 rope_cos_sin,
             )
 
+        if query_rope is not None:
+            from tokenspeed_kernel.ops.attention import dsv41
+
+            # The forward table the query's RoPE reads; a rotation keeps the
+            # query's norms, so repeated in-place calls do not change the work.
+            query_cos_sin = _randn(
+                (context_length, 64), generator=generator, dtype=torch.float32
+            )
+            attend = invoke_rope
+
+            def invoke_separate() -> object:
+                dsv41.rope_inplace(q, positions, query_cos_sin, None)
+                return attend()
+
+            def invoke_fused() -> object:
+                return kernel(
+                    q,
+                    swa_cache,
+                    swa_slots,
+                    swa_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    config.softmax_scale,
+                    None,
+                    None,
+                    None,
+                    None,
+                    positions,
+                    query_cos_sin,
+                    rope_cos_sin,
+                )
+
+            invoke_rope = invoke_fused if query_rope == "fused" else invoke_separate
+
     def invoke() -> object:
         return kernel(
             q,
@@ -590,6 +645,7 @@ def prepare_dsv41_selected_attention(
             "context_length": context_length,
             "compress_ratio": ratio,
             "output_rope": output_rope,
+            "query_rope": query_rope,
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
             "persistent_max_pieces": max_pieces,
@@ -715,6 +771,9 @@ def _prefill_requests_case(
 ) -> PreparedBenchmark:
     """``prepare_dsv41_dense_prefill`` for a served batch of ``requests``."""
     requests = parse_prefill_requests(request.parameters["requests"])
+    qo_rope = request.parameters.get("qo_rope")
+    if qo_rope not in (None, "separate", "fused"):
+        raise _invalid("DSV4.1 qo_rope must be 'separate' or 'fused'")
     width = config.swa_window + (config.index_topk if ratio else 0)
     spec, _ = _select(
         request,
@@ -733,6 +792,14 @@ def _prefill_requests_case(
     selection = _implemented_value(
         "selection", request.parameters.get("selection", "spread"), _PREFILL_SELECTIONS
     )
+    if qo_rope == "fused":
+        spec, _ = _select(
+            request,
+            platform,
+            "dsv41_selected_attention_qo_rope",
+            {"x": torch.bfloat16},
+            {},
+        )
     layout = prefill_batch_layout(
         requests, config.swa_window, config.index_topk, ratio, "cuda", selection
     )
@@ -756,11 +823,10 @@ def _prefill_requests_case(
         def cast() -> None:
             kv[first_swa:].copy_(swa_bf16.clamp(-448.0, 448.0))
 
+    from tokenspeed_kernel.ops.attention import dsv41
     from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
-    def invoke() -> object:
-        if cast is not None:
-            cast()
+    def attend() -> object:
         return dense_prefill(
             q=q,
             kv=kv,
@@ -774,6 +840,39 @@ def _prefill_requests_case(
             solution=None,
         )
 
+    if qo_rope is not None:
+        # The query's RoPE before the call and the output's inverse RoPE
+        # after it, at the batch's positions; rotations keep the norms, so
+        # repeated in-place calls do not change the work.
+        positions = layout["positions"]
+        table_rows = int(positions.max().item()) + 1
+        query_cos_sin = _randn(
+            (table_rows, 64), generator=generator, dtype=torch.float32
+        )
+        # The inverse table: the same cosines, the negated sines.
+        out_cos_sin = torch.cat((query_cos_sin[:, :32], -query_cos_sin[:, 32:]), dim=1)
+        if qo_rope == "separate":
+            plain = attend
+
+            def attend() -> object:
+                dsv41.rope_inplace(q, positions, query_cos_sin, None)
+                plain()
+                return dsv41.rope_inplace(out, positions, out_cos_sin, None)
+
+        else:
+
+            def attend() -> object:
+                return dsv41.selected_attention_qo_rope(
+                    q, None, None, None, None, None, None, attn_sink,
+                    config.softmax_scale, None, kv, indices, positions,
+                    query_cos_sin, out_cos_sin, out=out,
+                )  # fmt: skip
+
+    def invoke() -> object:
+        if cast is not None:
+            cast()
+        return attend()
+
     return PreparedBenchmark(
         registration=spec,
         invocation=PreparedInvocation(invoke=invoke),
@@ -785,6 +884,7 @@ def _prefill_requests_case(
             "selected_width": width,
             "kv_dtype": kv_dtype,
             "selection": selection,
+            "qo_rope": qo_rope,
             "workspace_rows": rows,
         },
         validation=None,
