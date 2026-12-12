@@ -118,10 +118,11 @@ def test_walk32_compiles_without_spills(pin, rows, short, order):
             f.write(asm)
 
 
-def test_cand32_compiles_without_spills():
+@pytest.mark.parametrize("staged", [False, True])
+def test_cand32_compiles_without_spills(staged):
     walk = _walk32()
     fn = walk.gluon_dsv41_index_cand32_gfx950
-    constants = {"SEG_BLOCKS": 128, "NUM_WARPS": 2}
+    constants = {"SEG_BLOCKS": 128, "NUM_WARPS": 2, "STAGED": staged}
     pointers = {
         "q": "*u8",
         "q_scales": "*u8",
@@ -152,9 +153,9 @@ def test_cand32_compiles_without_spills():
     assert re.search(r"\.vgpr_spill_count:\s+0\b", asm)
     vgprs = int(re.search(r"; NumVgprs: (\d+)", asm).group(1))
     occupancy = int(re.search(r"; Occupancy: (\d+)", asm).group(1))
-    print(f"cand32: {vgprs} VGPRs, occupancy {occupancy}")
+    print(f"cand32 staged={staged}: {vgprs} VGPRs, occupancy {occupancy}")
     if os.environ.get("WALK32_ASM_DIR"):
-        with open(os.path.join(os.environ["WALK32_ASM_DIR"], "cand32.s"), "w") as f:
+        with open(os.path.join(os.environ["WALK32_ASM_DIR"], f"cand32-staged{int(staged)}.s"), "w") as f:
             f.write(asm)
 
 
@@ -497,6 +498,47 @@ def test_cand32_logits_match_reference():
     print(f"cand32: {total} logits, max err/S {worst:.3g}, {equal} bit-equal")
 
 
+def _cand32_staged_equal(x, monkeypatch):
+    """cand32 with TOKENSPEED_CAND32_STAGED=1 and =0: bit-identical logits
+    (NaN-initialised outputs, so every written column is compared)."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
+        dsv41_index_cand32_gfx950,
+    )
+
+    cand = x["candidate_blocks"].to(torch.int32).contiguous()
+    outs = []
+    for staged in ("1", "0"):
+        monkeypatch.setenv("TOKENSPEED_CAND32_STAGED", staged)
+        got = torch.full((cand.shape[0], cand.shape[1] * 8), float("nan"), device="cuda")
+        dsv41_index_cand32_gfx950(
+            x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
+            x["visible"], cand, got,
+        )
+        outs.append(got)
+    assert not outs[0].isnan().any()
+    assert torch.equal(outs[0].view(torch.int32), outs[1].view(torch.int32))
+    return outs[0].numel()
+
+
+def test_cand32_staged_equals_unstaged(monkeypatch):
+    """The staged candidate lookups give the per-tile lookups' logits bit for
+    bit, also with padded (-1), past-visible, unordered and repeated blocks."""
+    _gpu()
+    x = make_inputs(_SMALL, 1, "reindex")
+    n = _cand32_staged_equal(x, monkeypatch)
+    cand = x["candidate_blocks"].clone()
+    g = torch.Generator(device="cuda").manual_seed(5)
+    cand[:, 3::7] = -1
+    cand[:, 5::11] = cand[:, 5::11] + 100000  # past every row's visible keys
+    cand[1::2] = cand[1::2].flip(1)
+    cand[:, 9::13] = cand[:, 2:3]
+    perm = torch.randperm(cand.shape[1], device="cuda", generator=g)
+    cand[::3] = cand[::3][:, perm]
+    x["candidate_blocks"] = cand.contiguous()
+    n += _cand32_staged_equal(x, monkeypatch)
+    print(f"cand32 staged == unstaged: {n} logits")
+
+
 def _served():
     path = os.environ.get("TOKENSPEED_WALK32_CONTEXTS")
     if not path:
@@ -520,8 +562,10 @@ def test_served_two_level(kind):
     print(f"served {kind}: {check_topk(x, candidates)}")
 
 
-def test_served_cand32_logits():
+def test_served_cand32_logits(monkeypatch):
     _gpu()
     x = make_inputs(_served(), 1, "reindex")
     total, worst, equal = check_candidate_logits(x)
     print(f"served cand32: {total} logits, max err/S {worst:.3g}, {equal} bit-equal")
+    n = _cand32_staged_equal(x, monkeypatch)
+    print(f"served cand32 staged == unstaged: {n} logits")
