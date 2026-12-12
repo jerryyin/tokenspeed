@@ -119,6 +119,50 @@ def _store_ids(
 
 
 @gluon.jit
+def _copy_tile(
+    base,
+    page_stride,
+    ids_row,
+    ring_values,
+    ring_scales,
+    ring_slot,
+    ROW_BYTES: gl.constexpr,
+    HALF_BYTES: gl.constexpr,
+    SCALE_PLANE: gl.constexpr,
+    SCALE_BYTES: gl.constexpr,
+    VALUE_DMA: gl.constexpr,
+    SCALE_DMA: gl.constexpr,
+):
+    """``_issue_tile``'s five copies a lane for one cache format (its row,
+    half, scale-plane and scale sizes as constants), not committed."""
+    row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, VALUE_DMA))
+    scale_row_layout: gl.constexpr = gl.SliceLayout(1, SCALE_DMA)
+    slot = gl.maximum(ids_row.load(row_layout), 0)
+    halves = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, VALUE_DMA)))
+    cols = gl.arange(0, 256, layout=gl.SliceLayout(0, gl.SliceLayout(1, VALUE_DMA)))
+    row_base = (slot // 64).to(tl.int64) * page_stride + (slot % 64) * ROW_BYTES
+    offsets = (
+        row_base[:, None, None]
+        + (halves * HALF_BYTES)[None, :, None]
+        + cols[None, None, :]
+    )
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        ring_values.index(ring_slot), base + offsets
+    )
+    s_slot = gl.maximum(ids_row.load(scale_row_layout), 0)
+    s_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, SCALE_DMA))
+    s_base = (
+        (s_slot // 64).to(tl.int64) * page_stride
+        + SCALE_PLANE
+        + (s_slot % 64) * SCALE_BYTES
+    )
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        ring_scales.index(ring_slot),
+        base + s_base[:, None] + (s_cols % SCALE_BYTES)[None, :],
+    )
+
+
+@gluon.jit
 def _issue_tile(
     swa_cache,
     swa_page_stride,
@@ -138,10 +182,15 @@ def _issue_tile(
     GLOBAL_TILES: gl.constexpr,
     VALUE_DMA: gl.constexpr,
     SCALE_DMA: gl.constexpr,
+    BRANCH: gl.constexpr = False,
 ):
     """DMA this split's tile ``tile`` into ring slot ``ring_slot`` and commit
     it as one group: values [64, 2, 256] (a row's two 256-byte halves) and
-    scales [64, 32].
+    scales [64, 32]. ``BRANCH``: the SWA / global choice (uniform: the tile
+    index) as a branch, each side reading its own slot list once with its
+    row sizes as constants (``_copy_tile``), instead of reading both slot
+    lists and selecting a lane at a time; each side issues the same five
+    copies a lane.
 
     SWA rows fill both halves (512 E4M3 bytes) and the first 16 scale bytes;
     global rows fill half 0 (256 E2M1 bytes) and 32 E4M3 scale bytes, and
@@ -155,51 +204,89 @@ def _issue_tile(
     is_swa = absolute < swa_tiles
     row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, VALUE_DMA))
     scale_row_layout: gl.constexpr = gl.SliceLayout(1, SCALE_DMA)
-    swa_tile = gl.minimum(absolute, SWA_TILES - 1)
-    slot = swa_ids.index(swa_tile).load(row_layout)
-    s_slot = swa_ids.index(swa_tile).load(scale_row_layout)
-    base = swa_cache
-    page_stride = swa_page_stride
-    row_bytes = 512
-    half_bytes = 256
-    scale_plane = 64 * 512
-    scale_bytes = 16
-    if HAS_GLOBAL:
-        global_tile = gl.minimum(gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1)
-        slot = gl.where(is_swa, slot, global_ids.index(global_tile).load(row_layout))
-        s_slot = gl.where(
-            is_swa, s_slot, global_ids.index(global_tile).load(scale_row_layout)
+    if BRANCH:
+        swa_copy = is_swa
+        if not HAS_GLOBAL:
+            swa_copy = True
+        if swa_copy:
+            _copy_tile(
+                swa_cache,
+                swa_page_stride,
+                swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)),
+                ring_values,
+                ring_scales,
+                ring_slot,
+                512,
+                256,
+                64 * 512,
+                16,
+                VALUE_DMA,
+                SCALE_DMA,
+            )
+        else:
+            _copy_tile(
+                global_cache,
+                global_page_stride,
+                global_ids.index(
+                    gl.minimum(gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1)
+                ),
+                ring_values,
+                ring_scales,
+                ring_slot,
+                256,
+                0,
+                64 * 256,
+                32,
+                VALUE_DMA,
+                SCALE_DMA,
+            )
+        gl.amd.cdna4.async_copy.commit_group()
+    else:
+        swa_tile = gl.minimum(absolute, SWA_TILES - 1)
+        slot = swa_ids.index(swa_tile).load(row_layout)
+        s_slot = swa_ids.index(swa_tile).load(scale_row_layout)
+        base = swa_cache
+        page_stride = swa_page_stride
+        row_bytes = 512
+        half_bytes = 256
+        scale_plane = 64 * 512
+        scale_bytes = 16
+        if HAS_GLOBAL:
+            global_tile = gl.minimum(gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1)
+            slot = gl.where(is_swa, slot, global_ids.index(global_tile).load(row_layout))
+            s_slot = gl.where(
+                is_swa, s_slot, global_ids.index(global_tile).load(scale_row_layout)
+            )
+            base = gl.where(is_swa, swa_cache, global_cache)
+            page_stride = gl.where(is_swa, swa_page_stride, global_page_stride)
+            row_bytes = gl.where(is_swa, 512, 256)
+            half_bytes = gl.where(is_swa, 256, 0)
+            scale_plane = gl.where(is_swa, 64 * 512, 64 * 256)
+            scale_bytes = gl.where(is_swa, 16, 32)
+        slot = gl.maximum(slot, 0)
+        halves = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, VALUE_DMA)))
+        cols = gl.arange(0, 256, layout=gl.SliceLayout(0, gl.SliceLayout(1, VALUE_DMA)))
+        row_base = (slot // 64).to(tl.int64) * page_stride + (slot % 64) * row_bytes
+        offsets = (
+            row_base[:, None, None]
+            + (halves * half_bytes)[None, :, None]
+            + cols[None, None, :]
         )
-        base = gl.where(is_swa, swa_cache, global_cache)
-        page_stride = gl.where(is_swa, swa_page_stride, global_page_stride)
-        row_bytes = gl.where(is_swa, 512, 256)
-        half_bytes = gl.where(is_swa, 256, 0)
-        scale_plane = gl.where(is_swa, 64 * 512, 64 * 256)
-        scale_bytes = gl.where(is_swa, 16, 32)
-    slot = gl.maximum(slot, 0)
-    halves = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, VALUE_DMA)))
-    cols = gl.arange(0, 256, layout=gl.SliceLayout(0, gl.SliceLayout(1, VALUE_DMA)))
-    row_base = (slot // 64).to(tl.int64) * page_stride + (slot % 64) * row_bytes
-    offsets = (
-        row_base[:, None, None]
-        + (halves * half_bytes)[None, :, None]
-        + cols[None, None, :]
-    )
-    gl.amd.cdna4.async_copy.global_load_to_shared(
-        ring_values.index(ring_slot), base + offsets
-    )
-    s_slot = gl.maximum(s_slot, 0)
-    s_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, SCALE_DMA))
-    s_base = (
-        (s_slot // 64).to(tl.int64) * page_stride
-        + scale_plane
-        + (s_slot % 64) * scale_bytes
-    )
-    gl.amd.cdna4.async_copy.global_load_to_shared(
-        ring_scales.index(ring_slot),
-        base + s_base[:, None] + (s_cols % scale_bytes)[None, :],
-    )
-    gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            ring_values.index(ring_slot), base + offsets
+        )
+        s_slot = gl.maximum(s_slot, 0)
+        s_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, SCALE_DMA))
+        s_base = (
+            (s_slot // 64).to(tl.int64) * page_stride
+            + scale_plane
+            + (s_slot % 64) * scale_bytes
+        )
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            ring_scales.index(ring_slot),
+            base + s_base[:, None] + (s_cols % scale_bytes)[None, :],
+        )
+        gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -540,8 +627,10 @@ def _row_first_tiles(
     HAS_GLOBAL: gl.constexpr,
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
+    BRANCH: gl.constexpr = False,
 ):
-    """The DMAs of the share's first two tiles into ring slots 0 and 1."""
+    """The DMAs of the share's first two tiles into ring slots 0 and 1
+    (``BRANCH``: ``_issue_tile``'s)."""
     value_dma: gl.constexpr = gl.BlockedLayout(
         [1, 1, 16], [2, 2, 16], [8, 1, 1], [2, 1, 0]
     )
@@ -565,6 +654,7 @@ def _row_first_tiles(
         GLOBAL_TILES,
         value_dma,
         scale_dma,
+        BRANCH,
     )
     _issue_tile(
         swa_cache,
@@ -585,6 +675,7 @@ def _row_first_tiles(
         GLOBAL_TILES,
         value_dma,
         scale_dma,
+        BRANCH,
     )
 
 
@@ -1506,9 +1597,11 @@ def _row_tiles_fp8(
     HAS_GLOBAL: gl.constexpr,
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
+    BRANCH: gl.constexpr = False,
 ):
     """``_row_tiles`` with the E4M3 tile: wait for a tile, convert it, issue
-    the tile two ahead, attend; then wait for every copy."""
+    the tile two ahead (``BRANCH``: ``_issue_tile``'s), attend; then wait
+    for every copy."""
     pair_layout: gl.constexpr = _pair_layout(
         gl.to_linear_layout(gl.SliceLayout(1, _QK8), [64])
     )
@@ -1577,6 +1670,7 @@ def _row_tiles_fp8(
             GLOBAL_TILES,
             value_dma,
             scale_dma,
+            BRANCH,
         )
         if absolute < swa_tiles:
             ids_row = swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)).load(
@@ -1769,6 +1863,7 @@ def _waves_row_fp8(
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     EARLY_LOADS: gl.constexpr = False,
+    BRANCH_DMA: gl.constexpr = False,
 ):
     """``_waves_row`` with FP8 operands (see the section comment).
 
@@ -1780,7 +1875,9 @@ def _waves_row_fp8(
     them) is issued before any is waited for, the queries last; loads
     complete in order, so storing the slot lists waits for the lengths and
     slots only. The first two tiles' DMAs then issue right after the slot
-    lists, and the queries are quantized while those DMAs are in flight."""
+    lists, and the queries are quantized while those DMAs are in flight.
+    ``BRANCH_DMA``: the tile DMAs choose the SWA or global cache by a branch
+    (``_issue_tile``'s ``BRANCH``)."""
     ring_linear2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
 
@@ -1918,6 +2015,7 @@ def _waves_row_fp8(
             HAS_GLOBAL,
             SWA_TILES,
             GLOBAL_TILES,
+            BRANCH_DMA,
         )
         if EARLY_LOADS:
             # Keep the first tiles' DMAs ahead of the quantization's waits
@@ -1958,6 +2056,7 @@ def _waves_row_fp8(
             HAS_GLOBAL,
             SWA_TILES,
             GLOBAL_TILES,
+            BRANCH_DMA,
         )
 
     _row_store_fp8(
@@ -2024,6 +2123,8 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     FP8: gl.constexpr = 0,
     # With FP8: the row pass issues every load of its start before any wait.
     FP8_EARLY_LOADS: gl.constexpr = False,
+    # With FP8: the tile DMAs choose the SWA or global cache by a branch.
+    FP8_BRANCH_DMA: gl.constexpr = False,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -2073,6 +2174,7 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             GLOBAL_TILES,
             ROPE_DIM,
             FP8_EARLY_LOADS,
+            FP8_BRANCH_DMA,
         )
     else:
         _waves_row(

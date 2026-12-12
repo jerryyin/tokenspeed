@@ -1634,7 +1634,10 @@ def test_selected_fp8_early_loads_dispatch(monkeypatch, fp8, early, expected):
 
 def _fp8_variant_kwargs(variant):
     """The launcher keywords of an FP8 variant: a set of its opt-in steps."""
-    return {"fp8_early_loads": "early" in variant}
+    return {
+        "fp8_early_loads": "early" in variant,
+        "fp8_branch_dma": "branch" in variant,
+    }
 
 
 def _assert_fp8_variant_compiles(monkeypatch, rows, with_global, with_rope, variant):
@@ -1814,7 +1817,7 @@ def _assert_fp8_variant_graph_replays(variant):
     def run(target, **switches):
         with selected.use_selected_fp8(True), selected.use_selected_fp8_early_loads(
             switches.get("fp8_early_loads", False)
-        ):
+        ), selected.use_selected_fp8_branch_dma(switches.get("fp8_branch_dma", False)):
             return _launch_selected_into(q, sink, segments, target, None)
 
     set_live(705)
@@ -1883,3 +1886,97 @@ def _assert_fp8_variant_no_recompile(variant):
 
 def test_selected_fp8_early_loads_no_recompile_across_rows():
     _assert_fp8_variant_no_recompile(("early",))
+
+
+
+# The FP8 mode's opt-in branch-chosen tile DMAs (fp8_branch_dma,
+# use_selected_fp8_branch_dma, TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA): a
+# tile's SWA / global choice (uniform) by a branch, each side reading its
+# own slot list once. The copies are the same, so the outputs must be
+# bit-identical to the FP8 mode's, alone and with the early loads.
+
+
+def test_selected_fp8_branch_dma_switch_is_off_by_default():
+    selected, _ = _gfx950_selected()
+    import os
+
+    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA", "0") == "1"
+    assert selected._fp8_branch_dma_default is expected
+    with selected.use_selected_fp8_branch_dma(True):
+        assert selected._fp8_branch_dma_default is True
+        with selected.use_selected_fp8_branch_dma(False):
+            assert selected._fp8_branch_dma_default is False
+        assert selected._fp8_branch_dma_default is True
+    assert selected._fp8_branch_dma_default is expected
+
+
+@pytest.mark.parametrize(
+    ("fp8", "early", "branch", "expected"),
+    [
+        (True, False, True, {"FP8": 1, "FP8_BRANCH_DMA": True}),
+        (
+            True,
+            True,
+            True,
+            {"FP8": 1, "FP8_EARLY_LOADS": True, "FP8_BRANCH_DMA": True},
+        ),
+        (True, False, None, {"FP8": 1}),
+        (False, False, True, {}),  # no FP8 mode: the switch does nothing
+    ],
+)
+def test_selected_fp8_branch_dma_dispatch(monkeypatch, fp8, early, branch, expected):
+    """fp8_branch_dma reaches the eight-wave grid kernel as FP8_BRANCH_DMA,
+    and only with the FP8 mode."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(705, 64, True, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args,
+        **rope,
+        waves=True,
+        fp8=fp8,
+        fp8_early_loads=early,
+        fp8_branch_dma=branch,
+    )
+    name, _, kwargs, _ = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert {k: v for k, v in kwargs.items() if k.startswith("FP8")} == expected
+
+
+@pytest.mark.parametrize("variant", [("branch",), ("early", "branch")])
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope"),
+    [(705, True, True), (705, False, True), (705, True, False), (6, True, True)],
+)
+def test_selected_fp8_branch_dma_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope, variant
+):
+    """Compiled for gfx950 without a device, as the FP8 mode's own check."""
+    _assert_fp8_variant_compiles(monkeypatch, rows, with_global, with_rope, variant)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "with_global", "with_rope", "live", "dead_every"),
+    _FP8_VARIANT_SHAPES,
+)
+def test_selected_fp8_branch_dma_is_bit_identical(
+    tokens, with_global, with_rope, live, dead_every
+):
+    """GPU only: the branch-chosen DMAs, alone and with the early loads,
+    change no output bit of the FP8 mode."""
+    _assert_fp8_variants_bit_identical(
+        [("branch",), ("early", "branch")],
+        tokens,
+        with_global,
+        with_rope,
+        live,
+        dead_every,
+    )
+
+
+def test_selected_fp8_branch_dma_graph_replays_other_live_rows():
+    _assert_fp8_variant_graph_replays(("early", "branch"))
+
+
+def test_selected_fp8_branch_dma_no_recompile_across_rows():
+    _assert_fp8_variant_no_recompile(("early", "branch"))

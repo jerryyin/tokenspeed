@@ -55,6 +55,7 @@ __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
     "selected_waves_plan",
     "use_selected_fp8",
+    "use_selected_fp8_branch_dma",
     "use_selected_fp8_early_loads",
     "use_selected_persistent",
     "use_selected_waves",
@@ -99,6 +100,11 @@ _fp8_default = os.environ.get(_FP8_ENV, "0") == "1"
 # the first tiles' DMAs ahead of the query quantization. Same arithmetic.
 _FP8_EARLY_LOADS_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS"
 _fp8_early_loads_default = os.environ.get(_FP8_EARLY_LOADS_ENV, "0") == "1"
+# The FP8 mode's opt-in branch-chosen tile DMAs (selected_waves.py,
+# _issue_tile's BRANCH): the SWA / global choice of a tile (uniform) by a
+# branch, one slot list read a tile, the row sizes constant. Same copies.
+_FP8_BRANCH_DMA_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA"
+_fp8_branch_dma_default = os.environ.get(_FP8_BRANCH_DMA_ENV, "0") == "1"
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -159,6 +165,20 @@ def use_selected_fp8_early_loads(enabled):
         yield
     finally:
         _fp8_early_loads_default = saved
+
+
+@contextlib.contextmanager
+def use_selected_fp8_branch_dma(enabled):
+    """Make FP8-mode launches that pass no ``fp8_branch_dma`` choose (or
+    not) each tile DMA's cache by a branch inside the block; the default is
+    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` at import (off unless "1").
+    It applies only where the FP8 mode runs."""
+    global _fp8_branch_dma_default
+    saved, _fp8_branch_dma_default = _fp8_branch_dma_default, bool(enabled)
+    try:
+        yield
+    finally:
+        _fp8_branch_dma_default = saved
 
 
 @contextlib.contextmanager
@@ -1723,6 +1743,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     persistent=None,
     fp8=None,
     fp8_early_loads=None,
+    fp8_branch_dma=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
@@ -1745,6 +1766,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1`` /
     ``use_selected_fp8_early_loads(True)``) makes that mode issue every load
     of a row's start before any wait (same arithmetic, same output bits).
+    ``fp8_branch_dma=True`` (or ``None`` with
+    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA=1`` /
+    ``use_selected_fp8_branch_dma(True)``) makes it choose each tile DMA's
+    cache by a branch (the same copies, the same output bits).
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
@@ -1910,6 +1935,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             _persistent_default if persistent is None else persistent,
             _fp8_default if fp8 is None else fp8,
             _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
+            _fp8_branch_dma_default if fp8_branch_dma is None else fp8_branch_dma,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -2039,10 +2065,12 @@ def _launch_waves(
     persistent=False,
     fp8=False,
     fp8_early_loads=False,
+    fp8_branch_dma=False,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
     its FP8 operand mode (``fp8_early_loads``: with every load of a row's
-    start issued before any wait)."""
+    start issued before any wait; ``fp8_branch_dma``: each tile DMA's cache
+    chosen by a branch)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2127,6 +2155,7 @@ def _launch_waves(
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
         **({"FP8": 1} if fp8 else {}),
         **({"FP8_EARLY_LOADS": True} if fp8 and fp8_early_loads else {}),
+        **({"FP8_BRANCH_DMA": True} if fp8 and fp8_branch_dma else {}),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )
