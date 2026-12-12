@@ -150,6 +150,36 @@ V41_CACHE_FORMATS: Mapping[str, V41CacheFormat] = {
         },
         dspark_lcm_block_bytes=1_695_744,
     ),
+    # Opt-in (TOKENSPEED_DSV41_KV_E4M3=1, gfx950): the SWA and global KV rows
+    # as 512 E4M3 codes at unit scale, no scale bytes -- vLLM's per-tensor
+    # FP8 rows, which the FP8 selected attention DMAs straight into its MFMA
+    # tiles instead of converting each tile. Index rows stay the checkpoint's.
+    # The global rows grow from 288 to 512 bytes: a global token costs 1,480
+    # parent bytes instead of 900 (920 with DSpark), so a pool of the same
+    # bytes holds about 38 % fewer tokens. Two (three with DSpark) SWA pages
+    # a parent keep every group within 5 % padding at these widths.
+    "v41_e4m3": V41CacheFormat(
+        swa_kernel_format="swa_e4m3",
+        global_kernel_format="global_e4m3",
+        index_kernel_format="index",
+        swa_row_bytes=512,
+        global_row_bytes=512,
+        index_row_bytes=68,
+        group_packing={
+            V41_SWA_GROUP_ID: 2,
+            V41_GLOBAL_R2_GROUP_ID: 24,
+            V41_GLOBAL_R1_GROUP_ID: 72,
+            V41_COMPRESSOR_TAIL_GROUP_ID: 111,
+        },
+        lcm_block_bytes=2_727_936,
+        dspark_group_packing={
+            V41_SWA_GROUP_ID: 3,
+            V41_GLOBAL_R2_GROUP_ID: 40,
+            V41_GLOBAL_R1_GROUP_ID: 120,
+            V41_COMPRESSOR_TAIL_GROUP_ID: 185,
+        },
+        dspark_lcm_block_bytes=4_546_560,
+    ),
 }
 
 

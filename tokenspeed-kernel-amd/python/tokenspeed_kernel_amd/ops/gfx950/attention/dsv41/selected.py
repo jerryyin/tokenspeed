@@ -57,6 +57,9 @@ __all__ = [
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
+# E4M3 rows at unit scale (the opt-in cache format TOKENSPEED_DSV41_KV_E4M3=1
+# selects; both caches): read through the portable gather (_e4m3_portable).
+_E4M3_ROW_BYTES = 512
 _PAGE_ROWS = 64
 _HEAD_DIM = 512
 _BLOCK_H = 16
@@ -1630,7 +1633,15 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         raise ValueError("all tensors must share a CUDA/ROCm device")
     if attn_sink.shape != (q.shape[1],) or attn_sink.dtype != torch.float32:
         raise ValueError("attn_sink must be FP32 [heads]")
-    _cache(swa_cache, _SWA_ROW_BYTES, "swa")
+    # E4M3 rows (512 bytes, unit scale) in both caches, or the V4.1 rows.
+    e4m3 = (
+        swa_cache is not None
+        and swa_cache.ndim == 3
+        and (swa_cache.shape[2] == _E4M3_ROW_BYTES)
+    )
+    swa_row_bytes = _E4M3_ROW_BYTES if e4m3 else _SWA_ROW_BYTES
+    global_row_bytes = _E4M3_ROW_BYTES if e4m3 else _GLOBAL_ROW_BYTES
+    _cache(swa_cache, swa_row_bytes, "swa")
     if swa_slots.ndim != 2 or swa_slots.shape[0] != q.shape[0]:
         raise ValueError("slots must have one row per query")
     _integers(swa_slots, swa_slots.shape, "slots")
@@ -1644,7 +1655,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     else:
         if global_slots is None or global_lens is None:
             raise ValueError("global cache requires global slots and lengths")
-        _cache(global_cache, _GLOBAL_ROW_BYTES, "global")
+        _cache(global_cache, global_row_bytes, "global")
         if global_slots.ndim != 2 or global_slots.shape[0] != q.shape[0]:
             raise ValueError("slots must have one row per query")
         _integers(global_slots, global_slots.shape, "slots")
@@ -1681,6 +1692,31 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         global_capacity = 0
         global_page_stride = 0
         global_slot_stride = 0
+
+    if e4m3:
+        # The portable gather (exact: E4M3 codes at unit scale) and dense
+        # attention read E4M3 rows; main's kernel reads only the V4.1 rows.
+        if quant_out:
+            raise ValueError("FP8 output needs the V4.1 cache rows")
+        if query_rope:
+            # Rotated in a copy: q stays unrotated, as this module's kernel
+            # leaves it.
+            q = rope_inplace(q.clone(), rope_positions, query_cos_sin)
+        return _e4m3_portable(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache if has_global else None,
+            global_slots if has_global else None,
+            global_lens if has_global else None,
+            sink,
+            scale,
+            out,
+            query_chunk_size,
+            rope_positions,
+            rope_cos_sin,
+        )
 
     fp8 = _fp8_default if fp8 is None else fp8
     if waves is None:
@@ -1829,6 +1865,47 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             QUANT_OUT=quant_out,
             num_warps=4,
         )
+    return out
+
+
+def _e4m3_portable(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    sink,
+    scale,
+    out,
+    query_chunk_size,
+    rope_positions,
+    rope_cos_sin,
+):
+    """E4M3 cache rows: the portable bounded gather into BF16 rows (exact:
+    E4M3 codes at unit scale) and dense attention, then the output RoPE in
+    place."""
+    from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as portable
+
+    out = portable._paged_selected_attention(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        sink,
+        scale,
+        out,
+        query_chunk_size,
+        None,
+        portable._triton_compact_attention,
+    )
+    if rope_cos_sin is not None:
+        rope_inplace(out, rope_positions, rope_cos_sin, None)
     return out
 
 

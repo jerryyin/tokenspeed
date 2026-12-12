@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -102,6 +103,38 @@ def v41_index_route_defaults(
         and 0 < max_bs <= V41_INDEX_ROUTE_MAX_DECODE_REQUESTS
     )
     return ("auto" if decode else "off", "auto")
+
+
+V41_KV_E4M3_ENV = "TOKENSPEED_DSV41_KV_E4M3"
+
+
+def v41_e4m3_cache_format(server_args) -> str | None:
+    """``"v41_e4m3"`` when ``TOKENSPEED_DSV41_KV_E4M3=1`` (read once, at server
+    start: the format sizes the cache), else None.
+
+    The SWA and global KV rows are then 512 E4M3 codes at unit scale (vLLM's
+    per-tensor FP8 rows, saturating at +-448), which gfx950's FP8 selected
+    attention DMAs into its MFMA tiles without a conversion and the FP8
+    prefill workspace copies without a cast. Every V4.1 reader of the rows
+    reads the format by its row width (the portable codec, the gfx950
+    selected attention: in place in the FP8 mode, gathered elsewhere). The
+    combinations without a reader are refused here: other targets (Hopper's
+    and Blackwell's native kernels read their own rows) and KV parallelism
+    (its history exchange is unmeasured with these rows).
+    """
+    if os.environ.get(V41_KV_E4M3_ENV, "0") != "1":
+        return None
+    if not current_platform().is_cdna4:
+        raise ValueError(
+            f"{V41_KV_E4M3_ENV}=1 (E4M3 attention KV rows) needs gfx950: "
+            "other targets' native attention reads only their own rows"
+        )
+    if server_args.mapping.attn.kvp_size > 1:
+        raise ValueError(
+            f"{V41_KV_E4M3_ENV}=1 (E4M3 attention KV rows) does not support "
+            "KV parallelism (--kv-parallel-size > 1)"
+        )
+    return "v41_e4m3"
 
 
 @dataclass(kw_only=True)
@@ -274,7 +307,10 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             # reader exists for them. Hopper's FlashMLA reads the V4 layout but
             # not V4.1, and the portable kernels read either, so sm90 stores the
             # wider V4 rows and trades token capacity for the native reader.
-            cache_format="v4" if current_platform().is_hopper else "v41",
+            # TOKENSPEED_DSV41_KV_E4M3=1 opts gfx950 into E4M3 rows at unit
+            # scale (v41_e4m3_cache_format).
+            cache_format=v41_e4m3_cache_format(server_args)
+            or ("v4" if current_platform().is_hopper else "v41"),
             index_route_defaults=v41_index_route_defaults(
                 server_args, kwargs["context_len"], kwargs["max_bs"]
             ),

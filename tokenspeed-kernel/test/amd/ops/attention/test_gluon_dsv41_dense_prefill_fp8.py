@@ -372,3 +372,61 @@ def test_fp8_prefill_kv_slice_does_not_recompile(kv8_past_2gib: torch.Tensor) ->
             override=None, solution=None,
         )  # fmt: skip
     _check(actual, q, short, indices, lens, sink, 512**-0.5)
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "requests, ratio",
+    [("4000:64,100:37", 2), ("7872:128,0:300", 1), ("200:96,9000:160", 0)],
+)
+def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
+    """The FP8 prefill's workspace from E4M3 cache rows (TOKENSPEED_DSV41_KV_E4M3=1:
+    the history gather copies the codes, the SWA keys' cast is exact) against
+    the reference over those values (_check: P's bound and cosine >= 0.995),
+    and both workspaces -- from the E4M3 rows and from the V4.1 rows (FP4
+    global rows gathered and cast to E4M3, MXFP8 SWA rows cast to unit
+    scale) -- against the exact attention over the BF16 rows: the E4M3 rows
+    round each value once, so their output is at least as close."""
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(11)
+    pairs = [tuple(int(x) for x in r.split(":")) for r in requests.split(",")]
+    layout = prefill_batch_layout(pairs, 128, 512, ratio, device)
+    indices = layout["indices"]
+    tokens, width = indices.shape
+    rows = layout["workspace_rows"]
+    q = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device, generator=g)
+    sink = torch.randn(64, dtype=torch.float32, device=device, generator=g)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    scale = 512**-0.5
+    bf16_rows = torch.randn((rows, 512), device=device, generator=g).to(torch.bfloat16)
+    slots = torch.arange(rows, device=device)
+    pages = (rows + 63) // 64
+
+    def workspace(fmt):
+        width_bytes = {"global": 288, "swa": 528, "global_e4m3": 512, "swa_e4m3": 512}
+        cache = torch.zeros(
+            (pages, 64, width_bytes[fmt]), dtype=torch.uint8, device=device
+        )
+        dsv41.cache_scatter(bf16_rows, cache, slots, fmt)
+        out = torch.empty((rows, 512), dtype=torch.float8_e4m3fn, device=device)
+        return dsv41.cache_gather(cache, slots, fmt, out)
+
+    # The history rows come from the global cache, the SWA keys from the
+    # SWA cache; one format each per workspace, as the backend fills it.
+    history = layout["workspace_history_rows"]
+    kv_e4m3 = workspace("global_e4m3")
+    kv_v41 = workspace("global")
+    if history < rows:
+        kv_e4m3[history:] = workspace("swa_e4m3")[history:]
+        kv_v41[history:] = workspace("swa")[history:]
+    results = {}
+    for name, kv8 in (("e4m3", kv_e4m3), ("v41", kv_v41)):
+        actual = dsv41.selected_attention(
+            q, None, None, None, None, None, None, sink, scale, None, tokens, None,
+            kv8[:, None, :], indices, lse=None,
+        )  # fmt: skip
+        _check(actual, q, kv8, indices, lens, sink, scale)
+        exact, _ = _attend(q.float(), bf16_rows.float(), indices, lens, sink, scale)
+        results[name] = float((actual.float() - exact).norm() / exact.norm())
+    assert results["e4m3"] <= results["v41"], results
+    assert results["e4m3"] <= 0.1, results

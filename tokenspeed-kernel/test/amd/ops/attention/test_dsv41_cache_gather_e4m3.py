@@ -70,3 +70,40 @@ def test_cache_gather_e4m3_equals_rounded_bf16_gather(rows: int, aligned: bool) 
     fp8 = dsv41.cache_gather(cache, slots, "global", out.view(rows, 512))
     expected = bf16.float().clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
     assert torch.equal(fp8.view(torch.uint8), expected.view(torch.uint8))
+
+
+@needs_gfx950
+@pytest.mark.parametrize("rows", [1, 64, 1000, 4097])
+def test_e4m3_cache_rows_gather_as_their_codes(rows: int) -> None:
+    """E4M3 cache rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's
+    ``global_e4m3`` / ``swa_e4m3``) reach the E4M3 workspace as their codes,
+    bit for bit (no cast left), and the BF16 workspace as their exact values;
+    invalid slots read zero."""
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(rows)
+    pages = (rows + 63) // 64 + 2
+    for fmt in ("global_e4m3", "swa_e4m3"):
+        storage = torch.zeros((pages, 64 * 512 + 512), dtype=torch.uint8, device=device)
+        cache = storage[:, : 64 * 512].view(pages, 64, 512)
+        values = torch.randn((pages * 64, 512), device=device, generator=g) * 2.0 ** (
+            torch.randint(-12, 10, (pages * 64, 1), device=device, generator=g).float()
+        )
+        dsv41.cache_scatter(
+            values.to(torch.bfloat16),
+            cache,
+            torch.arange(pages * 64, device=device),
+            fmt,
+        )
+        slots = torch.randperm(pages * 64, device=device, generator=g)[:rows]
+        slots[::7] = -1
+        codes = cache.reshape(-1, 512)[slots.clamp_min(0)]
+        codes[slots < 0] = 0
+        fp8 = dsv41.cache_gather(
+            cache,
+            slots,
+            fmt,
+            torch.empty((rows, 512), dtype=torch.float8_e4m3fn, device=device),
+        )
+        assert torch.equal(fp8.view(torch.uint8), codes)
+        bf16 = dsv41.cache_gather(cache, slots, fmt, None)
+        assert torch.equal(bf16, codes.view(torch.float8_e4m3fn).to(torch.bfloat16))

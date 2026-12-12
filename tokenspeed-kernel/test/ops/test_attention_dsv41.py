@@ -41,6 +41,9 @@ _LAYOUTS = {
     "global": (512, 16, 256, 288),
     "index": (128, 32, 64, 68),
     "swa": (512, 32, 512, 528),
+    # E4M3 at unit scale, no scale bytes (TOKENSPEED_DSV41_KV_E4M3=1).
+    "swa_e4m3": (512, 512, 512, 512),
+    "global_e4m3": (512, 512, 512, 512),
 }
 
 
@@ -1051,7 +1054,7 @@ def test_optional_snapshot_quantization_oracle(device):
         )
 
 
-@pytest.mark.parametrize("fmt", ["swa", "swa_v4"])
+@pytest.mark.parametrize("fmt", ["swa", "swa_v4", "swa_e4m3"])
 @pytest.mark.parametrize("normalize", [False, True])
 def test_fused_swa_matches_rope_quantization_and_page_bytes(device, fmt, normalize):
     from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
@@ -1097,8 +1100,11 @@ def test_fused_swa_matches_rope_quantization_and_page_bytes(device, fmt, normali
         torch.testing.assert_close(cache, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("fmt", ["swa", "swa_e4m3"])
 @pytest.mark.parametrize("heads_out", [None, 16])
-def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, heads_out):
+def test_rope_pad_query_swa_scatter_matches_the_separate_operations(
+    device, heads_out, fmt
+):
     """The decode query's RoPE and the SWA rows' write in one launch equal
     rope_pad_query and swa_rope_scatter on the same rows, bit for bit."""
     generator = torch.Generator(device=device).manual_seed(11)
@@ -1114,16 +1120,17 @@ def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, head
     rope = _rope_table(device)
     # A slot on page 0 (the pad page) writes nothing.
     slots = torch.tensor([64, 65, 130, 0, 191, 255], device=device)
-    cache = torch.zeros((4, 64, 528), device=device, dtype=torch.uint8)
+    width = implementation._LAYOUTS[fmt][3]
+    cache = torch.zeros((4, 64, width), device=device, dtype=torch.uint8)
     expected = cache.clone()
     want = dsv41.rope_pad_query(query, positions, rope, None)
     if heads_out is not None:
         want = want[:, :heads_out].contiguous()
     dsv41.swa_rope_scatter(
-        swa, positions, rope, expected, slots, "swa", None, weight, 1e-6
+        swa, positions, rope, expected, slots, fmt, None, weight, 1e-6
     )
     got = dsv41.rope_pad_query_swa_scatter(
-        query, positions, rope, swa, positions, rope, cache, slots, "swa",
+        query, positions, rope, swa, positions, rope, cache, slots, fmt,
         weight, 1e-6, heads_out, None,
     )  # fmt: skip
     assert torch.equal(got, want)
@@ -1230,29 +1237,33 @@ def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
             )
 
 
-def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):
+@pytest.mark.parametrize("fmt", ["swa", "swa_e4m3"])
+def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device, fmt):
     values = torch.randn(8, 640, device=device, dtype=torch.bfloat16)[:, 128:]
     positions = torch.arange(8, device=device)
     slots = positions + 8 * 64
     rope = _rope_table(device, positions=8)
     rotated = dsv41.rope_inplace(values.clone(), positions, rope, None)
-    initial = _make_cache(torch.randn(9 * 64, 512, device=device).bfloat16(), "swa")
+    initial = _make_cache(torch.randn(9 * 64, 512, device=device).bfloat16(), fmt)
     # Page 8 begins past 2**31 bytes even though its index and stride fit int32.
     cache = torch.empty_strided(
-        initial.shape, (2**28 + 16, 528, 1), dtype=initial.dtype, device=device
+        initial.shape,
+        (2**28 + 16, _LAYOUTS[fmt][3], 1),
+        dtype=initial.dtype,
+        device=device,
     )
     current = torch.empty_like(values)
     descriptor = torch.zeros(6, dtype=torch.int64, device=device)
 
     def publish(cache_pages, rows):
-        dsv41.snapshot_swa_prefix(cache_pages, descriptor, "swa")
+        dsv41.snapshot_swa_prefix(cache_pages, descriptor, fmt)
         dsv41.swa_rope_scatter(
             values[:rows],
             positions[:rows],
             rope,
             cache_pages,
             slots[:rows],
-            "swa",
+            fmt,
             current[:rows],
             None,
             0.0,
@@ -1284,11 +1295,11 @@ def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):
                 ]
             )
         )
-        expected_prefix = dsv41.cache_gather(initial, prefix, "swa", None)
+        expected_prefix = dsv41.cache_gather(initial, prefix, fmt, None)
         expected_cache = initial.clone()
-        dsv41.cache_scatter(rotated[:live], expected_cache, slots[:live], "swa")
+        dsv41.cache_scatter(rotated[:live], expected_cache, slots[:live], fmt)
         expected_current = dsv41.cache_gather(
-            expected_cache, slots[:prefill], "swa", None
+            expected_cache, slots[:prefill], fmt, None
         )
         cache.copy_(initial)
         current.fill_(-7)
@@ -3234,3 +3245,88 @@ def test_normalize_candidate_blocks_warmup_covers_all_block_buckets(device):
             assert torch.equal(normalized[0, :count], expected_row)
             assert torch.all(normalized[0, count:] == -1)
             assert torch.all(ends == count * 8)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_e4m3_swa_insert_matches_the_torch_rounding(device, normalize):
+    """The E4M3 SWA writer (``swa_rope_scatter`` with ``swa_e4m3``) stores,
+    bit for bit, the torch reference of its rounding: the BF16 row after
+    kv_norm (BF16-rounded, as the V4.1 writer) and RoPE (BF16), saturated at
+    +-448 and rounded to nearest even E4M3 at unit scale -- vLLM's
+    rope_fp8_kv_insert rows from the same BF16 rotation. Large rows check the
+    saturation; ``out`` holds the stored values."""
+    from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
+
+    generator = torch.Generator(device=device).manual_seed(7)
+    rows = 300
+    values = torch.randn(
+        rows, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    values[:20] *= 1000  # past E4M3's 448 without the norm
+    values[20:40] *= 1e-3  # E4M3 subnormals
+    positions = torch.randint(
+        0, 4096, (rows,), device=device, dtype=torch.int64, generator=generator
+    )
+    angles = torch.rand(4096, 32, device=device, generator=generator) * 6.3
+    rope = torch.cat((angles.cos(), angles.sin()), -1)
+    weight = (
+        torch.randn(512, device=device, dtype=torch.bfloat16, generator=generator)
+        if normalize
+        else None
+    )
+    slots = 64 + torch.randperm(rows, device=device, generator=generator)
+    slots[3] = -1
+    cache = torch.zeros((6, 64, 512), device=device, dtype=torch.uint8)
+    out = torch.empty_like(values)
+    dsv41.swa_rope_scatter(
+        values, positions, rope, cache, slots, "swa_e4m3", out, weight, 1e-6
+    )
+    rows_bf16 = values
+    if normalize:
+        x = values.float()
+        rstd = torch.rsqrt(x.square().sum(-1, keepdim=True) / 512 + 1e-6)
+        rows_bf16 = (x * rstd * weight.float()).bfloat16()
+    rotated = rope_inplace(rows_bf16.clone(), positions, rope, None)
+    expected = rotated.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+    live = slots >= 0
+    stored = cache.view(-1, 512)[slots.clamp_min(0)][live]
+    want = expected.view(torch.uint8)[live]
+    if normalize:
+        # The norm's FP32 sum order is the kernel's, not torch's: a row's
+        # BF16 normalized values can differ in their last bit, so a code may
+        # differ by one step where that bit crosses a rounding boundary.
+        step = (stored.view(torch.int8).int() - want.view(torch.int8).int()).abs()
+        assert int(step.max()) <= 1
+        assert float((step > 0).float().mean()) < 1e-3
+        # out holds the stored values.
+        restored = cache.view(-1, 512)[slots.clamp_min(0)].view(torch.float8_e4m3fn)
+        assert torch.equal(out[live], restored[live].float().bfloat16())
+    else:
+        assert torch.equal(stored, want)
+        assert torch.equal(out, expected.float().bfloat16())
+        assert int((expected.float().abs() == 448).sum()) > 0
+    assert not cache[0].any()
+
+
+def test_e4m3_global_insert_matches_the_torch_rounding(device):
+    """The E4M3 global writer (``cache_scatter`` with ``global_e4m3``) stores
+    the torch reference's codes bit for bit, page-planar at their slots, and
+    ``cache_gather`` reads them back exactly (BF16 and E4M3 outputs)."""
+    generator = torch.Generator(device=device).manual_seed(9)
+    rows = 200
+    values = torch.randn(
+        rows, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    values[:10] *= 1000
+    slots = torch.randperm(4 * 64, device=device, generator=generator)[:rows]
+    storage = torch.zeros((4, 64 * 512 + 256), device=device, dtype=torch.uint8)
+    cache = storage[:, : 64 * 512].view(4, 64, 512)
+    dsv41.cache_scatter(values, cache, slots, "global_e4m3")
+    packed, decoded = torch_dsv41_cache_quantize(values, "global_e4m3")
+    assert torch.equal(cache.reshape(-1, 512)[slots].cpu(), packed)
+    assert not storage[:, 64 * 512 :].any()
+    back = dsv41.cache_gather(cache, slots, "global_e4m3", None)
+    assert torch.equal(back.float().cpu(), decoded)
+    fp8 = torch.empty((rows, 512), device=device, dtype=torch.float8_e4m3fn)
+    dsv41.cache_gather(cache, slots, "global_e4m3", fp8)
+    assert torch.equal(fp8.view(torch.uint8).cpu(), packed)

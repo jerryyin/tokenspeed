@@ -81,12 +81,18 @@ _LAYOUTS = {
     "swa_v4": (512, 64, 448, 584, 448),
     "global_v4": (512, 64, 448, 584, 448),
     "index_v4": (128, 128, 128, 132, 128),
+    # E4M3 at unit scale (saturating at +-448), no scale bytes: vLLM's
+    # per-tensor FP8 rows, which the gfx950 FP8 selected attention reads
+    # straight into its MFMA tiles (TOKENSPEED_DSV41_KV_E4M3=1). GROUP == D
+    # and SCALE_BYTES == 0 select the unit-scale paths below.
+    "swa_e4m3": (512, 512, 512, 512, 512),
+    "global_e4m3": (512, 512, 512, 512, 512),
 }
 # The op signature carries paged fields, not a format name, so both solutions
 # read the encoding off the row width. Each role has one width per format.
 _PAGED_FORMATS = {
-    "swa": {528: "swa", 584: "swa_v4"},
-    "global": {288: "global", 584: "global_v4"},
+    "swa": {528: "swa", 584: "swa_v4", 512: "swa_e4m3"},
+    "global": {288: "global", 584: "global_v4", 512: "global_e4m3"},
     "index": {68: "index", 132: "index_v4"},
 }
 _CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
@@ -181,7 +187,20 @@ def _pack_kernel(
     # gather's output offset; the cache side is already 64-bit through slot.
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Slots + row * SS).to(tl.int64) if SCATTER else row
-    if slot >= 0 and slot < CAPACITY:
+    if SCALE_BYTES == 0:
+        if slot >= 0 and slot < CAPACITY:
+            # E4M3 rows at unit scale: one saturating RNE conversion, no scales.
+            d = tl.arange(0, D)
+            x = tl.load(X + row * XS0 + d * XS1).to(tl.float32)
+            encoded = (
+                tl.clamp(x, -448.0, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            )
+            base = C + (slot // PAGE_ROWS) * CP
+            tl.store(
+                base + _planar_offset((slot % PAGE_ROWS) * D + d, CR, CB, D),
+                encoded,
+            )
+    elif slot >= 0 and slot < CAPACITY:
         # V4 rows keep their trailing RoPE dims unquantized, so the scale groups
         # past QUANTIZED cover BF16 data. Their scale bytes are never read back;
         # scaling the whole row keeps one reduction and one divide for both
@@ -312,7 +331,13 @@ def _gather_kernel(
     ROW_BYTES: tl.constexpr = DATA_BYTES + SCALE_BYTES
     data_byte = page_row * DATA_BYTES + tl.where(VALUES == D, d, d // 2)
     scale_byte_offset = PAGE_ROWS * DATA_BYTES + page_row * SCALE_BYTES + d // GROUP
-    if FORMAT == "global" or FORMAT == "index":
+    if SCALE_BYTES == 0:
+        # E4M3 rows at unit scale: the codes are the values.
+        byte = tl.load(
+            base + _planar_offset(page_row * D + d, CR, CB, ROW_BYTES), valid, other=0
+        )
+        value = byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    elif FORMAT == "global" or FORMAT == "index":
         byte = tl.load(
             base + _planar_offset(data_byte, CR, CB, ROW_BYTES), valid, other=0
         )
@@ -1136,6 +1161,11 @@ def _paged_selected_attention(
         if global_slots is None or global_lens is None:
             raise ValueError("global cache requires global slots and lengths")
         segments.append((global_cache, global_slots, global_lens, "global"))
+    # Each field's row width names its format (FP4/MXFP8, V4, or E4M3).
+    segments = [
+        (cache, slots, lens, _paged_format(cache, role))
+        for cache, slots, lens, role in segments
+    ]
     for cache, slots, lens, fmt in segments:
         _cache(cache, fmt)
         if slots.ndim != 2 or slots.shape[0] != q.shape[0]:
@@ -2098,18 +2128,26 @@ def _swa_rope_insert_row(
     GROUPS: tl.constexpr = 512 // GROUP
     ROPE_BYTES: tl.constexpr = (512 - VALUES) * 2
     DATA_BYTES: tl.constexpr = VALUES + ROPE_BYTES
-    values = tl.reshape(rotated.to(tl.float32), (GROUPS, GROUP))
-    amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
-    # Use the same IEEE exponent rule as the portable cache codec.
-    exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
-    scale = (exponent << 23).to(tl.float32, bitcast=True)
-    if ASCEND:
-        quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(
-            tl.float8e4nv
-        )
+    if SCALE_BYTES == 0:
+        # E4M3 rows at unit scale (vLLM's rope_fp8_kv_insert rows, from the
+        # BF16-rounded rotation): one saturating RNE conversion, no scales.
+        scale = tl.full((GROUPS,), 1.0, tl.float32)
+        quantized = tl.clamp(rotated.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
     else:
-        inv_scale = _ue8m0_inverse(exponent)
-        quantized = tl.reshape(values * inv_scale[:, None], (512,)).to(tl.float8e4nv)
+        values = tl.reshape(rotated.to(tl.float32), (GROUPS, GROUP))
+        amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
+        # Use the same IEEE exponent rule as the portable cache codec.
+        exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
+        scale = (exponent << 23).to(tl.float32, bitcast=True)
+        if ASCEND:
+            quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(
+                tl.float8e4nv
+            )
+        else:
+            inv_scale = _ue8m0_inverse(exponent)
+            quantized = tl.reshape(values * inv_scale[:, None], (512,)).to(
+                tl.float8e4nv
+            )
     if HAS_OUT:
         write_out = True
         if PREFILL_COUNTS is not None:
@@ -2140,12 +2178,13 @@ def _swa_rope_insert_row(
         rope_byte = CACHE + page * C0 + row * DATA_BYTES + VALUES + (d - VALUES) * 2
         tl.store(rope_byte, (word & 0xFF).to(tl.uint8), live & (d >= VALUES))
         tl.store(rope_byte + 1, (word >> 8).to(tl.uint8), live & (d >= VALUES))
-    s = tl.arange(0, SCALE_BYTES)
-    tl.store(
-        CACHE + page * C0 + P * DATA_BYTES + row * SCALE_BYTES + s,
-        tl.where(s < VALUES // GROUP, exponent, 0).to(tl.uint8),
-        live,
-    )
+    if SCALE_BYTES > 0:
+        s = tl.arange(0, SCALE_BYTES)
+        tl.store(
+            CACHE + page * C0 + P * DATA_BYTES + row * SCALE_BYTES + s,
+            tl.where(s < VALUES // GROUP, exponent, 0).to(tl.uint8),
+            live,
+        )
 
 
 @register_kernel(

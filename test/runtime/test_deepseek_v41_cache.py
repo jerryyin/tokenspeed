@@ -1934,7 +1934,7 @@ def test_pd_contract_describes_every_group_and_field(dspark):
     }
 
 
-@pytest.mark.parametrize("cache_format", ["v41", "v4"])
+@pytest.mark.parametrize("cache_format", ["v41", "v4", "v41_e4m3"])
 @pytest.mark.parametrize("dspark", [False, True])
 def test_every_cache_format_packs_to_the_plane_it_declares(cache_format, dspark):
     """Each format's frozen packing must be what the planner derives from it."""
@@ -8063,3 +8063,98 @@ def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
         meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
     )
     assert after_end is not refreshed
+
+
+@pytest.fixture
+def e4m3_rows(monkeypatch):
+    """The backend tests' fixtures with TOKENSPEED_DSV41_KV_E4M3=1's rows:
+    the SWA and global caches hold E4M3 codes at unit scale (gfx950 only)."""
+    if not torch.cuda.is_available() or not current_platform().is_cdna4:
+        pytest.skip("E4M3 attention KV rows are gfx950 only")
+    original = _config
+
+    def config(device):
+        attn = original(device)
+        spec = attn.component(DeepseekV41Config)
+        return replace(attn, components=(replace(spec, cache_format="v41_e4m3"),))
+
+    monkeypatch.setitem(globals(), "_config", config)
+    assert _backend("cpu", 2).swa_format == "swa_e4m3"
+
+
+def test_gpu_e4m3_rows_joint_attention_and_reindex_reuse(e4m3_rows):
+    """The backend's prefill attention and reindex reuse over E4M3 rows, as
+    test_gpu_quantized_joint_attention_and_reindex_reuse over the V4.1 rows
+    (its reference rounds through the backend's own formats)."""
+    test_gpu_quantized_joint_attention_and_reindex_reuse()
+
+
+@pytest.mark.parametrize("layer", [0, 20])
+def test_gpu_e4m3_rows_prefill_fp8_workspace(e4m3_rows, monkeypatch, layer):
+    """The FP8 prefill over E4M3 rows: the history gather copies the codes."""
+    test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer)
+
+
+@pytest.mark.parametrize("verify_width", [1, 5])
+def test_gpu_e4m3_rows_decode_capture_replay(e4m3_rows, verify_width):
+    """Decode capture and replay over E4M3 rows (two heads: the portable
+    gather and dense attention), as over the V4.1 rows."""
+    test_gpu_backend_decode_capture_replay_and_above_ladder(False, verify_width)
+
+
+@pytest.mark.parametrize(
+    ("cache_format", "parent_bytes", "parents", "capacity"),
+    [
+        ("v41", 3_225_600, 43_623, 148_606_720),
+        ("v41_e4m3", 4_546_560, 30_948, 92_487_680),
+    ],
+)
+def test_served_pool_token_capacity_by_cache_format(
+    cache_format, parent_bytes, parents, capacity
+):
+    """A served DEP8 rank's KV pool at --gpu-memory-utilization 0.9 (r2-trace5:
+    43,623 parents of 3,225,600 bytes, DSpark with three stages, 160 rows a
+    rank, a 1,048,558-token context, 32,768-token chunks): the V4.1 rows hold
+    148,606,720 tokens (the server's own Cache profile line); E4M3 rows
+    (TOKENSPEED_DSV41_KV_E4M3=1) hold 92,487,680 tokens in the same bytes,
+    37.8 % fewer (1,521 instead of 947 pool bytes a token)."""
+    pool_bytes = 43_623 * 3_225_600
+    attn = _config("cpu")
+    spec = attn.component(DeepseekV41Config)
+    attn = replace(
+        attn,
+        components=(replace(spec, cache_format=cache_format, max_query_tokens=32768),),
+        context_len=1_048_558,
+        max_bs=160,
+        max_resident_requests=160,
+        speculative_num_draft_tokens=6,
+    )
+    base = _recipe("cpu")
+    recipe = cache_recipe(
+        "deepseek_v41",
+        server_args=SimpleNamespace(
+            kv_offload_config=None,
+            pipeline_parallel_size=1,
+            chunked_prefill_size=32768,
+            max_num_seqs=1280,
+            max_total_tokens=None,
+            disaggregation_mode="null",
+            enable_prefix_caching=True,
+            speculative_algorithm="DSPARK",
+        ),
+        model_config=base.model_config,
+        attn_config=attn,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(dspark_num_stages=3)
+        ),
+        draft_attn_config=None,
+        cache_budget_bytes=pool_bytes,
+        probe_batch_rows=None,
+        decode_input_tokens=6,
+        overlap_schedule_depth=1,
+    )
+    layout = _layout(recipe)
+    recipe.check_layout(layout)
+    assert layout.lcm_block_bytes == parent_bytes
+    assert pool_bytes // parent_bytes == parents
+    assert recipe.token_capacity(layout, parents) == capacity

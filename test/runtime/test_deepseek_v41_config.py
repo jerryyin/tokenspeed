@@ -685,3 +685,43 @@ def test_index_route_server_default_is_off_on_this_tree(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
+    """TOKENSPEED_DSV41_KV_E4M3=1 stores E4M3 rows at unit scale (512 bytes,
+    both KV caches; the index rows keep their format) on gfx950 only and
+    without KV parallelism; unset, the format is the platform's default."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+    from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
+        V41_CACHE_FORMATS,
+    )
+
+    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV, raising=False)
+    assert config.v41_e4m3_cache_format(args) is None
+    monkeypatch.setenv(config.V41_KV_E4M3_ENV, "1")
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    assert config.v41_e4m3_cache_format(args) == "v41_e4m3"
+    rows = V41_CACHE_FORMATS["v41_e4m3"]
+    assert (rows.swa_kernel_format, rows.global_kernel_format) == (
+        "swa_e4m3",
+        "global_e4m3",
+    )
+    assert (rows.swa_row_bytes, rows.global_row_bytes, rows.index_row_bytes) == (
+        512,
+        512,
+        V41_CACHE_FORMATS["v41"].index_row_bytes,
+    )
+    args.mapping.attn.kvp_size = 2
+    with pytest.raises(ValueError, match="KV parallelism"):
+        config.v41_e4m3_cache_format(args)
+    args.mapping.attn.kvp_size = 1
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    with pytest.raises(ValueError, match="needs gfx950"):
+        config.v41_e4m3_cache_format(args)
