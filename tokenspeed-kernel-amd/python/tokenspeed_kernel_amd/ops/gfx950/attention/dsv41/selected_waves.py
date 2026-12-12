@@ -1777,6 +1777,227 @@ def _row_tiles_fp8(
     return max_value, denominator, acc0, acc1, acc2, acc3
 
 
+# ---------------------------------------------------------------------------
+# E4M3 cache rows (opt-in, TOKENSPEED_DSV41_KV_E4M3=1): both caches hold 512
+# E4M3 codes a row at unit scale, no scale bytes (vLLM's per-tensor FP8 rows,
+# written by the cache inserts with a saturating round to nearest even). The
+# FP8 mode then DMAs the rows straight into the MFMA tile's LDS order (the
+# _TILE8 image) and attends them in place: no raw ring, no conversion, and
+# one barrier a tile fewer. The ring holds E4M3_SLOTS tiles, E4M3_SLOTS - 1
+# of them in flight while one is attended.
+# ---------------------------------------------------------------------------
+
+# The tile DMA's register image of [64 rows, 512 bytes]: a lane's 16-byte
+# runs (dims 0..15 of a 128-dim chunk, then the chunks 128 and 256 apart),
+# rows and 16-byte columns across the lanes, rows 8, 16, 32 across the eight
+# waves (dense_prefill_fp8.py's gather order at eight waves): four 16-byte
+# copies a lane a tile, each landing on _TILE8's offsets.
+_E4M3_DMA = gl.constexpr(
+    gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 128], [0, 256]],
+        lane_bases=[[0, 16], [1, 0], [2, 0], [4, 0], [0, 32], [0, 64]],
+        warp_bases=[[16, 0], [8, 0], [32, 0]],
+        block_bases=[],
+        shape=[64, 512],
+    )
+)
+
+
+@gluon.jit
+def _copy_tile_e4m3(base, page_stride, ids_row, dst):
+    """One tile's 64 E4M3 rows (512 bytes, unit scale) DMA'd into ``dst`` in
+    _TILE8's order: four 16-byte copies a lane, not committed. A row that is
+    not selected copies slot 0: the cache holds finite codes only (its
+    writers saturate, fresh pages are zero), so its zero weight in P keeps it
+    out of the output, and its score is masked."""
+    slot = gl.maximum(ids_row.load(gl.SliceLayout(1, _E4M3_DMA)), 0)
+    cols = gl.arange(0, 512, layout=gl.SliceLayout(0, _E4M3_DMA))
+    row_base = (slot // 64).to(tl.int64) * page_stride + (slot % 64) * 512
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        dst, base + row_base[:, None] + cols[None, :]
+    )
+
+
+@gluon.jit
+def _issue_tile_e4m3(
+    swa_cache,
+    swa_page_stride,
+    swa_ids,
+    global_cache,
+    global_page_stride,
+    global_ids,
+    tile,
+    tiles,
+    tile_begin,
+    swa_tiles,
+    dst,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+):
+    """DMA this split's tile ``tile`` (a tile past the split repeats its
+    last tile, so every call issues the same copies) into ``dst`` and commit
+    it as one group; the SWA / global choice is a branch (uniform)."""
+    absolute = tile_begin + gl.minimum(tile, gl.maximum(tiles - 1, 0))
+    swa_copy = absolute < swa_tiles
+    if not HAS_GLOBAL:
+        swa_copy = True
+    if swa_copy:
+        _copy_tile_e4m3(
+            swa_cache,
+            swa_page_stride,
+            swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)),
+            dst,
+        )
+    else:
+        _copy_tile_e4m3(
+            global_cache,
+            global_page_stride,
+            global_ids.index(
+                gl.minimum(gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1)
+            ),
+            dst,
+        )
+    gl.amd.cdna4.async_copy.commit_group()
+
+
+@gluon.jit
+def _row_first_tiles_e4m3(
+    swa_cache,
+    swa_page_stride,
+    swa_ids,
+    global_cache,
+    global_page_stride,
+    global_ids,
+    tiles,
+    tile_begin,
+    swa_tiles,
+    ring8,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    SLOTS: gl.constexpr,
+):
+    """The DMAs of the share's first SLOTS - 1 tiles into ring slots 0 ..
+    SLOTS - 2."""
+    for tile in gl.static_range(SLOTS - 1):
+        _issue_tile_e4m3(
+            swa_cache,
+            swa_page_stride,
+            swa_ids,
+            global_cache,
+            global_page_stride,
+            global_ids,
+            tile,
+            tiles,
+            tile_begin,
+            swa_tiles,
+            ring8.index(tile),
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+        )
+
+
+@gluon.jit
+def _row_tiles_e4m3(
+    swa_cache,
+    swa_page_stride,
+    swa_ids,
+    global_cache,
+    global_page_stride,
+    global_ids,
+    tiles,
+    tile_begin,
+    swa_tiles,
+    ring8,
+    p_shared,
+    alpha_shared,
+    max_shared,
+    q0,
+    q1,
+    q2,
+    q3,
+    s0,
+    s1,
+    s2,
+    s3,
+    score_scale,
+    max_value,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    HAS_GLOBAL: gl.constexpr,
+    SWA_TILES: gl.constexpr,
+    GLOBAL_TILES: gl.constexpr,
+    SLOTS: gl.constexpr,
+):
+    """``_row_tiles_fp8`` over E4M3 cache rows: wait for a tile, issue the
+    tile SLOTS - 1 ahead into the slot the previous tile freed, attend the
+    tile in its ring slot; then wait for every copy."""
+    pair_layout: gl.constexpr = _pair_layout(
+        gl.to_linear_layout(gl.SliceLayout(1, _QK8), [64])
+    )
+    score_row_layout: gl.constexpr = gl.SliceLayout(0, _QK8)
+    for tile in range(0, tiles):
+        absolute = tile_begin + tile
+        # This thread's copies of `tile` are done; the barrier makes every
+        # thread's visible and ends the previous tile's reads of its slot.
+        gl.amd.cdna4.async_copy.wait_group(SLOTS - 2)
+        gl.barrier()
+        _issue_tile_e4m3(
+            swa_cache,
+            swa_page_stride,
+            swa_ids,
+            global_cache,
+            global_page_stride,
+            global_ids,
+            tile + SLOTS - 1,
+            tiles,
+            tile_begin,
+            swa_tiles,
+            ring8.index((tile + SLOTS - 1) % SLOTS),
+            HAS_GLOBAL,
+            SWA_TILES,
+            GLOBAL_TILES,
+        )
+        if absolute < swa_tiles:
+            ids_row = swa_ids.index(gl.minimum(absolute, SWA_TILES - 1)).load(
+                score_row_layout
+            )
+        else:
+            ids_row = global_ids.index(
+                gl.minimum(absolute - swa_tiles, GLOBAL_TILES - 1)
+            ).load(score_row_layout)
+        max_value, denominator, acc0, acc1, acc2, acc3 = _attend_fp8_tile(
+            ring8.index(tile % SLOTS),
+            p_shared,
+            alpha_shared,
+            max_shared,
+            ids_row >= 0,
+            q0,
+            q1,
+            q2,
+            q3,
+            s0,
+            s1,
+            s2,
+            s3,
+            score_scale,
+            max_value,
+            denominator,
+            acc0,
+            acc1,
+            acc2,
+            acc3,
+            pair_layout,
+        )
+    gl.amd.cdna4.async_copy.wait_group(0)
+    return max_value, denominator, acc0, acc1, acc2, acc3
+
+
 @gluon.jit
 def _row_store_fp8(
     out,
@@ -1936,6 +2157,7 @@ def _waves_row_fp8(
     Q_ROPE: gl.constexpr,
     EARLY_LOADS: gl.constexpr = False,
     BRANCH_DMA: gl.constexpr = False,
+    E4M3_SLOTS: gl.constexpr = 0,
 ):
     """``_waves_row`` with FP8 operands (see the section comment).
 
@@ -1949,7 +2171,9 @@ def _waves_row_fp8(
     slots only. The first two tiles' DMAs then issue right after the slot
     lists, and the queries are quantized while those DMAs are in flight.
     ``BRANCH_DMA``: the tile DMAs choose the SWA or global cache by a branch
-    (``_issue_tile``'s ``BRANCH``)."""
+    (``_issue_tile``'s ``BRANCH``). ``E4M3_SLOTS`` (2 or 4): the caches hold
+    E4M3 rows at unit scale, DMA'd into a ring of that many E4M3 tiles and
+    attended in place (``_row_tiles_e4m3``; ``BRANCH_DMA`` does not apply)."""
     ring_linear2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
     q_position = 0
@@ -2023,9 +2247,16 @@ def _waves_row_fp8(
             q_rope_cos_sin, q_position, tiles, stride_rope, _Q8_LOAD_LAYOUT, Q_ROPE
         )
 
-    ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], ring_linear3)
-    ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
-    tile8 = gl.allocate_shared_memory(gl.uint8, [64, 512], _TILE8)
+    if E4M3_SLOTS:
+        ring8 = gl.allocate_shared_memory(
+            gl.uint8, [E4M3_SLOTS, 64, 512], _TILE8
+        )
+    else:
+        ring_values = gl.allocate_shared_memory(
+            gl.uint8, [2, 64, 2, 256], ring_linear3
+        )
+        ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
+        tile8 = gl.allocate_shared_memory(gl.uint8, [64, 512], _TILE8)
     p_shared = gl.allocate_shared_memory(gl.uint8, [64, 64], _P8)
     alpha_shared = gl.allocate_shared_memory(
         gl.float32, [64], gl.SwizzledSharedLayout(1, 1, 1, order=[0])
@@ -2083,67 +2314,125 @@ def _waves_row_fp8(
         )  # fmt: skip
     max_value, denominator, acc0, acc1, acc2, acc3 = _row_state_fp8(sink, single)
 
-    if tiles > 0:
-        _row_first_tiles(
-            swa_cache,
-            swa_page_stride,
-            swa_ids,
-            global_cache,
-            global_page_stride,
-            global_ids,
-            tiles,
-            tile_begin,
-            swa_tiles,
-            ring_values,
-            ring_scales,
-            HAS_GLOBAL,
-            SWA_TILES,
-            GLOBAL_TILES,
-            BRANCH_DMA,
-        )
-        if EARLY_LOADS:
-            # Keep the first tiles' DMAs ahead of the quantization's waits
-            # for the queries (the scheduler would hoist them above).
-            gl.amd.hint.sched_barrier()
-            q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(
-                x0, x1, x2, x3, q_cos, q_sin, Q_ROPE
+    if E4M3_SLOTS:
+        if tiles > 0:
+            _row_first_tiles_e4m3(
+                swa_cache,
+                swa_page_stride,
+                swa_ids,
+                global_cache,
+                global_page_stride,
+                global_ids,
+                tiles,
+                tile_begin,
+                swa_tiles,
+                ring8,
+                HAS_GLOBAL,
+                SWA_TILES,
+                GLOBAL_TILES,
+                E4M3_SLOTS,
             )
-        max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_fp8(
-            swa_cache,
-            swa_page_stride,
-            swa_ids,
-            global_cache,
-            global_page_stride,
-            global_ids,
-            tiles,
-            tile_begin,
-            swa_tiles,
-            ring_values,
-            ring_scales,
-            tile8,
-            p_shared,
-            alpha_shared,
-            max_shared,
-            q0,
-            q1,
-            q2,
-            q3,
-            s0,
-            s1,
-            s2,
-            s3,
-            softmax_scale * LOG2E,
-            max_value,
-            denominator,
-            acc0,
-            acc1,
-            acc2,
-            acc3,
-            HAS_GLOBAL,
-            SWA_TILES,
-            GLOBAL_TILES,
-            BRANCH_DMA,
-        )
+            if EARLY_LOADS:
+                gl.amd.hint.sched_barrier()
+                q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(
+                    x0, x1, x2, x3, q_cos, q_sin, Q_ROPE
+                )
+            max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_e4m3(
+                swa_cache,
+                swa_page_stride,
+                swa_ids,
+                global_cache,
+                global_page_stride,
+                global_ids,
+                tiles,
+                tile_begin,
+                swa_tiles,
+                ring8,
+                p_shared,
+                alpha_shared,
+                max_shared,
+                q0,
+                q1,
+                q2,
+                q3,
+                s0,
+                s1,
+                s2,
+                s3,
+                softmax_scale * LOG2E,
+                max_value,
+                denominator,
+                acc0,
+                acc1,
+                acc2,
+                acc3,
+                HAS_GLOBAL,
+                SWA_TILES,
+                GLOBAL_TILES,
+                E4M3_SLOTS,
+            )
+    else:
+        if tiles > 0:
+            _row_first_tiles(
+                swa_cache,
+                swa_page_stride,
+                swa_ids,
+                global_cache,
+                global_page_stride,
+                global_ids,
+                tiles,
+                tile_begin,
+                swa_tiles,
+                ring_values,
+                ring_scales,
+                HAS_GLOBAL,
+                SWA_TILES,
+                GLOBAL_TILES,
+                BRANCH_DMA,
+            )
+            if EARLY_LOADS:
+                # Keep the first tiles' DMAs ahead of the quantization's waits
+                # for the queries (the scheduler would hoist them above).
+                gl.amd.hint.sched_barrier()
+                q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(
+                    x0, x1, x2, x3, q_cos, q_sin, Q_ROPE
+                )
+            max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_fp8(
+                swa_cache,
+                swa_page_stride,
+                swa_ids,
+                global_cache,
+                global_page_stride,
+                global_ids,
+                tiles,
+                tile_begin,
+                swa_tiles,
+                ring_values,
+                ring_scales,
+                tile8,
+                p_shared,
+                alpha_shared,
+                max_shared,
+                q0,
+                q1,
+                q2,
+                q3,
+                s0,
+                s1,
+                s2,
+                s3,
+                softmax_scale * LOG2E,
+                max_value,
+                denominator,
+                acc0,
+                acc1,
+                acc2,
+                acc3,
+                HAS_GLOBAL,
+                SWA_TILES,
+                GLOBAL_TILES,
+                BRANCH_DMA,
+            )
 
     _row_store_fp8(
         out,
@@ -2213,6 +2502,9 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     FP8_BRANCH_DMA: gl.constexpr = False,
     q_rope_cos_sin=None,
     Q_ROPE: gl.constexpr = 0,
+    # With FP8: E4M3 cache rows at unit scale, read in place through a ring
+    # of this many E4M3 tiles (0: the raw rows, converted a tile at a time).
+    FP8_E4M3_SLOTS: gl.constexpr = 0,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -2265,6 +2557,7 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             Q_ROPE,
             FP8_EARLY_LOADS,
             FP8_BRANCH_DMA,
+            FP8_E4M3_SLOTS,
         )
     else:
         _waves_row(

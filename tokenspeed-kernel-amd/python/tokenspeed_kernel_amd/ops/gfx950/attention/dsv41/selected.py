@@ -72,8 +72,16 @@ __all__ = [
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
 # E4M3 rows at unit scale (the opt-in cache format TOKENSPEED_DSV41_KV_E4M3=1
-# selects; both caches): read through the portable gather (_e4m3_portable).
+# selects; both caches): the FP8 mode reads them in place.
 _E4M3_ROW_BYTES = 512
+# The FP8 mode's ring of E4M3 tiles over such rows: one tile attended while
+# the other slots - 1 are in flight; 2 (default), 3 or 4 by
+# TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS at import (a tuning switch: the same
+# arithmetic and output bits, more tiles in flight for 33 KiB of LDS a slot).
+_E4M3_SLOTS_ENV = "TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS"
+_E4M3_SLOTS = int(os.environ.get(_E4M3_SLOTS_ENV, "2"))
+if _E4M3_SLOTS not in (2, 3, 4):
+    raise ValueError(f"{_E4M3_SLOTS_ENV} must be 2, 3 or 4, got {_E4M3_SLOTS}")
 _PAGE_ROWS = 64
 _HEAD_DIM = 512
 _BLOCK_H = 16
@@ -1966,26 +1974,61 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         global_slot_stride = 0
 
     if e4m3:
-        # The portable gather (exact: E4M3 codes at unit scale) and dense
-        # attention read E4M3 rows; no gfx950 selected kernel reads them yet.
-        if query_cos_sin is not None:
-            # Only the eight-wave grid kernel rotates the queries in its
-            # prologue.
-            rope_inplace(q, rope_positions, query_cos_sin)
-        return _e4m3_portable(
+        # Only the FP8 mode reads E4M3 rows in place: it runs wherever the
+        # eight-wave plan allows unless the call asks for another kernel;
+        # every other shape takes the portable gather and dense attention.
+        plan = None
+        if (True if waves is None else waves) and (True if fp8 is None else fp8):
+            plan = selected_waves_plan(
+                q.shape[1], swa_slots_i.shape[1], global_width
+            )
+        if plan is None:
+            if query_cos_sin is not None:
+                # Only the eight-wave grid kernel rotates the queries in its
+                # prologue.
+                rope_inplace(q, rope_positions, query_cos_sin)
+            return _e4m3_portable(
+                q,
+                swa_cache,
+                swa_slots,
+                swa_lens,
+                global_cache if has_global else None,
+                global_slots if has_global else None,
+                global_lens if has_global else None,
+                sink,
+                scale,
+                out,
+                query_chunk_size,
+                rope_positions,
+                rope_cos_sin,
+            )
+        return _launch_waves(
             q,
             swa_cache,
-            swa_slots,
-            swa_lens,
-            global_cache if has_global else None,
-            global_slots if has_global else None,
-            global_lens if has_global else None,
+            swa_slots_i,
+            swa_lens_i,
+            global_cache_u8,
+            global_slots_i,
+            global_lens_i,
+            global_width,
+            global_capacity,
+            global_page_stride,
+            global_slot_stride,
+            has_global,
             sink,
             scale,
             out,
-            query_chunk_size,
+            rope,
             rope_positions,
             rope_cos_sin,
+            plan,
+            False,
+            True,
+            _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
+            False,
+            query_cos_sin=query_cos_sin,
+            query_positions=rope_positions,
+            e4m3_slots=_E4M3_SLOTS,
         )
 
     plan = None
@@ -2141,9 +2184,10 @@ def _e4m3_portable(
     rope_positions,
     rope_cos_sin,
 ):
-    """E4M3 cache rows: the portable bounded gather into BF16 rows (exact:
-    E4M3 codes at unit scale) and dense attention, then the output RoPE in
-    place."""
+    """E4M3 cache rows outside the FP8 mode's shapes (heads that are not
+    whole 64-head blocks, wider selections, or a call that asks for another
+    kernel): the portable bounded gather into BF16 rows (exact: E4M3 codes
+    at unit scale) and dense attention, then the output RoPE in place."""
     from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
     from tokenspeed_kernel.ops.attention.dsv41 import triton as portable
 
@@ -2199,13 +2243,15 @@ def _launch_waves(
     fp8_branch_dma=False,
     query_cos_sin=None,
     query_positions=None,
+    e4m3_slots=0,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
     its FP8 operand mode (``fp8_early_loads``: with every load of a row's
     start issued before any wait; ``fp8_branch_dma``: each tile DMA's cache
     chosen by a branch); ``query_cos_sin``: its query RoPE prologue at
     ``query_positions`` (the grid kernel only; the caller rotates for the
-    persistent mode)."""
+    persistent mode); ``e4m3_slots``: E4M3 cache rows read in place through
+    a ring of that many tiles)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2302,6 +2348,7 @@ def _launch_waves(
             if query_cos_sin is not None
             else {}
         ),
+        **({"FP8_E4M3_SLOTS": e4m3_slots} if fp8 and e4m3_slots else {}),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )

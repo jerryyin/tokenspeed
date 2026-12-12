@@ -2268,3 +2268,481 @@ def test_selected_fp8_steps_query_rope_graph_replays_new_queries_and_positions(
     a server's environment does (use_selected_fp8_early_loads /
     use_selected_fp8_branch_dma are those switches' defaults)."""
     _assert_query_rope_graph_replays(True, variant)
+
+
+# E4M3 cache rows (TOKENSPEED_DSV41_KV_E4M3=1's "swa_e4m3" / "global_e4m3"
+# formats: 512 E4M3 codes a row at unit scale, no scale bytes). The FP8 mode
+# DMAs them straight into its E4M3 MFMA tiles (selected_waves.py's
+# _row_tiles_e4m3, FP8_E4M3_SLOTS): no conversion. Its only roundings left
+# are the queries' and P's, so the FP8 emulation (_fp8_emulation, which
+# rounds the cache values to E4M3: the identity on these rows) holds it to
+# the same bound; the exact reference is the attention over the stored rows.
+
+
+def _e4m3_segments(segments):
+    """The same rows in E4M3 caches: each V4.1 cache decoded (exact) and
+    rewritten as E4M3 rows at unit scale, at the same slots and with the same
+    arena page stride padding."""
+    converted = []
+    for cache, slots, lens, fmt in segments:
+        pages = cache.shape[0]
+        rows = dsv41.cache_gather(
+            cache, torch.arange(pages * 64, device=cache.device), fmt, None
+        )
+        stride = 64 * 512 + 512
+        raw = torch.zeros(pages * stride, dtype=torch.uint8, device=cache.device)
+        e4m3 = raw.as_strided((pages, 64, 512), (stride, 512, 1))
+        dsv41.cache_scatter(
+            rows, e4m3, torch.arange(pages * 64, device=cache.device), fmt + "_e4m3"
+        )
+        converted.append((e4m3, slots, lens, fmt + "_e4m3"))
+    return converted
+
+
+def _host_e4m3_args(rows, heads, with_global, with_rope):
+    args, rope = _host_decode_args(rows, heads, with_global, with_rope)
+    args[1] = _host(torch.zeros((16, 64, 512), dtype=torch.uint8))
+    if with_global:
+        args[4] = _host(torch.zeros((16, 64, 512), dtype=torch.uint8))
+    return args, rope
+
+
+@pytest.mark.parametrize(
+    ("rows", "heads", "with_global", "kwargs", "expected"),
+    [
+        # E4M3 rows: the FP8 mode reads them in place wherever the plan
+        # allows, whatever the waves / FP8 switches say.
+        (705, 64, True, {}, ("waves", {"FP8": 1, "FP8_E4M3_SLOTS": 2})),
+        (705, 64, False, {}, ("waves", {"FP8": 1, "FP8_E4M3_SLOTS": 2})),
+        (
+            705,
+            64,
+            True,
+            {"fp8_early_loads": True, "fp8_branch_dma": True},
+            ("waves", {"FP8": 1, "FP8_EARLY_LOADS": True, "FP8_E4M3_SLOTS": 2}),
+        ),
+        (6, 64, True, {}, ("waves", {"FP8": 1, "FP8_E4M3_SLOTS": 2})),
+        (24, 128, True, {}, ("waves", {"FP8": 1, "FP8_E4M3_SLOTS": 2})),
+        # A shape the plan refuses, or a call asking for another kernel: the
+        # portable gather (no gfx950 selected-attention launch).
+        (705, 16, True, {}, None),
+        (705, 64, True, {"waves": False}, None),
+        (705, 64, True, {"fp8": False}, None),
+    ],
+)
+def test_selected_e4m3_dispatch(monkeypatch, rows, heads, with_global, kwargs, expected):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    portable = []
+    monkeypatch.setattr(
+        selected, "_e4m3_portable", lambda *a: portable.append(a) or a[9]
+    )
+    args, rope = _host_e4m3_args(rows, heads, with_global, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, **kwargs)
+    if expected is None:
+        assert not launches and len(portable) == 1
+        return
+    assert not portable
+    name, _, launch_kwargs, _ = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    # The ring's slot count is the tuning switch's (2 unless set).
+    want = dict(expected[1], FP8_E4M3_SLOTS=selected._E4M3_SLOTS)
+    assert {k: v for k, v in launch_kwargs.items() if k.startswith("FP8")} == want
+
+
+def test_selected_e4m3_refuses_mixed_cache_formats():
+    selected, _ = _gfx950_selected()
+    args, rope = _host_e4m3_args(705, 64, True, True)
+    args[4] = _host(torch.zeros((16, 64, 288), dtype=torch.uint8))
+    with pytest.raises(ValueError, match="global cache must be uint8"):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope)
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope", "early"),
+    [
+        (705, True, True, False),
+        (705, False, True, False),
+        (705, True, False, False),
+        (6, True, True, False),
+        (705, True, True, True),
+    ],
+)
+def test_selected_e4m3_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope, early
+):
+    """Compiled for gfx950 without a device: at most 256 registers a wave, no
+    spill or scratch, LDS within 160 KiB; the tiles arrive by four 16-byte
+    DMAs a lane and the tile loop waits for every copy before the tile it
+    attends (two slots: one tile in flight); no conversion of cache rows
+    (no FP4 or FP8 upcast) and scaled FP8 MFMAs only."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope = _host_e4m3_args(rows, 64, with_global, with_rope)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, fp8_early_loads=early
+    )
+    name, _, kwargs, compiled = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert kwargs["FP8_E4M3_SLOTS"] == selected._E4M3_SLOTS
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "global_load_lds_dwordx4" in asm
+    # The tile loop waits for all but the other slots' four copies a lane.
+    assert f"s_waitcnt vmcnt({4 * (selected._E4M3_SLOTS - 2)})" in asm
+    assert "v_cvt_scalef32_pk_f32_fp4" not in asm
+    assert "v_cvt_scalef32_pk_f32_fp8" not in asm
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert "v_mfma_f32_16x16x32_bf16" not in asm
+
+
+def _e4m3_case(tokens, heads, with_global, live=None, dead_every=None):
+    return pytest.param(
+        tokens,
+        heads,
+        with_global,
+        live,
+        dead_every,
+        id=f"{tokens}-{heads}-{'global' if with_global else 'swa'}"
+        + (f"-live{live}" if live is not None else "")
+        + (f"-dead{dead_every}" if dead_every else ""),
+    )
+
+
+_E4M3_SHAPES = [
+    _e4m3_case(6, 64, True),  # split over 10 workgroups + reduce
+    _e4m3_case(24, 64, True),
+    _e4m3_case(48, 64, False),  # SWA-only layers, split
+    _e4m3_case(192, 64, True),  # one split
+    _e4m3_case(6, 128, True),  # two 64-head blocks
+    _e4m3_case(522, 64, True),
+    _e4m3_case(361, 64, True, 222),  # the served live-row classes, padded
+    _e4m3_case(668, 64, True, 460),
+    _e4m3_case(705, 64, True, 588),
+    _e4m3_case(705, 64, False, 588),
+    _e4m3_case(810, 64, True, 705),
+    _e4m3_case(705, 64, True, None, 7),  # rows with no key between live rows
+    _e4m3_case(705, 64, True, 0),  # no live row
+]
+
+
+def _kill_rows(segments, tokens, live, dead_every, device):
+    dead = torch.zeros(tokens, dtype=torch.bool)
+    if live is not None:
+        dead[live:] = True
+    if dead_every is not None:
+        dead[::dead_every] = True
+    for _, slots, lens, _ in segments:
+        slots[dead.to(device)] = -1
+        lens[dead.to(device)] = 0
+    return dead.to(device)
+
+
+def _rope_table(tokens, device):
+    positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+    generator = torch.Generator(device="cpu").manual_seed(31)
+    angles = torch.randn((tokens + 5, 32), dtype=torch.float32, generator=generator)
+    cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1).to(device)
+    return {"rope_positions": positions, "rope_cos_sin": cos_sin}
+
+
+def _launch_e4m3(q, sink, segments, out=None, rope=None, **kwargs):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
+
+    (swa, swa_slots, swa_lens, _), *rest = segments
+    glob, global_slots, global_lens = rest[0][:3] if rest else (None, None, None)
+    return sel.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        swa,
+        swa_slots,
+        swa_lens,
+        glob,
+        global_slots,
+        global_lens,
+        sink,
+        512**-0.5,
+        out,
+        256,
+        None,
+        None,
+        None,
+        **(rope or {}),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "live", "dead_every"), _E4M3_SHAPES
+)
+def test_selected_e4m3_matches_emulation_and_reference(
+    tokens, heads, with_global, live, dead_every
+):
+    """GPU only: the FP8 mode over E4M3 rows against the FP8 emulation within
+    its P-rounding bound elementwise (the rows need no rounding: the cache
+    values are E4M3), and against the exact torch attention over the stored
+    rows with r2-fp8-commit's tolerance: every row's cosine >= 0.99 and the
+    relative Frobenius error <= 0.1 (Q and P are the two E4M3 roundings
+    left). Rows without keys stay zero; the output RoPE equals rope_inplace
+    on the plain output. With DSV41_FP8_ACCURACY_OUT set, each case appends
+    its measured accuracy as a JSON line there (``"cache": "e4m3"``)."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(tokens, device, 17))
+    if not with_global:
+        segments = segments[:1]
+    dead = _kill_rows(segments, tokens, live, dead_every, device)
+    q, sink = _padded_query(tokens, heads, heads, device, 19)
+    out = _launch_e4m3(q, sink, segments, torch.full_like(q, float("nan")))
+    emulated, bound = _fp8_emulation(q, sink, segments)
+    error = (out.double() - emulated).abs()
+    bad = error > bound
+    assert not bool(bad.any()), (
+        f"{int(bad.sum())} of {bad.numel()} outside the P-rounding bound; "
+        f"worst excess {float((error - bound).max())}"
+    )
+    assert torch.count_nonzero(out[dead]).item() == 0
+    exact = _gather_softmax(q, sink, segments).double()
+    rows = exact.norm(dim=-1) > 0
+    if bool(rows.any()):
+        cosine = torch.nn.functional.cosine_similarity(out.double(), exact, dim=-1)
+        worst = float(cosine[rows].min())
+        relative = float((out.double() - exact).norm() / exact.norm())
+        emulated_relative = float(
+            (out.double() - emulated).norm() / emulated.norm()
+        )
+        import json
+        import os
+
+        record = os.environ.get("DSV41_FP8_ACCURACY_OUT")
+        if record:
+            with open(record, "a") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "cache": "e4m3",
+                            "case": f"{tokens}-{heads}-{with_global}-{live}-{dead_every}",
+                            "worst_row_cosine": worst,
+                            "mean_row_cosine": float(cosine[rows].mean()),
+                            "relative_error_vs_exact": relative,
+                            "relative_error_vs_emulation": emulated_relative,
+                            "max_error_over_bound": float((error / bound).max()),
+                        }
+                    )
+                    + "\n"
+                )
+        assert worst >= 0.99, worst
+        assert relative <= 0.1, relative
+    rope = _rope_table(tokens, device)
+    rotated = _launch_e4m3(q, sink, segments, None, rope)
+    torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
+    torch.testing.assert_close(
+        rotated[..., -64:],
+        dsv41.rope_inplace(
+            out.clone(), rope["rope_positions"], rope["rope_cos_sin"], None
+        )[..., -64:],
+        rtol=0.008,
+        atol=0.0005,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "with_global", "live"),
+    [(6, True, None), (192, True, None), (705, True, 588), (705, False, 588)],
+)
+def test_selected_e4m3_against_the_fp8_mode_on_v41_rows(tokens, with_global, live):
+    """GPU only: the same BF16 rows stored both ways -- the V4.1 rows (MXFP8
+    SWA, FP4 global) read by the FP8 mode with its per-tile conversion, and
+    E4M3 rows read in place -- against the exact attention over the BF16
+    rows themselves. The E4M3 rows round each value once (E4M3, 2^-4
+    relative) where the V4.1 rows round the global values to FP4 (2^-2) and
+    the conversion rounds every value a second time, so with a global
+    reader the E4M3 output is at least twice as close to the BF16 attention;
+    on SWA-only layers the two agree to 0.1 % of their error. The outputs
+    differ by that rounding. With
+    DSV41_FP8_ACCURACY_OUT set, the case appends both errors as a JSON line."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device="cpu").manual_seed(61)
+    swa_rows = torch.randn((256, 512), generator=generator).bfloat16().to(device)
+    global_rows = torch.randn((1024, 512), generator=generator).bfloat16().to(device)
+    template = _decode_inputs(tokens, device, 17)
+    segments_v41 = [
+        (_arena_cache(swa_rows, "swa", 512),) + template[0][1:],
+        (_arena_cache(global_rows, "global", 256),) + template[1][1:],
+    ]
+    if not with_global:
+        segments_v41 = segments_v41[:1]
+    _kill_rows(segments_v41, tokens, live, None, device)
+    q, sink = _padded_query(tokens, 64, 64, device, 19)
+    with selected.use_selected_fp8(True):
+        out_v41 = _launch_e4m3(q, sink, segments_v41, waves=True)
+    # E4M3 rows from the BF16 rows directly (not from the V4.1 rows).
+    segments_e4m3 = []
+    for (cache, slots, lens, fmt), rows in zip(segments_v41, (swa_rows, global_rows)):
+        pages = cache.shape[0]
+        e4m3 = torch.zeros((pages, 64, 512), dtype=torch.uint8, device=device)
+        dsv41.cache_scatter(
+            rows, e4m3, torch.arange(rows.shape[0], device=device), fmt + "_e4m3"
+        )
+        segments_e4m3.append((e4m3, slots, lens, fmt + "_e4m3"))
+    out_e4m3 = _launch_e4m3(q, sink, segments_e4m3)
+    # The exact attention over the BF16 rows (BF16 caches of a fake format:
+    # the reference gathers rows by slot itself).
+    parts, masks = [], []
+    for (cache, slots, lens, _), rows in zip(segments_v41, (swa_rows, global_rows)):
+        valid = (
+            (torch.arange(slots.shape[1], device=device) < lens[:, None])
+            & (slots >= 0)
+            & (slots < cache.shape[0] * 64)
+        )
+        parts.append(rows.float()[slots.clamp(0, rows.shape[0] - 1)] * valid[..., None])
+        masks.append(valid & (slots < rows.shape[0]))
+    kv, valid = torch.cat(parts, 1).double(), torch.cat(masks, 1)
+    logits = torch.bmm(q.double(), kv.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(~valid[:, None], -torch.inf)
+    sinks = sink.double()[None, :, None].expand(tokens, -1, 1)
+    exact = torch.bmm(torch.cat((logits, sinks), -1).softmax(-1)[..., :-1], kv)
+    rows = exact.norm(dim=-1) > 0
+
+    def errors(out):
+        cosine = torch.nn.functional.cosine_similarity(out.double(), exact, dim=-1)
+        return (
+            float(cosine[rows].min()),
+            float((out.double() - exact).norm() / exact.norm()),
+        )
+
+    cos_v41, rel_v41 = errors(out_v41)
+    cos_e4m3, rel_e4m3 = errors(out_e4m3)
+    between = float((out_e4m3.double() - out_v41.double()).norm() / exact.norm())
+    import json
+    import os
+
+    record = os.environ.get("DSV41_FP8_ACCURACY_OUT")
+    if record:
+        with open(record, "a") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "cache": "e4m3-vs-v41",
+                        "case": f"{tokens}-{with_global}-{live}",
+                        "v41_worst_row_cosine": cos_v41,
+                        "v41_relative_error_vs_bf16_rows": rel_v41,
+                        "e4m3_worst_row_cosine": cos_e4m3,
+                        "e4m3_relative_error_vs_bf16_rows": rel_e4m3,
+                        "relative_difference": between,
+                    }
+                )
+                + "\n"
+            )
+    assert cos_e4m3 >= 0.99 and rel_e4m3 <= 0.1, (cos_e4m3, rel_e4m3)
+    if with_global:
+        # FP4 global values (2^-2) against E4M3 (2^-4): measured 2.3x closer.
+        assert rel_e4m3 <= 0.5 * rel_v41, (rel_e4m3, rel_v41)
+    else:
+        # SWA-only: both end as unit-scale E4M3 codes (MXFP8 converted, or
+        # rounded once); they differ only where the conversion rounds twice
+        # or a value is below E4M3's normal range, a few in 10^4 (measured
+        # 0.045013 against 0.045010).
+        assert rel_e4m3 <= rel_v41 * 1.001, (rel_e4m3, rel_v41)
+
+
+@pytest.mark.parametrize("with_global", [True, False])
+def test_selected_e4m3_early_loads_are_bit_identical(with_global):
+    """GPU only: the early loads change no output bit over E4M3 rows."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(705, device, 17))
+    if not with_global:
+        segments = segments[:1]
+    _kill_rows(segments, 705, 588, None, device)
+    q, sink = _padded_query(705, 64, 64, device, 19)
+    rope = _rope_table(705, device)
+    plain = _launch_e4m3(q, sink, segments, None, rope, fp8_early_loads=False)
+    early = _launch_e4m3(q, sink, segments, None, rope, fp8_early_loads=True)
+    torch.cuda.synchronize()
+    assert torch.equal(plain, early)
+
+
+@pytest.mark.parametrize("heads", [7, 48])
+def test_selected_e4m3_portable_shapes_match_reference(heads):
+    """GPU only: heads that are not whole 64-head blocks read E4M3 rows
+    through the portable gather and dense attention (BF16 operands: the
+    E4M3 rows are exact in BF16), against the exact reference."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(24, device, 17))
+    q, sink = _padded_query(24, heads, heads, device, 19)
+    out = _launch_e4m3(q, sink, segments)
+    exact = _gather_softmax(q, sink, segments)
+    torch.testing.assert_close(out.float(), exact.float(), rtol=0.02, atol=0.002)
+
+
+def test_selected_e4m3_graph_replays_other_live_rows():
+    """GPU only: a captured launch over E4M3 rows replayed after the live
+    rows change on the device equals the eager launch bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(705, device, 47))
+    lens_full = [seg[2].clone() for seg in segments]
+    q, sink = _padded_query(705, 64, 64, device, 53)
+    out = torch.empty_like(q)
+
+    def set_live(live):
+        for (_, _, lens, _), full in zip(segments, lens_full):
+            lens.copy_(full)
+            lens[live:] = 0
+
+    set_live(705)
+    _launch_e4m3(q, sink, segments, out, fp8_early_loads=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _launch_e4m3(q, sink, segments, out, fp8_early_loads=True)
+    for live in (588, 222, 516, 705, 6, 0):
+        set_live(live)
+        out.fill_(float("nan"))
+        graph.replay()
+        eager = _launch_e4m3(
+            q, sink, segments, torch.empty_like(q), fp8_early_loads=True
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager), live
+
+
+def test_selected_e4m3_no_recompile_across_rows():
+    """GPU only: row counts (split or not) reuse one compiled kernel."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _, selected_waves = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(768, device, 23))
+    q, sink = _padded_query(768, 64, 64, device, 29)
+
+    def run(rows):
+        cut = [(c, s[:rows], n[:rows], f) for c, s, n, f in segments]
+        _launch_e4m3(q[:rows], sink, cut)
+
+    for rows in (6, 768):
+        run(rows)
+    with assert_no_triton_compile(
+        selected_waves.gluon_dsv41_selected_attention_waves_gfx950,
+    ):
+        for rows in (5, 17, 24, 96, 252, 258, 498, 510, 516, 522, 705):
+            run(rows)
+    torch.cuda.synchronize()
