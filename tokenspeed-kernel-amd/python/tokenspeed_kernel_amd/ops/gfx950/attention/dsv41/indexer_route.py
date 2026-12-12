@@ -47,6 +47,15 @@ import os
 
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
 PREFILL_ROUTE_ENV = "TOKENSPEED_DSV41_PREFILL_ROUTE"
+SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
+# The two-level path's short rows: a row of at most this many visible keys
+# selects from token logits the walk writes for it (no block stage, no
+# rescoring; vLLM's short-context mechanism, decided per row on the device).
+# The fused select holds SHORT_MAX keys a row in registers, the candidate
+# source's rows SOURCE_SHORT_MAX.
+SHORT_MAX = 16384
+SOURCE_SHORT_MAX = 8192
+SHORT_DEFAULT = 16384
 
 # Layer kinds as the route sees them.
 DENSE = "dense"  # full scan, no candidate output (the ratio-2 layers)
@@ -81,6 +90,25 @@ def index_route_auto() -> bool:
 def prefill_route_auto() -> bool:
     """Whether TOKENSPEED_DSV41_PREFILL_ROUTE=auto (prefill windows)."""
     return _auto(PREFILL_ROUTE_ENV)
+
+
+def two_level_short_keys(source: bool = False) -> int:
+    """Visible keys up to which a row of the two-level path selects from the
+    walk's token logits instead of its block maxima:
+    TOKENSPEED_DSV41_TWO_LEVEL_SHORT (keys: 0 = off, a multiple of 4 up to
+    SHORT_MAX; default SHORT_DEFAULT), for the candidate source (``source``)
+    at most SOURCE_SHORT_MAX. One value a server: the kernels take it as a
+    compile-time constant, so it does not follow a table's width (the token
+    buffer does: min(keys, the table's keys) columns)."""
+    value = os.environ.get(SHORT_ENV, "")
+    keys = SHORT_DEFAULT if value == "" else int(value)
+    if not 0 <= keys <= SHORT_MAX or keys % 4:
+        raise ValueError(
+            f"{SHORT_ENV} must be a multiple of 4 in 0 .. {SHORT_MAX}, got {value!r}"
+        )
+    if source:
+        keys = min(keys, SOURCE_SHORT_MAX)
+    return keys
 
 
 def layer_kind(candidate_blocks, candidate_topk) -> str:

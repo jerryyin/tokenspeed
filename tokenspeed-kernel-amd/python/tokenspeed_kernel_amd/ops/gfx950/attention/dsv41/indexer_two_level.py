@@ -58,7 +58,11 @@ from __future__ import annotations
 import os
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route import (
+    two_level_short_keys,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     _select_order_key,
 )
@@ -67,12 +71,15 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
     _PACKED,
     _PAGE,
     _SCALES,
+    _row_order_rank,
     _walk32_query,
     walk32_fp_fusion,
     walk32_logits,
 )
 
 __all__ = [
+    "two_level_short_keys",
+    "walk_writes_order",
     "dsv41_index_token_select_capacity",
     "dsv41_index_token_select_gfx950",
     "dsv41_index_two_level_select_gfx950",
@@ -91,6 +98,11 @@ _ORDER_ROWS = 8192  # most rows ordered longest first (O(rows) a row)
 _ORDER_BLOCK = 16  # rows a row-order workgroup ranks (4 a lane in each of its waves)
 _ORDER_WARPS = 4
 _TOKEN_WARPS = 16
+# Rows of at most indexer_route.two_level_short_keys() visible keys select
+# from the walk's token logits (TOKENSPEED_DSV41_TWO_LEVEL_SHORT).
+# Most keys of a short row: two of the select's 8 * _KB-key chunks.
+_SHORT_MAX = 16 * _KB
+assert indexer_route.SHORT_MAX == _SHORT_MAX and indexer_route.SOURCE_SHORT_MAX == 8 * _KB
 _TOKEN_E = 16  # a consumer row's 16384 candidate logits, 16 a thread
 
 
@@ -590,6 +602,135 @@ def _tl_tile_keys(
     return codes, scales
 
 
+@gluon.jit
+def _tl_short_row(
+    trow,
+    vis,
+    topk,
+    ro,
+    co,
+    cand_topk,
+    cand_width,
+    hist_smem,
+    key_smem,
+    EMIT_CANDIDATES: gl.constexpr,
+    LT: gl.constexpr,
+    LBIN: gl.constexpr,
+    LP: gl.constexpr,
+    TCH: gl.constexpr,
+    BINS: gl.constexpr,
+    CAPM: gl.constexpr,
+):
+    """A short row from the logits the walk wrote for it (``trow``: its
+    visible keys' logits, -inf where masked, the bits its block maxima
+    reduce): its ``topk`` best rows exactly (every live row when it has at
+    most ``topk``), the row (at most TCH keys) held in registers; with
+    EMIT_CANDIDATES its live blocks as the candidate blocks (the caller takes
+    this path only when they all fit: the newest when finite, the others
+    ascending). Returns (rows selected, candidates)."""
+    lane = gl.arange(0, TCH, layout=LT)
+    ncand = vis * 0
+    v0 = gl.load(trow + lane, mask=lane < vis, other=-float("inf"))
+    v, col = _tl_chunk(trow, 0, vis, lane, v0, True)
+    if EMIT_CANDIDATES:
+        # The walk's block maxima of these logits (NaN-propagating, as the
+        # walk reduces them): a block is a candidate when its maximum is
+        # finite or +inf, as in _tl_blocks_stage.
+        TB: gl.constexpr = TCH // 8
+        LB: gl.constexpr = gl.BlockedLayout(
+            [TB // (64 * gl.num_warps())], [64], [gl.num_warps()], [0]
+        )
+        bmax = gl.convert_layout(
+            gl.reduce(gl.reshape(v0, [TB, 8]), 1, _tl_max_nan), LB
+        )
+        bid = gl.arange(0, TB, layout=LB)
+        nb = (vis + 7) // 8
+        newest = nb - 1
+        live_b = (bid < nb) & (bmax > -float("inf"))
+        pin = (nb > 0) & (cand_topk > 0) & gl.max(
+            ((bid == newest) & live_b).to(gl.int32), 0
+        ).to(gl.int1)
+        others = live_b & (bid != newest)
+        hb = others.to(gl.int32)
+        bslot = gl.cumsum(hb, 0) - hb
+        n_oth = gl.sum(hb, 0)
+        gl.store(co + bslot, bid, mask=others)
+        gl.store(co + n_oth, newest, mask=pin)
+        ncand = n_oth + pin.to(gl.int32)
+        cl = gl.arange(0, 1024, layout=LP)
+        for c0 in range(0, cand_width, 1024):
+            idx = c0 + cl
+            gl.store(co + idx, gl.full([1024], -1, gl.int32, layout=LP),
+                     mask=(idx >= ncand) & (idx < cand_width))
+    if vis <= topk:
+        # Every live row is selected: no histogram.
+        live = v > -float("inf")
+        h = live.to(gl.int32)
+        slot = gl.cumsum(h, 0) - h
+        count = gl.sum(h, 0)
+        gl.store(ro + slot, col, mask=live)
+    else:
+        lo, inv, bs, threshold, ties, count = _tl_select(
+            trow, vis, topk, v0, hist_smem, key_smem, LT, LBIN, TCH, BINS,
+            CAPM, True,
+        )
+        take_it, slot, _a, _t = _tl_pick(
+            v, col, lo, inv, bs, threshold, ties, -1, 0, 0, BINS
+        )
+        gl.store(ro + slot, col, mask=take_it)
+    return count, ncand
+
+
+@gluon.jit
+def _tl_short_row_wide(
+    trow,
+    vis,
+    topk,
+    ro,
+    co,
+    cand_topk,
+    cand_width,
+    hist_smem,
+    key_smem,
+    EMIT_CANDIDATES: gl.constexpr,
+    LT: gl.constexpr,
+    LT2: gl.constexpr,
+    LBIN: gl.constexpr,
+    LP: gl.constexpr,
+    TCH: gl.constexpr,
+    BINS: gl.constexpr,
+    CAPM: gl.constexpr,
+):
+    """``_tl_short_row`` for rows of up to 2 TCH keys (dense rows only: the
+    caller sends candidate-source rows of more than TCH keys to the block
+    path): a row of more than TCH keys is held in LT2 (2 TE a thread)."""
+    if vis > TCH:
+        ncand = vis * 0
+        # Up to 2 TCH keys, held in registers too (2 TE a thread).
+        lane2 = gl.arange(0, 2 * TCH, layout=LT2)
+        w0 = gl.load(trow + lane2, mask=lane2 < vis, other=-float("inf"))
+        lo, inv, bs, threshold, ties, count = _tl_select(
+            trow, vis, topk, w0, hist_smem, key_smem, LT2, LBIN, 2 * TCH, BINS,
+            CAPM, True,
+        )
+        w, col2 = _tl_chunk(trow, 0, vis, lane2, w0, True)
+        take2, slot2, _a2, _t2 = _tl_pick(
+            w, col2, lo, inv, bs, threshold, ties, -1, 0, 0, BINS
+        )
+        gl.store(ro + slot2, col2, mask=take2)
+    else:
+        count, ncand = _tl_short_row(
+            trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem, key_smem,
+            EMIT_CANDIDATES, LT, LBIN, LP, TCH, BINS, CAPM,
+        )
+    return count, ncand
+
+
+@gluon.jit
+def _tl_max_nan(a, b):
+    return gl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
 @gluon.jit(
     do_not_specialize=(
         "rows",
@@ -601,6 +742,7 @@ def _tl_tile_keys(
         "topk",
         "cand_width",
         "cand_topk",
+        "tok_stride",
     ),
 )
 def gluon_dsv41_index_two_level_gfx950(
@@ -633,16 +775,26 @@ def gluon_dsv41_index_two_level_gfx950(
     KB: gl.constexpr,
     SUPERSET: gl.constexpr,
     TILES: gl.constexpr,
+    tokens,
+    tok_stride,
+    SHORT: gl.constexpr,
 ):
     """Row ``program_id(0)``: its ``topk`` best rows (ascending, -1 padded)
     from its block maxima, and with EMIT_CANDIDATES its ``cand_topk``
-    candidate blocks (ascending, -1 padded to ``cand_width``)."""
+    candidate blocks (ascending, -1 padded to ``cand_width``).
+
+    SHORT > 0 (at most 16 KB): a row of at most SHORT visible keys (with
+    EMIT_CANDIDATES, at most 8 KB keys and ``cand_topk`` blocks) selects
+    from the logits the walk wrote for it (``tokens``, row stride
+    ``tok_stride``) instead: no block stage, no rescoring
+    (``_tl_short_row``)."""
     BINS: gl.constexpr = 2048
     CAPM: gl.constexpr = 1024
     CH: gl.constexpr = E * 64 * NUM_WARPS
     L: gl.constexpr = gl.BlockedLayout([E], [64], [NUM_WARPS], [0])
     TE: gl.constexpr = 8 * KB // (64 * NUM_WARPS)
     LT: gl.constexpr = gl.BlockedLayout([TE], [64], [NUM_WARPS], [0])
+    LT2: gl.constexpr = gl.BlockedLayout([2 * TE], [64], [NUM_WARPS], [0])
     LBIN: gl.constexpr = gl.BlockedLayout(
         [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
     )
@@ -663,6 +815,94 @@ def gluon_dsv41_index_two_level_gfx950(
     pg_smem = gl.allocate_shared_memory(gl.int32, [KB], SL)
     scores_smem = gl.allocate_shared_memory(gl.float32, [8 * KB], SL)
 
+    if SHORT > 0:
+        short = vis <= SHORT
+        if EMIT_CANDIDATES:
+            short = short & (vis <= 8 * KB) & (nb <= cand_topk)
+        if short:
+            ro = row_out + row.to(gl.int64) * out_stride
+            trow = tokens + row.to(gl.int64) * tok_stride
+            if SHORT > 8 * KB:
+                count, ncand = _tl_short_row_wide(
+                    trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem,
+                    key_smem, EMIT_CANDIDATES, LT, LT2, LBIN, LP, 8 * KB, BINS, CAPM,
+                )
+            else:
+                count, ncand = _tl_short_row(
+                    trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem,
+                    key_smem, EMIT_CANDIDATES, LT, LBIN, LP, 8 * KB, BINS, CAPM,
+                )
+            if EMIT_CANDIDATES:
+                gl.store(cand_lens + row, ncand)
+            pad = gl.arange(0, 1024, layout=LP)
+            for c0 in range(0, topk, 1024):
+                idx = c0 + pad
+                gl.store(ro + idx, gl.full([1024], -1, gl.int32, layout=LP),
+                         mask=(idx >= count) & (idx < topk))
+            gl.store(row_lens + row, count)
+        else:
+            _tl_long_row(
+                q, q_scales, weights, index_k_cache, page_table, row_out,
+                row_lens, cand_lens, row, vis, nb, bm, co, table_stride,
+                out_stride, page_stride_bytes, num_pages, table_width, topk,
+                cand_width, cand_topk, hist_smem, key_smem, blk_smem, pg_smem,
+                scores_smem, EMIT_CANDIDATES, NUM_WARPS, KB, SUPERSET, TILES,
+                L, LT, LBIN, LK, LP, CH, BINS, CAPM,
+            )
+    else:
+        _tl_long_row(
+            q, q_scales, weights, index_k_cache, page_table, row_out,
+            row_lens, cand_lens, row, vis, nb, bm, co, table_stride,
+            out_stride, page_stride_bytes, num_pages, table_width, topk,
+            cand_width, cand_topk, hist_smem, key_smem, blk_smem, pg_smem,
+            scores_smem, EMIT_CANDIDATES, NUM_WARPS, KB, SUPERSET, TILES, L,
+            LT, LBIN, LK, LP, CH, BINS, CAPM,
+        )
+
+
+@gluon.jit
+def _tl_long_row(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    page_table,
+    row_out,
+    row_lens,
+    cand_lens,
+    row,
+    vis,
+    nb,
+    bm,
+    co,
+    table_stride,
+    out_stride,
+    page_stride_bytes,
+    num_pages,
+    table_width,
+    topk,
+    cand_width,
+    cand_topk,
+    hist_smem,
+    key_smem,
+    blk_smem,
+    pg_smem,
+    scores_smem,
+    EMIT_CANDIDATES: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    KB: gl.constexpr,
+    SUPERSET: gl.constexpr,
+    TILES: gl.constexpr,
+    L: gl.constexpr,
+    LT: gl.constexpr,
+    LBIN: gl.constexpr,
+    LK: gl.constexpr,
+    LP: gl.constexpr,
+    CH: gl.constexpr,
+    BINS: gl.constexpr,
+    CAPM: gl.constexpr,
+):
+    """The fused select of one row from its block maxima (the steps below)."""
     # 1-2. the blocks to rescore and the candidate source's blocks.
     if nb <= CH:
         nsel, ncand, pin = _tl_blocks_stage(
@@ -758,31 +998,22 @@ def gluon_dsv41_index_row_order_gfx950(
     NUM_WARPS: gl.constexpr,
 ):
     """``order``: the rows by visible length descending (equal lengths by
-    row). Workgroup g ranks rows g BLOCK ..: row j goes to rank #{k: v_k >
-    v_j} + #{k < j: v_k = v_j}. A step compares the workgroup's rows with 256
-    others: the others lie along the lanes (4 consecutive a lane, one vector
-    load), the rows along each lane's registers and the waves, and the counts
-    stay in registers until one cross-lane sum at the end."""
-    LT: gl.constexpr = gl.BlockedLayout(
-        [BLOCK // NUM_WARPS, 4], [1, 64], [NUM_WARPS, 1], [1, 0]
+    row); workgroup g ranks rows g BLOCK .. (``_row_order_rank``, which the
+    walk's launch also runs when it writes the order itself)."""
+    _row_order_rank(visible, order, rows, capacity, gl.program_id(0), BLOCK, NUM_WARPS)
+
+
+def walk_writes_order(rows: int, shared_table: bool) -> bool:
+    """Whether the decode walk's launch writes the select's row order (the
+    longest-first order the select would launch the row-order kernel for):
+    per-row tables of 2 .. _ORDER_ROWS rows with TOKENSPEED_TWO_LEVEL_LPT on
+    and TOKENSPEED_TWO_LEVEL_WALK_ORDER not 0."""
+    return (
+        not shared_table
+        and 1 < int(rows) <= _ORDER_ROWS
+        and os.environ.get("TOKENSPEED_TWO_LEVEL_LPT", "1") == "1"
+        and os.environ.get("TOKENSPEED_TWO_LEVEL_WALK_ORDER", "1") != "0"
     )
-    LR: gl.constexpr = gl.SliceLayout(1, LT)
-    LC: gl.constexpr = gl.SliceLayout(0, LT)
-    j = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout=LR)
-    v = gl.minimum(gl.maximum(gl.load(visible + j, mask=j < rows, other=0), 0), capacity)
-    vj = gl.expand_dims(v, 1)
-    jj = gl.expand_dims(j, 1)
-    kk = gl.arange(0, 256, layout=LC)
-    count = gl.zeros([BLOCK, 256], gl.int32, layout=LT)
-    for c0 in range(0, rows, 256):
-        k = c0 + kk
-        other = gl.minimum(gl.maximum(gl.load(visible + k, mask=k < rows, other=0), 0), capacity)
-        ok = gl.expand_dims(other, 0)
-        kj = gl.expand_dims(k, 0)
-        before = ((ok > vj) | ((ok == vj) & (kj < jj))) & (kj < rows)
-        count += before.to(gl.int32)
-    rank = gl.sum(count, axis=1)
-    gl.store(order + rank, j, mask=j < rows)
 
 
 def dsv41_index_two_level_select_gfx950(
@@ -798,13 +1029,24 @@ def dsv41_index_two_level_select_gfx950(
     cand_out=None,
     cand_lens=None,
     candidate_topk=0,
+    *,
+    tokens=None,
+    order=None,
+    short_keys=0,
 ):
     """Select each row's ``row_out.shape[1]`` (<= 512) best rows, ascending
     and -1 padded, and their count into ``row_lens``, from the walk32 block
     maxima ``block_max`` (``dsv41_index_walk32_gfx950`` without pinning) of
     the packed queries; with ``cand_out`` also the candidate source's
     ``candidate_topk`` blocks (``launch_gluon_dsv41_index_block_select_gfx950``'s
-    contract) and their count into ``cand_lens``."""
+    contract) and their count into ``cand_lens``.
+
+    ``tokens`` [>= rows, >= min(short_keys, the table's keys)] FP32: the
+    logits the walk wrote for rows of at most ``short_keys`` (<= _SHORT_MAX,
+    a compile-time constant) visible keys (its ``tokens``); those rows select
+    from them without the block stage or rescoring, the same rows (the same
+    logits, the same exact select). ``order``: the row order the
+    walk's launch wrote (its ``order``), instead of a launch here."""
     rows = values.shape[0]
     if not rows:
         return
@@ -815,7 +1057,24 @@ def dsv41_index_two_level_select_gfx950(
     if emit:
         candidate_topk = min(int(candidate_topk), int(cand_out.shape[1]))
     capacity = int(table.shape[1]) * 64
-    if rows > 1 and table.stride(0) == 0:
+    short = 0
+    if tokens is not None:
+        short = int(short_keys)
+        if (
+            tokens.dtype != torch.float32
+            or tokens.stride(1) != 1
+            or tokens.shape[0] < rows
+            or not 0 < short <= _SHORT_MAX
+            or tokens.shape[1] < min(short, capacity)
+        ):
+            raise ValueError(
+                f"tokens must be FP32 [>= rows, >= min(short_keys, capacity)] with "
+                f"0 < short_keys <= {_SHORT_MAX}, unit inner stride"
+            )
+    if order is not None:
+        if order.dtype != torch.int32 or order.shape[0] != rows:
+            raise ValueError("order must be int32 [rows]")
+    elif rows > 1 and table.stride(0) == 0:
         # One request's consecutive rows (a prefill window): visible counts
         # grow with the row, so the last row first is longest first.
         order = torch.arange(rows - 1, -1, -1, dtype=torch.int32, device=values.device)
@@ -868,6 +1127,9 @@ def dsv41_index_two_level_select_gfx950(
         KB=_KB,
         SUPERSET=int(os.environ.get("TOKENSPEED_TWO_LEVEL_SUPERSET", _SUPERSET)),
         TILES=int(os.environ.get("TOKENSPEED_TWO_LEVEL_TILES", _TILES)),
+        tokens=block_max if tokens is None else tokens,
+        tok_stride=0 if tokens is None else tokens.stride(0),
+        SHORT=short,
         num_warps=warps,
         enable_fp_fusion=walk32_fp_fusion(),
     )

@@ -51,6 +51,7 @@ _ENVS = (
     "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
     "TOKENSPEED_DSV41_PREFILL_SCORER",
     "TOKENSPEED_DSV41_TOKEN_SELECT",
+    "TOKENSPEED_DSV41_TWO_LEVEL_SHORT",
 )
 _NEXT_N = 6
 # Decode tables at the served max-model-len (1M tokens): 8,192 pages at ratio
@@ -154,6 +155,20 @@ def test_decode_route_table(clean_env):
         for rows in range(1, 6):
             assert not _route(torch.zeros((rows, pages), dtype=torch.int32), "source")
     assert _route(torch.zeros((6, 1025), dtype=torch.int32), "source")
+
+
+def test_short_keys_switch(clean_env):
+    ir = _ir()
+    assert ir.two_level_short_keys() == 16384
+    assert ir.two_level_short_keys(source=True) == 8192
+    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "4096")
+    assert ir.two_level_short_keys() == 4096
+    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
+    assert ir.two_level_short_keys() == 0
+    for bad in ("16388", "-4", "1001"):
+        clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", bad)
+        with pytest.raises(ValueError):
+            ir.two_level_short_keys()
 
 
 def test_forcing_switches_take_precedence(clean_env):
