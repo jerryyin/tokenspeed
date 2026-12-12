@@ -333,11 +333,14 @@ def _with_selected_waves(
     persistent: bool = False,
     max_pieces=None,
     fp8: bool = False,
+    fp8_early_loads: bool = False,
+    fp8_branch_dma: bool = False,
 ):
     """``invoke`` with the gfx950 selected attention's eight-wave kernel on
     (and, with ``persistent``, its persistent work-list mode, the last
     round's rows split into at most ``max_pieces`` key ranges; with ``fp8``,
-    its FP8 operand mode).
+    its FP8 operand mode, with its opt-in early loads and branch-chosen tile
+    DMAs as ``fp8_early_loads`` and ``fp8_branch_dma`` say).
 
     Only the gfx950 registrations have that kernel; any other registration is
     not applicable. The switches are held while the call launches, so an
@@ -358,6 +361,24 @@ def _with_selected_waves(
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
             use_selected_fp8,
         )
+
+        if fp8_early_loads or fp8_branch_dma:
+            from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+                use_selected_fp8_branch_dma,
+                use_selected_fp8_early_loads,
+            )
+
+            def invoke_fp8_steps() -> object:
+                with use_selected_waves(True), use_selected_persistent(
+                    False
+                ), use_selected_fp8(True), use_selected_fp8_early_loads(
+                    fp8_early_loads
+                ), use_selected_fp8_branch_dma(
+                    fp8_branch_dma
+                ):
+                    return invoke()
+
+            return invoke_fp8_steps
 
         def invoke_fp8() -> object:
             with use_selected_waves(True), use_selected_persistent(
@@ -397,7 +418,9 @@ def prepare_dsv41_selected_attention(
     (``use_selected_persistent``), with ``persistent_max_pieces`` (default
     the launcher's) key ranges at most for a row of the last round;
     ``"fp8"`` runs the eight-wave kernel's FP8 operand mode
-    (``use_selected_fp8``).
+    (``use_selected_fp8``), with ``fp8_early_loads`` and ``fp8_branch_dma``
+    (booleans, default false) its opt-in steps
+    (``use_selected_fp8_early_loads``, ``use_selected_fp8_branch_dma``).
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
@@ -444,6 +467,14 @@ def prepare_dsv41_selected_attention(
             "DSV4.1 persistent_max_pieces must be an integer in [1, 16] "
             "with selected_kernel 'persistent'"
         )
+    fp8_steps = {}
+    for name in ("fp8_early_loads", "fp8_branch_dma"):
+        value = parameters.get(name, False)
+        if not isinstance(value, bool) or (value and selected_kernel != "fp8"):
+            raise _invalid(
+                f"DSV4.1 {name} must be a boolean, true only with selected_kernel 'fp8'"
+            )
+        fp8_steps[name] = value
     spec, kernel = _select(
         request,
         platform,
@@ -546,6 +577,7 @@ def prepare_dsv41_selected_attention(
             selected_kernel == "persistent",
             max_pieces,
             selected_kernel == "fp8",
+            **fp8_steps,
         )
 
     return PreparedBenchmark(
