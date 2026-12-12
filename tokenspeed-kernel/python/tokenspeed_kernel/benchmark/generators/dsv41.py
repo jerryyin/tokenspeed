@@ -52,6 +52,7 @@ __all__ = [
     "parse_prefill_requests",
     "prefill_batch_layout",
     "prepare_dsv41_cache_gather",
+    "prepare_dsv41_cache_insert",
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
     "prepare_dsv41_dense_prefill",
@@ -64,8 +65,24 @@ _IMPLEMENTED_SELECTIONS = frozenset({"full", "full_candidates", "reindex"})
 _HEAD_DIM = 512
 _INDEX_HEAD_DIM = 128
 _PAGE_ROWS = 64
-_ROW_BYTES = {"swa": 528, "global": 288, "index": 68}
-_ROW_DIMS = {"swa": _HEAD_DIM, "global": _HEAD_DIM, "index": _INDEX_HEAD_DIM}
+_ROW_BYTES = {
+    "swa": 528,
+    "global": 288,
+    "index": 68,
+    "swa_e4m3": 512,
+    "global_e4m3": 512,
+}
+_ROW_DIMS = {
+    "swa": _HEAD_DIM,
+    "global": _HEAD_DIM,
+    "index": _INDEX_HEAD_DIM,
+    "swa_e4m3": _HEAD_DIM,
+    "global_e4m3": _HEAD_DIM,
+}
+# The selected attention's cache rows: the checkpoint's V4.1 rows, or E4M3
+# rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format; the gfx950 FP8
+# mode reads them in place) for the SWA and global caches alike.
+_SELECTED_CACHE_FORMATS = {"v41": ("swa", "global"), "e4m3": ("swa_e4m3", "global_e4m3")}
 # Rows quantized per cache_scatter launch while filling a cache.
 _FILL_CHUNK_ROWS = 1 << 16
 # The backend's decode indexer tile and score tile.
@@ -421,6 +438,9 @@ def prepare_dsv41_selected_attention(
     (``use_selected_fp8``), with ``fp8_early_loads`` and ``fp8_branch_dma``
     (booleans, default false) its opt-in steps
     (``use_selected_fp8_early_loads``, ``use_selected_fp8_branch_dma``).
+    ``cache_format`` ``"v41"`` (default) fills the caches with the V4.1 rows,
+    ``"e4m3"`` with E4M3 rows at unit scale from the same values (with
+    selected_kernel ``"fp8"`` only: the FP8 mode reads them in place).
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
@@ -488,6 +508,14 @@ def prepare_dsv41_selected_attention(
         raise _invalid(
             "DSV4.1 query_rope must be 'separate' or 'fused', with output_rope"
         )
+    cache_format = parameters.get("cache_format", "v41")
+    if cache_format not in _SELECTED_CACHE_FORMATS or (
+        cache_format != "v41" and selected_kernel != "fp8"
+    ):
+        raise _invalid(
+            "DSV4.1 cache_format must be 'v41', or 'e4m3' with selected_kernel 'fp8'"
+        )
+    swa_format, global_format = _SELECTED_CACHE_FORMATS[cache_format]
     spec, kernel = _select(
         request,
         platform,
@@ -512,7 +540,7 @@ def prepare_dsv41_selected_attention(
     ring_rows = (
         math.ceil((config.swa_window + q_len_per_req) / _PAGE_ROWS) + 1
     ) * _PAGE_ROWS
-    swa_cache = _filled_cache("swa", batch * ring_rows, generator=generator)
+    swa_cache = _filled_cache(swa_format, batch * ring_rows, generator=generator)
     # Valid window slots form a prefix, oldest first.
     swa_lens = (positions + 1).clamp_max(config.swa_window)
     column = torch.arange(config.swa_window, dtype=torch.int64, device="cuda")
@@ -529,7 +557,7 @@ def prepare_dsv41_selected_attention(
     if ratio:
         global_rows = math.ceil(context_length // ratio / _PAGE_ROWS) * _PAGE_ROWS
         global_cache = _filled_cache(
-            "global", batch * max(global_rows, _PAGE_ROWS), generator=generator
+            global_format, batch * max(global_rows, _PAGE_ROWS), generator=generator
         )
         rows, global_lens = spread_rows((positions + 1) // ratio, config.index_topk)
         global_slots = torch.where(
@@ -648,6 +676,7 @@ def prepare_dsv41_selected_attention(
             "query_rope": query_rope,
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
+            "cache_format": cache_format,
             "persistent_max_pieces": max_pieces,
             "query_rows": query_rows,
             "live_rows": live_rows,
@@ -902,6 +931,8 @@ def prepare_dsv41_cache_gather(
     ratio`` rows; ``cache_gather`` dequantizes them from a packed global cache
     whose 64-row pages are shuffled (``seed``) into the workspace's history
     rows, BF16 or (``out_dtype: fp8``) E4M3 as the opt-in FP8 prefill does.
+    ``cache_format`` ``"e4m3"`` fills the cache with E4M3 rows at unit scale
+    (TOKENSPEED_DSV41_KV_E4M3=1's global rows) instead of the V4.1 FP4 rows.
     """
     config = _resolve_config(request)
     parameters = request.parameters
@@ -910,10 +941,14 @@ def prepare_dsv41_cache_gather(
         "out_dtype", parameters.get("out_dtype", "bf16"), _KV_DTYPES
     )
     requests = parse_prefill_requests(parameters["requests"])
+    cache_format = parameters.get("cache_format", "v41")
+    if cache_format not in _SELECTED_CACHE_FORMATS:
+        raise _invalid("DSV4.1 cache_format must be 'v41' or 'e4m3'")
+    global_format = _SELECTED_CACHE_FORMATS[cache_format][1]
     spec, _ = _select(request, platform, "dsv41_cache_gather", {"x": torch.uint8}, {})
     rows = sum((p + t) // ratio for p, t in requests)
     generator = _generator(request.seed)
-    cache = _filled_cache("global", rows, generator=generator)
+    cache = _filled_cache(global_format, rows, generator=generator)
     pages = cache.shape[0]
     order = torch.randperm(pages, device="cuda", generator=generator)
     logical = torch.arange(rows, dtype=torch.int64, device="cuda")
@@ -923,7 +958,7 @@ def prepare_dsv41_cache_gather(
     from tokenspeed_kernel.ops.attention import dsv41
 
     def invoke() -> object:
-        return dsv41.cache_gather(cache, slots, "global", out)
+        return dsv41.cache_gather(cache, slots, global_format, out)
 
     return PreparedBenchmark(
         registration=spec,
@@ -933,7 +968,125 @@ def prepare_dsv41_cache_gather(
             "requests": parameters["requests"],
             "compress_ratio": ratio,
             "out_dtype": out_dtype,
+            "cache_format": cache_format,
             "history_rows": rows,
+        },
+        validation=None,
+    )
+
+
+def prepare_dsv41_cache_insert(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare a decode step's attention cache inserts of one layer.
+
+    ``writer`` ``"swa"``: the SWA rows' insert (``swa_rope_scatter``:
+    kv_norm, RoPE, the cache codec and the scatter, one row a query row; the
+    served decode's ``_swa_rope_insert``) of ``rows`` rows; ``"swa_query"``:
+    the same insert fused with the query RoPE of ``local_heads`` heads
+    (``rope_pad_query_swa_scatter``); ``"global"``: the compressor's global
+    rows (``cache_scatter``). Rows go to distinct slots of 64-row pages
+    shuffled (``seed``) over a cache of ``pages`` pages (default the rows'
+    own and a null page 0), ``page_stride`` bytes apart (default the rows'
+    bytes; the served arena's fields are far wider: e.g. 1,612,800 bytes for
+    a V4.1 SWA page with DSpark). ``cache_format`` ``"v41"`` (default) writes
+    the V4.1 rows (MXFP8 SWA, FP4 global), ``"e4m3"`` E4M3 rows at unit scale
+    (TOKENSPEED_DSV41_KV_E4M3=1).
+    """
+    config = _resolve_config(request)
+    parameters = request.parameters
+    writer = _implemented_value(
+        "writer", parameters["writer"], {"swa", "swa_query", "global"}
+    )
+    rows = parameters["rows"]
+    if not isinstance(rows, int) or isinstance(rows, bool) or rows < 1:
+        raise _invalid("DSV4.1 cache insert rows must be a positive integer")
+    cache_format = parameters.get("cache_format", "v41")
+    if cache_format not in _SELECTED_CACHE_FORMATS:
+        raise _invalid("DSV4.1 cache_format must be 'v41' or 'e4m3'")
+    fmt = _SELECTED_CACHE_FORMATS[cache_format][0 if writer != "global" else 1]
+    pages = parameters.get("pages", math.ceil(rows / _PAGE_ROWS) + 1)
+    if not isinstance(pages, int) or pages * _PAGE_ROWS < rows + _PAGE_ROWS:
+        raise _invalid("DSV4.1 cache insert pages must hold the rows past page 0")
+    page_bytes = _PAGE_ROWS * _ROW_BYTES[fmt]
+    page_stride = parameters.get("page_stride", page_bytes)
+    if (
+        not isinstance(page_stride, int)
+        or isinstance(page_stride, bool)
+        or page_stride < page_bytes
+        or page_stride % 512
+    ):
+        raise _invalid(
+            "DSV4.1 cache insert page_stride must be a multiple of 512 bytes "
+            "holding a page"
+        )
+    generator = _generator(request.seed)
+    cache = torch.zeros(
+        pages * page_stride, dtype=torch.uint8, device="cuda"
+    ).as_strided((pages, _PAGE_ROWS, _ROW_BYTES[fmt]), (page_stride, _ROW_BYTES[fmt], 1))
+    # Page 0 is the null page; the rows land on distinct slots of the rest.
+    order = 1 + torch.randperm(pages - 1, device="cuda", generator=generator)
+    logical = torch.arange(rows, dtype=torch.int64, device="cuda")
+    slots = order[logical // _PAGE_ROWS] * _PAGE_ROWS + logical % _PAGE_ROWS
+    values = _randn((rows, _HEAD_DIM), generator=generator)
+
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    if writer == "swa":
+        spec, _ = _select(
+            request, platform, "dsv41_swa_rope_scatter", {"x": torch.bfloat16}, {}
+        )
+        positions = torch.randint(
+            0, 65536, (rows,), device="cuda", generator=generator
+        )
+        rope = _randn((65536, 64), generator=generator, dtype=torch.float32)
+        weight = _randn((_HEAD_DIM,), generator=generator)
+
+        def invoke() -> object:
+            return dsv41.swa_rope_scatter(
+                values, positions, rope, cache, slots, fmt, None, weight, 1e-6
+            )
+
+    elif writer == "swa_query":
+        spec, _ = _select(
+            request,
+            platform,
+            "dsv41_rope_pad_query_swa_scatter",
+            {"values": torch.bfloat16},
+            {},
+        )
+        q = _randn((rows, config.local_heads, _HEAD_DIM), generator=generator)
+        positions = torch.randint(
+            0, 65536, (rows,), device="cuda", generator=generator
+        )
+        rope = _randn((65536, 64), generator=generator, dtype=torch.float32)
+        weight = _randn((_HEAD_DIM,), generator=generator)
+
+        def invoke() -> object:
+            return dsv41.rope_pad_query_swa_scatter(
+                q, positions, rope, values, positions, rope, cache, slots, fmt,
+                weight, 1e-6, None, None,
+            )  # fmt: skip
+
+    else:
+        spec, _ = _select(
+            request, platform, "dsv41_cache_scatter", {"x": torch.bfloat16}, {}
+        )
+
+        def invoke() -> object:
+            return dsv41.cache_scatter(values, cache, slots, fmt)
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **_common_parameters(config),
+            "writer": writer,
+            "rows": rows,
+            "pages": pages,
+            "page_stride": page_stride,
+            "cache_format": cache_format,
         },
         validation=None,
     )
