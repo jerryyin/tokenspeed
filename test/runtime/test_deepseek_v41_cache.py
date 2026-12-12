@@ -2912,9 +2912,7 @@ def test_gpu_query_rope_cache_matches_rotated_query(monkeypatch, layer):
     assert torch.equal(actual, expected)
     assert torch.equal(backend.cache_pool.arena.buffer, expected_cache)
 
-    with selected.use_selected_waves(True), selected.use_selected_persistent(
-        False
-    ), selected.use_selected_fp8(True):
+    with selected.use_selected_waves(True), selected.use_selected_fp8(True):
         backend.refresh_decode_metadata(
             2,
             2,
