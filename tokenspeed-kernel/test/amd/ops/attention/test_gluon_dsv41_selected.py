@@ -2105,6 +2105,13 @@ def test_selected_query_rope_graph_replays_new_queries_and_positions(fp8):
     dsv41.selected_attention_qo_rope (the backend's call); replays after new
     queries, positions and live rows are written in place give the eager
     separate-RoPE result bit for bit."""
+    _assert_query_rope_graph_replays(fp8, ())
+
+
+def _assert_query_rope_graph_replays(fp8, steps):
+    """GPU: the graph check above, with the FP8 mode's opt-in ``steps``
+    (``early``, ``branch``) switched on for both the fused and the separate
+    call."""
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     selected, _ = _gfx950_selected()
@@ -2140,7 +2147,11 @@ def test_selected_query_rope_graph_replays_new_queries_and_positions(fp8):
 
     with selected.use_selected_waves(True), selected.use_selected_persistent(
         False
-    ), selected.use_selected_fp8(fp8):
+    ), selected.use_selected_fp8(fp8), selected.use_selected_fp8_early_loads(
+        "early" in steps
+    ), selected.use_selected_fp8_branch_dma(
+        "branch" in steps
+    ):
         set_step(588, 89)
         fused()
         torch.cuda.synchronize()
@@ -2157,3 +2168,100 @@ def test_selected_query_rope_graph_replays_new_queries_and_positions(fp8):
             assert torch.equal(out, expected), live
             assert torch.equal(q, before)
             assert torch.count_nonzero(out[live:]).item() == 0
+
+
+# The fused query RoPE together with the FP8 mode's opt-in steps: the five
+# decode switches (TOKENSPEED_DSV41_SELECTED_WAVES, _SELECTED_FP8,
+# _SELECTED_FP8_EARLY_LOADS, _SELECTED_FP8_BRANCH_DMA, and the model's
+# TOKENSPEED_DSV41_FUSED_ATTN_ROPE, which hands the query to the launcher's
+# query_cos_sin). The steps rotate the query between its loads and its
+# quantization in both prologue orders, so the output must equal the FP8 mode
+# with the same steps after the separate rope_inplace, and the FP8 mode
+# without them, bit for bit.
+
+_FP8_STEP_VARIANTS = [("early",), ("branch",), ("early", "branch")]
+
+
+@pytest.mark.parametrize(
+    "variant", _FP8_STEP_VARIANTS, ids=lambda v: "-".join(v)
+)
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "live", "dead_every"),
+    [
+        pytest.param(6, 64, True, None, None, id="6-64-global-split"),
+        pytest.param(48, 64, False, None, None, id="48-64-swa"),
+        pytest.param(192, 64, True, None, None, id="192-64-global"),
+        pytest.param(6, 128, True, None, None, id="6-128-global"),
+        pytest.param(522, 64, True, None, None, id="522-64-global"),
+        pytest.param(361, 64, True, 222, None, id="361-64-global-live222"),
+        pytest.param(668, 64, True, 460, None, id="668-64-global-live460"),
+        pytest.param(705, 64, True, 588, None, id="705-64-global-live588"),
+        pytest.param(768, 64, False, 498, None, id="768-64-swa-live498"),
+        pytest.param(705, 64, True, None, 7, id="705-64-global-dead7"),
+        pytest.param(705, 64, True, 0, None, id="705-64-global-live0"),
+    ],
+)
+def test_selected_fp8_steps_query_rope_matches_separate_rope(
+    tokens, heads, with_global, live, dead_every, variant
+):
+    """GPU only: the FP8 mode with its opt-in steps and query_cos_sin against
+    rope_inplace(q) before the same launch without query_cos_sin, with and
+    without the steps, output RoPE on: bit-identical (NaN-filled outputs),
+    rows without keys zero, q unchanged by the fused call."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 61)
+    if not with_global:
+        segments = segments[:1]
+    dead = torch.zeros(tokens, dtype=torch.bool)
+    if live is not None:
+        dead[live:] = True
+    if dead_every is not None:
+        dead[::dead_every] = True
+    for _, slots, lens, _ in segments:
+        slots[dead.to(device)] = -1
+        lens[dead.to(device)] = 0
+    q, sink = _padded_query(tokens, heads, heads, device, 67)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, live, device, 71)
+    if dead_every is not None:
+        positions[dead.to(device)] = -1
+    (swa, swa_slots, swa_lens, _), *rest = segments
+    glob, global_slots, global_lens = rest[0][:3] if rest else (None, None, None)
+
+    def launch(query, steps, query_cos_sin):
+        out = torch.full_like(query, float("nan"))
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            query, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
+            512**-0.5, out, 256, None, None, None,
+            rope_positions=positions, rope_cos_sin=inverse,
+            **({"query_cos_sin": query_cos_sin} if query_cos_sin is not None else {}),
+            waves=True, persistent=False, fp8=True, **_fp8_variant_kwargs(steps),
+        )  # fmt: skip
+        return out
+
+    rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
+    assert not torch.equal(rotated[..., -64:], q[..., -64:])
+    four = launch(rotated, variant, None)
+    fp8_mode = launch(rotated, (), None)
+    query = q.clone()
+    five = launch(query, variant, forward)
+    torch.cuda.synchronize()
+    assert not bool(four.isnan().any())
+    assert torch.equal(four, fp8_mode)
+    assert torch.equal(five, four)
+    assert torch.equal(query, q)
+    assert torch.count_nonzero(five[dead.to(device)]).item() == 0
+
+
+@pytest.mark.parametrize("variant", _FP8_STEP_VARIANTS, ids=lambda v: "-".join(v))
+def test_selected_fp8_steps_query_rope_graph_replays_new_queries_and_positions(
+    variant,
+):
+    """GPU only: the graph check of the fused query RoPE through
+    dsv41.selected_attention_qo_rope with the FP8 mode's steps switched on as
+    a server's environment does (use_selected_fp8_early_loads /
+    use_selected_fp8_branch_dma are those switches' defaults)."""
+    _assert_query_rope_graph_replays(True, variant)
