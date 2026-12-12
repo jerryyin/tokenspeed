@@ -30,8 +30,15 @@ from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-# (row width, values per scale) of each V4.1 cache row format.
-DSV41_CACHE_FORMATS = {"swa": (512, 32), "global": (512, 16), "index": (128, 32)}
+# (row width, values per scale) of each V4.1 cache row format. The E4M3 rows
+# carry no scale: one "group" spans the row at unit scale.
+DSV41_CACHE_FORMATS = {
+    "swa": (512, 32),
+    "global": (512, 16),
+    "index": (128, 32),
+    "swa_e4m3": (512, 512),
+    "global_e4m3": (512, 512),
+}
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -53,6 +60,9 @@ def torch_dsv41_cache_quantize(
     scales of ``amax / 6`` per 32; ``global`` stores E2M1 with FP8 E4M3
     scales of ``amax / 6`` per 16. E2M1 ties round to the even code.
     Semantics follow DeepSeek's reference ``inference/kernel.py``.
+    ``swa_e4m3`` and ``global_e4m3`` store the 512 values as E4M3 at unit
+    scale (round to nearest even, saturated at +-448), with no scale bytes:
+    vLLM's per-tensor FP8 cache rows (``--kv-cache-dtype fp8_e4m3``).
 
     Returns:
         ``(packed, decoded)`` on the CPU: ``[rows, payload + scales]`` uint8
@@ -60,6 +70,10 @@ def torch_dsv41_cache_quantize(
         dequantized ``[rows, dim]`` values.
     """
     dim, group = DSV41_CACHE_FORMATS[cache_format]
+    if cache_format in ("swa_e4m3", "global_e4m3"):
+        quant = x.detach().cpu().float().reshape(-1, dim).clamp(-448, 448)
+        quant = quant.to(torch.float8_e4m3fn)
+        return quant.view(torch.uint8), quant.float()
     x = x.detach().cpu().float().reshape(-1, dim // group, group)
     amax = x.abs().amax(dim=-1)
     if cache_format == "global":
