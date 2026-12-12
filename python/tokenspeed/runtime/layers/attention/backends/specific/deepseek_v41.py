@@ -3141,11 +3141,20 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         key_rows: QueryShardGather | None,
         fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
         swa_prefix_snapshot: torch.Tensor | None = None,
+        query_rope_cache: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
+
+        With query_rope_cache (the forward FP32 [positions,64] table) q is
+        given BEFORE its RoPE and is used as rope_inplace(q, positions,
+        query_rope_cache) would leave it: the paged decode attention and the
+        E4M3 prefill attention rotate it in their prologue (the prefill
+        attention then also rotates its output back in its epilogue, in place
+        of the separate inverse RoPE launch); every other path rotates q in
+        place first, so q must be the caller's own scratch.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode, prefill and mixed batches return grouped FP8
@@ -3177,6 +3186,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         if fp8_out is not None and fused_decode_groups is None:
             raise ValueError("An FP8 destination requires fused V4.1 attention")
+        if query_rope_cache is not None and fused_decode_groups is not None:
+            raise ValueError("Fused V4.1 attention rotates its own queries")
         if fused_decode_groups is not None and (
             q.shape[1] not in (64, 128) or q.shape[1] != 8 * fused_decode_groups
         ):
@@ -3321,6 +3332,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     key_rows=None,
                     fp8_out=child_out,
                     swa_prefix_snapshot=swa_prefix_snapshot,
+                    query_rope_cache=query_rope_cache,
                 )
                 if fused_decode_groups is not None:
                     if child_out is None:
@@ -3379,6 +3391,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             )
         )
         if forward_mode.is_decode():
+            if query_rope_cache is not None and (
+                out_rope_cache is None or (self.kvp_size > 1 and owner >= 0)
+            ):
+                # Only the local paged attention with an output RoPE rotates
+                # the query in its prologue.
+                dsv41.rope_inplace(q, positions, query_rope_cache, None)
+                query_rope_cache = None
             # The current position cannot alias one of its previous 127 logical
             # rows. Ordinary retained-page writes therefore precede paged decode.
             # The layer may have written them already (write_decode_swa).
@@ -3465,6 +3484,24 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if out_rope_cache is not None:
                     dsv41.rope_inplace(out, positions, out_rope_cache, None)
                 return out
+            if query_rope_cache is not None:
+                return dsv41.selected_attention_qo_rope(
+                    q,
+                    cache,
+                    swa_slots,
+                    swa_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    softmax_scale,
+                    self._decode_schedule(swa_lens, global_lens),
+                    None,
+                    None,
+                    positions,
+                    query_rope_cache,
+                    out_rope_cache,
+                )
             if out_rope_cache is not None:
                 return dsv41.selected_attention_rope(
                     q,
@@ -3615,6 +3652,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 and len(self.spec.attention_query_group) > 1
             )
         )
+        if query_rope_cache is not None and (not fp8 or out_rope_cache is None):
+            # Only the E4M3 prefill attention rotates q (and its output) inside.
+            dsv41.rope_inplace(q, positions, query_rope_cache, None)
+            query_rope_cache = None
         if fp8 != self._prefill_kv_held_fp8:
             # Histories held in the other workspace do not count.
             self._prefill_kv_batch = None
@@ -3769,6 +3810,27 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
                 if output is not None:
                     output.copy_(result)
+            elif query_rope_cache is not None:
+                # The E4M3 kernel rotates the batch's queries in its prologue
+                # and its output back in its epilogue.
+                result = dsv41.selected_attention_qo_rope(
+                    batch_q,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    attn_sink,
+                    softmax_scale,
+                    None,
+                    workspace[:, None, :],
+                    indices.contiguous(),
+                    positions[rows],
+                    query_rope_cache,
+                    out_rope_cache,
+                    out=output,
+                )
             else:
                 result = dsv41.selected_attention(
                     batch_q,
@@ -3796,7 +3858,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             del workspace, indices
         if swa_rope_cache is None:
             dsv41.cache_scatter(swa_kv, cache, locations, self.swa_format)
-        if out_rope_cache is not None:
+        if out_rope_cache is not None and query_rope_cache is None:
             dsv41.rope_inplace(out, positions, out_rope_cache, None)
         return out
 

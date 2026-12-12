@@ -1527,6 +1527,21 @@ class DeepseekV41Indexer(nn.Module):
         return rotary.apply_owned(_attention_norm(key, self.k_norm), positions, False)
 
 
+FUSED_ATTN_ROPE_ENV = "TOKENSPEED_DSV41_FUSED_ATTN_ROPE"
+
+
+def fused_attn_rope_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` hands the attention query's
+    RoPE (and the prefill output's inverse RoPE) to the attention kernels
+    instead of separate in-place RoPE launches (opt-in; CDNA4)."""
+    return os.environ.get(FUSED_ATTN_ROPE_ENV, "0") == "1"
+
+
+def _query_rope_kwargs(query_rope_cache):
+    """forward_v41's query_rope_cache argument, only when the switch sets it."""
+    return {} if query_rope_cache is None else {"query_rope_cache": query_rope_cache}
+
+
 def _row_plan(layer_id: int, ced_decoder_start: int, ctx: ForwardContext) -> V41RowPlan:
     """Rows layer ``layer_id`` receives and attends in this forward.
 
@@ -2463,9 +2478,13 @@ class DeepseekV41Attention(nn.Module):
         out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
         q, _ = self.wq_b(q_input, block_scale=q_scale, output_dtype=out_dtype)
         self.rotary_emb._prepare_cache(hidden.device)
-        q = self.rotary_emb.apply_owned(
-            q.unflatten(-1, (self.n_local_heads, self.head_dim)), positions, False
-        )
+        q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+        query_rope_cache = None
+        if not decoder_source and self._query_rope_in_attention(q, ctx.attn_backend):
+            # The attention rotates q at the positions it attends.
+            query_rope_cache = self.rotary_emb.cos_sin_cache
+        else:
+            q = self.rotary_emb.apply_owned(q, positions, False)
         index_q = index_weights = None
         if indexer is not None:
             # A captured bucket also serves histories that need the scores.
@@ -2478,8 +2497,9 @@ class DeepseekV41Attention(nn.Module):
                 precomputed_weights=None,
             )
         out = self._prefill_attention_core(
-            hidden, q, swa, index_q, index_weights, ctx, decoder_source
-        )
+            hidden, q, swa, index_q, index_weights, ctx, decoder_source,
+            query_rope_cache,
+        )  # fmt: skip
         return self._project_output(out, positions, reduce_output)
 
     @break_point
@@ -2502,12 +2522,21 @@ class DeepseekV41Attention(nn.Module):
 
     @break_point
     def _prefill_attention_core(
-        self, hidden, q, swa, index_q, index_weights, ctx, decoder_source
+        self,
+        hidden,
+        q,
+        swa,
+        index_q,
+        index_weights,
+        ctx,
+        decoder_source,
+        query_rope_cache=None,
     ):
         """Select and attend for the live rows.
 
         Writes their global KV first unless ``decoder_source`` is set; the
-        decoder-run CED source reuses the KV the encoder wrote.
+        decoder-run CED source reuses the KV the encoder wrote. With
+        ``query_rope_cache`` q is before its RoPE (``forward_v41``).
         """
         backend, mode = ctx.attn_backend, ctx.forward_mode
         meta = (
@@ -2554,6 +2583,7 @@ class DeepseekV41Attention(nn.Module):
             out_rope_cache=self._out_rope_cache(q),
             fused_decode_groups=None,
             key_rows=None,
+            **_query_rope_kwargs(query_rope_cache),
         )
         return out[:, : self.n_local_heads].contiguous()
 
@@ -2563,6 +2593,18 @@ class DeepseekV41Attention(nn.Module):
         if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
             return self.rotary_emb.inverse_cos_sin_cache
         return None
+
+    def _query_rope_in_attention(self, q, backend) -> bool:
+        """Whether forward_v41 takes this layer's query before its RoPE
+        (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` on CDNA4, the V4.1 backend,
+        512-dim heads with a 64-dim RoPE tail)."""
+        return (
+            fused_attn_rope_enabled()
+            and q.is_cuda
+            and current_platform().is_cdna4
+            and isinstance(backend, DeepseekV41AttentionBackend)
+            and (self.head_dim, self.rotary_emb.dim) == (512, 64)
+        )
 
     def _project_output(self, out, positions, reduce_output):
         """Project BF16 attention rows through wo_a and wo_b.
@@ -3016,6 +3058,7 @@ class DeepseekV41Attention(nn.Module):
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
             swa_rope_cache = None
             swa_norm_weight = None
+            query_rope_cache = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
                 self.rotary_emb._prepare_cache(swa.device)
                 swa_rope_cache = self.rotary_emb.cos_sin_cache
@@ -3073,7 +3116,12 @@ class DeepseekV41Attention(nn.Module):
                     )
                 )
             elif not fused_decode and q.shape[0]:
-                q = self.rotary_emb.apply_owned(q, positions, False)
+                if query_gather is None and self._query_rope_in_attention(q, backend):
+                    # forward_v41 attends at these positions and rotates q there.
+                    self.rotary_emb._prepare_cache(q.device)
+                    query_rope_cache = self.rotary_emb.cos_sin_cache
+                else:
+                    q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
                 and self.is_index_source
@@ -3153,6 +3201,7 @@ class DeepseekV41Attention(nn.Module):
             fused_decode_groups=self.n_local_groups if fused_decode else None,
             key_rows=query_gather,
             fp8_out=fp8_out,
+            **_query_rope_kwargs(query_rope_cache),
         )
         if fp8_out is not None:
             return None
