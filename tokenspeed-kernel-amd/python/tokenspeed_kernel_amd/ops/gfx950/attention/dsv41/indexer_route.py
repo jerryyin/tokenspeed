@@ -129,7 +129,7 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
     - dense: whenever the two-level path's short rows are on
       (``two_level_short_keys``): rows of up to 16,384 keys then select from
       the walk's token logits, and the path is no slower than the one-level
-      one at 1-160 requests and contexts 1k-1M (r3-idx). Without them it
+      one at 1-160 requests and contexts 1k-1M. Without them it
       lost 1.2-1.6x at contexts up to 32k tokens, so: never.
     """
     rows = int(rows)

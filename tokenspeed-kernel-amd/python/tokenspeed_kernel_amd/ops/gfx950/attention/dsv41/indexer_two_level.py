@@ -1083,7 +1083,7 @@ def dsv41_index_two_level_select_gfx950(
         )
     else:
         order = torch.arange(rows, dtype=torch.int32, device=values.device)
-    # Tuning override (r2-idx-build screens it): waves a workgroup.
+    # Tuning override: waves a workgroup.
     warps = int(os.environ.get("TOKENSPEED_TWO_LEVEL_WARPS", _WARPS))
     gluon_dsv41_index_two_level_gfx950[(rows,)](
         values,
@@ -1111,8 +1111,7 @@ def dsv41_index_two_level_select_gfx950(
         candidate_topk if emit else 0,
         EMIT_CANDIDATES=emit,
         NUM_WARPS=warps,
-        # Tuning override (r2-idx-build screens it): the most blocks a
-        # superset keeps.
+        # Tuning override: the most blocks a superset keeps.
         E=_BLOCK_E,
         KB=_KB,
         SUPERSET=int(os.environ.get("TOKENSPEED_TWO_LEVEL_SUPERSET", _SUPERSET)),

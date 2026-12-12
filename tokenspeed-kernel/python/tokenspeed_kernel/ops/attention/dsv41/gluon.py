@@ -407,7 +407,7 @@ if current_platform().is_amd:
         ),
         signatures=_SIGNATURES,
         traits=_GFX950_INDEX_TRAITS,
-        # Prototype (r2-idx-bench): never chosen by priority, only by name.
+        # Never chosen by priority, only by name.
         priority=Priority.REFERENCE,
     )
     def gluon_dsv41_index_topk_walk32_gfx950(*args, **kwargs):

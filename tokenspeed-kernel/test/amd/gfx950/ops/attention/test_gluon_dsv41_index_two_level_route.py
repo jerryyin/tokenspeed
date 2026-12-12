@@ -51,7 +51,7 @@ pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optio
 _ROUTE = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
 _NEXT_N = 6
 # Decode tables: max-model-len 65536 (the toolkit recipe's default) and
-# 1048576 (the campaign's served length) at ratio 1 (2) are 1024 (512) and
+# 1048576 (a DEP8 server's max-model-len) at ratio 1 (2) are 1024 (512) and
 # 16384 (8192) pages; the runtime's table adds the reservation horizon.
 _TABLES = {"64k": 65536, "1m": 1048576}
 _SIZES = range(1, 161)
@@ -336,8 +336,8 @@ def _decode_inputs(kind, table):
     ratio, cands, selection = _KINDS[kind]
     ctx = _TABLES[table]
     g = torch.Generator().manual_seed(160 + ratio)
-    # The 1M table holds served-like histories (the campaign's decode
-    # contexts reach 360K tokens) and one near the capacity.
+    # The 1M table holds served-like histories (served decode contexts
+    # reach 360K tokens) and one near the capacity.
     high = min(ctx, 400_000)
     contexts = torch.randint(_NEXT_N, high + 1, (160,), generator=g).tolist()
     # short histories too: fewer rows than topk, fewer blocks than 2048

@@ -1336,7 +1336,7 @@ def run_dsv41_csa2_index_topk_two_level(
             # A prefill window (consecutive positions, its table as wide as
             # its last row's history) takes short rows only when all of them
             # are short: one whose first rows alone are short pays the token
-            # buffer for them and gains less (r3-idx's prefill grid).
+            # buffer for them and gains less (the prefill route grid).
             short = 0
         width = min(short, columns)
         # Rows a tile: the FP32 block maxima (and short rows' logits) of a

@@ -2565,6 +2565,26 @@ Triton block select runs one program per query: it reads only the visible
 blocks, runs a four-pass MSD radix select (8 key bits per pass), and emits the
 picks in block order, so no sort is needed.
 
+#### Two-level path (gfx950, opt-in)
+
+`run_dsv41_csa2_index_topk` can instead run vLLM's decode indexer mechanism
+(`run_dsv41_csa2_index_topk_two_level`): the walk32 walk
+(`indexer_walk32.py`) reads each key once for a request's rows and writes the
+8-row block maxima of every row (and, for rows of at most
+`TOKENSPEED_DSV41_TWO_LEVEL_SHORT` keys, 16,384 by default and at most 8,192
+for the candidate source, their token logits), then one fused select a row (`indexer_two_level.py`) keeps a bucketed
+superset of the best blocks, rescores their rows with the walk's arithmetic and
+selects the top rows exactly. Consumer layers score their candidate blocks
+with cand32 and select with the row selector above. Prefill windows can use
+the prefill32 scorer and the two-level selection too. Forcing switches:
+`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),
+`TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
+`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; routes by shape:
+`TOKENSPEED_DSV41_INDEX_ROUTE=auto` and `TOKENSPEED_DSV41_PREFILL_ROUTE=auto`
+(`indexer_route.py`). A shape the path cannot serve (other heads, cache rows,
+`topk` above 512, scratch beyond the one-level path's peak) keeps the
+one-level path.
+
 ### gfx950 DeepSeek V4.1 selected attention
 
 `gluon_dsv41_selected_attention_gfx950` reads the page-planar SWA
