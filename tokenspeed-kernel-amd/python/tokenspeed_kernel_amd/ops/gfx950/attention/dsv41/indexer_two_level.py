@@ -46,11 +46,6 @@
 Rows of any width are handled: a row of at most ``E * 64 * NUM_WARPS``
 blocks is read once into registers, a longer one is streamed in chunks of
 that size by every pass (L2-resident after the walk).
-
-``gluon_dsv41_index_token_select_gfx950``: the consumer layers' selection
-from candidate logits (``dsv41_index_cand32_gfx950``), one smaller
-workgroup a row with the same bucket + radix select (amd_kernels'
-``kernel_tokens`` role).
 """
 
 from __future__ import annotations
@@ -80,11 +75,8 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
 __all__ = [
     "two_level_short_keys",
     "walk_writes_order",
-    "dsv41_index_token_select_capacity",
-    "dsv41_index_token_select_gfx950",
     "dsv41_index_two_level_select_gfx950",
     "gluon_dsv41_index_row_order_gfx950",
-    "gluon_dsv41_index_token_select_gfx950",
     "gluon_dsv41_index_two_level_gfx950",
 ]
 
@@ -97,13 +89,11 @@ _TILES = 2  # 32-key MFMA tiles a wave rescores per step (the next step's in fli
 _ORDER_ROWS = 8192  # most rows ordered longest first (O(rows) a row)
 _ORDER_BLOCK = 16  # rows a row-order workgroup ranks (4 a lane in each of its waves)
 _ORDER_WARPS = 4
-_TOKEN_WARPS = 16
 # Rows of at most indexer_route.two_level_short_keys() visible keys select
 # from the walk's token logits (TOKENSPEED_DSV41_TWO_LEVEL_SHORT).
 # Most keys of a short row: two of the select's 8 * _KB-key chunks.
 _SHORT_MAX = 16 * _KB
 assert indexer_route.SHORT_MAX == _SHORT_MAX and indexer_route.SOURCE_SHORT_MAX == 8 * _KB
-_TOKEN_E = 16  # a consumer row's 16384 candidate logits, 16 a thread
 
 
 # ------------------------------------------------------------ select pieces
@@ -1132,178 +1122,4 @@ def dsv41_index_two_level_select_gfx950(
         SHORT=short,
         num_warps=warps,
         enable_fp_fusion=walk32_fp_fusion(),
-    )
-
-
-# ------------------------------------------------------------ token select
-
-
-@gluon.jit
-def _tl_token_select_row(
-    row,
-    width,
-    topk,
-    cand_row,
-    out,
-    hist_smem,
-    key_smem,
-    picked_smem,
-    L: gl.constexpr,
-    LBIN: gl.constexpr,
-    CH: gl.constexpr,
-    BINS: gl.constexpr,
-    CAPM: gl.constexpr,
-    TOPK_CAP: gl.constexpr,
-    RESIDENT: gl.constexpr,
-):
-    """The row's ``topk`` best logits (exact, ties to the lower column) as
-    logical rows ``cand_row[c // 8] * 8 + c % 8`` in column order into
-    ``picked_smem``; returns their count."""
-    lane = gl.arange(0, CH, layout=L)
-    if RESIDENT:
-        v0 = gl.load(row + lane, mask=(lane // 4) * 4 < width, other=-float("inf"))
-    else:
-        v0 = gl.full([CH], -float("inf"), gl.float32, layout=L)
-    lo, inv, bs, threshold, ties, count = _tl_select(
-        row, width, topk, v0, hist_smem, key_smem, L, LBIN, CH, BINS, CAPM, RESIDENT
-    )
-    n_above = 0
-    n_ties = 0
-    vn = _tl_raw(row, 0, width, lane, v0, RESIDENT)
-    for c0 in range(0, width, CH):
-        v, col = _tl_take(vn, c0, width, lane)
-        # The next chunk's loads are in flight while this one is used.
-        vn = _tl_raw(row, c0 + CH, width, lane, v0, RESIDENT)
-        take_it, slot, n_above, n_ties = _tl_pick(
-            v, col, lo, inv, bs, threshold, ties, -1, n_above, n_ties, BINS
-        )
-        block = gl.load(cand_row + col // 8, mask=take_it, other=0)
-        picked_smem.scatter(
-            block * 8 + col % 8,
-            gl.where(take_it, slot, TOPK_CAP + lane % TOPK_CAP),
-            axis=0,
-        )
-    return count
-
-
-@gluon.jit(
-    do_not_specialize=(
-        "cand_stride",
-        "out_stride",
-        "width",
-        "topk",
-    ),
-)
-def gluon_dsv41_index_token_select_gfx950(
-    logits,
-    candidates,
-    row_out,
-    row_lens,
-    logits_stride,
-    cand_stride,
-    out_stride,
-    width,
-    topk,
-    NUM_WARPS: gl.constexpr,
-    E: gl.constexpr,
-    TOPK_CAP: gl.constexpr,
-):
-    """Row ``program_id(0)``'s ``topk`` best candidate logits (column c is
-    row ``candidates[q, c // 8] * 8 + c % 8``; -inf: none) as position-sorted
-    ids, -1 padded, and their count: the contract of
-    ``launch_gluon_dsv41_index_topk_select_gfx950`` with candidates, equal
-    logits to the lower column."""
-    BINS: gl.constexpr = 2048
-    CH: gl.constexpr = E * 64 * NUM_WARPS
-    L: gl.constexpr = gl.BlockedLayout([E], [64], [NUM_WARPS], [0])
-    LBIN: gl.constexpr = gl.BlockedLayout(
-        [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
-    )
-    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    LP: gl.constexpr = gl.BlockedLayout(
-        [2 * TOPK_CAP // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
-    )
-    EMPTY: gl.constexpr = 0x7FFFFFFF
-    q = gl.program_id(0).to(gl.int64)
-    row = logits + q * logits_stride
-    cand_row = candidates + q * cand_stride
-    CAPM: gl.constexpr = 1024
-    hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
-    key_smem = gl.allocate_shared_memory(gl.uint32, [2 * CAPM], SL)
-    picked_smem = gl.allocate_shared_memory(gl.int32, [2 * TOPK_CAP], SL)
-    picked_smem.store(gl.full([2 * TOPK_CAP], EMPTY, gl.int32, layout=LP))
-    gl.barrier()
-    # A row (at most 2,048 candidate blocks: E x 64 x NUM_WARPS logits) is
-    # held in registers.
-    count = _tl_token_select_row(
-        row, width, topk, cand_row, row_out, hist_smem, key_smem, picked_smem,
-        L, LBIN, CH, BINS, CAPM, TOPK_CAP, True,
-    )
-    gl.barrier()
-    # Candidate blocks listed in ascending order (the source's) keep column
-    # order = position order; otherwise rank-sort the picked ids.
-    LT: gl.constexpr = gl.BlockedLayout([1, 16], [64, 1], [NUM_WARPS, 1], [1, 0])
-    LR: gl.constexpr = gl.SliceLayout(1, LT)
-    LC: gl.constexpr = gl.SliceLayout(0, LT)
-    i = gl.arange(0, TOPK_CAP, layout=LR)
-    mine = picked_smem.slice(0, TOPK_CAP).load(LR)
-    previous = gl.gather(mine, gl.maximum(i - 1, 0), axis=0)
-    descents = gl.sum(((i > 0) & (i < count) & (mine < previous)).to(gl.int32), 0)
-    rank = i
-    if descents > 0:
-        rank = gl.zeros([TOPK_CAP], gl.int32, layout=LR)
-        chunks = picked_smem.reinterpret(shape=[2 * TOPK_CAP // 16, 16], layout=SL)
-        for j in range(0, gl.cdiv(count, 16)):
-            other = chunks.index(j).load(LC)
-            rank += gl.sum(
-                (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
-                axis=1,
-            )
-    out = row_out + q * out_stride
-    gl.store(out + rank, mine, mask=i < count)
-    gl.store(out + i, gl.full([TOPK_CAP], -1, gl.int32, layout=LR),
-             mask=(i >= count) & (i < topk))
-    gl.store(row_lens + q, count)
-
-
-def dsv41_index_token_select_capacity() -> int:
-    """Most logits a row ``dsv41_index_token_select_gfx950`` holds."""
-    warps = int(os.environ.get("TOKENSPEED_TOKEN_SELECT_WARPS", _TOKEN_WARPS))
-    return _TOKEN_E * 64 * warps
-
-
-def dsv41_index_token_select_gfx950(logits, candidates, topk, row_out, row_lens):
-    """``launch_gluon_dsv41_index_topk_select_gfx950(logits, candidates, None,
-    topk, row_out, row_lens)`` for candidate logits (the consumers' 2,048
-    blocks of ``dsv41_index_cand32_gfx950``): one 512-thread workgroup a
-    row, the fused select's bucket + radix select, topk <= 512."""
-    queries, width = logits.shape
-    if not queries:
-        return
-    topk = int(topk)
-    if not 1 <= topk <= 512:
-        raise ValueError("the token select takes at most 512 rows a row")
-    if logits.stride(1) != 1 or candidates.stride(1) != 1 or row_out.stride(1) != 1:
-        raise ValueError("token select requires unit inner strides")
-    if candidates.shape[0] != queries or candidates.shape[1] * 8 < width:
-        raise ValueError(f"candidates must be [{queries}, >= {-(-width // 8)}]")
-    warps = int(os.environ.get("TOKENSPEED_TOKEN_SELECT_WARPS", _TOKEN_WARPS))
-    if width > dsv41_index_token_select_capacity():
-        raise ValueError(
-            f"token select holds at most {dsv41_index_token_select_capacity()} logits a row"
-        )
-    gluon_dsv41_index_token_select_gfx950[(queries,)](
-        logits,
-        candidates,
-        row_out,
-        row_lens,
-        logits.stride(0),
-        candidates.stride(0),
-        row_out.stride(0),
-        width,
-        topk,
-        NUM_WARPS=warps,
-        E=_TOKEN_E,
-        TOPK_CAP=512,
-        num_warps=warps,
     )

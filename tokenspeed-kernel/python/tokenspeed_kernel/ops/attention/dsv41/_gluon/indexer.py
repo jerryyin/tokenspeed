@@ -86,9 +86,7 @@ def _two_level_route(
       the candidate source);
     - 1 <= topk <= 512 (the fused select's capacity);
     - consumers: a candidate width cand32 scores in whole segments
-      (``cand32_supports``; the prefill warm-up's 65 blocks are not one) and,
-      with TOKENSPEED_DSV41_TOKEN_SELECT=two_level, that the token select
-      holds;
+      (``cand32_supports``; the prefill warm-up's 65 blocks are not one);
     - per-row tables: scratch (Full: FP32 block maxima of every table block;
       consumers: FP32 logits of every candidate row, both for all rows at
       once) within the one-level path's peak, ``tiled_index_logit_bytes``, so
@@ -155,13 +153,6 @@ def _two_level_route(
         if not cand32_supports(blocks):
             return False
         columns = blocks * 8
-        if os.environ.get("TOKENSPEED_DSV41_TOKEN_SELECT", "select") == "two_level":
-            from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
-                dsv41_index_token_select_capacity,
-            )
-
-            if columns > dsv41_index_token_select_capacity():
-                return False
         scratch = rows * columns * 4
     return (shared and candidate_blocks is None) or scratch <= tiled_index_logit_bytes(
         rows, columns
@@ -1272,14 +1263,12 @@ def run_dsv41_csa2_index_topk_two_level(
     one-level scorer's logits only rows tied with the boundary within their
     rounding can differ. Consumers (``candidate_blocks`` given) score their
     candidate blocks' rows with the walk's arithmetic
-    (``dsv41_index_cand32_gfx950``) and select with the one-level selector
-    (``dsv41_index_token_select_gfx950`` with
-    TOKENSPEED_DSV41_TOKEN_SELECT=two_level). Any row order is exact; decode
+    (``dsv41_index_cand32_gfx950``) and select with the one-level selector.
+    Any row order is exact; decode
     rows (``next_n`` a request, request-major) read each key once per
     request.
     """
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
-        dsv41_index_token_select_gfx950,
         dsv41_index_two_level_select_gfx950,
         two_level_short_keys,
         walk_writes_order,
@@ -1335,14 +1324,7 @@ def run_dsv41_csa2_index_topk_two_level(
         dsv41_index_cand32_gfx950(
             values, scales, folded, cache_2d, table, visible, cand, logits
         )
-        if os.environ.get("TOKENSPEED_DSV41_TOKEN_SELECT", "select") == "two_level":
-            # Opt-in: the fused select's bucket + rank/radix select a row
-            # (r2-idx-build timed it slower than the one-level selector).
-            dsv41_index_token_select_gfx950(
-                logits, cand, int(topk), row_out, row_lens
-            )
-        else:
-            select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
+        select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
     else:
         columns = int(table.shape[1]) * _PAGE_SIZE
         blocks = columns // 8

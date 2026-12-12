@@ -145,14 +145,6 @@ def test_route_falls_back(monkeypatch):
     )
 
 
-def test_route_token_select_capacity(monkeypatch):
-    monkeypatch.setenv("TOKENSPEED_DSV41_TOKEN_SELECT", "two_level")
-    assert _route(monkeypatch, blocks=2048, pages=257)
-    monkeypatch.setenv("TOKENSPEED_TOKEN_SELECT_WARPS", "8")
-    assert not _route(monkeypatch, blocks=2048, pages=257)
-    assert _route(monkeypatch, blocks=1024, pages=257)
-
-
 def test_route_scratch_bound(monkeypatch):
     """Long contexts: the walk's block maxima for every row at once stay
     within the one-level path's peak (tiled_index_logit_bytes)."""
