@@ -66,6 +66,10 @@ _WARPS = 2
 # evenly over its segments, the segments past it exit at once. 64 (4,096 keys)
 # timed best of 16-512 at the served DEP8 decode step (r2-idx-bench).
 _SEG_TILES = 64
+# Few-request calls: segment columns over all requests at most, and pages a
+# segment at least (walk32_segments).
+_SEG_GRID = 1024
+_SEG_MIN_TILES = 8
 # Rows a workgroup scores: 3 of a request's 6 (two workgroups a request, each
 # key read twice, mostly from L2) leave 119 VGPRs and 4 waves a SIMD, against
 # 194 and 2 for all 6; 3 timed best of 2, 3 and 6 (r2-idx-bench).
@@ -497,9 +501,19 @@ def walk32_fp_fusion() -> bool:
 def walk32_segments(table_width: int, requests: int) -> int:
     """Segments a request's history is split into: by the page-table capacity
     (static under graph capture), at most _SEG_TILES pages a segment
-    (TOKENSPEED_WALK32_SEG_TILES overrides it, for tuning)."""
-    seg_tiles = int(os.environ.get("TOKENSPEED_WALK32_SEG_TILES", _SEG_TILES))
-    return max(1, triton.cdiv(int(table_width), seg_tiles))
+    (TOKENSPEED_WALK32_SEG_TILES overrides it, for tuning). A call of few
+    requests takes more, shorter segments, up to _SEG_GRID segment columns
+    over all its requests and at least _SEG_MIN_TILES pages a segment (vLLM's
+    kernel_scores sizes its segments the same way), so one request's long
+    history is walked by more than one workgroup a CU."""
+    override = os.environ.get("TOKENSPEED_WALK32_SEG_TILES")
+    if override:
+        return max(1, triton.cdiv(int(table_width), int(override)))
+    base = max(1, triton.cdiv(int(table_width), _SEG_TILES))
+    few = min(
+        triton.cdiv(int(table_width), _SEG_MIN_TILES), _SEG_GRID // max(1, int(requests))
+    )
+    return max(base, few)
 
 
 def walk32_rows(next_n: int) -> int:
