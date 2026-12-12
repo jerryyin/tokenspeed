@@ -179,8 +179,9 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "gfx950-dsv41-dep8-prefill.json"
     )
     # 42 served steps, 18 of them again with the query and output RoPE
-    # (separate and fused), and 54 small steps of short histories.
-    assert len(suite.cases) == 42 + 18 + 54
+    # (separate and fused), 54 small steps of short histories, and the six
+    # E4M3-cache twins of the FP8 history gathers.
+    assert len(suite.cases) == 42 + 18 + 54 + 6
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
@@ -648,3 +649,68 @@ def test_dep8_decode_suite_pairs_fp8_steps_query_rope_cases() -> None:
             if fused
             else "gluon_dsv41_selected_attention_rope_gfx950"
         )
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"selected_kernel": "fp8", "cache_format": "fp4"},
+        {"selected_kernel": "waves", "cache_format": "e4m3"},
+        {"selected_kernel": "default", "cache_format": "e4m3"},
+    ],
+)
+def test_dsv41_selected_cache_format_is_checked(parameters) -> None:
+    """The E4M3 cache rows are read in place by the FP8 mode only."""
+    request = _request(
+        "dsv41_selected_attention",
+        {
+            "local_heads": 64,
+            "batch": 2,
+            "q_len_per_req": 6,
+            "context_length": 4096,
+            "compress_ratio": 2,
+            **parameters,
+        },
+    )
+    with pytest.raises(BenchmarkCaseError, match="cache_format must be"):
+        dsv41_generator.prepare_dsv41_selected_attention(request, None)
+
+
+def test_dsv41_suite_e4m3_twins_match_their_fp8_cases() -> None:
+    """Every -fp8kv case of the DEP8 decode suite is its -fp8eb twin with
+    E4M3 cache rows (same seed and shape) and the early loads alone."""
+    import json
+    from pathlib import Path
+
+    suite = (
+        Path(__file__).resolve().parents[2]
+        / "benchmarks/amd/gfx950/dsv41_flash/dep8_decode.json"
+    )
+    cases = {c["id"]: c for c in json.loads(suite.read_text())["cases"]}
+    twins = [i for i in cases if "-fp8kv" in i]
+    assert twins
+    for case_id in twins:
+        twin = cases[case_id.replace("-fp8kv", "-fp8eb")]["definition"]
+        definition = cases[case_id]["definition"]
+        parameters = dict(twin["parameters"], cache_format="e4m3")
+        parameters["fp8_branch_dma"] = False
+        assert definition["parameters"] == parameters
+        assert {k: v for k, v in definition.items() if k != "parameters"} == {
+            k: v for k, v in twin.items() if k != "parameters"
+        }
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        ({"writer": "index", "rows": 8}, "writer"),
+        ({"writer": "swa", "rows": 0}, "rows must be a positive integer"),
+        ({"writer": "swa", "rows": 8, "cache_format": "fp4"}, "cache_format must be"),
+        ({"writer": "global", "rows": 8, "page_stride": 1000}, "page_stride must be"),
+        ({"writer": "global", "rows": 8, "pages": 1}, "pages must hold"),
+    ],
+)
+def test_dsv41_cache_insert_parameters_are_checked(parameters, message) -> None:
+    request = _request("dsv41_cache_insert", parameters)
+    with pytest.raises(BenchmarkCaseError, match=message):
+        dsv41_generator.prepare_dsv41_cache_insert(request, None)
