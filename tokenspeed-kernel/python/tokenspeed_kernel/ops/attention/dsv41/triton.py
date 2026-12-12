@@ -629,6 +629,44 @@ def _gather_swa_u32_kernel(
     tl.store(o_u32 + rows[:, None] * 256 + o_col, p01, mask=rmask[:, None])
 
 
+# Rows a program of the E4M3 rows' block gather copies.
+_UNIT_GATHER_ROWS = 16
+
+
+@triton.jit
+def _gather_unit_rows_kernel(
+    C,
+    Slots,
+    O,
+    CP,
+    CR,
+    OS0,
+    N,
+    CAPACITY,
+    PAGE_ROWS: tl.constexpr,
+    D: tl.constexpr,
+    ROWS: tl.constexpr,
+    FP8_OUT: tl.constexpr,
+):
+    """``_gather_kernel`` for E4M3 rows at unit scale (``SCALE_BYTES == 0``)
+    with contiguous row bytes, ``ROWS`` rows a program: the codes are the
+    values, so an E4M3 output receives them as they are (bit for bit what the
+    one-row kernel's clamp and round give) and a BF16 / FP32 output their
+    exact values; invalid slots read zero. Output offsets are 64-bit."""
+    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    live = row < N
+    slot = tl.load(Slots + row, mask=live, other=-1).to(tl.int64)
+    valid = live & (slot >= 0) & (slot < CAPACITY)
+    slot = tl.where(valid, slot, 0)
+    d = tl.arange(0, D)
+    source = C + ((slot // PAGE_ROWS) * CP + (slot % PAGE_ROWS) * CR)[:, None]
+    codes = tl.load(source + d[None, :], mask=valid[:, None], other=0)
+    values = codes.to(tl.float8e4nv, bitcast=True)
+    if not FP8_OUT:
+        values = values.to(tl.float32)
+    tl.store(O + row[:, None] * OS0 + d[None, :], values, mask=live[:, None])
+
+
 def _layout(cache_format):
     if cache_format not in _LAYOUTS:
         raise ValueError(f"cache_format must be one of {sorted(_LAYOUTS)}")
@@ -752,6 +790,25 @@ def _gather(cache, slots, cache_format, out):
         _integers(slots, slots.shape, "slots")
         slots = slots.contiguous()
     rows = out.numel() // dim
+    if rows and slots is not None and _scale_bytes(cache_format) == 0:
+        if cache.stride(2) == 1:
+            # E4M3 rows: a block copy of the codes, ROWS rows a program.
+            _gather_unit_rows_kernel[(triton.cdiv(rows, _UNIT_GATHER_ROWS),)](
+                cache,
+                slots,
+                out,
+                cache.stride(0),
+                cache.stride(1),
+                dim,
+                rows,
+                cache.shape[0] * cache.shape[1],
+                PAGE_ROWS=cache.shape[1],
+                D=dim,
+                ROWS=_UNIT_GATHER_ROWS,
+                FP8_OUT=dtype == torch.float8_e4m3fn,
+                num_warps=4,
+            )
+            return out
     if rows:
         capacity = cache.shape[0] * cache.shape[1]
         if _can_use_vectorized_gather(cache, slots, cache_format, out):

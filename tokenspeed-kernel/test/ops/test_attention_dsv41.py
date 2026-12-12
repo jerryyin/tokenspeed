@@ -217,13 +217,15 @@ def test_paged_field_strides_padding_and_invalid_slots(device, fmt):
     torch.testing.assert_close(direct.cpu(), decoded[:1].bfloat16(), rtol=0, atol=0)
 
 
-def test_cache_gather_output_rows_past_int32(device):
+@pytest.mark.parametrize("fmt", ["global", "global_e4m3"])
+def test_cache_gather_output_rows_past_int32(device, fmt):
     """Gather output rows whose offsets pass 2**31 elements land in place.
 
     The prefill workspace gathers a batch's whole owner history, more than
-    2**31 / 512 rows near a 1M-token context.
+    2**31 / 512 rows near a 1M-token context. ``global_e4m3`` takes the E4M3
+    rows' block gather.
     """
-    fmt, dim, tail = "global", 512, 3
+    dim, tail = 512, 3
     rows = 2**31 // dim + tail
     guard = 2**31
     required_bytes = (guard + rows * dim) * torch.bfloat16.itemsize
