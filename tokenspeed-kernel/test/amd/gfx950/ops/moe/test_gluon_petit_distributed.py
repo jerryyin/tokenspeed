@@ -1421,8 +1421,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     """The opt-in decode variants change no output bit.
 
     TOKENSPEED_PETIT_STAGE2_M64 (stage 2 pairing an expert's adjacent 32-row
-    blocks, so W2 streams once per 64 rows) must equal the default path bit
-    for bit: eager,
+    blocks, so W2 streams once per 64 rows) and TOKENSPEED_PETIT_DIRECT_ROUTES
+    (Stage1 reads the router's ids and weights instead of copies of them),
+    alone and together, must equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -1452,9 +1453,14 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         layers[kind] = layer
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
-    # name: TOKENSPEED_PETIT_STAGE2_M64 row bound
-    variants = {"default": 0, "stage2_m64": capacity}
-    initial = module.kStage2M64MaxTokens
+    # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES)
+    variants = {
+        "default": (0, False),
+        "stage2_m64": (capacity, False),
+        "direct_routes": (0, True),
+        "stage2_m64+direct_routes": (capacity, True),
+    }
+    initial = (module.kStage2M64MaxTokens, petit._PETIT_DIRECT_ROUTES)
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
 
@@ -1489,14 +1495,19 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             for kind, layer in layers.items():
                 outputs = {}
                 workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
-                for name, m64_rows in variants.items():
+                for name, (m64_rows, direct) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
+                    petit._PETIT_DIRECT_ROUTES = direct
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
                         assert module.MegaMoEStage2Tile(solution, count) == (
                             "m64" if m64_rows else "m32"
                         )
+                        direct_inputs = petit._direct_route_inputs(
+                            petit._slice_inputs(workspace.inputs, count), ids, weights
+                        )
+                        assert direct_inputs is not None
 
                     def call(rows, ids_now, weights_now, do_finalize=True):
                         out = kernel_moe_apply(
@@ -1576,5 +1587,5 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 all_ranks(check)
                 dist.barrier()
     finally:
-        module.kStage2M64MaxTokens = initial
+        module.kStage2M64MaxTokens, petit._PETIT_DIRECT_ROUTES = initial
     assert pair.tolist() == [1, 1]
