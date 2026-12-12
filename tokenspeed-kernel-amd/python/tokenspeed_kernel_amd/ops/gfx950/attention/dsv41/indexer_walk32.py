@@ -20,11 +20,11 @@
 
 """GFX950 DeepSeek V4.1 CSA2 block-maxima walk with heads in the MFMA M dim.
 
-Prototype (dsv41-mi355-dep8-top3 r2-idx-bench). One workgroup of two waves
-scores a segment of one request's history for ``ROWS`` of the request's
-``NN`` verify rows (3 of 6 by default, two workgroups a request): each 64-row
-page of TokenSpeed's page-planar MXFP4 index cache is loaded once a workgroup
-(one wave per 32 keys) and scored for each of its rows with
+One workgroup of two waves scores a segment of one request's history for
+``ROWS`` of the request's ``NN`` verify rows (3 of 6 by default, two
+workgroups a request): each 64-row page of TokenSpeed's page-planar MXFP4
+index cache is loaded once a workgroup (one wave per 32 keys) and scored for
+each of its rows with
 ``v_mfma_scale_f32_32x32x64_f8f6f4`` (32 heads in M, 32 keys in N, two K steps
 of 64), so a lane's 16 accumulators are 16 heads of one key: the relu-weighted
 head sum is an in-lane chain plus one lane ^ 32 exchange, the arrangement of
@@ -64,7 +64,7 @@ _WARPS = 2
 # segments) with segments = capacity tiles / _SEG_TILES, sized by the static
 # capacity so a CUDA graph serves every step; a request's history is split
 # evenly over its segments, the segments past it exit at once. 64 (4,096 keys)
-# timed best of 16-512 at the served DEP8 decode step (r2-idx-bench).
+# timed best of 16-512 at the served DEP8 decode step.
 _SEG_TILES = 64
 # Few-request calls: segment columns over all requests at most, and pages a
 # segment at least (walk32_segments).
@@ -72,7 +72,7 @@ _SEG_GRID = 1024
 _SEG_MIN_TILES = 8
 # Rows a workgroup scores: 3 of a request's 6 (two workgroups a request, each
 # key read twice, mostly from L2) leave 119 VGPRs and 4 waves a SIMD, against
-# 194 and 2 for all 6; 3 timed best of 2, 3 and 6 (r2-idx-bench).
+# 194 and 2 for all 6; 3 timed best of 2, 3 and 6.
 _ROWS = 3
 # Rows a row-order program ranks when the walk launch also writes the
 # two-level select's row order (``order``).

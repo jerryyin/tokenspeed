@@ -7177,7 +7177,7 @@ def test_gpu_e4m3_rows_decode_capture_replay(e4m3_rows, verify_width):
 def test_served_pool_token_capacity_by_cache_format(
     cache_format, parent_bytes, parents, capacity
 ):
-    """A served DEP8 rank's KV pool at --gpu-memory-utilization 0.9 (r2-trace5:
+    """A served DEP8 rank's KV pool at --gpu-memory-utilization 0.9 (a traced start:
     43,623 parents of 3,225,600 bytes, DSpark with three stages, 160 rows a
     rank, a 1,048,558-token context, 32,768-token chunks): the V4.1 rows hold
     148,606,720 tokens (the server's own Cache profile line); E4M3 rows

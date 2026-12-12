@@ -23,7 +23,7 @@
 Without a GPU: the switches are off by default, the forcing switches take
 precedence, and the routes' decisions over the shapes of the route grids
 (gfx950-dsv41-dep8-indexer-route.json, gfx950-dsv41-dep8-prefill-indexer-route.json)
-equal the tables below, which the grids' measurements gave (r2-idx-route).
+equal the tables below, which the grids' measurements gave.
 
 On a gfx950 GPU, at the crossover shapes (each side of every corner of the
 tables), the routed call's outputs equal the one-level path's: decode calls bit for
@@ -115,7 +115,7 @@ def test_switches_default_off(clean_env):
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
 # at under TOKENSPEED_DSV41_INDEX_ROUTE=auto, measured at the served tables:
 # dense at every size with the two-level path's short rows (the default,
-# TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384; r3-idx: no slower than one-level at
+# TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384: no slower than one-level at
 # 1-160 requests, contexts 1k-1M), never without them (1.43-1.66x at 2-160
 # requests and contexts to 16k; 1.05x at one request of 1M tokens); the
 # source at one request and from 22 (132 rows, more than one one-level tile

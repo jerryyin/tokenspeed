@@ -1190,11 +1190,10 @@ def test_selected_fp8_matches_emulation_and_reference(
         assert torch.count_nonzero(out[live:]).item() == 0
 
 
-# Probes of the FP8 mode on hand-built selections (r2-attn-fp8's
-# test_fp8_probe.py): one-hot rows (each key a single dimension, so a wrong
-# dimension, byte order or key position shows as a misplaced value) and
-# random rows, on the SWA and on the global cache, against the mode's
-# quantization in FP32 with no sink.
+# Probes of the FP8 mode on hand-built selections: one-hot rows (each key a
+# single dimension, so a wrong dimension, byte order or key position shows as a
+# misplaced value) and random rows, on the SWA and on the global cache, against
+# the mode's quantization in FP32 with no sink.
 
 _PROBE_DIMS = [0, 5, 31, 32, 127, 128, 200, 255, 256, 300, 383, 384, 450, 500, 510, 511]
 
@@ -2163,7 +2162,7 @@ def test_selected_e4m3_matches_emulation_and_reference(
     """GPU only: the FP8 mode over E4M3 rows against the FP8 emulation within
     its P-rounding bound elementwise (the rows need no rounding: the cache
     values are E4M3), and against the exact torch attention over the stored
-    rows with r2-fp8-commit's tolerance: every row's cosine >= 0.99 and the
+    rows with the FP8 mode's tolerance: every row's cosine >= 0.99 and the
     relative Frobenius error <= 0.1 (Q and P are the two E4M3 roundings
     left). Rows without keys stay zero; the output RoPE equals rope_inplace
     on the plain output. With DSV41_FP8_ACCURACY_OUT set, each case appends

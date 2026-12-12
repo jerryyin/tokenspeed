@@ -1163,7 +1163,7 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
     served = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
     edge = [1, 160, 0, 159, 2, 160, 1, 80][:ws]
     for case, padded, replays in (
-        # r2-trace5: 77.6 live of a DP maximum of 97.0 requests a rank.
+        # A served DEP8 step: 77.6 live of a DP maximum of 97.0 requests a rank.
         ("served", 97, (served, [97] * ws, [1] * ws)),
         # The largest captured batch with one live request on rank 0.
         ("edge", 160, (edge, [160 - r for r in range(ws)])),

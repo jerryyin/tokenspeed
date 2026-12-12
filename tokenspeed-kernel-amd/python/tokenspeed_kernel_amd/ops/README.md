@@ -1852,6 +1852,11 @@ inside the core, costs more than either core.
 
 The gfx950 and gfx1250 packages provide dense-workspace selected prefill
 (`dsv41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+On gfx950 an E4M3 workspace (opt-in, the runtime's
+`TOKENSPEED_DSV41_PREFILL_FP8=1`) goes to the FP8-dot kernel of
+`dense_prefill_fp8.py` (AITER's `_sparse_mla_fp8` design, its module docstring
+gives the details), which with positions and RoPE tables also takes over the
+query and output RoPE launches around it.
 
 #### Contract
 
@@ -2467,6 +2472,26 @@ program per query: it reads only the visible blocks, runs a four-pass MSD
 radix select (8 key bits per pass), and emits the picks in block order, so no
 sort is needed.
 
+#### Two-level path (gfx950, opt-in)
+
+`run_dsv41_csa2_index_topk` can instead run vLLM's decode indexer mechanism
+(`run_dsv41_csa2_index_topk_two_level`): the walk32 walk
+(`indexer_walk32.py`) reads each key once for a request's rows and writes the
+8-row block maxima of every row (and, for rows of at most
+`TOKENSPEED_DSV41_TWO_LEVEL_SHORT` keys, 16,384 by default and at most 8,192
+for the candidate source, their token logits), then one fused select a row (`indexer_two_level.py`) keeps a bucketed
+superset of the best blocks, rescores their rows with the walk's arithmetic and
+selects the top rows exactly. Consumer layers score their candidate blocks
+with cand32 and select with the row selector above. Prefill windows can use
+the prefill32 scorer and the two-level selection too. Forcing switches:
+`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),
+`TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
+`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; routes by shape:
+`TOKENSPEED_DSV41_INDEX_ROUTE=auto` and `TOKENSPEED_DSV41_PREFILL_ROUTE=auto`
+(`indexer_route.py`). A shape the path cannot serve (other heads, cache rows,
+`topk` above 512, scratch beyond the one-level path's peak) keeps the
+one-level path.
+
 ### gfx950 DeepSeek V4.1 selected attention
 
 `gluon_dsv41_selected_attention_gfx950` reads the page-planar SWA
@@ -2522,8 +2547,7 @@ over many CUs.
 `gluon_dsv41_selected_attention_waves_gfx950` (`selected_waves.py`) runs when
 the launcher gets `waves=True`, or `waves=None` with
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` at import (`use_selected_waves(...)`
-overrides that default in a block). It is off by default until a GPU run has
-measured it. `selected_waves_plan` admits whole 64-head blocks with at most 256
+overrides that default in a block); it is off by default. `selected_waves_plan` admits whole 64-head blocks with at most 256
 SWA and 1024 global slots a row; other shapes keep the kernel above. Split
 rule, partials and reduce kernel are the four-wave kernel's (every 16-head
 group is marked active).
@@ -2558,6 +2582,27 @@ four-wave kernel's.
   maxima's and the P operand's exchange).
 - LDS: 148,480 bytes (two ring slots, the BF16 tile, slot lists, maxima), one
   workgroup a CU. A row with no selected key loads no query and issues no copy.
+
+Opt-in modes of the eight-wave kernel (each off by default; the switches are
+read at import, and each has a `use_selected_*` block override and a launcher
+argument):
+
+- FP8 operands (`fp8=True`, `TOKENSPEED_DSV41_SELECTED_FP8=1`): E4M3 queries,
+  keys, values and P on the scaled FP8 MFMAs, as vLLM's per-tensor E4M3 decode
+  does (it needs |K|, |V| <= 448). Its early loads
+  (`TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1`: every load of a row's start
+  issued before any wait) and branch-chosen tile DMAs
+  (`TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA=1`) change no output bit.
+- The query's RoPE in the prologue (the launcher's `query_cos_sin`, which
+  `selected_attention_qo_rope` passes; the runtime's
+  `TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`): bit for bit the separate
+  `rope_inplace` launch it replaces, in both operand modes. Every other kernel
+  gets the query rotated by `rope_inplace` first.
+- E4M3 cache rows at unit scale (512-byte rows in both caches, the runtime's
+  `TOKENSPEED_DSV41_KV_E4M3=1`): the FP8 mode reads them in place through a
+  ring of 2 (default), 3 or 4 tiles (`TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS`);
+  shapes the eight-wave plan refuses take the portable gather and dense
+  attention.
 
 ### gfx1250 DeepSeek V4.1 selected attention
 
