@@ -3879,18 +3879,76 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     """
     if workspace.variants_compiled:
         return
-    with triton_compile_hooks_paused():
-        workspace.config.compile_variants(
-            workspace.heap,
-            state.w13_weight,
-            state.w2_weight,
-            state.w13_scale,
-            state.w2_scale,
-            w13_bias=state.w13_bias,
-            w2_bias=state.w2_bias,
-            inputs=workspace.inputs,
+    inputs = [workspace.inputs]
+    if _PETIT_DIRECT_ROUTES:
+        # The router's ids and weights are their own small allocations, a
+        # different pointer class from the workspace rows' (Triton on AMD
+        # specializes a tensor argument by its storage's size): compile
+        # Stage1 for them too.
+        ids = workspace.inputs.expert_ids
+        inputs.append(
+            type(workspace.inputs)(
+                tokens=workspace.inputs.tokens,
+                scales=workspace.inputs.scales,
+                expert_ids=torch.empty_like(ids, memory_format=torch.contiguous_format),
+                expert_weights=torch.empty(
+                    ids.shape, dtype=torch.float32, device=ids.device
+                ),
+            )
         )
+    with triton_compile_hooks_paused():
+        for views in inputs:
+            workspace.config.compile_variants(
+                workspace.heap,
+                state.w13_weight,
+                state.w2_weight,
+                state.w13_scale,
+                state.w2_scale,
+                w13_bias=state.w13_bias,
+                w2_bias=state.w2_bias,
+                inputs=views,
+            )
     workspace.variants_compiled = True
+
+
+def _petit_direct_routes() -> bool:
+    """``TOKENSPEED_PETIT_DIRECT_ROUTES=1`` (read once at import): a finalized
+    Petit call hands its router's top-k ids and weights to Stage1 as they are
+    (``_direct_route_inputs``) instead of copying them into the workspace's
+    input rows first, so a layer launches two copies fewer. Stage1's dispatch
+    reads ids and weights through the same pointers either way, so the outputs
+    are bit-identical. Off (the default) copies as before."""
+    import os
+
+    return os.environ.get("TOKENSPEED_PETIT_DIRECT_ROUTES", "0") == "1"
+
+
+_PETIT_DIRECT_ROUTES = _petit_direct_routes()
+
+
+def _direct_route_inputs(
+    inputs: Any, topk_ids: torch.Tensor, topk_weights: torch.Tensor
+) -> Any | None:
+    """``inputs`` with the router's ids and weights in place of the workspace's
+    rows, or None when they are not in the layout Stage1 reads (int32 ids and
+    FP32 weights, ``[num_tokens, top_k]``, contiguous, 16-byte aligned: the
+    pointer class ``_compile_variants`` compiles for this path)."""
+    shape = tuple(inputs.expert_ids.shape)
+    for tensor, dtype in ((topk_ids, torch.int32), (topk_weights, torch.float32)):
+        if (
+            tensor.dtype != dtype
+            or tuple(tensor.shape) != shape
+            or not tensor.is_contiguous()
+            or tensor.data_ptr() % 16
+            or tensor.untyped_storage().nbytes() > 2**31 - 1
+        ):
+            return None
+    return type(inputs)(
+        tokens=inputs.tokens,
+        scales=inputs.scales,
+        expert_ids=topk_ids,
+        expert_weights=topk_weights,
+    )
 
 
 def _slice_inputs(inputs: Any, num_tokens: int) -> Any:
@@ -4089,7 +4147,13 @@ def gluon_petit_mxfp4_megamoe_apply(
         # Before the launches: a trace then books the zeroing to the routed
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
         _zero_filler_rows(output, num_tokens)
-    if num_tokens:
+    direct = None
+    if num_tokens and do_finalize and _PETIT_DIRECT_ROUTES:
+        direct = _direct_route_inputs(inputs, topk_ids, topk_weights)
+    if direct is not None:
+        workspace.config.quantize(x.contiguous(), out=inputs)
+        inputs = direct
+    elif num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs.expert_ids.copy_(topk_ids.to(torch.int32))
         if do_finalize:

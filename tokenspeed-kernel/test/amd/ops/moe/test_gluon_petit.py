@@ -650,3 +650,107 @@ def test_apply_keeps_zero_token_rank_in_collective() -> None:
     config.run.assert_called_once()
     assert config.run.call_args.args[5] == 0
     overlap.assert_called_once_with()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize(
+    "ids_dtype,weights_dtype", [(torch.int32, torch.float32), (torch.int64, torch.float32)]
+)
+def test_apply_hands_router_routes_to_stage1_when_switched(
+    switch, ids_dtype, weights_dtype
+) -> None:
+    """TOKENSPEED_PETIT_DIRECT_ROUTES: a finalized call passes the router's
+    ids and weights to Stage1 itself (no copies into the workspace rows) when
+    they are in Stage1's layout; otherwise, or with the switch off, it copies
+    them as before."""
+    profile = _Profile(
+        name="test",
+        num_experts=8,
+        top_k=2,
+        model_dim=64,
+        logical_intermediate=32,
+        inter_dim=32,
+        has_bias=False,
+        activation="silu",
+    )
+    rows = 3
+    inputs = _import_petit_kernel().MegaMoeInputViews(
+        tokens=torch.zeros((4, 32), dtype=torch.uint8),
+        scales=torch.zeros((4, 2), dtype=torch.uint8),
+        expert_ids=torch.zeros((4, 2), dtype=torch.int32),
+        expert_weights=torch.zeros((4, 2), dtype=torch.float32),
+    )
+    config = mock.Mock(max_tokens_per_rank=4)
+    config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
+    workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
+    layer = SimpleNamespace(
+        _moe_backend_state=_GluonPetitState(
+            profile=profile,
+            w13_weight=torch.empty(0),
+            w2_weight=torch.empty(0),
+            w13_scale=torch.empty(0),
+            w2_scale=torch.empty(0),
+            w13_bias=None,
+            w2_bias=None,
+        )
+    )
+    ids = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=ids_dtype)
+    weights = torch.tensor([[0.5, 0.5], [0.25, 0.75], [1.0, 0.0]], dtype=weights_dtype)
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
+        ),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_DIRECT_ROUTES", switch),
+    ):
+        gluon_petit_mxfp4_megamoe_apply(
+            plan={},
+            x=torch.zeros((rows, profile.model_dim), dtype=torch.bfloat16),
+            w=layer,
+            router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=rows,
+            max_num_tokens_per_gpu=rows,
+            do_finalize=True,
+            enable_pdl=False,
+            low_latency=None,
+            overlap_fn=None,
+        )
+    config.quantize.assert_called_once()
+    assert config.quantize.call_args.kwargs["out"].tokens.data_ptr() == (
+        inputs.tokens.data_ptr()
+    )
+    passed = config.run.call_args.kwargs["inputs"]
+    direct = switch and ids_dtype == torch.int32
+    assert (passed.expert_ids is ids) == direct
+    assert (passed.expert_weights is weights) == direct
+    assert passed.tokens.data_ptr() == inputs.tokens.data_ptr()
+    copied = inputs.expert_ids[:rows].tolist() == ids.tolist()
+    assert copied != direct
+    assert torch.equal(passed.expert_ids.long(), ids.long())
+    assert torch.equal(passed.expert_weights, weights)
+
+
+def test_direct_route_inputs_take_only_the_layout_stage1_reads() -> None:
+    from tokenspeed_kernel.ops.moe.gluon import _direct_route_inputs
+
+    rows, k = 5, 6
+    inputs = _import_petit_kernel().MegaMoeInputViews(
+        tokens=torch.empty((rows, 2560), dtype=torch.uint8),
+        scales=torch.empty((rows, 160), dtype=torch.uint8),
+        expert_ids=torch.empty((rows, k), dtype=torch.int32),
+        expert_weights=torch.empty((rows, k), dtype=torch.float32),
+    )
+    ids = torch.zeros((rows, k), dtype=torch.int32)
+    weights = torch.zeros((rows, k), dtype=torch.float32)
+    got = _direct_route_inputs(inputs, ids, weights)
+    assert got.expert_ids is ids and got.expert_weights is weights
+    assert got.tokens is inputs.tokens and got.scales is inputs.scales
+    assert _direct_route_inputs(inputs, ids.long(), weights) is None
+    assert _direct_route_inputs(inputs, ids, weights.double()) is None
+    assert _direct_route_inputs(inputs, ids.t().contiguous().t(), weights) is None
+    # A view 24 bytes into its storage is not 16-byte aligned.
+    unaligned = torch.zeros((rows + 1, k), dtype=torch.int32)[1:]
+    assert unaligned.is_contiguous() and unaligned.data_ptr() % 16
+    assert _direct_route_inputs(inputs, unaligned, weights) is None
+    assert _direct_route_inputs(inputs, ids[:, :3], weights) is None

@@ -1727,3 +1727,284 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         del graph
         torch.cuda.synchronize()
         dist.barrier()
+
+
+# r2-place-rec's recorded decode load of DeepSeek V4.1 Flash's layer 10 (the
+# AgentX hour's TokenSpeed expert-load records, decode-only steps, summed over
+# the 8 DP ranks) under that hour's plan-2d placement: each physical slot's
+# routes, scaled to 1-9999. Slot 81 takes 2.6 % of every route and rank 0's
+# slots almost none, so served decode counts give experts of 0, 1-32, 33-64
+# and several hundred rows on one rank.
+_SERVED_DECODE_SLOT_WEIGHTS = (
+    5, 5, 5, 5, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1, 3, 1,
+    7, 3, 5, 2, 1, 6, 1, 5, 1, 2, 7, 1, 4, 1, 1, 2,
+    8, 3, 6615, 1, 7, 3, 1, 1, 6, 1, 1, 4, 3, 2, 1, 1,
+    9, 130, 19, 390, 7, 171, 156, 196, 254, 10, 67, 328, 21, 213, 479, 117,
+    38, 7, 9, 9, 14, 52, 137, 33, 14, 141, 29, 424, 67, 10, 26, 95,
+    496, 9999, 18, 27, 243, 61, 290, 84, 101, 22, 468, 108, 221, 115, 9, 20,
+    96, 241, 59, 27, 20, 347, 937, 18, 105, 95, 528, 38, 174, 11, 1039, 1057,
+    75, 14, 45, 8, 1326, 66, 417, 114, 1385, 21, 38, 72, 740, 990, 61, 25,
+    225, 289, 155, 127, 22, 202, 39, 965, 2459, 54, 584, 30, 40, 316, 93, 109,
+    289, 140, 99, 583, 83, 24, 18, 180, 38, 25, 141, 72, 403, 62, 1538, 112,
+    161, 16, 23, 139, 148, 10, 80, 85, 26, 33, 10, 493, 212, 42, 310, 6223,
+    70, 181, 142, 48, 388, 214, 107, 52, 877, 494, 32, 670, 275, 30, 330, 114,
+    32, 1173, 1566, 693, 17, 341, 73, 2021, 159, 61, 19, 39, 12, 47, 85, 44,
+    517, 2319, 421, 190, 118, 95, 141, 112, 197, 237, 148, 128, 35, 134, 1449, 29,
+    69, 190, 75, 612, 16, 147, 10, 314, 28, 69, 12, 112, 157, 1389, 44, 16,
+    80, 597, 561, 697, 146, 51, 79, 132, 71, 311, 18, 1701, 123, 115, 271, 102,
+    113, 88, 881, 13, 158, 24, 1540, 23, 72, 20, 207, 14, 839, 22, 350, 138,
+    20, 415, 4, 200, 564, 48, 59, 26, 240, 370, 3493, 209, 43, 577, 37, 53,
+    195, 40, 299, 23, 41, 230, 81, 1419, 1201, 179, 247, 113, 310, 27, 672, 74,
+    31, 2893, 71, 169, 64, 122, 131, 381, 1, 57, 34, 771, 20, 10, 135, 18,
+    288, 318, 143, 44, 14, 165, 426, 366, 31, 1403, 278, 38, 39, 105, 17, 2182,
+    39, 2, 656, 34, 959, 182, 9, 374, 20, 388, 19, 574, 151, 773, 3, 73,
+    97, 92, 17, 231, 204, 27, 302, 74, 226, 22, 14, 1015, 1645, 53, 140, 264,
+    47, 40, 838, 184, 41, 48, 334, 11, 65, 107, 62, 453, 1353, 126, 2821, 726,
+)
+
+
+def _served_decode_routing(
+    tokens: int, rank: int, profile: _BenchmarkProfile, device: torch.device, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each token's top-k distinct slots drawn by the recorded decode load."""
+    weights = torch.tensor(_SERVED_DECODE_SLOT_WEIGHTS, dtype=torch.float64)
+    # The DSpark draft's 128 experts take the load folded onto them.
+    weights = weights.view(-1, profile.experts).sum(dim=0)
+    gen = torch.Generator().manual_seed(seed * 1009 + rank)
+    if tokens == 0:
+        return (
+            torch.empty((0, profile.top_k), dtype=torch.int32, device=device),
+            torch.empty((0, profile.top_k), dtype=torch.float32, device=device),
+        )
+    ids = torch.multinomial(
+        weights.expand(tokens, -1), profile.top_k, replacement=False, generator=gen
+    )
+    route_weights = torch.softmax(
+        torch.rand((tokens, profile.top_k), generator=gen), dim=1
+    )
+    return (
+        ids.to(torch.int32).to(device).contiguous(),
+        route_weights.to(device).contiguous(),
+    )
+
+
+def _dense_weights(layer, rank: int) -> None:
+    """Every MXFP4 code random and scales 2^-8..2^-4: each output sums 2,304 or
+    5,120 nonzero products, so a changed accumulation order shows."""
+    gen = torch.Generator().manual_seed(4099 + rank)
+    for name, low, high in (
+        ("w13_weight", 0, 256),
+        ("w2_weight", 0, 256),
+        ("w13_weight_scale", 119, 124),
+        ("w2_weight_scale", 119, 124),
+    ):
+        parameter = getattr(layer, name)
+        parameter.data.copy_(
+            torch.randint(
+                low, high, parameter.shape, generator=gen, dtype=torch.uint8
+            ).to(parameter.device)
+        )
+
+
+def _petit_launch_module():
+    """The module whose globals MegaMoESolutionAdapter.Invoke reads."""
+    petit._import_petit_kernel()
+    import lib.moe.rocm.mega_moe as forwarding
+
+    return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
+
+
+def _stage2_tickets(ids: torch.Tensor, profile, ws: int, rank: int) -> dict:
+    """This rank's received rows per local expert, gathered from every rank's
+    routes, binned as stage 2 sees them: experts with 1-32 rows (one block),
+    33-64 (one pair), more (several pairs) and pairs ending in one block."""
+    flat = ids.reshape(-1).contiguous()
+    sizes = torch.tensor([flat.numel()], device=ids.device)
+    all_sizes = [torch.empty_like(sizes) for _ in range(ws)]
+    dist.all_gather(all_sizes, sizes)
+    width = int(max(s.item() for s in all_sizes))
+    padded = torch.full((width,), -1, dtype=flat.dtype, device=flat.device)
+    padded[: flat.numel()] = flat
+    gathered = [torch.empty_like(padded) for _ in range(ws)]
+    dist.all_gather(gathered, padded)
+    routes = torch.cat(gathered)
+    routes = routes[routes >= 0].long()
+    local = profile.experts // ws
+    rows = torch.bincount(routes, minlength=profile.experts)[
+        rank * local : (rank + 1) * local
+    ]
+    return {
+        "1-32": int(((rows > 0) & (rows <= 32)).sum()),
+        "33-64": int(((rows > 32) & (rows <= 64)).sum()),
+        ">64": int((rows > 64).sum()),
+        "single-block tail": int(((rows > 64) & ((rows - 1) % 64 < 32)).sum()),
+        "max": int(rows.max()) if rows.numel() else 0,
+    }
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_decode_variants_bit_exact(profile_name):
+    """The opt-in decode variants change no output bit.
+
+    TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
+    instead of copies of them) must equal the default path bit for bit: eager,
+    deferred routes, a captured graph replayed at (1, 1) and as a padded
+    decode replay with the live pair. Served decode shapes (466 and 582 rows a
+    rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
+    recorded decode load, with dense random weights (every product nonzero)
+    and with the sparse weights of the exact reference, which the default and
+    the variants must also pass.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    pair = petit.gluon_petit_live_requests(device)
+    # name: (TOKENSPEED_PETIT_DIRECT_ROUTES,)
+    variants = {
+        "default": (False,),
+        "direct_routes": (True,),
+    }
+    initial = (petit._PETIT_DIRECT_ROUTES,)
+    per_request = _DECODE_ROWS_PER_REQUEST
+    served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    try:
+        for case, counts, padded_requests in (
+            ("served-466", [466] * ws, None),
+            ("served-582", [582] * ws, 97),
+            ("mixed", [1, 33, 64, 65, 0, 97, 466, 582][:ws], None),
+        ):
+            count = counts[rank]
+            values = torch.arange(count * profile.hidden, device=device)
+            x = (
+                ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+                .reshape(count, profile.hidden)
+                .to(torch.bfloat16)
+            )
+            ids, weights = _served_decode_routing(count, rank, profile, device, 0)
+            bins = _stage2_tickets(ids, profile, ws, rank)
+            print(f"[decode-variants] rank {rank} {profile_name} {case} {bins}")
+            for kind, layer in layers.items():
+                outputs = {}
+                workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
+                for name, (direct,) in variants.items():
+                    petit._PETIT_DIRECT_ROUTES = direct
+                    if count:
+                        # The variant takes its path at this count.
+                        direct_inputs = petit._direct_route_inputs(
+                            petit._slice_inputs(workspace.inputs, count), ids, weights
+                        )
+                        assert direct_inputs is not None
+
+                    def call(rows, ids_now, weights_now, do_finalize=True):
+                        out = kernel_moe_apply(
+                            plan,
+                            x[:rows],
+                            layer,
+                            x.new_empty((rows, 0)),
+                            topk_weights=weights_now[:rows],
+                            topk_ids=ids_now[:rows],
+                            num_tokens_global=sum(counts),
+                            max_num_tokens_per_gpu=max(counts),
+                            do_finalize=do_finalize,
+                            low_latency=None,
+                            overlap_fn=None,
+                            shared_input=None,
+                            shared_weight=None,
+                            shared_out=None,
+                            routing_staged=False,
+                        )
+                        return out if do_finalize else out[0]
+
+                    result = {
+                        "eager": call(count, ids, weights).clone(),
+                        "routes": call(count, ids, weights, False).clone(),
+                    }
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    graph = torch.cuda.CUDAGraph()
+                    graph_ids, graph_weights = ids.clone(), weights.clone()
+                    with torch.cuda.graph(graph):
+                        captured = call(count, graph_ids, graph_weights)
+                    graph.replay()
+                    result["replay"] = captured.clone()
+                    if padded_requests is not None:
+                        live = served_live[rank]
+                        pair[0].fill_(live)
+                        pair[1].fill_(padded_requests)
+                        try:
+                            graph.replay()
+                            result["padded-replay"] = captured.clone()
+                        finally:
+                            pair.fill_(1)
+                        result["live-eager"] = call(
+                            live * per_request, ids, weights
+                        ).clone()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    del graph
+                    outputs[name] = result
+                base = outputs["default"]
+
+                def check():
+                    for name in variants:
+                        for key, value in outputs[name].items():
+                            torch.testing.assert_close(
+                                value, base[key], atol=0, rtol=0, msg=f"{name} {key}"
+                            )
+                        got = outputs[name]
+                        torch.testing.assert_close(got["replay"], got["eager"], atol=0, rtol=0)
+                        if padded_requests is not None:
+                            live_rows = served_live[rank] * per_request
+                            torch.testing.assert_close(
+                                got["padded-replay"][:live_rows],
+                                got["live-eager"],
+                                atol=0,
+                                rtol=0,
+                            )
+                            assert torch.count_nonzero(got["padded-replay"][live_rows:]) == 0
+                    assert torch.isfinite(base["eager"]).all()
+                    if kind == "sparse" and count:
+                        expected = _reference(x, ids, weights, profile)
+                        for name in variants:
+                            torch.testing.assert_close(
+                                outputs[name]["eager"], expected, atol=2e-6, rtol=8e-3
+                            )
+
+                all_ranks(check)
+                dist.barrier()
+    finally:
+        (petit._PETIT_DIRECT_ROUTES,) = initial
+    assert pair.tolist() == [1, 1]
