@@ -178,7 +178,9 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "amd"
         / "gfx950-dsv41-dep8-prefill.json"
     )
-    assert len(suite.cases) == 42
+    # 42 served steps and 18 of them again with the query and output RoPE
+    # (separate and fused).
+    assert len(suite.cases) == 42 + 18
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
@@ -187,6 +189,11 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         step = case.id.split("/")[1].split("-")[0]
         assert tokens == {"s2k": 2048, "s8k": 8192, "s32k": 32768}[step]
         assert all(t <= 8192 for _, t in pairs)
+        rope = case.request.parameters.get("qo_rope")
+        if rope is not None:
+            assert case.request.parameters["kv_dtype"] == "fp8"
+            suffix = {"separate": "-ropesep", "fused": "-ropefused"}[rope]
+            assert case.id.endswith(suffix)
 
 
 def test_dsv41_dense_prefill_fp8_needs_requests() -> None:
@@ -317,6 +324,11 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
         ({"graph_batch": True}, "graph_batch must be an integer >= batch"),
         ({"output_rope": 1}, "output_rope must be a boolean"),
         ({"selected_kernel": "fast"}, "selected_kernel must be one of"),
+        ({"query_rope": "fused"}, "query_rope must be 'separate' or 'fused'"),
+        (
+            {"output_rope": True, "query_rope": "inline"},
+            "query_rope must be 'separate' or 'fused'",
+        ),
     ],
 )
 def test_dsv41_selected_attention_rejects_inconsistent_serving_options(
@@ -558,3 +570,42 @@ def test_dsv41_selected_persistent_max_pieces_is_checked(parameters) -> None:
     )
     with pytest.raises(BenchmarkCaseError, match="persistent_max_pieces"):
         dsv41_generator.prepare_dsv41_selected_attention(request, None)
+
+
+def test_dsv41_dense_prefill_qo_rope_is_checked() -> None:
+    request = _request(
+        "dsv41_dense_prefill",
+        {"requests": "0:8", "compress_ratio": 2, "kv_dtype": "fp8", "qo_rope": "both"},
+    )
+    with pytest.raises(BenchmarkCaseError, match="qo_rope must be"):
+        dsv41_generator.prepare_dsv41_dense_prefill(request, None)
+
+
+def test_dep8_decode_suite_pairs_query_rope_cases() -> None:
+    """Each served FP8 decode case has a separate- and a fused-query-RoPE twin
+    on the same seed; only the fused one names the qo_rope registration."""
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+
+    suite = load_suite(
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-decode.json"
+    )
+    cases = {case.id: case for case in suite.cases}
+    twins = [i for i in cases if "-t6-rope-fp8-q" in i]
+    assert len(twins) == 4 * 2 * 3
+    for case_id in twins:
+        case = cases[case_id]
+        base = cases[case_id.replace("-qsep", "").replace("-qfused", "")]
+        fused = "-qfused" in case_id
+        expected = "fused" if fused else "separate"
+        assert case.request.parameters["query_rope"] == expected
+        assert case.request.seed == base.request.seed
+        assert case.request.registration == (
+            "gluon_dsv41_selected_attention_qo_rope_gfx950"
+            if fused
+            else "gluon_dsv41_selected_attention_rope_gfx950"
+        )
