@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
@@ -1583,3 +1585,301 @@ def test_selected_fp8_probes_match_emulation(fmt, kind, positions):
         f"{[round(float(expected[0, 0, d]), 4) for d in dims]}; kernel dims "
         f"{kernel_dims} values {[round(float(out[0, 0, d]), 4) for d in kernel_dims]}"
     )
+
+
+
+# The FP8 mode's opt-in early loads (fp8_early_loads, use_selected_fp8_early_loads,
+# TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS): every load of a row's start is
+# issued before any is waited for, and the first tiles' DMAs before the query
+# quantization. The arithmetic is the FP8 mode's, so the outputs must be
+# bit-identical to it.
+
+
+def test_selected_fp8_early_loads_switch_is_off_by_default():
+    selected, _ = _gfx950_selected()
+    import os
+
+    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS", "0") == "1"
+    assert selected._fp8_early_loads_default is expected
+    with selected.use_selected_fp8_early_loads(True):
+        assert selected._fp8_early_loads_default is True
+        with selected.use_selected_fp8_early_loads(False):
+            assert selected._fp8_early_loads_default is False
+        assert selected._fp8_early_loads_default is True
+    assert selected._fp8_early_loads_default is expected
+
+
+@pytest.mark.parametrize(
+    ("fp8", "early", "expected"),
+    [
+        (True, True, {"FP8": 1, "FP8_EARLY_LOADS": True}),
+        (True, False, {"FP8": 1}),
+        (True, None, {"FP8": 1}),
+        (False, True, {}),  # no FP8 mode: the switch does nothing
+    ],
+)
+def test_selected_fp8_early_loads_dispatch(monkeypatch, fp8, early, expected):
+    """fp8_early_loads reaches the eight-wave grid kernel as FP8_EARLY_LOADS,
+    and only with the FP8 mode."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(705, 64, True, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, fp8=fp8, fp8_early_loads=early
+    )
+    name, _, kwargs, _ = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert {k: v for k, v in kwargs.items() if k.startswith("FP8")} == expected
+
+
+def _fp8_variant_kwargs(variant):
+    """The launcher keywords of an FP8 variant: a set of its opt-in steps."""
+    return {"fp8_early_loads": "early" in variant}
+
+
+def _assert_fp8_variant_compiles(monkeypatch, rows, with_global, with_rope, variant):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope = _host_decode_args(rows, 64, with_global, with_rope)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, fp8=True, **_fp8_variant_kwargs(variant)
+    )
+    name, _, kwargs, compiled = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert kwargs["FP8"] == 1
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "s_waitcnt vmcnt(5)" in asm
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert "v_mfma_f32_16x16x32_bf16" not in asm
+    return asm
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_rope"),
+    [(705, True, True), (705, False, True), (705, True, False), (6, True, True)],
+)
+def test_selected_fp8_early_loads_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_rope
+):
+    """Compiled for gfx950 without a device, as the FP8 mode's own check (at
+    most 256 registers a wave, no spill or scratch, LDS within 160 KiB, the
+    tile loop waiting for one tile's 5 copies a lane, scaled FP8 MFMAs
+    only); and the row's start waits for no query load before the first
+    tiles' DMAs (global_load_lds) are issued."""
+    asm = _assert_fp8_variant_compiles(
+        monkeypatch, rows, with_global, with_rope, ("early",)
+    )
+    body = asm[asm.index("global_load_dwordx4") :]
+    first_dma = body.index("global_load_lds_dwordx4")
+    waits = re.findall(r"s_waitcnt vmcnt\((\d+)\)", body[:first_dma])
+    # Every wait before the first DMA leaves the eight query loads in flight.
+    assert waits and min(int(w) for w in waits) >= 8, waits
+
+
+def _fp8_variant_shape(tokens, with_global, with_rope, live=None, dead_every=None):
+    return _persistent_shape(tokens, with_global, with_rope, live, dead_every)
+
+
+_FP8_VARIANT_SHAPES = [
+    # Split over workgroups with the reduce, and one split.
+    _fp8_variant_shape(6, True, True),
+    _fp8_variant_shape(24, True, False),
+    _fp8_variant_shape(48, False, True),
+    _fp8_variant_shape(192, True, True),
+    _fp8_variant_shape(522, True, True),
+    # The served live-row classes (live / launched rows), padded.
+    _fp8_variant_shape(361, True, True, 222),
+    _fp8_variant_shape(668, True, True, 460),
+    _fp8_variant_shape(705, True, True, 588),
+    _fp8_variant_shape(705, False, True, 588),
+    _fp8_variant_shape(810, True, True, 705),
+    # Rows with no key between live rows; no live row at all.
+    _fp8_variant_shape(705, True, True, None, 7),
+    _fp8_variant_shape(705, True, True, 0),
+]
+
+
+def _assert_fp8_variants_bit_identical(
+    variants, tokens, with_global, with_rope, live, dead_every
+):
+    """GPU: each FP8 variant's output equals the FP8 mode's bit for bit
+    (NaN-filled outputs, every row written; rows without keys zero), with
+    and without the RoPE epilogue."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 17)
+    if not with_global:
+        segments = segments[:1]
+    dead = torch.zeros(tokens, dtype=torch.bool)
+    if live is not None:
+        dead[live:] = True
+    if dead_every is not None:
+        dead[::dead_every] = True
+    for _, slots, lens, _ in segments:
+        slots[dead.to(device)] = -1
+        lens[dead.to(device)] = 0
+    q, sink = _padded_query(tokens, 64, 64, device, 19)
+    ropes = [None]
+    if with_rope:
+        positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
+        generator = torch.Generator(device="cpu").manual_seed(31)
+        angles = torch.randn(
+            (tokens + 5, 32), dtype=torch.float32, generator=generator
+        ).to(device)
+        cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+        ropes.append({"rope_positions": positions, "rope_cos_sin": cos_sin})
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
+
+    def launch(variant, rope):
+        out = torch.full_like(q, float("nan"))
+        (swa, swa_slots, swa_lens, _), *rest = segments
+        glob, global_slots, global_lens = (
+            rest[0][:3] if rest else (None, None, None)
+        )
+        sel.launch_gluon_dsv41_selected_attention_gfx950(
+            q,
+            swa,
+            swa_slots,
+            swa_lens,
+            glob,
+            global_slots,
+            global_lens,
+            sink,
+            512**-0.5,
+            out,
+            256,
+            None,
+            None,
+            None,
+            **(rope or {}),
+            waves=True,
+            fp8=True,
+            **_fp8_variant_kwargs(variant),
+        )
+        return out
+
+    for rope in ropes:
+        reference = launch((), rope)
+        torch.cuda.synchronize()
+        assert not bool(reference.isnan().any())
+        assert torch.count_nonzero(reference[dead.to(device)]).item() == 0
+        for variant in variants:
+            out = launch(variant, rope)
+            torch.cuda.synchronize()
+            assert torch.equal(out, reference), (variant, rope is not None)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "with_global", "with_rope", "live", "dead_every"),
+    _FP8_VARIANT_SHAPES,
+)
+def test_selected_fp8_early_loads_is_bit_identical(
+    tokens, with_global, with_rope, live, dead_every
+):
+    """GPU only: the early loads change no output bit of the FP8 mode, which
+    test_selected_fp8_matches_emulation_and_reference holds to its emulation
+    and the exact reference."""
+    _assert_fp8_variants_bit_identical(
+        [("early",)], tokens, with_global, with_rope, live, dead_every
+    )
+
+
+def _assert_fp8_variant_graph_replays(variant):
+    """GPU: a captured launch of the variant replayed after the live rows
+    change on the device equals the eager FP8 mode bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(705, device, 47)
+    lens_full = [seg[2].clone() for seg in segments]
+    q, sink = _padded_query(705, 64, 64, device, 53)
+    out = torch.empty_like(q)
+    kwargs = _fp8_variant_kwargs(variant)
+
+    def set_live(live):
+        for (_, _, lens, _), full in zip(segments, lens_full):
+            lens.copy_(full)
+            lens[live:] = 0
+
+    def run(target, **switches):
+        with selected.use_selected_fp8(True), selected.use_selected_fp8_early_loads(
+            switches.get("fp8_early_loads", False)
+        ):
+            return _launch_selected_into(q, sink, segments, target, None)
+
+    set_live(705)
+    run(out, **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out, **kwargs)
+    for live in (588, 222, 516, 705, 6, 0):
+        set_live(live)
+        out.fill_(float("nan"))
+        graph.replay()
+        eager = run(torch.empty_like(q))
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager), live
+
+
+def test_selected_fp8_early_loads_graph_replays_other_live_rows():
+    _assert_fp8_variant_graph_replays(("early",))
+
+
+def _assert_fp8_variant_no_recompile(variant):
+    """GPU: row counts (split or not, padded or not) reuse one compiled
+    variant kernel."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, selected_waves = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(768, device, 23)
+    q, sink = _padded_query(768, 64, 64, device, 29)
+    kwargs = _fp8_variant_kwargs(variant)
+
+    def run(rows):
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
+
+        (swa, swa_slots, swa_lens, _), (glob, gs, gn, _) = segments
+        sel.launch_gluon_dsv41_selected_attention_gfx950(
+            q[:rows],
+            swa,
+            swa_slots[:rows],
+            swa_lens[:rows],
+            glob,
+            gs[:rows],
+            gn[:rows],
+            sink,
+            512**-0.5,
+            None,
+            256,
+            None,
+            None,
+            None,
+            waves=True,
+            fp8=True,
+            **kwargs,
+        )
+
+    for rows in (6, 768):
+        run(rows)
+    with assert_no_triton_compile(
+        selected_waves.gluon_dsv41_selected_attention_waves_gfx950,
+    ):
+        for rows in (5, 17, 24, 96, 252, 258, 498, 510, 516, 522, 705):
+            run(rows)
+    torch.cuda.synchronize()
+
+
+def test_selected_fp8_early_loads_no_recompile_across_rows():
+    _assert_fp8_variant_no_recompile(("early",))

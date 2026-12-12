@@ -55,6 +55,7 @@ __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
     "selected_waves_plan",
     "use_selected_fp8",
+    "use_selected_fp8_early_loads",
     "use_selected_persistent",
     "use_selected_waves",
 ]
@@ -93,6 +94,11 @@ _persistent_pieces = _PERSISTENT_MAX_PIECES
 # _waves_row_fp8): E4M3 queries, keys, values and P on the scaled FP8 MFMAs.
 _FP8_ENV = "TOKENSPEED_DSV41_SELECTED_FP8"
 _fp8_default = os.environ.get(_FP8_ENV, "0") == "1"
+# The FP8 mode's opt-in early loads (selected_waves.py, _waves_row_fp8's
+# EARLY_LOADS): every load of a row's start issued before any is waited for,
+# the first tiles' DMAs ahead of the query quantization. Same arithmetic.
+_FP8_EARLY_LOADS_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS"
+_fp8_early_loads_default = os.environ.get(_FP8_EARLY_LOADS_ENV, "0") == "1"
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -139,6 +145,20 @@ def use_selected_fp8(enabled):
         yield
     finally:
         _fp8_default = saved
+
+
+@contextlib.contextmanager
+def use_selected_fp8_early_loads(enabled):
+    """Make FP8-mode launches that pass no ``fp8_early_loads`` issue (or not)
+    every load of a row's start before any wait inside the block; the
+    default is ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS`` at import (off
+    unless "1"). It applies only where the FP8 mode runs."""
+    global _fp8_early_loads_default
+    saved, _fp8_early_loads_default = _fp8_early_loads_default, bool(enabled)
+    try:
+        yield
+    finally:
+        _fp8_early_loads_default = saved
 
 
 @contextlib.contextmanager
@@ -1702,6 +1722,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     waves=None,
     persistent=None,
     fp8=None,
+    fp8_early_loads=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
@@ -1720,7 +1741,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     eight-wave grid kernel with FP8 operands (selected_waves.py's FP8 mode:
     E4M3 queries, keys, values and P; it needs |K|, |V| <= 448, as vLLM's
     per-tensor E4M3 cache does) where it runs and the persistent mode does
-    not.
+    not. ``fp8_early_loads=True`` (or ``None`` with
+    ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1`` /
+    ``use_selected_fp8_early_loads(True)``) makes that mode issue every load
+    of a row's start before any wait (same arithmetic, same output bits).
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
@@ -1885,6 +1909,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             plan,
             _persistent_default if persistent is None else persistent,
             _fp8_default if fp8 is None else fp8,
+            _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -2013,9 +2038,11 @@ def _launch_waves(
     plan,
     persistent=False,
     fp8=False,
+    fp8_early_loads=False,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
-    its FP8 operand mode."""
+    its FP8 operand mode (``fp8_early_loads``: with every load of a row's
+    start issued before any wait)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2099,6 +2126,7 @@ def _launch_waves(
         GLOBAL_TILES=global_tiles,
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
         **({"FP8": 1} if fp8 else {}),
+        **({"FP8_EARLY_LOADS": True} if fp8 and fp8_early_loads else {}),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )

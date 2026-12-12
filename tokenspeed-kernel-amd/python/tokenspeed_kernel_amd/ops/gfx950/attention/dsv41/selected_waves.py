@@ -93,6 +93,32 @@ def _stage_ids(
 
 
 @gluon.jit
+def _load_ids(slots, slot_row, width, TILES: gl.constexpr, LAYOUT: gl.constexpr):
+    """``_stage_ids``'s load alone (issued, not waited for): the row's slots
+    at positions 0 .. TILES * 64 - 1. The load is not masked (positions are
+    clamped into the row, width >= 1), so it needs no length and no branch
+    splits it from the loads issued after it: a wait for it need not wait
+    for them."""
+    positions = gl.arange(0, TILES * 64, layout=LAYOUT)
+    return gl.load(slots + slot_row + gl.minimum(positions, width - 1))
+
+
+@gluon.jit
+def _store_ids(
+    slot, bound, width, capacity, TILES: gl.constexpr, LAYOUT: gl.constexpr
+):
+    """``_stage_ids``'s store of ``_load_ids``'s slots: [TILES, 64] in LDS,
+    -1 past ``bound`` / ``width`` and for slots outside the cache."""
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    positions = gl.arange(0, TILES * 64, layout=LAYOUT)
+    in_range = (positions < bound) & (positions < width)
+    valid = in_range & (slot >= 0) & (slot < capacity)
+    ids = gl.allocate_shared_memory(gl.int32, [TILES * 64], flat)
+    ids.store(gl.where(valid, slot, -1))
+    return ids.reinterpret(gl.int32, [TILES, 64], flat)
+
+
+@gluon.jit
 def _issue_tile(
     swa_cache,
     swa_page_stride,
@@ -417,6 +443,36 @@ def _row_extent(
         )
     else:
         global_len = 0
+    total_tiles = swa_tiles + gl.cdiv(global_len, TILE_K)
+    tile_begin = split_idx * total_tiles // num_splits
+    tile_end = (split_idx + 1) * total_tiles // num_splits
+    tiles = tile_end - tile_begin
+    swa_stop = gl.minimum(tile_end, swa_tiles)
+    swa_bound = gl.minimum(swa_len, swa_stop * TILE_K)
+    global_stop = gl.maximum(tile_end, swa_tiles) - swa_tiles
+    global_bound = gl.minimum(global_len, global_stop * TILE_K)
+    return swa_tiles, tile_begin, tiles, swa_bound, global_bound
+
+
+@gluon.jit
+def _row_extent_of(
+    swa_raw,
+    global_raw,
+    split_idx,
+    num_splits,
+    swa_width,
+    global_width,
+    HAS_GLOBAL: gl.constexpr,
+):
+    """``_row_extent`` of the row's loaded lengths (``global_raw`` is read
+    only with ``HAS_GLOBAL``)."""
+    TILE_K: gl.constexpr = 64
+    if HAS_GLOBAL:
+        global_len = gl.minimum(gl.maximum(global_raw, 0), global_width)
+    else:
+        global_len = 0
+    swa_len = gl.minimum(gl.maximum(swa_raw, 0), swa_width)
+    swa_tiles = gl.cdiv(swa_len, TILE_K)
     total_tiles = swa_tiles + gl.cdiv(global_len, TILE_K)
     tile_begin = split_idx * total_tiles // num_splits
     tile_end = (split_idx + 1) * total_tiles // num_splits
@@ -1062,13 +1118,21 @@ def _q_chunk_fp8(x, Q_OP: gl.constexpr, SCALE_LAYOUT: gl.constexpr):
 
 
 @gluon.jit
-def _row_queries_fp8(
-    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+def _row_query_loads_fp8(
+    q,
+    token_idx,
+    stride_q_t,
+    stride_q_h,
+    head_base,
+    num_heads,
+    tiles,
+    MASKED: gl.constexpr = True,
 ):
-    """The row's 64 queries as four MXFP8 128-dim chunks (values, scales); a
-    row without keys reads none."""
-    q_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=_QK8, k_width=16)
-    scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(q_op, [64, 4])
+    """The row's 64 BF16 queries as four 128-dim chunks in the quantization's
+    load layout (issued, not waited for); a row without keys reads none.
+    ``MASKED`` False: unmasked loads (no branch; the caller has whole 64-head
+    blocks and ignores the queries of a row without keys), every row's
+    queries read."""
     load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [8, 1], [1, 0])
     heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, load_layout))
     dims = gl.arange(0, 128, layout=gl.SliceLayout(0, load_layout))
@@ -1078,16 +1142,42 @@ def _row_queries_fp8(
         + heads[:, None].to(tl.int64) * stride_q_h
         + dims[None, :]
     )
-    mask = ((heads < num_heads) & (tiles > 0))[:, None]
-    x0 = gl.load(rows, mask=mask, other=0.0)
-    x1 = gl.load(rows + 128, mask=mask, other=0.0)
-    x2 = gl.load(rows + 2 * 128, mask=mask, other=0.0)
-    x3 = gl.load(rows + 3 * 128, mask=mask, other=0.0)
+    if MASKED:
+        mask = ((heads < num_heads) & (tiles > 0))[:, None]
+        x0 = gl.load(rows, mask=mask, other=0.0)
+        x1 = gl.load(rows + 128, mask=mask, other=0.0)
+        x2 = gl.load(rows + 2 * 128, mask=mask, other=0.0)
+        x3 = gl.load(rows + 3 * 128, mask=mask, other=0.0)
+    else:
+        x0 = gl.load(rows)
+        x1 = gl.load(rows + 128)
+        x2 = gl.load(rows + 2 * 128)
+        x3 = gl.load(rows + 3 * 128)
+    return x0, x1, x2, x3
+
+
+@gluon.jit
+def _quantize_queries_fp8(x0, x1, x2, x3):
+    """Four BF16 128-dim query chunks as MXFP8 (values, scales)."""
+    q_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=_QK8, k_width=16)
+    scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(q_op, [64, 4])
     q0, s0 = _q_chunk_fp8(x0, q_op, scale_layout)
     q1, s1 = _q_chunk_fp8(x1, q_op, scale_layout)
     q2, s2 = _q_chunk_fp8(x2, q_op, scale_layout)
     q3, s3 = _q_chunk_fp8(x3, q_op, scale_layout)
     return q0, q1, q2, q3, s0, s1, s2, s3
+
+
+@gluon.jit
+def _row_queries_fp8(
+    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+):
+    """The row's 64 queries as four MXFP8 128-dim chunks (values, scales); a
+    row without keys reads none."""
+    x0, x1, x2, x3 = _row_query_loads_fp8(
+        q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+    )
+    return _quantize_queries_fp8(x0, x1, x2, x3)
 
 
 @gluon.jit
@@ -1678,27 +1768,80 @@ def _waves_row_fp8(
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    EARLY_LOADS: gl.constexpr = False,
 ):
-    """``_waves_row`` with FP8 operands (see the section comment)."""
+    """``_waves_row`` with FP8 operands (see the section comment).
+
+    ``EARLY_LOADS`` reorders the row's start (the arithmetic is unchanged):
+    without it the lengths, the slot lists, the sinks and the queries are
+    each loaded and waited for in turn, the queries quantized, and only then
+    the first two tiles' DMAs issued. With it every load of the start
+    (lengths, slot lists, sinks, queries; unmasked, so no branch splits
+    them) is issued before any is waited for, the queries last; loads
+    complete in order, so storing the slot lists waits for the lengths and
+    slots only. The first two tiles' DMAs then issue right after the slot
+    lists, and the queries are quantized while those DMAs are in flight."""
     ring_linear2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
 
     single = num_splits == 1
-    swa_tiles, tile_begin, tiles, swa_bound, global_bound = _row_extent(
-        swa_lens,
-        global_lens,
-        token_idx,
-        split_idx,
-        num_splits,
-        swa_width,
-        global_width,
-        HAS_GLOBAL,
-    )
-    swa_row = token_idx.to(tl.int64) * swa_slot_stride
-    if HAS_GLOBAL:
-        global_row = token_idx.to(tl.int64) * global_slot_stride
+    if EARLY_LOADS:
+        swa_row = token_idx.to(tl.int64) * swa_slot_stride
+        if HAS_GLOBAL:
+            global_row = token_idx.to(tl.int64) * global_slot_stride
+        else:
+            global_row = token_idx.to(tl.int64) * 0
+        swa_raw = gl.load(swa_lens + token_idx)
+        global_raw = swa_raw
+        if HAS_GLOBAL:
+            global_raw = gl.load(global_lens + token_idx)
+        swa_slot = _load_ids(swa_slots, swa_row, swa_width, SWA_TILES, _IDS_LAYOUT)
+        if HAS_GLOBAL:
+            global_slot = _load_ids(
+                global_slots, global_row, global_width, GLOBAL_TILES, _IDS_LAYOUT
+            )
+        score_heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _QK8))
+        sink = gl.load(attn_sink + gl.minimum(score_heads, num_heads - 1)).to(
+            gl.float32
+        )
+        # The queries last (the scheduler would interleave them).
+        gl.amd.hint.sched_barrier()
+        x0, x1, x2, x3 = _row_query_loads_fp8(
+            q,
+            token_idx,
+            stride_q_t,
+            stride_q_h,
+            head_base,
+            num_heads,
+            0,
+            False,
+        )
+        gl.amd.hint.sched_barrier()
+        swa_tiles, tile_begin, tiles, swa_bound, global_bound = _row_extent_of(
+            swa_raw,
+            global_raw,
+            split_idx,
+            num_splits,
+            swa_width,
+            global_width,
+            HAS_GLOBAL,
+        )
     else:
-        global_row = token_idx.to(tl.int64) * 0
+        swa_tiles, tile_begin, tiles, swa_bound, global_bound = _row_extent(
+            swa_lens,
+            global_lens,
+            token_idx,
+            split_idx,
+            num_splits,
+            swa_width,
+            global_width,
+            HAS_GLOBAL,
+        )
+        swa_row = token_idx.to(tl.int64) * swa_slot_stride
+        if HAS_GLOBAL:
+            global_row = token_idx.to(tl.int64) * global_slot_stride
+        else:
+            global_row = token_idx.to(tl.int64) * 0
 
     ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], ring_linear3)
     ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
@@ -1710,30 +1853,53 @@ def _waves_row_fp8(
     max_shared = gl.allocate_shared_memory(
         gl.float32, [64, 2], gl.SwizzledSharedLayout(1, 1, 1, order=[0, 1])
     )
-    swa_ids = _stage_ids(
-        swa_slots, swa_row, swa_bound, swa_width, swa_capacity, SWA_TILES, _IDS_LAYOUT
-    )
-    if HAS_GLOBAL:
-        global_ids = _stage_ids(
-            global_slots,
-            global_row,
-            global_bound,
-            global_width,
-            global_capacity,
-            GLOBAL_TILES,
+    if EARLY_LOADS:
+        swa_ids = _store_ids(
+            swa_slot, swa_bound, swa_width, swa_capacity, SWA_TILES, _IDS_LAYOUT
+        )
+        if HAS_GLOBAL:
+            global_ids = _store_ids(
+                global_slot,
+                global_bound,
+                global_width,
+                global_capacity,
+                GLOBAL_TILES,
+                _IDS_LAYOUT,
+            )
+        else:
+            global_ids = swa_ids
+    else:
+        swa_ids = _stage_ids(
+            swa_slots,
+            swa_row,
+            swa_bound,
+            swa_width,
+            swa_capacity,
+            SWA_TILES,
             _IDS_LAYOUT,
         )
-    else:
-        global_ids = swa_ids
+        if HAS_GLOBAL:
+            global_ids = _stage_ids(
+                global_slots,
+                global_row,
+                global_bound,
+                global_width,
+                global_capacity,
+                GLOBAL_TILES,
+                _IDS_LAYOUT,
+            )
+        else:
+            global_ids = swa_ids
     gl.barrier()
 
-    score_heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _QK8))
-    sink = gl.load(attn_sink + score_heads, mask=score_heads < num_heads, other=0.0).to(
-        gl.float32
-    )
-    q0, q1, q2, q3, s0, s1, s2, s3 = _row_queries_fp8(
-        q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
-    )
+    if not EARLY_LOADS:
+        score_heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _QK8))
+        sink = gl.load(
+            attn_sink + score_heads, mask=score_heads < num_heads, other=0.0
+        ).to(gl.float32)
+        q0, q1, q2, q3, s0, s1, s2, s3 = _row_queries_fp8(
+            q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+        )
     max_value, denominator, acc0, acc1, acc2, acc3 = _row_state_fp8(sink, single)
 
     if tiles > 0:
@@ -1753,6 +1919,11 @@ def _waves_row_fp8(
             SWA_TILES,
             GLOBAL_TILES,
         )
+        if EARLY_LOADS:
+            # Keep the first tiles' DMAs ahead of the quantization's waits
+            # for the queries (the scheduler would hoist them above).
+            gl.amd.hint.sched_barrier()
+            q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(x0, x1, x2, x3)
         max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_fp8(
             swa_cache,
             swa_page_stride,
@@ -1851,6 +2022,8 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     FP8: gl.constexpr = 0,
+    # With FP8: the row pass issues every load of its start before any wait.
+    FP8_EARLY_LOADS: gl.constexpr = False,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -1899,6 +2072,7 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             SWA_TILES,
             GLOBAL_TILES,
             ROPE_DIM,
+            FP8_EARLY_LOADS,
         )
     else:
         _waves_row(
