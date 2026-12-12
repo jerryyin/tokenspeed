@@ -86,3 +86,44 @@ def test_live_row_pair_created_eagerly_keeps_its_address_under_capture(monkeypat
     torch.cuda.synchronize()
     assert seen.tolist() == [5, 16]
     pair.fill_(1)
+
+
+@pytest.mark.parametrize("width", [5120, 6 * 5120, 1000])
+def test_captured_zero_padded_rows_follows_each_replays_pair(width):
+    """A captured zero_padded_rows zeroes each replay's own filler rows.
+
+    Gluon Petit's Combine leaves a padded replay's filler rows unwritten, and
+    gluon_petit_mxfp4_megamoe_apply zeroes them in the graph with this
+    kernel. It reads the pair when it runs: rows before
+    ``rows * live // padded`` keep their bits, the rest become zero, and
+    (1, 1) zeroes none.
+    """
+    from tokenspeed_kernel.ops.moe._triton.row_mask import zero_padded_rows
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    requests, per_request = 10, 6
+    rows = requests * per_request
+    pair = torch.ones(2, dtype=torch.int32, device=device)
+    # A strided view, as a [rows, width] slice of a wider buffer.
+    storage = torch.empty((rows, width + 64), dtype=torch.bfloat16, device=device)
+    out = storage[:, :width]
+    source = torch.randn((rows, width + 64), device=device).to(torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        zero_padded_rows(out, rows, pair)
+    for live in (7, 1, 0, 10, 9):
+        storage.copy_(source)
+        pair.copy_(torch.tensor([live, requests], dtype=torch.int32))
+        graph.replay()
+        torch.cuda.synchronize()
+        live_rows = live * per_request
+        assert torch.equal(storage[:live_rows], source[:live_rows])
+        assert torch.count_nonzero(storage[live_rows:, :width]) == 0
+        # The columns past the view's width are not the kernel's.
+        assert torch.equal(storage[:, width:], source[:, width:])
+    pair.fill_(1)
+    storage.copy_(source)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(storage, source)

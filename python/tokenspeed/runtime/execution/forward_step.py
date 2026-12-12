@@ -576,11 +576,12 @@ class ForwardStepRunner:
         self._expert_load_rows: ExpertLoadRowMask | None = (
             placement.load_rows if placement is not None else None
         )
-        # MegaMoE stages a padded replay's filler rows with no experts: the
-        # replay writes its (live, padded) request counts here and (1, 1)
-        # after, so eager and prefill-graph forwards route every row. It stays
-        # None, and MegaMoE routes every row, unless every rank stages its
-        # attention-DP group's whole batch.
+        # MegaMoE stages a padded replay's filler rows with no experts, and
+        # Gluon Petit dispatches and combines only the live rows: the replay
+        # writes its (live, padded) request counts here and (1, 1) after, so
+        # eager and prefill-graph forwards route every row. It stays None, and
+        # the MoE routes every row, unless every rank stages its attention-DP
+        # group's whole batch.
         self._mega_moe_live_requests: torch.Tensor | None = None
         whole_batches = mega_moe_stages_whole_batches(
             attention_tp_size=config.attention_tp_size,
@@ -592,12 +593,24 @@ class ForwardStepRunner:
             # Hooks on a registered kernel (plan["warmup"]) are reached through
             # a MoE layer's plan, and the runner holds no MoE layer; the pair
             # is one buffer for every MegaMoE layer, target and drafter alike.
-            from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
-
             from tokenspeed.runtime.layers.moe.utils import get_moe_backend
 
-            if get_moe_backend().is_mega_moe():
+            backend = get_moe_backend()
+            if backend.is_mega_moe():
+                from tokenspeed_kernel.ops.moe.deep_gemm import (
+                    mega_moe_live_requests,
+                )
+
                 self._mega_moe_live_requests = mega_moe_live_requests(self.device)
+            elif backend.is_gluon_petit():
+                # Every Petit launch, target and DSpark drafter alike, reads
+                # its device's pair: its Stage1 dispatches and its Combine
+                # writes only num_tokens * live // padded rows, so a padded
+                # replay's filler rows reach no expert. Their output rows stay
+                # unwritten, as in a narrowed DP prefill-graph replay.
+                from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+                self._mega_moe_live_requests = gluon_petit_live_requests(self.device)
         # The capture side stream. Created here, not in capture(): the
         # prefill graph shares it (PrefillGraph._capture_bucket reads
         # decode_wrapper.stream), and a backend may declare
