@@ -155,6 +155,8 @@ def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
     The DSpark window workspace (width 133, not a whole 32-row tile) with -1
     rows inside the width runs the gfx950 sparse prefill kernel.
     """
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     if not current_platform().is_cdna4:
         pytest.skip("gfx950 compact-workspace route")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
@@ -303,6 +305,8 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
     128 real heads) runs the one-pass all-heads path, split (6, 24 rows) and
     single (192 rows); 16 or 48 real heads of 64 run the per-group passes.
     """
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     platform = current_platform()
     if not (platform.is_cdna4 or platform.is_cdna5):
         pytest.skip("AMD fused selected attention")
@@ -364,6 +368,8 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
     On gfx1250 it also picks one of three head-group widths, all compiled by
     the warmup rows.
     """
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     platform = current_platform()
     if platform.is_cdna4:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
