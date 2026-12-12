@@ -53,11 +53,22 @@ What differs from ``selected.py``'s all-heads pass:
 
 GPU-unmeasured: ``launch_gluon_dsv41_selected_attention_gfx950`` takes it
 only with ``waves=True`` or ``TOKENSPEED_DSV41_SELECTED_WAVES=1``.
+
+With ``Q_ROPE`` (the RoPE width; the launcher's ``query_cos_sin``) the grid
+kernel also rotates the queries' RoPE tail in its prologue, bit for bit as the
+separate ``rope_inplace`` launch before it would (``rope_tail_bf16``), as
+vLLM's decode does in a kernel that already touches the query. Only the
+query prologue (``_quantize_queries_fp8``, ``_row_queries_rope``) changes; the
+main loop and the epilogue do not.
 """
 
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
+    rope_tail_cos_sin,
+    rope_tail_rotate,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _dequant_global_rows,
     _store_all_heads_chunk,
@@ -595,6 +606,39 @@ def _row_queries(q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, til
 
 
 @gluon.jit
+def _query_rope_cos_sin(
+    q_rope_cos_sin, position, tiles, stride_rope, LAYOUT: gl.constexpr,
+    Q_ROPE: gl.constexpr,
+):  # fmt: skip
+    """The cosines and sines of the row's query RoPE (``rope_tail_cos_sin``)
+    for its last 128-dim chunk in LAYOUT, at ``position`` (loaded at the
+    row's start, with its lengths; negative, a padding row: table row 0, as
+    ``rope_inplace`` does). Issued before the slot staging, so the table
+    row's load overlaps it; a row without tiles (graph padding) loads none."""
+    row = gl.maximum(position, 0).to(tl.int64)
+    return rope_tail_cos_sin(
+        q_rope_cos_sin + row * stride_rope, tiles > 0, 64, 128, LAYOUT, 384, Q_ROPE
+    )
+
+
+@gluon.jit
+def _row_queries_rope(
+    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin,
+    Q_ROPE: gl.constexpr,
+):  # fmt: skip
+    """``_row_queries`` with the last chunk's RoPE tail rotated by
+    ``_query_rope_cos_sin``'s ``q_cos`` and ``q_sin`` (``_OUT_LAYOUT``) on its
+    way to the A operand."""
+    q0, q1, q2, q3 = _row_queries(
+        q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+    )
+    rotated = rope_tail_rotate(
+        gl.convert_layout(q3, _OUT_LAYOUT), q_cos, q_sin, 384, Q_ROPE
+    )
+    return q0, q1, q2, gl.convert_layout(rotated, q3.type.layout)
+
+
+@gluon.jit
 def _row_state(sink, single):
     """The online softmax's start: (max, per-wave sums, 4 accumulators); one
     split starts at the sink (max) and its weight 1 (first wave's sum)."""
@@ -975,6 +1019,8 @@ def _waves_row(
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     STORE_ACTIVE: gl.constexpr,
+    q_rope_cos_sin,
+    Q_ROPE: gl.constexpr,
 ):
     """One work item: query row ``token_idx``, the ``split_idx``-th of
     ``num_splits`` shares of its selected tiles and the 64 heads from
@@ -986,6 +1032,9 @@ def _waves_row(
     kv_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[512, 16]], [64, 512], [1, 0]
     )
+    q_position = 0
+    if Q_ROPE > 0:
+        q_position = gl.load(rope_positions + token_idx)
 
     single = num_splits == 1
     swa_tiles, tile_begin, tiles, swa_bound, global_bound = _row_extent(
@@ -998,6 +1047,12 @@ def _waves_row(
         global_width,
         HAS_GLOBAL,
     )
+    q_cos = 0.0
+    q_sin = 0.0
+    if Q_ROPE > 0:
+        q_cos, q_sin = _query_rope_cos_sin(
+            q_rope_cos_sin, q_position, tiles, stride_rope, _OUT_LAYOUT, Q_ROPE
+        )
     swa_row = token_idx.to(tl.int64) * swa_slot_stride
     if HAS_GLOBAL:
         global_row = token_idx.to(tl.int64) * global_slot_stride
@@ -1035,9 +1090,15 @@ def _waves_row(
     sink = gl.load(attn_sink + score_heads, mask=score_heads < num_heads, other=0.0).to(
         gl.float32
     )
-    q0, q1, q2, q3 = _row_queries(
-        q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
-    )
+    if Q_ROPE > 0:
+        q0, q1, q2, q3 = _row_queries_rope(
+            q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles,
+            q_cos, q_sin, Q_ROPE,
+        )  # fmt: skip
+    else:
+        q0, q1, q2, q3 = _row_queries(
+            q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
+        )
     max_value, denominator, acc0, acc1, acc2, acc3 = _row_state(sink, single)
 
     # A row without selected keys (a padded graph row) issues no copy.
@@ -1189,6 +1250,8 @@ _TILE8 = gl.constexpr(
     )
 )
 _P8 = gl.constexpr(gl.PaddedSharedLayout.with_identity_for([[64, 16]], [64, 64], [1, 0]))
+# The FP8 prologue's BF16 query chunks [64, 128].
+_Q8_LOAD_LAYOUT = gl.constexpr(gl.BlockedLayout([1, 16], [8, 8], [8, 1], [1, 0]))
 
 
 @gluon.jit
@@ -1224,7 +1287,7 @@ def _row_query_loads_fp8(
     ``MASKED`` False: unmasked loads (no branch; the caller has whole 64-head
     blocks and ignores the queries of a row without keys), every row's
     queries read."""
-    load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [8, 1], [1, 0])
+    load_layout: gl.constexpr = _Q8_LOAD_LAYOUT
     heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, load_layout))
     dims = gl.arange(0, 128, layout=gl.SliceLayout(0, load_layout))
     rows = (
@@ -1248,8 +1311,12 @@ def _row_query_loads_fp8(
 
 
 @gluon.jit
-def _quantize_queries_fp8(x0, x1, x2, x3):
-    """Four BF16 128-dim query chunks as MXFP8 (values, scales)."""
+def _quantize_queries_fp8(x0, x1, x2, x3, q_cos, q_sin, Q_ROPE: gl.constexpr):
+    """Four BF16 128-dim query chunks (``_Q8_LOAD_LAYOUT``) as MXFP8 (values,
+    scales). With Q_ROPE the last chunk's RoPE tail is first rotated by
+    ``_query_rope_cos_sin``'s ``q_cos`` and ``q_sin``."""
+    if Q_ROPE > 0:
+        x3 = rope_tail_rotate(x3, q_cos, q_sin, 384, Q_ROPE)
     q_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=_QK8, k_width=16)
     scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(q_op, [64, 4])
     q0, s0 = _q_chunk_fp8(x0, q_op, scale_layout)
@@ -1261,14 +1328,17 @@ def _quantize_queries_fp8(x0, x1, x2, x3):
 
 @gluon.jit
 def _row_queries_fp8(
-    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
-):
+    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin,
+    Q_ROPE: gl.constexpr,
+):  # fmt: skip
     """The row's 64 queries as four MXFP8 128-dim chunks (values, scales); a
-    row without keys reads none."""
+    row without keys reads none. With Q_ROPE the last chunk's RoPE tail is
+    first rotated by ``_query_rope_cos_sin``'s ``q_cos`` and ``q_sin``
+    (``_Q8_LOAD_LAYOUT``)."""
     x0, x1, x2, x3 = _row_query_loads_fp8(
         q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
     )
-    return _quantize_queries_fp8(x0, x1, x2, x3)
+    return _quantize_queries_fp8(x0, x1, x2, x3, q_cos, q_sin, Q_ROPE)
 
 
 @gluon.jit
@@ -1862,6 +1932,8 @@ def _waves_row_fp8(
     SWA_TILES: gl.constexpr,
     GLOBAL_TILES: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    q_rope_cos_sin,
+    Q_ROPE: gl.constexpr,
     EARLY_LOADS: gl.constexpr = False,
     BRANCH_DMA: gl.constexpr = False,
 ):
@@ -1880,6 +1952,9 @@ def _waves_row_fp8(
     (``_issue_tile``'s ``BRANCH``)."""
     ring_linear2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     ring_linear3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0])
+    q_position = 0
+    if Q_ROPE > 0:
+        q_position = gl.load(rope_positions + token_idx)
 
     single = num_splits == 1
     if EARLY_LOADS:
@@ -1939,6 +2014,14 @@ def _waves_row_fp8(
             global_row = token_idx.to(tl.int64) * global_slot_stride
         else:
             global_row = token_idx.to(tl.int64) * 0
+    # The query RoPE table row (the position was loaded first): after either
+    # order's extent, before the slot lists are stored.
+    q_cos = 0.0
+    q_sin = 0.0
+    if Q_ROPE > 0:
+        q_cos, q_sin = _query_rope_cos_sin(
+            q_rope_cos_sin, q_position, tiles, stride_rope, _Q8_LOAD_LAYOUT, Q_ROPE
+        )
 
     ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], ring_linear3)
     ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
@@ -1995,8 +2078,9 @@ def _waves_row_fp8(
             attn_sink + score_heads, mask=score_heads < num_heads, other=0.0
         ).to(gl.float32)
         q0, q1, q2, q3, s0, s1, s2, s3 = _row_queries_fp8(
-            q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles
-        )
+            q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles,
+            q_cos, q_sin, Q_ROPE,
+        )  # fmt: skip
     max_value, denominator, acc0, acc1, acc2, acc3 = _row_state_fp8(sink, single)
 
     if tiles > 0:
@@ -2021,7 +2105,9 @@ def _waves_row_fp8(
             # Keep the first tiles' DMAs ahead of the quantization's waits
             # for the queries (the scheduler would hoist them above).
             gl.amd.hint.sched_barrier()
-            q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(x0, x1, x2, x3)
+            q0, q1, q2, q3, s0, s1, s2, s3 = _quantize_queries_fp8(
+                x0, x1, x2, x3, q_cos, q_sin, Q_ROPE
+            )
         max_value, denominator, acc0, acc1, acc2, acc3 = _row_tiles_fp8(
             swa_cache,
             swa_page_stride,
@@ -2125,6 +2211,8 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     FP8_EARLY_LOADS: gl.constexpr = False,
     # With FP8: the tile DMAs choose the SWA or global cache by a branch.
     FP8_BRANCH_DMA: gl.constexpr = False,
+    q_rope_cos_sin=None,
+    Q_ROPE: gl.constexpr = 0,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -2173,6 +2261,8 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             SWA_TILES,
             GLOBAL_TILES,
             ROPE_DIM,
+            q_rope_cos_sin,
+            Q_ROPE,
             FP8_EARLY_LOADS,
             FP8_BRANCH_DMA,
         )
@@ -2217,6 +2307,8 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             GLOBAL_TILES,
             ROPE_DIM,
             True,
+            q_rope_cos_sin,
+            Q_ROPE,
         )
 
 

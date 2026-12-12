@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 
 import pytest
@@ -1980,3 +1981,179 @@ def test_selected_fp8_branch_dma_graph_replays_other_live_rows():
 
 def test_selected_fp8_branch_dma_no_recompile_across_rows():
     _assert_fp8_variant_no_recompile(("early", "branch"))
+
+
+# The opt-in fused query RoPE (TOKENSPEED_DSV41_FUSED_ATTN_ROPE): the
+# launcher's query_cos_sin against rope_inplace on the query before the same
+# launch. The eight-wave grid kernel rotates the tail in its prologue with the
+# separate kernel's arithmetic (FP32 products rounded one by one, the sum, one
+# BF16 rounding), so the outputs must be bit-identical; the other kernels get
+# the query rotated in place by that separate launch.
+
+
+def _query_rope_tables(rows, device):
+    """Forward and inverse [rows, 64] tables, cosine then sine halves, of the
+    checkpoint's base frequencies."""
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
+    angles = torch.arange(rows, dtype=torch.float64)[:, None] * inv_freq[None, :]
+    cos, sin = angles.cos().float(), angles.sin().float()
+    return (
+        torch.cat((cos, sin), dim=1).to(device),
+        torch.cat((cos, -sin), dim=1).to(device),
+    )
+
+
+def _query_rope_positions(tokens, live, device, seed):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    positions = torch.randint(0, 196608, (tokens,), generator=generator)
+    if live is not None:
+        positions[live:] = -1  # graph padding rows: row 0 of the table
+    return positions.to(device)
+
+
+_QUERY_ROPE_MODES = ("waves-fp8", "waves", "four-wave", "persistent")
+
+
+def _query_rope_switches(selected, mode):
+    stack = contextlib.ExitStack()
+    stack.enter_context(selected.use_selected_fp8(mode == "waves-fp8"))
+    stack.enter_context(selected.use_selected_persistent(mode == "persistent"))
+    return stack, mode != "four-wave"
+
+
+@pytest.mark.parametrize("mode", _QUERY_ROPE_MODES)
+@pytest.mark.parametrize(
+    ("tokens", "heads", "with_global", "live"),
+    [
+        pytest.param(6, 64, True, None, id="6-64-global-split"),
+        pytest.param(48, 64, False, None, id="48-64-swa"),
+        pytest.param(192, 64, True, None, id="192-64-global"),
+        pytest.param(6, 128, True, None, id="6-128-global"),
+        pytest.param(522, 64, True, None, id="522-64-global"),
+        # the served decode classes: launched rows, live rows
+        pytest.param(361, 64, True, 222, id="361-64-global-live222"),
+        pytest.param(668, 64, True, 460, id="668-64-global-live460"),
+        pytest.param(705, 64, True, 588, id="705-64-global-live588"),
+        pytest.param(768, 64, False, 498, id="768-64-swa-live498"),
+    ],
+)
+def test_selected_query_rope_matches_separate_rope(
+    tokens, heads, with_global, live, mode
+):
+    """GPU only: query_cos_sin against rope_inplace(q) before the launch, with
+    the output RoPE on, in each kernel the launcher picks: bit-identical, rows
+    without keys zero, and q unchanged where the kernel rotates it in its
+    prologue (the eight-wave grid kernel in both operand modes)."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 61)
+    if not with_global:
+        segments = segments[:1]
+    if live is not None:
+        for _, slots, lens, _ in segments:
+            slots[live:] = -1
+            lens[live:] = 0
+    q, sink = _padded_query(tokens, heads, heads, device, 67)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, live, device, 71)
+    stack, waves = _query_rope_switches(selected, mode)
+    with stack:
+        rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
+        expected = _launch_selected(
+            rotated,
+            sink,
+            segments,
+            waves,
+            {"rope_positions": positions, "rope_cos_sin": inverse},
+        )
+        query = q.clone()
+        actual = _launch_selected(
+            query,
+            sink,
+            segments,
+            waves,
+            {
+                "rope_positions": positions,
+                "rope_cos_sin": inverse,
+                "query_cos_sin": forward,
+            },
+        )
+    assert not torch.equal(rotated[..., -64:], q[..., -64:])
+    assert torch.equal(actual, expected)
+    in_place = mode == "four-wave" or (
+        mode == "persistent" and selected.selected_persistent_applies(tokens, heads)
+    )
+    assert torch.equal(query, rotated if in_place else q)
+    if live is not None:
+        assert torch.count_nonzero(actual[live:]).item() == 0
+
+
+def test_selected_query_rope_is_selected_on_gfx950():
+    _gfx950_selected()
+    assert (
+        _selected_name("dsv41_selected_attention_qo_rope", {})
+        == "gluon_dsv41_selected_attention_qo_rope_gfx950"
+    )
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_selected_query_rope_graph_replays_new_queries_and_positions(fp8):
+    """GPU only: the served decode bucket (705 launched rows, 588 live) with
+    the fused query RoPE captured once in a CUDA graph through
+    dsv41.selected_attention_qo_rope (the backend's call); replays after new
+    queries, positions and live rows are written in place give the eager
+    separate-RoPE result bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    selected, _ = _gfx950_selected()
+    device = torch.device("cuda:0")
+    tokens = 705
+    segments = _decode_inputs(tokens, device, 73)
+    lens_full = [seg[2].clone() for seg in segments]
+    q, sink = _padded_query(tokens, 64, 64, device, 79)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, 588, device, 83)
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+
+    def fused():
+        return dsv41.selected_attention_qo_rope(
+            q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
+            512**-0.5, None, None, None, positions, forward, inverse,
+        )  # fmt: skip
+
+    def separate():
+        return dsv41.selected_attention_rope(
+            dsv41.rope_inplace(q.clone(), positions, forward, None), swa, swa_slots,
+            swa_lens, glob, global_slots, global_lens, sink, 512**-0.5, None,
+            positions, inverse,
+        )  # fmt: skip
+
+    def set_step(live, seed):
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        q.copy_(torch.randn(q.shape, generator=generator).bfloat16())
+        positions.copy_(_query_rope_positions(tokens, live, device, seed + 1))
+        for (_, _, lens, _), full in zip(segments, lens_full):
+            lens.copy_(full)
+            lens[live:] = 0
+
+    with selected.use_selected_waves(True), selected.use_selected_persistent(
+        False
+    ), selected.use_selected_fp8(fp8):
+        set_step(588, 89)
+        fused()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = fused()
+        for live, seed in ((588, 97), (222, 101), (705, 103), (460, 107)):
+            set_step(live, seed)
+            before = q.clone()
+            out.fill_(float("nan"))
+            graph.replay()
+            expected = separate()
+            torch.cuda.synchronize()
+            assert torch.equal(out, expected), live
+            assert torch.equal(q, before)
+            assert torch.count_nonzero(out[live:]).item() == 0

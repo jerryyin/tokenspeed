@@ -50,6 +50,14 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
     dense_prefill_fp8,
     dense_prefill_sparse,
 )
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
+    launch_gluon_dsv41_rope_inplace_gfx950,
+)
+
+
+def rope_inplace(values, positions, cache):
+    """The separate in-place RoPE launch (``dsv41_rope_inplace`` on gfx950)."""
+    return launch_gluon_dsv41_rope_inplace_gfx950(values, positions, cache, None, 1.0)
 
 __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
@@ -1744,12 +1752,24 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     fp8=None,
     fp8_early_loads=None,
     fp8_branch_dma=None,
+    query_cos_sin=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
     With ``rope_positions`` [tokens] and an FP32 ``rope_cos_sin`` table
     [positions, rope_dim] (inverse signs), the output tail is also rotated, as
-    ``rope_inplace`` would do afterwards. Paged decode inputs only.
+    ``rope_inplace`` would do afterwards.
+
+    With ``rope_positions`` and an FP32 ``query_cos_sin`` table (the forward
+    RoPE), ``q`` is taken before its RoPE: the attention uses
+    ``rope_inplace(q, rope_positions, query_cos_sin)``. The eight-wave grid
+    kernel (both operand modes) and the E4M3 prefill kernel rotate it in
+    their prologue and leave ``q`` unchanged; every other kernel gets it
+    rotated in place by ``rope_inplace`` first. For a prefill workspace the
+    output RoPE is likewise the E4M3 kernel's epilogue, or ``rope_inplace``
+    after the others. With both tables, ``rope_cos_sin`` must be
+    ``query_cos_sin``'s inverse (the same cosines, the negated sines): the
+    E4M3 kernel rotates its output back by the query table.
 
     ``waves=True`` (or ``None`` with ``TOKENSPEED_DSV41_SELECTED_WAVES=1`` /
     ``use_selected_waves(True)``) runs the eight-wave DMA-ring kernel of
@@ -1772,11 +1792,42 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     cache by a branch (the same copies, the same output bits).
     """
     attn_sink = attn_sink[: q.shape[1]]
+    for table in (rope_cos_sin, query_cos_sin):
+        if table is not None and (
+            table.ndim != 2
+            or table.dtype != torch.float32
+            or table.stride(1) != 1
+            or table.shape[1] not in (2, 4, 8, 16, 32, 64)
+        ):
+            raise ValueError("RoPE tables must be FP32 [positions, rope_dim]")
+    if query_cos_sin is not None:
+        if rope_positions is None:
+            raise ValueError("query_cos_sin requires rope_positions")
+        _integers(rope_positions, (q.shape[0],), "rope_positions")
+        if rope_cos_sin is not None and (
+            rope_cos_sin.stride(0) != query_cos_sin.stride(0)
+            or rope_cos_sin.shape[1] != query_cos_sin.shape[1]
+        ):
+            raise ValueError("the query and output RoPE tables must share a layout")
     if prefill_kv is not None:
         if prefill_indices is None:
             raise ValueError("prefill_kv requires prefill_indices")
-        if rope_cos_sin is not None:
-            raise ValueError("output RoPE needs paged decode inputs")
+        if (
+            rope_cos_sin is not None or query_cos_sin is not None
+        ) and prefill_kv.dtype != torch.float8_e4m3fn:
+            # Only the E4M3 kernel rotates in place of the separate launches.
+            if query_cos_sin is not None:
+                rope_inplace(q, rope_positions, query_cos_sin)
+            out = launch_gluon_dsv41_selected_attention_gfx950(
+                q, swa_cache, swa_slots, swa_lens, global_cache, global_slots,
+                global_lens, attn_sink, softmax_scale, out, query_chunk_size,
+                schedule, prefill_kv, prefill_indices,
+            )  # fmt: skip
+            if rope_cos_sin is not None:
+                rope_inplace(out, rope_positions, rope_cos_sin)
+            return out
+        if rope_cos_sin is not None and query_cos_sin is None:
+            raise ValueError("output RoPE of a prefill workspace needs query_cos_sin")
         from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
@@ -1798,6 +1849,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
                 attn_sink=attn_sink,
                 softmax_scale=softmax_scale,
                 out=out,
+                positions=rope_positions,
+                cos_sin=query_cos_sin,
+                rotate_query=query_cos_sin is not None,
+                rotate_output=rope_cos_sin is not None,
             )
         if q.shape[1] in (64, 128) and width > 128 and width % 32 != 0:
             # The dense-workspace kernel needs whole 32-row tiles, so this width
@@ -1831,15 +1886,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         raise ValueError("prefill_indices requires prefill_kv")
     rope = rope_cos_sin is not None
     if rope:
-        if (
-            rope_cos_sin.ndim != 2
-            or rope_cos_sin.dtype != torch.float32
-            or rope_cos_sin.stride(1) != 1
-            or rope_cos_sin.shape[1] not in (2, 4, 8, 16, 32, 64)
-        ):
-            raise ValueError("rope_cos_sin must be FP32 [positions, rope_dim]")
         _integers(rope_positions, (q.shape[0],), "rope_positions")
-    elif rope_positions is not None:
+    elif rope_positions is not None and query_cos_sin is None:
         raise ValueError("rope_positions requires rope_cos_sin")
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
         raise ValueError("q must be BF16 [tokens, heads, 512]")
@@ -1911,6 +1959,14 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     plan = None
     if _waves_default if waves is None else waves:
         plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
+    persistent = _persistent_default if persistent is None else persistent
+    if query_cos_sin is not None and (
+        plan is None
+        or (persistent and selected_persistent_applies(q.shape[0], q.shape[1]))
+    ):
+        # Only the eight-wave grid kernel rotates the queries in its prologue.
+        rope_inplace(q, rope_positions, query_cos_sin)
+        query_cos_sin = None
     if plan is not None:
         return _launch_waves(
             q,
@@ -1932,10 +1988,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_positions,
             rope_cos_sin,
             plan,
-            _persistent_default if persistent is None else persistent,
+            persistent,
             _fp8_default if fp8 is None else fp8,
             _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
             _fp8_branch_dma_default if fp8_branch_dma is None else fp8_branch_dma,
+            query_cos_sin,
+            rope_positions,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -2066,11 +2124,15 @@ def _launch_waves(
     fp8=False,
     fp8_early_loads=False,
     fp8_branch_dma=False,
+    query_cos_sin=None,
+    query_positions=None,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
     its FP8 operand mode (``fp8_early_loads``: with every load of a row's
     start issued before any wait; ``fp8_branch_dma``: each tile DMA's cache
-    chosen by a branch)."""
+    chosen by a branch); ``query_cos_sin``: its query RoPE prologue at
+    ``query_positions`` (the grid kernel only; the caller rotates for the
+    persistent mode)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2146,9 +2208,15 @@ def _launch_waves(
         swa_cache.shape[0] * _PAGE_ROWS,
         global_capacity,
         heads,
-        rope_positions if rope else swa_lens_i,
+        query_positions
+        if query_cos_sin is not None
+        else rope_positions
+        if rope
+        else swa_lens_i,
         rope_cos_sin if rope else sink,
-        rope_cos_sin.stride(0) if rope else 0,
+        (rope_cos_sin if rope else query_cos_sin).stride(0)
+        if rope or query_cos_sin is not None
+        else 0,
         HAS_GLOBAL=has_global,
         SWA_TILES=swa_tiles,
         GLOBAL_TILES=global_tiles,
@@ -2156,6 +2224,11 @@ def _launch_waves(
         **({"FP8": 1} if fp8 else {}),
         **({"FP8_EARLY_LOADS": True} if fp8 and fp8_early_loads else {}),
         **({"FP8_BRANCH_DMA": True} if fp8 and fp8_branch_dma else {}),
+        **(
+            {"q_rope_cos_sin": query_cos_sin, "Q_ROPE": query_cos_sin.shape[1]}
+            if query_cos_sin is not None
+            else {}
+        ),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )

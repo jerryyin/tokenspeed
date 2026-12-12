@@ -201,6 +201,60 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
+        "dsv41_selected_attention_qo_rope",
+        name="gluon_dsv41_selected_attention_qo_rope_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_selected_attention_qo_rope_gfx950(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+        schedule,
+        prefill_kv,
+        prefill_indices,
+        positions,
+        query_cos_sin,
+        cos_sin_cache,
+    ):
+        # The eight-wave grid kernel and the E4M3 prefill kernel rotate the
+        # query in their prologue (and the prefill output in its epilogue);
+        # the launcher rotates in place around any other kernel.
+        return _dsv41_selected_gfx950(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            attn_sink,
+            softmax_scale,
+            out,
+            256 if prefill_kv is None else max(1, q.shape[0]),
+            schedule,
+            prefill_kv,
+            prefill_indices,
+            positions,
+            cos_sin_cache,
+            query_cos_sin=query_cos_sin,
+        )
+
+    @register_kernel(
+        "attention",
         "dsv41_index_topk",
         name="gluon_dsv41_index_topk_gfx950",
         solution="gluon",
