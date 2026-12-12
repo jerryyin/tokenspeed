@@ -34,7 +34,9 @@ pytest.importorskip("tokenspeed_triton")
 from utils import is_cdna4  # noqa: E402
 
 E4M3_MAX = 448.0
-needs_gfx950 = pytest.mark.skipif(not is_cdna4(), reason="gfx950 E4M3 conversion")
+needs_gfx950 = pytest.mark.skipif(
+    not is_cdna4() or not torch.cuda.is_available(), reason="gfx950 E4M3 conversion"
+)
 
 
 @needs_gfx950

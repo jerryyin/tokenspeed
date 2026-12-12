@@ -54,7 +54,9 @@ from tokenspeed_kernel.benchmark.generators.dsv41 import (  # noqa: E402
 )
 
 E4M3_MAX = 448.0
-needs_gfx950 = pytest.mark.skipif(not is_cdna4(), reason="gfx950 FP8 prefill gluon")
+needs_gfx950 = pytest.mark.skipif(
+    not is_cdna4() or not torch.cuda.is_available(), reason="gfx950 FP8 prefill gluon"
+)
 
 
 def _quantize_q(q: torch.Tensor) -> torch.Tensor:
