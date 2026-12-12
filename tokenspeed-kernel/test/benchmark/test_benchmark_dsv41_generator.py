@@ -178,15 +178,20 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "amd"
         / "gfx950-dsv41-dep8-prefill.json"
     )
-    # 42 served steps and 18 of them again with the query and output RoPE
-    # (separate and fused).
-    assert len(suite.cases) == 42 + 18
+    # 42 served steps, 18 of them again with the query and output RoPE
+    # (separate and fused), and 54 small steps of short histories.
+    assert len(suite.cases) == 42 + 18 + 54
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
         )
         tokens = sum(t for _, t in pairs)
         step = case.id.split("/")[1].split("-")[0]
+        if step == "small":
+            _, size, prefix, _, dtype = case.id.split("/")[1].split("-")
+            assert pairs == [(int(prefix[1:]), int(size[1:]))]
+            assert case.request.parameters["kv_dtype"] == dtype
+            continue
         assert tokens == {"s2k": 2048, "s8k": 8192, "s32k": 32768}[step]
         assert all(t <= 8192 for _, t in pairs)
         rope = case.request.parameters.get("qo_rope")

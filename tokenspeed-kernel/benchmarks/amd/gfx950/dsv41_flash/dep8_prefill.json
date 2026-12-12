@@ -1230,6 +1230,1086 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 5.0
       }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p0-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:128",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p1024-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:128",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t128-p8192-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:128",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p0-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:512",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p1024-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:512",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t512-p8192-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:512",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p0-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "0:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p1024-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "1024:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-csa2-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-csa2-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 2,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-csa1-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-csa1-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 1,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-swa-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "bf16"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.dsv41_dense_prefill/small-t2048-p8192-swa-fp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "attention",
+        "mode": "dsv41_dense_prefill",
+        "parameters": {
+          "requests": "8192:2048",
+          "compress_ratio": 0,
+          "kv_dtype": "fp8"
+        },
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
+        "cold_cache": true,
+        "seed": 7301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
     }
   ]
 }
