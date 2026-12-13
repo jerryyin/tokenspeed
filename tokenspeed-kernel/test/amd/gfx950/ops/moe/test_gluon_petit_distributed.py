@@ -1658,3 +1658,357 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kPipelinedDispatchMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
+
+
+# The soak's switch sets: r5-trace's served Petit switches (f12) and those plus
+# TOKENSPEED_PETIT_PIPELINED_DISPATCH (pd), at the served row bound 1024. Fields as
+# in decode_variants: (STAGE2_M64, DIRECT_ROUTES, FUSED_QUANT, FUSED_STAGE2,
+# FUSED_COMBINE, PIPELINED_DISPATCH).
+_SOAK_VARIANTS = {
+    "f12": (0, True, 1024, 1024, False, 0),
+    "pd": (0, True, 1024, 1024, False, 1024),
+}
+# Padded rows a rank of the soak's captured graphs (6 rows a request): decode
+# graphs on both producer geometries (cta192 below 512 rows, cta56 from 512) and
+# both stage-1 tiles, and one past the switches' 1,024 rows (the default
+# two-launch path in the same collective as the other ranks' fused launches).
+_SOAK_PADDED_ROWS = (96, 300, 468, 516, 600, 1200)
+_SOAK_PACKET_TYPES = {1: "INVALID", 2: "KERNEL_DISPATCH", 3: "BARRIER_AND", 4: "AGENT_DISPATCH", 5: "BARRIER_OR"}
+
+
+def _soak_packets(rocgdb_queues: str, packets: int) -> tuple[list[str], list[tuple]]:
+    """rocgdb -ex commands that read up to ``packets`` AQL packets from each HSA
+    queue's read index (from an ``info queues`` listing), and their keys."""
+    import re
+
+    commands, keys = [], []
+    pattern = re.compile(
+        r"AMDGPU Queue (\S+) \(QID (\d+)\)\s+HSA\s+(\d+)\s+(\d+)\s+(\d+)\s+(0x[0-9a-f]+)"
+    )
+    for match in pattern.finditer(rocgdb_queues):
+        name, _, read, write, size, address = match.groups()
+        read, write, slots = int(read), int(write), int(size) // 64
+        for i in range(min(packets, write - read)):
+            slot = (read + i) % slots
+            commands += ["-ex", f"x/16xw {int(address, 16) + slot * 64:#x}"]
+            keys.append((name, read + i))
+    return commands, keys
+
+
+def _soak_decode_packets(text: str, keys: list[tuple]) -> tuple[list[str], list[int]]:
+    """Decode the ``x/16xw`` dumps of _soak_packets: one line a packet (type,
+    barrier bit, kernel object or dependency signals) and the signal handles."""
+    import re
+
+    words = [int(w, 16) for w in re.findall(r"\t(0x[0-9a-f]{8})", text)]
+    lines, signals = [], []
+    for index, key in enumerate(keys):
+        packet = words[index * 16 : index * 16 + 16]
+        if len(packet) < 16:
+            break
+        header = packet[0] & 0xFFFF
+        kind = _SOAK_PACKET_TYPES.get(header & 0xFF, f"type{header & 0xFF}")
+        barrier = (header >> 8) & 1
+        quads = [packet[2 * i] | (packet[2 * i + 1] << 32) for i in range(8)]
+        if kind == "KERNEL_DISPATCH":
+            detail = (
+                f"grid {packet[3]}x{packet[4]}x{packet[5]} "
+                f"kernel_object {quads[4]:#x} completion {quads[7]:#x}"
+            )
+        elif kind in ("BARRIER_AND", "BARRIER_OR"):
+            deps = [q for q in quads[1:6] if q]
+            signals += deps
+            detail = f"deps {[hex(d) for d in deps]} completion {quads[7]:#x}"
+        else:
+            detail = " ".join(f"{w:#010x}" for w in packet)
+        lines.append(f"queue {key[0]} packet {key[1]}: {kind} barrier={barrier} {detail}")
+    return lines, signals
+
+
+def _soak_dump(dump_dir: str, rank: int, peer: int, peer_pid: int, note: str) -> None:
+    """A hung soak's evidence of one peer rank: py-spy (Python and native),
+    rocgdb's queues and dispatches, the first AQL packets after each queue's read
+    index decoded, and the values of the signals those barriers wait on."""
+    import subprocess
+
+    def run(cmd):
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            return done.stdout + done.stderr
+        except Exception as exc:  # noqa: BLE001 - evidence, never a failure
+            return f"{cmd[0]} failed: {exc!r}\n"
+
+    path = Path(dump_dir) / f"stall-rank{peer}-by-rank{rank}.txt"
+    gdb = ["rocgdb", "-p", str(peer_pid), "-batch", "-nx"]
+    with open(path, "w") as out:
+        out.write(note + "\n")
+        out.write(run(["py-spy", "dump", "--native", "--pid", str(peer_pid)]))
+        queues = run(gdb + ["-ex", "info agents", "-ex", "info queues", "-ex", "info dispatches"])
+        out.write(queues)
+        commands, keys = _soak_packets(queues, 8)
+        if commands:
+            text = run(gdb + commands)
+            lines, signals = _soak_decode_packets(text, keys)
+            out.write("\n".join(lines) + "\n")
+            if signals:
+                # amd_signal_t: kind at +0, value at +8 (int64).
+                values = run(gdb + [a for s in signals for a in ("-ex", f"x/2gx {s:#x}")])
+                out.write("signals (kind, value):\n" + values)
+    (Path(dump_dir) / f"done-rank{rank}").touch()
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8)
+    or not is_cdna4()
+    or float(os.environ.get("PETIT_SOAK_SECONDS", "0") or 0) <= 0,
+    reason="PETIT_SOAK_SECONDS > 0 under torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("variant", tuple(_SOAK_VARIANTS))
+def test_distributed_petit_graph_soak(variant):
+    """Replay served-shaped decode graphs for PETIT_SOAK_SECONDS and report a hang.
+
+    Each rank captures one graph per padded size of _SOAK_PADDED_ROWS, each of
+    PETIT_SOAK_LAYERS (default 43) MoE calls of DeepSeek V4.1 Flash on a forked
+    stream beside a BF16 GEMM on the capturing stream (the shared expert's
+    branch, as a served graph puts Petit on its own hardware queue), then 3 calls
+    of the DSpark draft's layer. Every replay, each rank independently draws its
+    graph, its live requests (0 to all) and its routing (the recorded decode
+    load, or one hot expert in every row, which the pipelined dispatch splits
+    over producers), so one collective mixes geometries, tiles, idle ranks and
+    the unswitched path past 1,024 rows; two replays are in flight between host
+    syncs. Every PETIT_SOAK_CHECK (even) replays every
+    call of the replay must equal its first call bit for bit. A rank without a
+    finished replay for PETIT_SOAK_STALL seconds (default 180) dumps a peer's
+    stacks, queues and pending AQL packets to PETIT_SOAK_DUMP_DIR and exits 3.
+    """
+    import random
+    import threading
+    import time
+
+    # PETIT_SOAK_SECONDS_<VARIANT> (e.g. PETIT_SOAK_SECONDS_PD) overrides it for one variant.
+    seconds = float(
+        os.environ.get(f"PETIT_SOAK_SECONDS_{variant.upper()}") or os.environ["PETIT_SOAK_SECONDS"]
+    )
+    layers_per_graph = int(os.environ.get("PETIT_SOAK_LAYERS", "43"))
+    check_every = int(os.environ.get("PETIT_SOAK_CHECK", "50"))
+    stall_after = float(os.environ.get("PETIT_SOAK_STALL", "180"))
+    seed = int(os.environ.get("PETIT_SOAK_SEED", "0"))
+    dump_dir = os.environ.get("PETIT_SOAK_DUMP_DIR", os.getcwd())
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=10))
+    rank, ws = dist.get_rank(), dist.get_world_size()
+    device = torch.device("cuda", local_rank)
+    pids = [None] * ws
+    dist.all_gather_object(pids, os.getpid())
+    initial = (
+        module.kStage2M64MaxTokens,
+        petit._PETIT_DIRECT_ROUTES,
+        petit._PETIT_FUSED_QUANT,
+        module.kFusedStage2MaxTokens,
+        module.kFusedCombine,
+        module.kPipelinedDispatchMaxTokens,
+    )
+    (
+        module.kStage2M64MaxTokens,
+        petit._PETIT_DIRECT_ROUTES,
+        petit._PETIT_FUSED_QUANT,
+        module.kFusedStage2MaxTokens,
+        module.kFusedCombine,
+        module.kPipelinedDispatchMaxTokens,
+    ) = _SOAK_VARIANTS[variant]
+    pair = petit.gluon_petit_live_requests(device)
+    target, draft = _PROFILES["dsv41_flash"], _PROFILES["dsv41_flash_dspark"]
+    per_request = _DECODE_ROWS_PER_REQUEST
+    state = {"replay": 0, "time": time.monotonic(), "last": None, "armed": False}
+
+    def watchdog():
+        while True:
+            time.sleep(5)
+            if state["armed"] and time.monotonic() - state["time"] > stall_after:
+                peer = (rank + 1) % ws
+                note = (
+                    f"[soak] {variant} rank {rank} stalled after replay {state['replay']} "
+                    f"(last: {state['last']}) at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}; "
+                    f"dumping rank {peer} pid {pids[peer]}"
+                )
+                print(note, flush=True)
+                _soak_dump(dump_dir, rank, peer, pids[peer], note)
+                deadline = time.monotonic() + 600
+                while time.monotonic() < deadline and len(
+                    list(Path(dump_dir).glob("done-rank*"))
+                ) < ws:
+                    time.sleep(2)
+                os._exit(3)
+
+    try:
+        layer_set = {}
+        for name, profile in (("target", target), ("draft", draft)):
+            layer = _TestMoeLayer(profile, ws, device)
+            _weights(layer, profile, rank, ws)
+            _dense_weights(layer, rank)
+            plan = _make_plan(profile, ws)
+            kernel_moe_process_weights(plan, layer)
+            layer_set[name] = (profile, plan, layer)
+        gemm_b = torch.randn((target.hidden, 512), device=device).to(torch.bfloat16)
+
+        def moe(name, x, ids, weights, rows_global, rows_max):
+            _, plan, layer = layer_set[name]
+            return kernel_moe_apply(
+                plan,
+                x,
+                layer,
+                x.new_empty((x.shape[0], 0)),
+                topk_weights=weights,
+                topk_ids=ids,
+                num_tokens_global=rows_global,
+                max_num_tokens_per_gpu=rows_max,
+                do_finalize=True,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+                routing_staged=False,
+            )
+
+        def inputs(profile, rows, salt):
+            values = torch.arange(rows * profile.hidden, device=device)
+            return (
+                ((((values * 13 + rank * 7 + salt) % 127) - 63).float() * 4.0)
+                .reshape(rows, profile.hidden)
+                .to(torch.bfloat16)
+            )
+
+        def bank(profile, rows):
+            draws = [_served_decode_routing(rows, rank, profile, device, s) for s in (0, 1, 2)]
+            ids, weights = _served_decode_routing(rows, rank, profile, device, 3)
+            if rows:
+                # Every row routes to one hot expert (its last slot where the
+                # draw lacks it), the top-k staying distinct.
+                hot = (rank * 7) % profile.experts
+                has_hot = (ids == hot).any(dim=1)
+                ids[:, -1] = torch.where(has_hot, ids[:, -1], torch.full_like(ids[:, -1], hot))
+            draws.append((ids.contiguous(), weights))
+            return draws
+
+        graphs = []
+        side = torch.cuda.Stream(device)
+        for padded_rows in _SOAK_PADDED_ROWS:
+            draft_rows = padded_rows // per_request
+            g = {
+                "rows": padded_rows,
+                "requests": padded_rows // per_request,
+                "x": inputs(target, padded_rows, 0),
+                "dx": inputs(draft, draft_rows, 1),
+                "bank": bank(target, padded_rows),
+                "dbank": bank(draft, draft_rows),
+            }
+            g["ids"], g["weights"] = (t.clone() for t in g["bank"][0])
+            g["dids"], g["dweights"] = (t.clone() for t in g["dbank"][0])
+            rows_max = max(_SOAK_PADDED_ROWS)
+
+            def body(g=g, rows_max=rows_max):
+                outs, sink = [], None
+                main = torch.cuda.current_stream(device)
+                for _ in range(layers_per_graph):
+                    side.wait_stream(main)
+                    with torch.cuda.stream(side):
+                        outs.append(
+                            moe("target", g["x"], g["ids"], g["weights"], g["rows"] * ws, rows_max)
+                        )
+                    shared = g["x"] @ gemm_b
+                    sink = shared if sink is None else sink + shared
+                    main.wait_stream(side)
+                for _ in range(3):
+                    outs.append(
+                        moe("draft", g["dx"], g["dids"], g["dweights"], g["dx"].shape[0] * ws, rows_max)
+                    )
+                return outs, sink
+
+            body()  # compile every kernel of the graph, eagerly, on every rank
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                g["outs"], g["sink"] = body()
+            g["graph"] = graph
+            graphs.append(g)
+            torch.cuda.synchronize()
+            dist.barrier()
+            if rank == 0:
+                print(f"[soak] {variant} captured {padded_rows} rows a rank", flush=True)
+        threading.Thread(target=watchdog, daemon=True).start()
+        rng = random.Random(seed * 7919 + rank)
+        start = time.monotonic()
+        last_print, replays, calls, checks, hot_replays, idle_replays = start, 0, 0, 0, 0, 0
+        per_size = {r: 0 for r in _SOAK_PADDED_ROWS}
+        state["armed"] = True
+        while True:
+            # Every rank stops after the same replay: rank 0's clock decides.
+            stop = (
+                torch.tensor([int(time.monotonic() - start >= seconds)], device=device)
+                if replays % 200 == 0
+                else None
+            )
+            if stop is not None:
+                dist.broadcast(stop, 0)
+                if int(stop.item()):
+                    break
+            g = graphs[rng.randrange(len(graphs))]
+            live = rng.choice((0, g["requests"], rng.randint(0, g["requests"])))
+            choice = rng.randrange(len(g["bank"]))
+            g["ids"].copy_(g["bank"][choice][0])
+            g["weights"].copy_(g["bank"][choice][1])
+            g["dids"].copy_(g["dbank"][choice][0])
+            g["dweights"].copy_(g["dbank"][choice][1])
+            pair[0].fill_(live)
+            pair[1].fill_(g["requests"])
+            state["last"] = (g["rows"], live, g["requests"], choice)
+            g["graph"].replay()
+            pair.fill_(1)
+            replays += 1
+            calls += layers_per_graph + 3
+            per_size[g["rows"]] += 1
+            hot_replays += int(choice == 3)
+            idle_replays += int(live == 0)
+            if replays % 2:
+                # Two replays in flight a sync, as a served step is enqueued
+                # before the previous one's result is read.
+                continue
+            torch.cuda.synchronize()
+            state["replay"], state["time"] = replays, time.monotonic()
+            if replays % check_every == 0:
+                first, draft_first = g["outs"][0], g["outs"][layers_per_graph]
+                for out in g["outs"][1:layers_per_graph]:
+                    torch.testing.assert_close(out, first, atol=0, rtol=0, equal_nan=True)
+                for out in g["outs"][layers_per_graph + 1 :]:
+                    torch.testing.assert_close(out, draft_first, atol=0, rtol=0, equal_nan=True)
+                checks += 1
+            if rank == 0 and time.monotonic() - last_print >= 60:
+                last_print = time.monotonic()
+                print(
+                    f"[soak] {variant} {time.strftime('%H:%M:%SZ', time.gmtime())} "
+                    f"{last_print - start:.0f}s replays {replays} calls {calls}",
+                    flush=True,
+                )
+        state["armed"] = False
+        torch.cuda.synchronize()
+        dist.barrier()
+        print(
+            f"[soak] {variant} rank {rank} done {time.monotonic() - start:.0f}s replays {replays} "
+            f"calls {calls} checks {checks} hot {hot_replays} idle {idle_replays} per-size {per_size}",
+            flush=True,
+        )
+    finally:
+        state["armed"] = False
+        (
+            module.kStage2M64MaxTokens,
+            petit._PETIT_DIRECT_ROUTES,
+            petit._PETIT_FUSED_QUANT,
+            module.kFusedStage2MaxTokens,
+            module.kFusedCombine,
+            module.kPipelinedDispatchMaxTokens,
+        ) = initial
