@@ -444,6 +444,8 @@ class MegaMoeConfig:
             tile += "/s2m64"
         elif stage2_tile == "fused":
             tile += "/f12"
+        elif stage2_tile == "fused_combine":
+            tile += "/f12c"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

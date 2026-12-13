@@ -33,6 +33,7 @@ def _stage2_m64_off(monkeypatch):
     # TOKENSPEED_PETIT_STAGE2_M64 off whatever the environment sets.
     monkeypatch.setattr(_launch_module(), "kStage2M64MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kFusedCombine", False)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -186,6 +187,36 @@ def test_fused_stage2_kernels_replace_stage1_only() -> None:
             assert f1.kStage2BlockRows == b2.kStage2BlockRows == 32
             assert f1.kRoutesPerBlock == (64 if m64 else 32)
             assert f1.Stage2Tiles is b2.Stage2Tiles
+
+
+def test_fused_combine_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_FUSED_COMBINE=1: the calls TOKENSPEED_PETIT_FUSED_STAGE2
+    # fuses run the combine in that launch too, a stage-1 kernel of its own
+    # per output class; other calls are unchanged.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    monkeypatch.setattr(module, "kFusedCombine", True)
+    base = {n: config.variant_key(n) for n in (0, 1, 466, 1025)}
+    assert all("f12" not in key[1] for key in base.values())
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    for n, key in base.items():
+        suffix = "/f12c" if 0 < n <= 1024 else ""
+        assert config.variant_key(n) == (key[0], key[1] + suffix, *key[2:])
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        for reduce in (True, False):
+            f1, _, _ = adapter.Kernels(True, m64, w8, reduce, fuse_stage2=True)
+            c1, c2, cc = adapter.Kernels(
+                True, m64, w8, reduce, fuse_stage2=True, fuse_combine=True
+            )
+            assert c1.kFuseCombine and not f1.kFuseCombine
+            assert c1.cache_key != f1.cache_key
+            assert c1.Reducer.kReduceRoutes == reduce
+            assert c1.Reducer.kNumSMs == c1.kNumSMs
+            assert c1.Reducer.kThreads == c1.kThreads
+            # Its grid sync is not the combine kernel's.
+            assert c1.kFusedCombineGridSyncIndex != cc.kOutputHandoffGridSyncIndex
+            assert c1.kFusedCombineGridSyncIndex < c1.Config.kGridSyncSlots
 
 
 def test_device_views_name_callees_by_configuration() -> None:

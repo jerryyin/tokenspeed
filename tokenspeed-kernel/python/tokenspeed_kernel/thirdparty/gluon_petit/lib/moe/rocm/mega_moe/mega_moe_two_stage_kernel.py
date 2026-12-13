@@ -61,15 +61,22 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kExternalInputs,
         kInputBf16=False,
         kFuseStage2=False,
+        kFuseCombine=False,
+        kReduceRoutes=True,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
         # kFuseStage2 (opt-in): the stage-1 launch (MegaMoEStage12) runs
         # stage two's tickets too, each behind its own block's stage-1 tiles.
+        # kFuseCombine (opt-in, with kFuseStage2): that launch
+        # (MegaMoEStage12Combine) also runs the combine's cross-rank handoff
+        # and reduction (kReduceRoutes as MegaMoECombineKernel's).
+        assert kFuseStage2 or not kFuseCombine
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("fuse_stage2",) if kFuseStage2 else ())
+            + (("fuse_combine", kReduceRoutes) if kFuseCombine else ())
         )
         self.Config = Config
         for field in (
@@ -109,6 +116,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.kK256Tiles = self.kInterDim // self.kGroupDim
         self.kStage1TileCount = self.kInterDim // Config.kStage1GroupN
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
+        # The fused combine's grid-sync slot (MegaMoECombineKernel takes 4).
+        self.kFusedCombineGridSyncIndex = 3
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
         # Stage 2 pairing an expert's adjacent 32-row blocks (opt-in): a pair
         # ticket stages both blocks' inputs, one block's after the other's.
@@ -123,6 +132,11 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
         if self.kStage2Wide:
             self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+        self.kFuseCombine = kFuseCombine
+        if kFuseCombine:
+            self.Reducer = SourceRouteReducer(
+                Config, Config.kNumSMs, Config.kThreads, kReduceRoutes
+            )
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
@@ -784,6 +798,67 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         )
 
     @device_method
+    def CombineFused(
+        self, workspace, out, num_tokens, output_row_stride, sm_id, tid, wid, wtid
+    ):
+        """MegaMoECombineKernel.Run at the end of the fused launch, over all of
+        its CTAs: every wave waits for its stage-2 returns to complete (the
+        combine's own launch found them complete at the stage-2 kernel's
+        end) and the grid sync's system release then writes back each CTA's
+        L2, the CTAs join, each rank's epoch signal goes to every peer, every
+        CTA waits for all peers' (the slowest rank's imbalance is waited out
+        here, in the launch), and the reducer sums each token's returned
+        routes."""
+        complete_scoped_vmem()
+        l.barrier()
+        dispatch_epoch = BufferResource.LoadU32(
+            workspace.control_,
+            self.Workspace.DirectPushEpochGateOffset(workspace.rank_id_),
+            0,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+        )
+        tensor_grid_sync(
+            self.Workspace,
+            workspace,
+            sm_id,
+            self.kNumSMs,
+            self.kFusedCombineGridSyncIndex,
+            False,
+            True,
+        )
+        if wave_id() == 0:
+            if sm_id == 0:
+                system_fence_acquire()
+                system_fence_release()
+                store_words(
+                    workspace.control_,
+                    self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
+                    0,
+                    dispatch_epoch,
+                    1,
+                    BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+                    tid < self.Config.kNumRanks,
+                )
+            wave_barrier()
+            if sm_id == 0:
+                amdgcn_s_waitcnt(0, -1, 0)
+            peer = l.arange(
+                0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+            ).to(l.uint32)
+            wait_tensor_signal(
+                workspace.control_,
+                self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
+                dispatch_epoch,
+                peer < self.Config.kNumRanks,
+                True,
+            )
+            wave_barrier()
+        l.barrier()
+        self.Reducer.Run(
+            workspace, out, num_tokens, output_row_stride, sm_id, wid, wtid
+        )
+
+    @device_method
     def RunStage12Kernel(
         self,
         w13,
@@ -801,10 +876,13 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         shm,
         sm_id,
         tid,
+        out=None,
+        output_row_stride=0,
     ):
         """RunStage1Kernel, then stage two's tickets in the same launch
         (kFuseStage2): RunStage2Kernel's work, each ticket behind its own
-        block's stage-1 tiles instead of behind the whole stage-1 launch."""
+        block's stage-1 tiles instead of behind the whole stage-1 launch;
+        with kFuseCombine then the combine into ``out`` (CombineFused)."""
         wid, wtid = tid // 64, tid % 64
         workspace = self.Workspace.Initialize(base, rank)
         dispatch = self.TokenDispatch.Construct(
@@ -842,6 +920,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             wid,
             wtid,
         )
+        if self.kFuseCombine:
+            self.CombineFused(
+                workspace, out, num_tokens, output_row_stride, sm_id, tid, wid, wtid
+            )
 
     @device_method
     def RunStage2Kernel(
@@ -1033,6 +1115,48 @@ def _stage12(
 
 
 @g.jit
+def _stage12_combine(
+    Kernel: l.constexpr,
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    out,
+    output_row_stride,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    shm,
+    sm_id,
+    tid,
+):
+    Kernel.RunStage12Kernel(
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+        out,
+        output_row_stride,
+    )
+
+
+@g.jit
 def _stage2(Kernel: l.constexpr, w2, scales_w2, w2_bias, base, rank, shm, sm_id, tid):
     Kernel.RunStage2Kernel(None, w2, scales_w2, 0, w2_bias, base, rank, shm, sm_id, tid)
 
@@ -1146,6 +1270,63 @@ def MegaMoEStage12(
         w2,
         scales_w2,
         w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        l.program_id(0).to(l.uint32),
+        tid,
+    )
+    storage._keep_alive()
+
+
+@g.jit
+def MegaMoEStage12Combine(
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    out,
+    output_row_stride,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    live_rows,
+    Kernel: l.constexpr,
+):
+    """MegaMoEStage12 with MegaMoECombine in the same launch (opt-in, Kernel
+    built with kFuseStage2 and kFuseCombine): one launch a layer. ``out`` and
+    ``output_row_stride`` are MegaMoECombine's; only the first
+    num_tokens * live // padded rows are written. Launch Kernel.kNumSMs CTAs
+    on every rank, including ranks with no tokens; no combine follows.
+    """
+    tid = l.arange(
+        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Kernel.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    _stage12_combine(
+        Kernel,
+        w13,
+        scales_w13,
+        _live_rows(num_tokens, live_rows),
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        out,
+        output_row_stride,
         base,
         rank,
         input_tokens,

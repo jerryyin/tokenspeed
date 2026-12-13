@@ -20,6 +20,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoEStage1,
     MegaMoEStage2,
     MegaMoEStage12,
+    MegaMoEStage12Combine,
     MegaMoETwoStageCommComputeKernel,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
@@ -100,6 +101,18 @@ def _fused_stage2_max_tokens() -> int:
 
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
 
+
+def _fused_combine() -> bool:
+    """``TOKENSPEED_PETIT_FUSED_COMBINE=1`` (read once at import): a call that
+    TOKENSPEED_PETIT_FUSED_STAGE2 fuses also runs the combine in that launch
+    (``MegaMoEStage12Combine``): after its last stage-2 ticket every CTA
+    joins the cross-rank handoff, waits for the slowest rank there and sums
+    its tokens' routes, so a layer is one launch. Outputs are bit-identical.
+    Off (the default) keeps the combine's own launch."""
+    return os.environ.get("TOKENSPEED_PETIT_FUSED_COMBINE", "0") == "1"
+
+
+kFusedCombine = _fused_combine()
 
 
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
@@ -238,6 +251,7 @@ class MegaMoESolutionAdapter:
         stage2_m64=False,
         input_bf16=False,
         fuse_stage2=False,
+        fuse_combine=False,
     ):
         Config = self.Config
         SelectedStage1 = (
@@ -251,6 +265,10 @@ class MegaMoESolutionAdapter:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
             # stage-2 kernel returned is not launched.
             stage1_kw["kFuseStage2"] = True
+        if fuse_combine:
+            # ... and the combine (MegaMoEStage12Combine); the combine kernel
+            # returned is not launched either.
+            stage1_kw.update(kFuseCombine=True, kReduceRoutes=reduce_routes)
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Stage2, external),
@@ -298,6 +316,11 @@ class MegaMoESolutionAdapter:
         that count (decode)."""
         return 0 < num_tokens <= kFusedStage2MaxTokens
 
+    def FusedCombine(self, num_tokens):
+        """Whether such a call runs the combine in that launch too
+        (``TOKENSPEED_PETIT_FUSED_COMBINE=1``)."""
+        return kFusedCombine and self.FusedStage2(num_tokens)
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
         fused stage two), or with ``compile_only`` only compile them.
@@ -327,8 +350,11 @@ class MegaMoESolutionAdapter:
         # Kernels cache entries and kernels.
         stage2_kw = {"stage2_m64": True} if self.Stage2M64(p.num_tokens) else {}
         fuse_stage2 = self.FusedStage2(p.num_tokens)
+        fuse_combine = self.FusedCombine(p.num_tokens)
         if fuse_stage2:
             stage2_kw["fuse_stage2"] = True
+        if fuse_combine:
+            stage2_kw["fuse_combine"] = True
         if p.input_bf16:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
@@ -351,6 +377,29 @@ class MegaMoESolutionAdapter:
             return {"grid": blocks} if compile_only else {}
 
         with torch.cuda.stream(native_stream(p.stream, p.workspace.device)):
+            if fuse_combine:
+                Launch(MegaMoEStage12Combine, (C.kNumSMs,))(
+                    p.w13,
+                    p.scales_w13,
+                    p.num_tokens,
+                    p.w13_bias,
+                    p.w2,
+                    p.scales_w2,
+                    p.w2_bias,
+                    p.out,
+                    p.output_row_stride,
+                    p.workspace,
+                    p.rank,
+                    p.input_tokens,
+                    p.input_topk_ids,
+                    p.input_topk_weights,
+                    live_rows,
+                    stage1,
+                    num_warps=stage1.kNumWarps,
+                    enable_fp_fusion=False,
+                    **Grid((C.kNumSMs,)),
+                )
+                return 0
             if fuse_stage2:
                 Launch(MegaMoEStage12, (C.kNumSMs,))(
                     p.w13,
@@ -452,11 +501,14 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
 def MegaMoEStage2Tile(solution_id, num_tokens):
     """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
     ``fused`` (stage two inside the stage-1 launch,
-    TOKENSPEED_PETIT_FUSED_STAGE2), ``m64`` (an expert's adjacent 32-row
+    TOKENSPEED_PETIT_FUSED_STAGE2), ``fused_combine`` (the combine too,
+    TOKENSPEED_PETIT_FUSED_COMBINE), ``m64`` (an expert's adjacent 32-row
     blocks paired, TOKENSPEED_PETIT_STAGE2_M64) or ``m32``."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
+    if adapter.FusedCombine(int(num_tokens)):
+        return "fused_combine"
     if adapter.FusedStage2(int(num_tokens)):
         return "fused"
     return "m64" if adapter.Stage2M64(int(num_tokens)) else "m32"
