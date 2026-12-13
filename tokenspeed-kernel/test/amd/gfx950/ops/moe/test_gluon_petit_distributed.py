@@ -1239,6 +1239,7 @@ _PETIT_SWITCHES = {
     "direct": ("caller", "_PETIT_DIRECT_ROUTES"),  # DIRECT_ROUTES
     "fused": ("caller", "_PETIT_FUSED_QUANT"),  # FUSED_QUANT row bound
     "fused12": ("launch", "kFusedStage2MaxTokens"),  # FUSED_STAGE2 row bound
+    "pipelined": ("launch", "kPipelinedDispatchMaxTokens"),  # PIPELINED_DISPATCH
 }
 
 
@@ -1271,7 +1272,7 @@ def _decode_variants(capacity: int) -> dict:
     every field of _PETIT_SWITCHES ("default" every switch off, each other
     variant its fields on top). Row bounds take ``capacity`` (every call)."""
     c = capacity
-    off = dict(direct=False, fused=0, fused12=0)
+    off = dict(direct=False, fused=0, fused12=0, pipelined=0)
     on = {
         "default": {},
         "direct_routes": dict(direct=True),
@@ -1279,6 +1280,9 @@ def _decode_variants(capacity: int) -> dict:
         "direct_fused_quant": dict(direct=True, fused=c),
         "fused_stage2": dict(fused12=c),
         "fused_stage2_all": dict(direct=True, fused=c, fused12=c),
+        "pipelined_dispatch": dict(pipelined=c),
+        "pipelined_direct_quant": dict(direct=True, fused=c, pipelined=c),
+        "pipelined_all": dict(direct=True, fused=c, fused12=c, pipelined=c),
     }
     return {name: {**off, **fields} for name, fields in on.items()}
 
@@ -1294,10 +1298,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
     instead of copies of them), TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
     dispatch quantizes the BF16 rows it pushes instead of a separate quantize
-    launch) and TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the
-    stage-1 launch, each behind its own block's stage-1 tiles; eight-wave
-    stage-1 tiles take one block by two W2 tiles a ticket), alone and
-    together, must equal the default path bit for bit: eager, deferred
+    launch), TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the stage-1
+    launch, each behind its own block's stage-1 tiles; eight-wave stage-1
+    tiles take one block by two W2 tiles a ticket) and
+    TOKENSPEED_PETIT_PIPELINED_DISPATCH (the dispatch's producer blocks push
+    one row a wave, each row loaded ahead of the previous row's stores), alone
+    and together, must equal the default path bit for bit: eager, deferred
     routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, a served decode step's mean live and DP-maximum rows) are drawn from
@@ -1381,6 +1387,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         solution = workspace.config._solution_id_for_tokens(count)
                         assert module.MegaMoEStage2Tile(solution, count) == (
                             "fused" if switches["fused12"] else "m32"
+                        )
+                        assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
+                            switches["pipelined"]
                         )
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights

@@ -85,6 +85,26 @@ def _fused_stage2_max_tokens() -> int:
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
 
 
+def _pipelined_dispatch_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
+    at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
+    MegaMoEStage12) whose dispatch producer blocks
+    copy one payload row a wave and load each row whole one row ahead (its
+    route two rows ahead) of the previous row's stores, so no wave waits for
+    a store to a peer to complete before its next load. Outputs are
+    bit-identical (the same bytes to the same pool rows, the same arrival
+    bits). Unset or 0 (the default) launches exactly the old kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
+    if value < 0:
+        raise ValueError(
+            f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}"
+        )
+    return value
+
+
+kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -213,7 +233,14 @@ class MegaMoESolutionAdapter:
 
     @cache
     def Kernels(
-        self, external, m64, w8, reduce_routes, input_bf16=False, fuse_stage2=False
+        self,
+        external,
+        m64,
+        w8,
+        reduce_routes,
+        input_bf16=False,
+        fuse_stage2=False,
+        pipelined_dispatch=False,
     ):
         Config = self.Config
         SelectedStage1 = (
@@ -226,6 +253,9 @@ class MegaMoESolutionAdapter:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
             # stage-2 kernel returned is not launched.
             stage1_kw["kFuseStage2"] = True
+        if pipelined_dispatch:
+            # The stage-1 kernel's dispatch pushes pipelined rows.
+            stage1_kw["kPipelinedDispatch"] = True
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Config, external),
@@ -265,6 +295,12 @@ class MegaMoESolutionAdapter:
         that count (decode)."""
         return 0 < num_tokens <= kFusedStage2MaxTokens
 
+    def PipelinedDispatch(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
+        rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
+        that count."""
+        return 0 < num_tokens <= kPipelinedDispatchMaxTokens
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
         fused stage two), or with ``compile_only`` only compile them.
@@ -296,6 +332,8 @@ class MegaMoESolutionAdapter:
         fuse_stage2 = self.FusedStage2(p.num_tokens)
         if fuse_stage2:
             kernels_kw["fuse_stage2"] = True
+        if self.PipelinedDispatch(p.num_tokens):
+            kernels_kw["pipelined_dispatch"] = True
         if p.input_bf16:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
@@ -427,6 +465,15 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoEPipelinedDispatch(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows pushes its dispatch rows
+    pipelined (TOKENSPEED_PETIT_PIPELINED_DISPATCH)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PipelinedDispatch(int(num_tokens))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):
