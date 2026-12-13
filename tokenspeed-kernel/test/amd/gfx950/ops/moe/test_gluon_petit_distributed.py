@@ -1732,12 +1732,16 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
 
 
 # The soak's switch sets: r5-trace's served Petit switches (f12) and those plus
-# TOKENSPEED_PETIT_PIPELINED_DISPATCH (pd), at the served row bound 1024. Fields as
-# in decode_variants: (STAGE2_M64, DIRECT_ROUTES, FUSED_QUANT, FUSED_STAGE2,
-# FUSED_COMBINE, PIPELINED_DISPATCH).
+# TOKENSPEED_PETIT_PIPELINED_DISPATCH (pd), at the served row bound 1024, and pd
+# with the combine fused into the launch (pdc: TOKENSPEED_PETIT_FUSED_COMBINE's,
+# whose environment value 2 gives the finish handoff; switches the soak does not
+# set, such as TOKENSPEED_PETIT_LOGICAL_INTER and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER,
+# keep their environment values). Fields as in decode_variants: (STAGE2_M64,
+# DIRECT_ROUTES, FUSED_QUANT, FUSED_STAGE2, FUSED_COMBINE, PIPELINED_DISPATCH).
 _SOAK_VARIANTS = {
     "f12": (0, True, 1024, 1024, False, 0),
     "pd": (0, True, 1024, 1024, False, 1024),
+    "pdc": (0, True, 1024, 1024, True, 1024),
 }
 # Padded rows a rank of the soak's captured graphs (6 rows a request): decode
 # graphs on both producer geometries (cta192 below 512 rows, cta56 from 512) and
