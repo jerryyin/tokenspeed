@@ -1,5 +1,6 @@
 """Tensor MegaMoE bindings."""
 
+from lib.moe.rocm.mega_moe import DecodeModesDefault as mega_moe_decode_modes_default
 from lib.moe.rocm.mega_moe import GetMegaMoEWorkspaceInfo as mega_moe_workspace_info
 from lib.moe.rocm.mega_moe import MegaMoEComputeInterDim as mega_moe_compute_inter_dim
 from lib.moe.rocm.mega_moe import MegaMoELiveRows as mega_moe_live_rows
@@ -8,6 +9,9 @@ from lib.moe.rocm.mega_moe import (
 )
 from lib.moe.rocm.mega_moe import MegaMoEStage1Tile as mega_moe_stage1_tile
 from lib.moe.rocm.mega_moe import MegaMoEStage2Tile as mega_moe_stage2_tile
+from lib.moe.rocm.mega_moe import (
+    kDecodeModesDefaultRows as mega_moe_decode_modes_default_rows,
+)
 from lib.moe.rocm.mega_moe.workspace import (
     MegaMoEWorkspaceTooLarge as MegaMoeWorkspaceTooLarge,
 )

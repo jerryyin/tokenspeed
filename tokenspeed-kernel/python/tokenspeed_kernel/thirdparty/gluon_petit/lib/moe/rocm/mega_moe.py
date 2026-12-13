@@ -71,7 +71,52 @@ class MegaMoEParams:
     logical_inter_dim: int = 0
 
 
-def _fused_stage2_max_tokens() -> int:
+# Petit's decode modes (TOKENSPEED_PETIT_FUSED_STAGE2,
+# TOKENSPEED_PETIT_PIPELINED_DISPATCH and TOKENSPEED_PETIT_LOGICAL_INTER here;
+# TOKENSPEED_PETIT_DIRECT_ROUTES and
+# TOKENSPEED_PETIT_FUSED_QUANT in the TokenSpeed caller) are on together by
+# default for calls of up to this many rows a rank where they were benched
+# and served: DeepSeek V4.1 Flash's experts (5,120 hidden, the intermediate
+# padded to 2,560; the target's 384 experts top 6 and its DSpark draft's 128
+# top 3) at 8 ranks. Each is bit-exact against the old kernels. Every other
+# model and rank count keeps the old kernels unless its variable is set.
+kDecodeModesDefaultRows = 1024
+
+
+def DecodeModesDefault(num_ranks, hidden_size, inter_dim) -> bool:
+    """Whether a Petit configuration of ``num_ranks`` ranks, ``hidden_size``
+    and padded ``inter_dim`` takes the decode modes by default."""
+    return (num_ranks, hidden_size, inter_dim) == (8, 5120, 2560)
+
+
+def DecodeModesDefaultRows(config) -> int:
+    """Rows a rank up to which an unset decode-mode switch is on for an
+    adapter's ``config`` (``kDecodeModesDefaultRows`` where
+    ``DecodeModesDefault``, else 0)."""
+    if DecodeModesDefault(config.kNumRanks, config.kHiddenSize, config.kInterDim):
+        return kDecodeModesDefaultRows
+    return 0
+
+
+def _decode_mode_rows(name: str) -> int | None:
+    """A decode-mode row bound read once at import: None when ``name`` is
+    unset (the configuration's default), else its value (empty: 0)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = int(raw or 0)
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0; got {value}")
+    return value
+
+
+def _decode_mode_bound(value, config) -> int:
+    """A decode-mode switch's row bound for ``config``: its value, or unset
+    (None) the configuration's default."""
+    return DecodeModesDefaultRows(config) if value is None else value
+
+
+def _fused_stage2_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_FUSED_STAGE2=N`` (read once at import): calls of at
     most N rows a rank run stage two inside the stage-1 launch
     (``MegaMoEStage12``): after a CTA's last stage-1 ticket it takes stage
@@ -79,43 +124,34 @@ def _fused_stage2_max_tokens() -> int:
     stage-1 tiles, so a layer launches one kernel fewer and W2 tiles and
     their returns run beside the last stage-1 tiles. With an eight-wave
     stage-1 tile a ticket is one 32-row block by two W2 tiles. Outputs are
-    bit-identical. Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_FUSED_STAGE2", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_FUSED_STAGE2 must be >= 0; got {value}")
-    return value
+    bit-identical. Unset, the decode modes' default
+    (``DecodeModesDefaultRows``); 0 launches exactly the old kernels."""
+    return _decode_mode_rows("TOKENSPEED_PETIT_FUSED_STAGE2")
 
 
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
 
 
-def _pipelined_dispatch_max_tokens() -> int:
+def _pipelined_dispatch_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
     at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
-    MegaMoEStage12) whose dispatch producer blocks
-    copy one payload row a wave and load each row whole one row ahead (its
-    route two rows ahead) of the previous row's stores, so no wave waits for
-    a store to a peer to complete before its next load, and split an expert
-    of 64 rows or more over the destination's producers at every producer
-    count; and whose owner block loads its route experts four a thread and
-    every source rank's counts at once before counting, planning and listing
-    them, instead of one load and its wait at a time. Outputs are
-    bit-identical (the same bytes to the same pool rows' sets, the same
-    arrival bits). Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
-    if value < 0:
-        raise ValueError(
-            f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}"
-        )
-    return value
+    MegaMoEStage12) whose dispatch producer blocks copy one payload row a wave
+    and load each row whole one row ahead (its route two rows ahead) of the
+    previous row's stores, so no wave waits for a store to a peer to complete
+    before its next load, and split an expert of 64 rows or more over the
+    destination's producers at every producer count; and whose owner block
+    loads its route experts four a thread and every source rank's counts at
+    once before counting, planning and listing them, instead of one load and
+    its wait at a time. Outputs are bit-identical (the same bytes to the same
+    pool rows' sets, the same arrival bits). Unset, the decode modes' default
+    (``DecodeModesDefaultRows``); 0 launches exactly the old kernels."""
+    return _decode_mode_rows("TOKENSPEED_PETIT_PIPELINED_DISPATCH")
 
 
 kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
 
 
-def _logical_inter_max_tokens() -> int:
+def _logical_inter_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_LOGICAL_INTER=N`` (read once at import): calls of at
     most N rows a rank whose weights are padded past the model's logical
     intermediate width (``MegaMoEParams.logical_inter_dim``; DeepSeek V4.1
@@ -126,11 +162,9 @@ def _logical_inter_max_tokens() -> int:
     their padded layout (prefill's calls share them). Outputs are
     bit-identical (the padded columns contributed exact zeros, added last).
     It applies to whichever stage-1, stage-2 or fused launch the call makes.
-    Unset or 0 (the default) launches exactly the old kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_LOGICAL_INTER", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_LOGICAL_INTER must be >= 0; got {value}")
-    return value
+    Unset, the decode modes' default (``DecodeModesDefaultRows``); 0 launches
+    exactly the old kernels."""
+    return _decode_mode_rows("TOKENSPEED_PETIT_LOGICAL_INTER")
 
 
 kLogicalInterMaxTokens = _logical_inter_max_tokens()
@@ -332,23 +366,26 @@ class MegaMoESolutionAdapter:
     def FusedStage2(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank runs stage two inside
         the stage-1 launch: ``TOKENSPEED_PETIT_FUSED_STAGE2`` set to at least
-        that count (decode)."""
-        return 0 < num_tokens <= kFusedStage2MaxTokens
+        that count (decode), or unset the decode modes' default."""
+        return 0 < num_tokens <= _decode_mode_bound(kFusedStage2MaxTokens, self.Config)
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
         rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
-        that count."""
-        return 0 < num_tokens <= kPipelinedDispatchMaxTokens
+        that count, or unset the decode modes' default."""
+        bound = _decode_mode_bound(kPipelinedDispatchMaxTokens, self.Config)
+        return 0 < num_tokens <= bound
 
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them):
-        ``TOKENSPEED_PETIT_LOGICAL_INTER`` set to at least that count and the
+        ``TOKENSPEED_PETIT_LOGICAL_INTER`` set to at least that count (unset,
+        the decode modes' default) and the
         weights' logical width ``logical_inter_dim`` (rounded up to the
         256-column tile) below ``kInterDim``."""
         C = self.Config
-        if not (0 < num_tokens <= kLogicalInterMaxTokens) or logical_inter_dim <= 0:
+        bound = _decode_mode_bound(kLogicalInterMaxTokens, C)
+        if not (0 < num_tokens <= bound) or logical_inter_dim <= 0:
             return 0
         compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
         return compute if compute < C.kInterDim else 0

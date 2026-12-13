@@ -688,10 +688,18 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
     launch = _petit_launch_module()
-    if (
-        launch.kFusedStage2MaxTokens
-        or launch.kPipelinedDispatchMaxTokens
-        or launch.kLogicalInterMaxTokens
+    # The decode modes are on by default for DSv4.1 Flash at 8 ranks
+    # (DecodeModesDefault), off elsewhere, unless their variables are set.
+    default = launch.DecodeModesDefault(
+        ws, workspace.config.model_dim, workspace.config.inter_dim
+    )
+    if any(
+        default if bound is None else bound
+        for bound in (
+            launch.kFusedStage2MaxTokens,
+            launch.kPipelinedDispatchMaxTokens,
+            launch.kLogicalInterMaxTokens,
+        )
     ):
         # A decode switch that names its own calls' variants (the fused stage
         # two, the pipelined dispatch, the logical width) splits the count

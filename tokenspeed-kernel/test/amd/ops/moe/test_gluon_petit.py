@@ -776,3 +776,47 @@ def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> 
         assert "input_bf16" not in config.run.call_args.kwargs
         assert passed.tokens.data_ptr() == inputs.tokens.data_ptr()
         assert passed.expert_ids.data_ptr() == inputs.expert_ids.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "ranks,model_dim,inter_dim,on",
+    [
+        (8, 5120, 2560, True),  # DeepSeek V4.1 Flash (and its draft) at EP8
+        (4, 5120, 2560, False),  # at EP4
+        (8, 7168, 3072, False),  # DeepSeek V4
+        (8, 2880, 3072, False),  # gpt-oss-120b
+    ],
+)
+def test_direct_routes_and_fused_quant_follow_the_decode_modes_default(
+    monkeypatch, ranks, model_dim, inter_dim, on
+) -> None:
+    """Unset, TOKENSPEED_PETIT_DIRECT_ROUTES and TOKENSPEED_PETIT_FUSED_QUANT
+    are on (1,024 rows a rank) where Petit's decode modes are by default
+    (DeepSeek V4.1 Flash at 8 ranks); a set value decides alone (0: the old
+    copies and quantize launch)."""
+    from tokenspeed_kernel.ops.moe import gluon
+
+    monkeypatch.delenv("TOKENSPEED_PETIT_DIRECT_ROUTES", raising=False)
+    monkeypatch.delenv("TOKENSPEED_PETIT_FUSED_QUANT", raising=False)
+    assert gluon._petit_direct_routes() is None
+    assert gluon._petit_fused_quant() is None
+    for value, expected in (("1", True), ("0", False), ("", False)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_DIRECT_ROUTES", value)
+        assert gluon._petit_direct_routes() is expected
+    for value, expected in (("1024", 1024), ("0", 0), ("", 0)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_FUSED_QUANT", value)
+        assert gluon._petit_fused_quant() == expected
+    config = SimpleNamespace(world_size=ranks, model_dim=model_dim, inter_dim=inter_dim)
+    assert gluon._decode_modes_default(config) is on
+    monkeypatch.setattr(gluon, "_PETIT_DIRECT_ROUTES", None)
+    monkeypatch.setattr(gluon, "_PETIT_FUSED_QUANT", None)
+    assert gluon._direct_routes_on(config) is on
+    assert gluon._fused_quant_rows(config) == (1024 if on else 0)
+    monkeypatch.setattr(gluon, "_PETIT_DIRECT_ROUTES", False)
+    monkeypatch.setattr(gluon, "_PETIT_FUSED_QUANT", 0)
+    assert gluon._direct_routes_on(config) is False
+    assert gluon._fused_quant_rows(config) == 0
+    monkeypatch.setattr(gluon, "_PETIT_DIRECT_ROUTES", True)
+    monkeypatch.setattr(gluon, "_PETIT_FUSED_QUANT", 466)
+    assert gluon._direct_routes_on(config) is True
+    assert gluon._fused_quant_rows(config) == 466

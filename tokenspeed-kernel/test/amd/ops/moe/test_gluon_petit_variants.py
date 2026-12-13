@@ -355,3 +355,91 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                         l1.TokenDispatch.kPipelinedDispatch
                         == b1.TokenDispatch.kPipelinedDispatch
                     )
+
+
+@pytest.mark.parametrize("bound", ["fused", "pipelined", "logical"])
+def test_decode_mode_switches_read_unset_as_the_default(monkeypatch, bound) -> None:
+    # Unset, a decode-mode row bound is None (the configuration's default);
+    # set, its value, the empty value and 0 being the old kernels.
+    module = _launch_module()
+    name, read = {
+        "fused": ("TOKENSPEED_PETIT_FUSED_STAGE2", module._fused_stage2_max_tokens),
+        "pipelined": (
+            "TOKENSPEED_PETIT_PIPELINED_DISPATCH",
+            module._pipelined_dispatch_max_tokens,
+        ),
+        "logical": ("TOKENSPEED_PETIT_LOGICAL_INTER", module._logical_inter_max_tokens),
+    }[bound]
+    monkeypatch.delenv(name, raising=False)
+    assert read() is None
+    for value, rows in (("0", 0), ("", 0), ("1024", 1024), ("466", 466)):
+        monkeypatch.setenv(name, value)
+        assert read() == rows
+    monkeypatch.setenv(name, "-1")
+    with pytest.raises(ValueError):
+        read()
+
+
+def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> None:
+    # Unset, TOKENSPEED_PETIT_FUSED_STAGE2, _PIPELINED_DISPATCH and
+    # _LOGICAL_INTER take calls of 1..1,024 rows a rank of DeepSeek V4.1
+    # Flash's experts (the target's and the DSpark draft's) at 8 ranks, where
+    # they were benched and served; 4 ranks and other models keep the old
+    # kernels. A set value (0: the old kernels) decides alone.
+    module = _launch_module()
+    assert module.kDecodeModesDefaultRows == 1024
+    assert module.DecodeModesDefault(8, 5120, 2560)
+    for ranks, hidden, inter in (
+        (4, 5120, 2560),  # DSv4.1 Flash at EP4
+        (8, 7168, 3072),  # DeepSeek V4
+        (8, 2880, 3072),  # gpt-oss-120b
+        (8, 3584, 3072),  # Kimi K3
+        (8, 4096, 4096),  # Muse Spark
+    ):
+        assert not module.DecodeModesDefault(ranks, hidden, inter)
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, None)
+    counts = (0, 1, 466, 582, 1024, 1025)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
+        on = ranks == 8
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        assert module.DecodeModesDefaultRows(adapter.Config) == (1024 if on else 0)
+        for name in (
+            "kFusedStage2MaxTokens",
+            "kPipelinedDispatchMaxTokens",
+            "kLogicalInterMaxTokens",
+        ):
+            monkeypatch.setattr(module, name, 0)
+        old = {n: config.variant_key(n, reduce_routes=True) for n in counts}
+        assert all("/f12" not in k[1] and "/pd" not in k[1] for k in old.values())
+        for n in counts:
+            suffix = "/f12/pd/li" if on and 0 < n <= 1024 else ""
+            assert keys[n] == (old[n][0], old[n][1] + suffix, *old[n][2:]), (ranks, n)
+            assert module.MegaMoEStage2Tile(solution, n) == "m32"
+        # an explicit bound applies at any rank count
+        for name in (
+            "kFusedStage2MaxTokens",
+            "kPipelinedDispatchMaxTokens",
+            "kLogicalInterMaxTokens",
+        ):
+            monkeypatch.setattr(module, name, 1024)
+        assert (
+            config.variant_key(466, reduce_routes=True)[1] == old[466][1] + "/f12/pd/li"
+        )
+        for name in (
+            "kFusedStage2MaxTokens",
+            "kPipelinedDispatchMaxTokens",
+            "kLogicalInterMaxTokens",
+        ):
+            monkeypatch.setattr(module, name, None)
+    # unset at 8 ranks, a decode call runs stage two inside the stage-1 launch
+    config = _config(8, 384, 6, 4096)
+    solution = config._solution_id_for_tokens(466)
+    assert module.MegaMoEStage2Tile(solution, 466) == "fused"

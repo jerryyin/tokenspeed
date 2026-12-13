@@ -47,6 +47,22 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Kernel switches
+
+The launch module (`lib/moe/rocm/mega_moe.py`) reads its `TOKENSPEED_PETIT_*`
+switches once at import, each documented by its reader there; TokenSpeed's
+caller (`tokenspeed_kernel.ops.moe.gluon`) reads
+`TOKENSPEED_PETIT_DIRECT_ROUTES` and `TOKENSPEED_PETIT_FUSED_QUANT`. Every
+switch is bit-exact against the path it replaces. For the configurations
+`DecodeModesDefault` names (DeepSeek V4.1 Flash's experts at EP8) the decode
+modes are on by default: the fused stage two, the pipelined dispatch, the
+logical intermediate width and stage one's own quantization of the BF16 rows
+for calls of up to 1,024 rows a rank, and, at every row count, the router's
+ids and weights read directly (finalized calls). A set variable decides alone
+and `0` restores the old path. Startup's warm-up
+(`MegaMoeConfig.compile_variants`) compiles the kernels the switches select;
+`MegaMoeConfig.variant_key` names each switch that splits a count class.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot

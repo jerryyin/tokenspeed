@@ -3856,9 +3856,11 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     """
     if workspace.variants_compiled:
         return
+    direct_routes = _direct_routes_on(workspace.config)
+    fused_quant = _fused_quant_rows(workspace.config)
     base = workspace.inputs
     routes = [(base.expert_ids, base.expert_weights)]
-    if _PETIT_DIRECT_ROUTES:
+    if direct_routes:
         # The router's ids and weights are their own small allocations, a
         # different pointer class from the workspace rows' (Triton on AMD
         # specializes a tensor argument by its storage's size): compile
@@ -3871,7 +3873,7 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
             )
         )
     combos = [(base.tokens, base.scales, False, route) for route in routes]
-    if _PETIT_FUSED_QUANT:
+    if fused_quant:
         # Stage1 quantizing BF16 rows itself is its own Stage1 kernel, which
         # takes the router's ids and weights.
         rows = (base.tokens.shape[0], state.profile.model_dim)
@@ -3881,7 +3883,7 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
             torch.empty(ids.shape, dtype=torch.int32, device=ids.device),
             torch.empty(ids.shape, dtype=torch.float32, device=ids.device),
         )
-        if not _PETIT_DIRECT_ROUTES:
+        if not direct_routes:
             combos.append((base.tokens, base.scales, False, small))
         combos.append((token_rows, None, True, small))
     with triton_compile_hooks_paused():
@@ -3905,19 +3907,39 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     workspace.variants_compiled = True
 
 
-def _petit_direct_routes() -> bool:
+def _petit_direct_routes() -> bool | None:
     """``TOKENSPEED_PETIT_DIRECT_ROUTES=1`` (read once at import): a finalized
     Petit call hands its router's top-k ids and weights to Stage1 as they are
     (``_direct_route_inputs``) instead of copying them into the workspace's
     input rows first, so a layer launches two copies fewer. Stage1's dispatch
     reads ids and weights through the same pointers either way, so the outputs
-    are bit-identical. Off (the default) copies as before."""
+    are bit-identical. Any other value (``0``) copies as before; unset (None),
+    the decode modes' default (``_direct_routes_on``)."""
     import os
 
-    return os.environ.get("TOKENSPEED_PETIT_DIRECT_ROUTES", "0") == "1"
+    value = os.environ.get("TOKENSPEED_PETIT_DIRECT_ROUTES")
+    return None if value is None else value == "1"
 
 
 _PETIT_DIRECT_ROUTES = _petit_direct_routes()
+
+
+def _decode_modes_default(config) -> bool:
+    """Whether a Petit workspace's ``config`` (petit_kernel's MegaMoeConfig)
+    takes Petit's decode modes by default: DeepSeek V4.1 Flash's experts at 8
+    ranks (the launch module's ``DecodeModesDefault``), where they were
+    benched and served together."""
+    return _import_petit_kernel().ops.mega_moe_decode_modes_default(
+        config.world_size, config.model_dim, config.inter_dim
+    )
+
+
+def _direct_routes_on(config) -> bool:
+    """TOKENSPEED_PETIT_DIRECT_ROUTES for a workspace's ``config``: its value,
+    or unset the decode modes' default."""
+    if _PETIT_DIRECT_ROUTES is None:
+        return _decode_modes_default(config)
+    return _PETIT_DIRECT_ROUTES
 
 
 def _direct_route_inputs(
@@ -3945,7 +3967,7 @@ def _direct_route_inputs(
     )
 
 
-def _petit_fused_quant() -> int:
+def _petit_fused_quant() -> int | None:
     """``TOKENSPEED_PETIT_FUSED_QUANT=N`` (read once at import): a finalized
     Petit call of at most N rows a rank (decode) whose router ids and weights
     Stage1 reads directly
@@ -3954,19 +3976,33 @@ def _petit_fused_quant() -> int:
     the workspace's input rows with the arithmetic of Petit's quantize kernel
     while they wait for the dispatch plan, so the layer launches no
     preparation kernel at all. The rows Stage1 pushes are the same bytes, so
-    the outputs are bit-identical. Otherwise, and off (the default), the call
-    quantizes in its own launch as before. Larger calls keep the quantize
-    launch, which spreads over the whole GPU while Stage1's producers are a
-    fraction of it."""
+    the outputs are bit-identical. Otherwise, and at 0, the call quantizes in
+    its own launch as before; unset (None), the decode modes' default
+    (``_fused_quant_rows``). Larger calls keep the quantize launch, which
+    spreads over the whole GPU while Stage1's producers are a fraction of
+    it."""
     import os
 
-    value = int(os.environ.get("TOKENSPEED_PETIT_FUSED_QUANT", "0") or 0)
+    raw = os.environ.get("TOKENSPEED_PETIT_FUSED_QUANT")
+    if raw is None:
+        return None
+    value = int(raw or 0)
     if value < 0:
         raise ValueError(f"TOKENSPEED_PETIT_FUSED_QUANT must be >= 0; got {value}")
     return value
 
 
 _PETIT_FUSED_QUANT = _petit_fused_quant()
+
+
+def _fused_quant_rows(config) -> int:
+    """TOKENSPEED_PETIT_FUSED_QUANT's row bound for a workspace's ``config``:
+    its value, or unset the decode modes' default rows."""
+    if _PETIT_FUSED_QUANT is None:
+        if _decode_modes_default(config):
+            return _import_petit_kernel().ops.mega_moe_decode_modes_default_rows
+        return 0
+    return _PETIT_FUSED_QUANT
 
 
 def _fused_quant_tokens(x: torch.Tensor, num_tokens: int, model_dim: int) -> bool:
@@ -4179,10 +4215,12 @@ def gluon_petit_mxfp4_megamoe_apply(
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
         _zero_filler_rows(output, num_tokens)
     direct = None
-    if num_tokens and do_finalize and (_PETIT_DIRECT_ROUTES or _PETIT_FUSED_QUANT):
+    direct_routes = _direct_routes_on(workspace.config)
+    fused_quant = _fused_quant_rows(workspace.config)
+    if num_tokens and do_finalize and (direct_routes or fused_quant):
         direct = _direct_route_inputs(inputs, topk_ids, topk_weights)
     input_bf16 = False
-    if direct is not None and num_tokens <= _PETIT_FUSED_QUANT:
+    if direct is not None and num_tokens <= fused_quant:
         x = x.contiguous()
         input_bf16 = _fused_quant_tokens(x, num_tokens, profile.model_dim)
     if input_bf16:
