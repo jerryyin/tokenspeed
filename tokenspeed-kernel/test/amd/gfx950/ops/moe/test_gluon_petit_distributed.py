@@ -687,7 +687,13 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
-    assert counts == expected[profile_name]
+    if _petit_launch_module().kFusedStage2MaxTokens:
+        # TOKENSPEED_PETIT_FUSED_STAGE2 names its fused calls' variants too:
+        # the count classes split at its bound and between 0 rows and fused
+        # rows (16 is the first fused count in 0's Triton class).
+        assert set(expected[profile_name]) <= set(counts)
+    else:
+        assert counts == expected[profile_name]
 
     compiled = []
     previous = triton.knobs.runtime.jit_cache_hook
@@ -1232,6 +1238,7 @@ def _petit_launch_module():
 _PETIT_SWITCHES = {
     "direct": ("caller", "_PETIT_DIRECT_ROUTES"),  # DIRECT_ROUTES
     "fused": ("caller", "_PETIT_FUSED_QUANT"),  # FUSED_QUANT row bound
+    "fused12": ("launch", "kFusedStage2MaxTokens"),  # FUSED_STAGE2 row bound
 }
 
 
@@ -1264,12 +1271,14 @@ def _decode_variants(capacity: int) -> dict:
     every field of _PETIT_SWITCHES ("default" every switch off, each other
     variant its fields on top). Row bounds take ``capacity`` (every call)."""
     c = capacity
-    off = dict(direct=False, fused=0)
+    off = dict(direct=False, fused=0, fused12=0)
     on = {
         "default": {},
         "direct_routes": dict(direct=True),
         "fused_quant": dict(fused=c),
         "direct_fused_quant": dict(direct=True, fused=c),
+        "fused_stage2": dict(fused12=c),
+        "fused_stage2_all": dict(direct=True, fused=c, fused12=c),
     }
     return {name: {**off, **fields} for name, fields in on.items()}
 
@@ -1283,10 +1292,13 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     """The opt-in decode variants change no output bit.
 
     TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
-    instead of copies of them) and TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
+    instead of copies of them), TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
     dispatch quantizes the BF16 rows it pushes instead of a separate quantize
-    launch), alone and together, must equal the default path bit for bit:
-    eager, deferred routes, a captured graph replayed at (1, 1) and as a padded
+    launch) and TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the
+    stage-1 launch, each behind its own block's stage-1 tiles; eight-wave
+    stage-1 tiles take one block by two W2 tiles a ticket), alone and
+    together, must equal the default path bit for bit: eager, deferred
+    routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, a served decode step's mean live and DP-maximum rows) are drawn from
     the recorded decode load, with dense random weights (every product
@@ -1335,11 +1347,16 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
-        for case, counts, padded_requests in (
+        cases = [
             ("served-466", [466] * ws, None),
             ("served-582", [582] * ws, 97),
             ("mixed", [1, 33, 64, 65, 0, 97, 466, 582][:ws], None),
-        ):
+        ]
+        if ws == 4:
+            # EP8's served rows an expert at EP4, where stage one's tile has
+            # eight waves (the fused stage two's two-tile tickets).
+            cases.append(("served-ep4-1164", [1164] * ws, None))
+        for case, counts, padded_requests in cases:
             count = counts[rank]
             values = torch.arange(count * profile.hidden, device=device)
             x = (
@@ -1361,6 +1378,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     _set_switches(module, switches)
                     if count:
                         # The variant takes its path at this count.
+                        solution = workspace.config._solution_id_for_tokens(count)
+                        assert module.MegaMoEStage2Tile(solution, count) == (
+                            "fused" if switches["fused12"] else "m32"
+                        )
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
