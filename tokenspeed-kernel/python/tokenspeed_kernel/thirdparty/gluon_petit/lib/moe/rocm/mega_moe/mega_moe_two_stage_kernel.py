@@ -73,7 +73,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # (MegaMoEStage12Combine) also runs the combine's cross-rank handoff
         # and reduction (kReduceRoutes as MegaMoECombineKernel's).
         # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
-        # row a wave, each row loaded ahead of the previous row's stores.
+        # row a wave, each row loaded ahead of the previous row's stores, and
+        # its owner block loads routes and counts ahead of their use.
         assert kFuseStage2 or not kFuseCombine
         self._key = (
             (Config.cache_key, kExternalInputs)
