@@ -2616,7 +2616,8 @@ argument):
   rotation is untimed). Every other kernel gets the query rotated by
   `rope_inplace` first.
 - E4M3 cache rows at unit scale (512-byte rows in both caches, the runtime's
-  `TOKENSPEED_DSV41_KV_E4M3=1`): the FP8 mode reads them in place through a
+  `TOKENSPEED_DSV41_KV_E4M3`: by default at attention DP 8 with MoE EP 8,
+  `=1` elsewhere, `=0` off): the FP8 mode reads them in place through a
   ring of 2 (default), 3 or 4 tiles (`TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS`);
   shapes the eight-wave plan refuses take the portable gather and dense
   attention.

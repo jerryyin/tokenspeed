@@ -51,9 +51,34 @@ def is_deepseek_v41_config(hf_config) -> bool:
 V41_KV_E4M3_ENV = "TOKENSPEED_DSV41_KV_E4M3"
 
 
+def v41_kv_e4m3_default_layout(server_args) -> bool:
+    """Whether the server's layout is the one E4M3 KV rows were served and
+    measured at, so an unset TOKENSPEED_DSV41_KV_E4M3 means them on gfx950:
+    one node's eight ranks as attention DP 8 (attention TP 1, no KV or query
+    context parallelism) with MoE EP 8 (MoE TP 1), one pipeline stage,
+    aggregated serving. Their pool holds 37.8 % fewer tokens in the same
+    bytes; an hour of AgentX at that layout saw no cost of it (prefix-cache
+    hit share unchanged, no retraction). Other layouts keep the V4.1 rows."""
+    mapping = server_args.mapping
+    attn, moe = mapping.attn, mapping.moe
+    return (
+        mapping.pp_size == 1
+        and attn.world_size == 8
+        and attn.tp_size == 1
+        and attn.dp_size == 8
+        and attn.kvp_size == 1
+        and not attn.has_qcp
+        and moe.ep_size == 8
+        and moe.tp_size == 1
+        and server_args.disaggregation_mode == "null"
+    )
+
+
 def v41_e4m3_cache_format(server_args) -> str | None:
-    """``"v41_e4m3"`` when ``TOKENSPEED_DSV41_KV_E4M3=1`` (read once, at server
-    start: the format sizes the cache), else None.
+    """``"v41_e4m3"`` when ``TOKENSPEED_DSV41_KV_E4M3=1``, or when it is unset
+    on gfx950 at the layout ``v41_kv_e4m3_default_layout`` names (read once,
+    at server start: the format sizes the cache), else None: any other value
+    (``0``) keeps the V4.1 rows.
 
     The SWA and global KV rows are then 512 E4M3 codes at unit scale (vLLM's
     per-tensor FP8 rows, saturating at +-448), which gfx950's FP8 selected
@@ -61,11 +86,16 @@ def v41_e4m3_cache_format(server_args) -> str | None:
     prefill workspace copies without a cast. Every V4.1 reader of the rows
     reads the format by its row width (the portable codec, the gfx950
     selected attention: in place in the FP8 mode, gathered elsewhere). The
-    combinations without a reader are refused here: other targets (Hopper's
-    and Blackwell's native kernels read their own rows) and KV parallelism
-    (its history exchange is unmeasured with these rows).
+    combinations without a reader are refused here when asked for: other
+    targets (Hopper's and Blackwell's native kernels read their own rows) and
+    KV parallelism (its history exchange is unmeasured with these rows).
     """
-    if os.environ.get(V41_KV_E4M3_ENV, "0") != "1":
+    value = os.environ.get(V41_KV_E4M3_ENV)
+    if value is None:
+        if current_platform().is_cdna4 and v41_kv_e4m3_default_layout(server_args):
+            return "v41_e4m3"
+        return None
+    if value != "1":
         return None
     if not current_platform().is_cdna4:
         raise ValueError(
@@ -291,8 +321,9 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             # reader exists for them. Hopper's FlashMLA reads the V4 layout but
             # not V4.1, and the portable kernels read either, so sm90 stores the
             # wider V4 rows and trades token capacity for the native reader.
-            # TOKENSPEED_DSV41_KV_E4M3=1 opts gfx950 into E4M3 rows at unit
-            # scale (v41_e4m3_cache_format).
+            # gfx950 at attention DP 8 with MoE EP 8 stores E4M3 rows at unit
+            # scale unless TOKENSPEED_DSV41_KV_E4M3=0; =1 opts other gfx950
+            # layouts in (v41_e4m3_cache_format).
             cache_format=v41_e4m3_cache_format(server_args)
             or ("v4" if current_platform().is_hopper else "v41"),
             index_route_defaults=v41_index_route_defaults(

@@ -70,8 +70,9 @@ __all__ = [
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
-# E4M3 rows at unit scale (the opt-in cache format TOKENSPEED_DSV41_KV_E4M3=1
-# selects; both caches): the FP8 mode reads them in place.
+# E4M3 rows at unit scale (the cache format the runtime's
+# TOKENSPEED_DSV41_KV_E4M3 selects, by default at attention DP 8 with MoE EP 8;
+# both caches): the FP8 mode reads them in place.
 _E4M3_ROW_BYTES = 512
 # The FP8 mode's ring of E4M3 tiles over such rows: one tile attended while
 # the other slots - 1 are in flight; 2 (default), 3 or 4 by
@@ -121,7 +122,7 @@ _fp8_default = _env_switch(_FP8_ENV, True)
 # EARLY_LOADS): every load of a row's start issued before any is waited for,
 # the first tiles' DMAs ahead of the query quantization. Same arithmetic.
 # Unset (None) they are on over the V4.1 rows, where they were measured
-# faster, and off over E4M3 rows (TOKENSPEED_DSV41_KV_E4M3=1), which were
+# faster, and off over E4M3 rows (TOKENSPEED_DSV41_KV_E4M3), which were
 # timed with them on only; "1" or "0" sets both.
 _FP8_EARLY_LOADS_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS"
 _fp8_early_loads_default = _env_switch(_FP8_EARLY_LOADS_ENV, None)

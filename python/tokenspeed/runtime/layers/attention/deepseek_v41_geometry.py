@@ -150,7 +150,8 @@ V41_CACHE_FORMATS: Mapping[str, V41CacheFormat] = {
         },
         dspark_lcm_block_bytes=1_695_744,
     ),
-    # Opt-in (TOKENSPEED_DSV41_KV_E4M3=1, gfx950): the SWA and global KV rows
+    # gfx950 at attention DP 8 with MoE EP 8 by default, elsewhere opt-in
+    # (TOKENSPEED_DSV41_KV_E4M3; v41_e4m3_cache_format): the SWA and global KV rows
     # as 512 E4M3 codes at unit scale, no scale bytes -- vLLM's per-tensor
     # FP8 rows, which the FP8 selected attention DMAs straight into its MFMA
     # tiles instead of converting each tile. Index rows stay the checkpoint's.

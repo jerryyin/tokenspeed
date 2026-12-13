@@ -522,10 +522,41 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
+def _layout_args(
+    *,
+    world=8,
+    attn_tp=1,
+    attn_dp=8,
+    moe_tp=1,
+    moe_ep=8,
+    pp=1,
+    kvp=1,
+    qcp=1,
+    disaggregation="null",
+):
+    """Server arguments with a real Mapping of the named layout."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    mapping = Mapping(
+        world_size=world,
+        attn_tp_size=attn_tp,
+        attn_dp_size=attn_dp,
+        attn_kvp_size=kvp,
+        attn_qcp_size=qcp,
+        moe_tp_size=moe_tp,
+        moe_ep_size=moe_ep,
+        pp_size=pp,
+    )
+    return SimpleNamespace(mapping=mapping, disaggregation_mode=disaggregation)
+
+
 def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
     """TOKENSPEED_DSV41_KV_E4M3=1 stores E4M3 rows at unit scale (512 bytes,
     both KV caches; the index rows keep their format) on gfx950 only and
-    without KV parallelism; unset, the format is the platform's default."""
+    without KV parallelism; unset outside attention DP 8 with MoE EP 8, the
+    format is the platform's default."""
     from types import SimpleNamespace
 
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
@@ -533,7 +564,8 @@ def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
         V41_CACHE_FORMATS,
     )
 
-    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    # attention TP 4 (the team recipe's layout): unset keeps the V4.1 rows
+    args = _layout_args(world=4, attn_tp=4, attn_dp=1, moe_tp=4, moe_ep=1)
     monkeypatch.delenv(config.V41_KV_E4M3_ENV, raising=False)
     assert config.v41_e4m3_cache_format(args) is None
     monkeypatch.setenv(config.V41_KV_E4M3_ENV, "1")
@@ -560,6 +592,57 @@ def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
     )
     with pytest.raises(ValueError, match="needs gfx950"):
         config.v41_e4m3_cache_format(args)
+
+
+@pytest.mark.parametrize(
+    "layout,default",
+    [
+        # the served layout: attention DP 8, MoE EP 8 (DEP8)
+        ({}, True),
+        # attention DP 4 with MoE EP 4 (DEP4)
+        ({"world": 4, "attn_dp": 4, "moe_ep": 4}, False),
+        # attention TP 8, MoE TP 8; attention DP 8 with MoE TP 8
+        ({"attn_tp": 8, "attn_dp": 1, "moe_tp": 8, "moe_ep": 1}, False),
+        ({"moe_tp": 8, "moe_ep": 1}, False),
+        # attention TP 2 x DP 4 with MoE EP 8, with KV or query context parallelism
+        ({"attn_tp": 2, "attn_dp": 4}, False),
+        ({"attn_tp": 2, "attn_dp": 4, "kvp": 2}, False),
+        ({"attn_tp": 2, "attn_dp": 4, "qcp": 2}, False),
+        # two pipeline stages of DEP8; sixteen ranks of DP16 EP16
+        ({"world": 16, "pp": 2}, False),
+        ({"world": 16, "attn_dp": 16, "moe_ep": 16}, False),
+        # DEP8 as a PD prefill or decode server
+        ({"disaggregation": "prefill"}, False),
+        ({"disaggregation": "decode"}, False),
+    ],
+)
+def test_kv_e4m3_default_at_attention_dp8_with_moe_ep8(monkeypatch, layout, default):
+    """Unset TOKENSPEED_DSV41_KV_E4M3 means E4M3 rows on gfx950 at the layout
+    they were served at (one node's attention DP 8 with MoE EP 8, aggregated),
+    the V4.1 rows at every other layout and on other targets (no error);
+    =0 restores the V4.1 rows at DEP8, =1 still opts any gfx950 layout in."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    args = _layout_args(**layout)
+    assert config.v41_kv_e4m3_default_layout(args) == default
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV, raising=False)
+    assert config.v41_e4m3_cache_format(args) == ("v41_e4m3" if default else None)
+    for old in ("0", ""):
+        monkeypatch.setenv(config.V41_KV_E4M3_ENV, old)
+        assert config.v41_e4m3_cache_format(args) is None
+    if args.mapping.attn.kvp_size == 1:
+        monkeypatch.setenv(config.V41_KV_E4M3_ENV, "1")
+        assert config.v41_e4m3_cache_format(args) == "v41_e4m3"
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV)
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    assert config.v41_e4m3_cache_format(args) is None
 
 
 def test_index_route_defaults_where_the_grids_measured(monkeypatch):
@@ -701,3 +784,26 @@ def test_served_dep8_server_takes_the_index_routes(monkeypatch):
     assert config.v41_index_route_defaults(
         args, 65_536 + args.spec_context_pad, max_bs
     ) == ("off", "auto")
+
+
+def test_served_dep8_server_takes_the_e4m3_rows(monkeypatch):
+    """The traced starts' DEP8 server arguments are the E4M3 rows' default
+    layout; the same with attention DP 4 and MoE EP 4 on four ranks, or as a
+    PD prefill server, is not."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV, raising=False)
+    args = _served_dep8_server_args()
+    assert config.v41_kv_e4m3_default_layout(args)
+    assert config.v41_e4m3_cache_format(args) == "v41_e4m3"
+    monkeypatch.setenv(config.V41_KV_E4M3_ENV, "0")
+    assert config.v41_e4m3_cache_format(args) is None
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV)
+    dep4 = _served_dep8_server_args(data_parallel_size=4, ep_size=4, max_num_seqs=640)
+    assert not config.v41_kv_e4m3_default_layout(dep4)
+    assert config.v41_e4m3_cache_format(dep4) is None
