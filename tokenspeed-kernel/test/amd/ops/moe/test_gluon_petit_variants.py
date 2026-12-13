@@ -135,3 +135,24 @@ def test_stage2_m64_kernels_replace_stage2_only() -> None:
             assert s2.kComputeWords >= 2 * s2.Stage2Input.kInputShmWords
             assert s2.kShmWords == b2.kShmWords
             assert s2.Stage2Tiles is b2.Stage2Tiles
+
+
+def test_device_views_name_callees_by_configuration() -> None:
+    # The compiler names a called device method by its arguments; a
+    # configuration's view must name it by the configuration, not by the
+    # view's address (which a later view of another configuration can reuse
+    # within one compile, making the module reuse the wrong function).
+    module = _launch_module()
+    from lib.tal.device import _CompileTimeView
+
+    config = _config(8, 384, 6, 4096)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    m32, _, _ = adapter.Kernels(True, False, False, True)
+    w8, _, _ = adapter.Kernels(True, True, True, True)
+    first = _CompileTimeView(m32.Stage1Tiles).mangle()
+    assert first == _CompileTimeView(m32.Stage1Tiles).mangle()
+    assert first != _CompileTimeView(w8.Stage1Tiles).mangle()
+    assert (
+        _CompileTimeView(m32.Stage2Tiles).mangle()
+        == _CompileTimeView(w8.Stage2Tiles).mangle()
+    )
