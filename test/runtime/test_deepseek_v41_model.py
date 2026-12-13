@@ -6850,3 +6850,14 @@ def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
         with active_forward(ctx), cap:
             captured = attn(capture_meta.positions, x, ctx, reduce_output=True)
     torch.testing.assert_close(captured, expected_serial, rtol=1e-2, atol=1e-2)
+
+
+def test_fused_attn_rope_is_on_unless_set_off(monkeypatch):
+    """TOKENSPEED_DSV41_FUSED_ATTN_ROPE (read per call): on when unset or "1",
+    off for any other value ("0" restores the separate RoPE launches)."""
+    monkeypatch.delenv(v41.FUSED_ATTN_ROPE_ENV, raising=False)
+    assert v41.fused_attn_rope_enabled() is True
+    monkeypatch.setenv(v41.FUSED_ATTN_ROPE_ENV, "1")
+    assert v41.fused_attn_rope_enabled() is True
+    monkeypatch.setenv(v41.FUSED_ATTN_ROPE_ENV, "0")
+    assert v41.fused_attn_rope_enabled() is False

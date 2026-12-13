@@ -37,8 +37,9 @@ compaction is needed. The workspace holds E4M3 codes under one per-tensor
 ``kv_scale``; q stays BF16 and is quantized in the prologue with one E4M3
 scale per head, as AITER does for a BF16 q.
 
-With ``positions`` and a RoPE table (opt-in, ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE``)
-the kernel also takes over the two separate in-place RoPE launches around it,
+With ``positions`` and a RoPE table (the runtime's
+``TOKENSPEED_DSV41_FUSED_ATTN_ROPE``, on by default) the kernel also takes
+over the two separate in-place RoPE launches around it,
 as vLLM's prefill does in its own kernels: the prologue rotates q's RoPE tail
 before quantizing it, and the epilogue rotates the BF16 output's tail back by
 the same table's inverse before storing it, each bit for bit as

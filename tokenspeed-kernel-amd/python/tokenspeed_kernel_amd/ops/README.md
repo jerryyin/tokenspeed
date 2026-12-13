@@ -1855,8 +1855,9 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
 On gfx950 an E4M3 workspace (opt-in, the runtime's
 `TOKENSPEED_DSV41_PREFILL_FP8=1`) goes to the FP8-dot kernel of
 `dense_prefill_fp8.py` (AITER's `_sparse_mla_fp8` design, its module docstring
-gives the details), which with positions and RoPE tables also takes over the
-query and output RoPE launches around it.
+gives the details), which with positions and RoPE tables (the runtime's
+`TOKENSPEED_DSV41_FUSED_ATTN_ROPE`, on by default) also takes over the query
+and output RoPE launches around it.
 
 #### Contract
 
@@ -2605,9 +2606,11 @@ argument):
   by default) change no output bit; `=0` turns each off.
 - The query's RoPE in the prologue (the launcher's `query_cos_sin`, which
   `selected_attention_qo_rope` passes; the runtime's
-  `TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`): bit for bit the separate
-  `rope_inplace` launch it replaces, in both operand modes. Every other kernel
-  gets the query rotated by `rope_inplace` first.
+  `TOKENSPEED_DSV41_FUSED_ATTN_ROPE`, on by default, `=0` turns it off): bit
+  for bit the separate `rope_inplace` launch it replaces. The FP8 mode rotates
+  in its prologue; the BF16 mode only with that variable `=1` at import (its
+  rotation is untimed). Every other kernel gets the query rotated by
+  `rope_inplace` first.
 - E4M3 cache rows at unit scale (512-byte rows in both caches, the runtime's
   `TOKENSPEED_DSV41_KV_E4M3=1`): the FP8 mode reads them in place through a
   ring of 2 (default), 3 or 4 tiles (`TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS`);

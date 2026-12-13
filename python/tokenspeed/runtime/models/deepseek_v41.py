@@ -1531,10 +1531,13 @@ FUSED_ATTN_ROPE_ENV = "TOKENSPEED_DSV41_FUSED_ATTN_ROPE"
 
 
 def fused_attn_rope_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` hands the attention query's
-    RoPE (and the prefill output's inverse RoPE) to the attention kernels
-    instead of separate in-place RoPE launches (opt-in; CDNA4)."""
-    return os.environ.get(FUSED_ATTN_ROPE_ENV, "0") == "1"
+    """Whether ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE`` (on unless set to anything
+    but "1") hands the attention query's RoPE (and the prefill output's
+    inverse RoPE) to the attention kernels instead of separate in-place RoPE
+    launches (CDNA4). The FP8 decode attention and the E4M3 prefill rotate in
+    their prologue (and the prefill its output in its epilogue), bit for bit;
+    every other path runs the same ``rope_inplace`` launch the model would."""
+    return os.environ.get(FUSED_ATTN_ROPE_ENV, "1") == "1"
 
 
 def _query_rope_kwargs(query_rope_cache):
@@ -2596,8 +2599,8 @@ class DeepseekV41Attention(nn.Module):
 
     def _query_rope_in_attention(self, q, backend) -> bool:
         """Whether forward_v41 takes this layer's query before its RoPE
-        (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` on CDNA4, the V4.1 backend,
-        512-dim heads with a 64-dim RoPE tail)."""
+        (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE``, on by default, on CDNA4, the
+        V4.1 backend, 512-dim heads with a 64-dim RoPE tail)."""
         return (
             fused_attn_rope_enabled()
             and q.is_cuda

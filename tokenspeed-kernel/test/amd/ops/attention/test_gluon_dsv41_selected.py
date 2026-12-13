@@ -1775,12 +1775,14 @@ def test_selected_fp8_branch_dma_no_recompile_across_rows():
     _assert_fp8_variant_no_recompile(("early", "branch"))
 
 
-# The opt-in fused query RoPE (TOKENSPEED_DSV41_FUSED_ATTN_ROPE): the
+# The fused query RoPE (TOKENSPEED_DSV41_FUSED_ATTN_ROPE, on by default): the
 # launcher's query_cos_sin against rope_inplace on the query before the same
 # launch. The eight-wave grid kernel rotates the tail in its prologue with the
 # separate kernel's arithmetic (FP32 products rounded one by one, the sum, one
 # BF16 rounding), so the outputs must be bit-identical; the other kernels get
-# the query rotated in place by that separate launch.
+# the query rotated in place by that separate launch. The FP8 mode always
+# rotates it; the BF16 mode only with the variable "1" at import
+# (_bf16_waves_query_rope, held on below where a case tests that rotation).
 
 
 def _query_rope_tables(rows, device):
@@ -1806,10 +1808,59 @@ def _query_rope_positions(tokens, live, device, seed):
 _QUERY_ROPE_MODES = ("waves-fp8", "waves", "four-wave")
 
 
+@contextlib.contextmanager
+def _bf16_waves_query_rope(selected, enabled):
+    """Hold the BF16 eight-wave mode's prologue rotation (what
+    TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1 at import gives) on or off."""
+    saved = selected._bf16_waves_query_rope
+    selected._bf16_waves_query_rope = enabled
+    try:
+        yield
+    finally:
+        selected._bf16_waves_query_rope = saved
+
+
 def _query_rope_switches(selected, mode):
     stack = contextlib.ExitStack()
     stack.enter_context(selected.use_selected_fp8(mode == "waves-fp8"))
+    stack.enter_context(_bf16_waves_query_rope(selected, mode == "waves"))
     return stack, mode != "four-wave"
+
+
+@pytest.mark.parametrize(
+    ("fp8", "bf16_rotation", "expected"),
+    [
+        # The FP8 mode rotates in its prologue whatever the BF16 switch says.
+        (True, False, ("waves", 64, False)),
+        (True, True, ("waves", 64, False)),
+        # The BF16 mode: in its prologue only on the explicit "1", else the
+        # separate rope_inplace first and the plain launch (unmeasured there).
+        (False, True, ("waves", 64, False)),
+        (False, False, ("waves", 0, True)),
+    ],
+)
+def test_selected_query_rope_dispatch(monkeypatch, fp8, bf16_rotation, expected):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    separate = []
+    monkeypatch.setattr(
+        selected, "rope_inplace", lambda q, *a: separate.append(q.shape) or q
+    )
+    args, rope = _host_decode_args(705, 64, True, True)
+    rope["query_cos_sin"] = rope["rope_cos_sin"]
+    with _bf16_waves_query_rope(selected, bf16_rotation):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, waves=True, fp8=fp8
+        )
+    name, _, kwargs, _ = launches[0]
+    short = "waves" if name == "gluon_dsv41_selected_attention_waves_gfx950" else name
+    assert (short, kwargs.get("Q_ROPE", 0), bool(separate)) == expected
+
+
+def test_selected_bf16_query_rope_switch_needs_the_explicit_variable():
+    selected, _ = _gfx950_selected()
+    expected = _env_switch("TOKENSPEED_DSV41_FUSED_ATTN_ROPE", False)
+    assert selected._bf16_waves_query_rope is expected
 
 
 @pytest.mark.parametrize("mode", _QUERY_ROPE_MODES)
@@ -1940,6 +1991,8 @@ def _assert_query_rope_graph_replays(fp8, steps, e4m3=False):
         "early" in steps
     ), selected.use_selected_fp8_branch_dma(
         "branch" in steps
+    ), _bf16_waves_query_rope(
+        selected, not fp8
     ):
         set_step(588, 89)
         fused()

@@ -131,6 +131,14 @@ _fp8_early_loads_default = _env_switch(_FP8_EARLY_LOADS_ENV, None)
 # turns them off); the E4M3 rows' tiles have no such choice.
 _FP8_BRANCH_DMA_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA"
 _fp8_branch_dma_default = _env_switch(_FP8_BRANCH_DMA_ENV, True)
+# The runtime's fused query RoPE (TOKENSPEED_DSV41_FUSED_ATTN_ROPE, on by
+# default) hands the launcher query_cos_sin. The FP8 mode rotates it in its
+# prologue, measured faster than the separate launch; the BF16 eight-wave
+# mode does so only with that variable "1" (its rotation is untimed), and
+# otherwise gets the query rotated by rope_inplace first, as the four-wave
+# kernel does.
+_BF16_WAVES_QUERY_ROPE_ENV = "TOKENSPEED_DSV41_FUSED_ATTN_ROPE"
+_bf16_waves_query_rope = _env_switch(_BF16_WAVES_QUERY_ROPE_ENV, False)
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -1716,7 +1724,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     output RoPE is likewise the E4M3 kernel's epilogue, or ``rope_inplace``
     after the others. With both tables, ``rope_cos_sin`` must be
     ``query_cos_sin``'s inverse (the same cosines, the negated sines): the
-    E4M3 kernel rotates its output back by the query table.
+    E4M3 kernel rotates its output back by the query table. The BF16
+    eight-wave mode rotates in its prologue only with
+    ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` at import, else after
+    ``rope_inplace`` as the four-wave kernel does.
 
     ``waves=True`` runs the eight-wave DMA-ring kernel of
     ``selected_waves.py`` where ``selected_waves_plan`` allows it (whole
@@ -1976,8 +1987,11 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     plan = None
     if waves:
         plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
-    if query_cos_sin is not None and plan is None:
-        # Only the eight-wave grid kernel rotates the queries in its prologue.
+    if query_cos_sin is not None and (
+        plan is None or not (fp8 or _bf16_waves_query_rope)
+    ):
+        # Only the eight-wave grid kernel rotates the queries in its prologue:
+        # the FP8 mode always, the BF16 mode on the fused RoPE's explicit "1".
         rope_inplace(q, rope_positions, query_cos_sin)
         query_cos_sin = None
     if plan is not None:
