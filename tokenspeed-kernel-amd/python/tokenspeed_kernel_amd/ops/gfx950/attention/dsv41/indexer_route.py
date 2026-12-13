@@ -18,11 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Shape routes of the gfx950 DeepSeek V4.1 CSA2 indexer (opt-in).
+"""Shape routes of the gfx950 DeepSeek V4.1 CSA2 indexer.
 
-Two switches, one a phase, default off, choose the indexer path of a call by
-its shape, from crossovers measured on one MI355X over every shape a DEP8
-rank sends (the route grids gfx950-dsv41-dep8-indexer-route.json and
+Two switches, one a phase, choose the indexer path of a call by its shape,
+from crossovers measured on one MI355X over every shape a DEP8 rank sends
+(the route grids gfx950-dsv41-dep8-indexer-route.json and
 gfx950-dsv41-dep8-prefill-indexer-route.json): a path is taken only where it
 was no slower than the one-level path (scorer + radix select) at every point
 of the grid around it.
@@ -36,6 +36,13 @@ of the grid around it.
   selection (``prefill_two_level``) or, on the one-level path, the prefill32
   scorer (``prefill_scorer32``) by rows and history keys.
 
+Each takes ``auto`` or ``off`` (``0`` and the empty value are ``off``, the
+one-level path of every call). Unset, a switch means what the caller's
+``unset_defaults`` says, else ``off``: a DeepSeek V4.1 server resolves its own
+(``v41_index_route_defaults`` in the runtime's V4.1 attention config: ``auto``
+on gfx950 where the routes were measured, at a server's scope) and makes its
+index calls inside ``unset_defaults``; kernel tests and benches keep ``off``.
+
 The forcing switches (TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1,
 TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, TOKENSPEED_DSV41_PREFILL_SCORER=prefill32)
 keep their meaning and take precedence. Pure Python: no GPU needed to ask.
@@ -43,6 +50,7 @@ keep their meaning and take precedence. Pure Python: no GPU needed to ask.
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
@@ -75,20 +83,49 @@ _SPLIT_SELECT_WIDTH = 65536
 CONSUMER_MIN_ROWS = 72
 
 
+# What an unset switch means: "off" unless a caller's unset_defaults says
+# otherwise for the calls it makes.
+_UNSET = {INDEX_ROUTE_ENV: "off", PREFILL_ROUTE_ENV: "off"}
+_VALUES = ("off", "auto", "0", "")
+
+
 def _auto(name: str) -> bool:
-    value = os.environ.get(name, "off")
-    if value not in ("off", "auto", "0", ""):
+    value = os.environ.get(name)
+    if value is None:
+        value = _UNSET[name]
+    if value not in _VALUES:
         raise ValueError(f"{name} must be 'auto' or 'off', got {value!r}")
     return value == "auto"
 
 
+@contextlib.contextmanager
+def unset_defaults(index: str, prefill: str):
+    """Within the block, an unset TOKENSPEED_DSV41_INDEX_ROUTE means ``index``
+    and an unset TOKENSPEED_DSV41_PREFILL_ROUTE ``prefill`` (each ``auto`` or
+    ``off``); a set variable keeps its own value. The previous meanings are
+    restored on exit. A route is decided in Python when a call is made (or
+    captured), so a graph captured inside the block keeps its decision."""
+    for name, value in ((INDEX_ROUTE_ENV, index), (PREFILL_ROUTE_ENV, prefill)):
+        if value not in ("off", "auto"):
+            raise ValueError(f"{name}'s default must be 'auto' or 'off', got {value!r}")
+    saved = dict(_UNSET)
+    _UNSET[INDEX_ROUTE_ENV] = index
+    _UNSET[PREFILL_ROUTE_ENV] = prefill
+    try:
+        yield
+    finally:
+        _UNSET.update(saved)
+
+
 def index_route_auto() -> bool:
-    """Whether TOKENSPEED_DSV41_INDEX_ROUTE=auto (decode and verify calls)."""
+    """Whether TOKENSPEED_DSV41_INDEX_ROUTE is auto (decode and verify calls),
+    set or, unset, by the caller's ``unset_defaults``."""
     return _auto(INDEX_ROUTE_ENV)
 
 
 def prefill_route_auto() -> bool:
-    """Whether TOKENSPEED_DSV41_PREFILL_ROUTE=auto (prefill windows)."""
+    """Whether TOKENSPEED_DSV41_PREFILL_ROUTE is auto (prefill windows), set
+    or, unset, by the caller's ``unset_defaults``."""
     return _auto(PREFILL_ROUTE_ENV)
 
 

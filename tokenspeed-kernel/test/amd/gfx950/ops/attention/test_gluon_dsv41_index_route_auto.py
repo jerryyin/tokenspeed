@@ -20,10 +20,13 @@
 
 """TOKENSPEED_DSV41_INDEX_ROUTE=auto and TOKENSPEED_DSV41_PREFILL_ROUTE=auto.
 
-Without a GPU: the switches are off by default, the forcing switches take
-precedence, and the routes' decisions over the shapes of the route grids
-(gfx950-dsv41-dep8-indexer-route.json, gfx950-dsv41-dep8-prefill-indexer-route.json)
-equal the tables below, which the grids' measurements gave.
+Without a GPU: the switches are off when unset outside a caller's defaults
+(a V4.1 server's index calls take its own, ``dsv41.index_route_defaults``;
+``off``, ``0`` or the empty value set restores the one-level path inside
+them), the forcing switches take precedence, and the routes' decisions
+over the shapes of the route grids (gfx950-dsv41-dep8-indexer-route.json,
+gfx950-dsv41-dep8-prefill-indexer-route.json) equal the tables below, which
+the grids' measurements gave.
 
 On a gfx950 GPU, at the crossover shapes (each side of every corner of the
 tables), the routed call's outputs equal the one-level path's: decode calls bit for
@@ -112,6 +115,41 @@ def test_switches_default_off(clean_env):
         _ir().index_route_auto()
 
 
+def test_unset_switches_follow_the_callers_defaults(clean_env):
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    ir = _ir()
+    decode = torch.zeros((90 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
+    window = torch.zeros((1, 16384), dtype=torch.int32).expand(8192, -1)
+    assert not _route(decode, "consumer") and not _route(window, "dense")
+    with dsv41.index_route_defaults("auto", "auto"):
+        assert ir.index_route_auto() and ir.prefill_route_auto()
+        assert _route(decode, "consumer") and _route(window, "dense")
+        # an explicit old value restores the one-level path
+        for off in ("off", "0", ""):
+            clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", off)
+            clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", off)
+            assert not ir.index_route_auto() and not ir.prefill_route_auto()
+            assert not _route(decode, "consumer") and not _route(window, "dense")
+        clean_env.delenv("TOKENSPEED_DSV41_INDEX_ROUTE")
+        clean_env.delenv("TOKENSPEED_DSV41_PREFILL_ROUTE")
+    with dsv41.index_route_defaults("off", "auto"):
+        assert not _route(decode, "consumer") and _route(window, "dense")
+    with dsv41.index_route_defaults("auto", "off"):
+        assert _route(decode, "consumer") and not _route(window, "dense")
+    with dsv41.index_route_defaults("off", "off"):
+        assert not ir.index_route_auto() and not ir.prefill_route_auto()
+    # the defaults hold only inside the block
+    assert not ir.index_route_auto() and not ir.prefill_route_auto()
+    assert not _route(decode, "consumer") and not _route(window, "dense")
+    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    assert _route(decode, "consumer")
+    with pytest.raises(ValueError):
+        with ir.unset_defaults("on", "off"):
+            pass
+    assert ir._UNSET == {ir.INDEX_ROUTE_ENV: "off", ir.PREFILL_ROUTE_ENV: "off"}
+
+
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
 # at under TOKENSPEED_DSV41_INDEX_ROUTE=auto, measured at the served tables:
 # dense at every size with the two-level path's short rows (the default,
@@ -127,11 +165,16 @@ _DECODE_TWO_LEVEL = {
 }
 
 
+@pytest.mark.parametrize("source", ["variable", "default"])
 @pytest.mark.parametrize("short", ["", "16384", "8192", "0"])
-def test_decode_route_table(clean_env, short):
+def test_decode_route_table(clean_env, short, source):
     ir = _ir()
     gi = _gi()
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    if source == "variable":
+        clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    else:
+        # the same table when an unset variable means auto (a server's default)
+        clean_env.setitem(ir._UNSET, ir.INDEX_ROUTE_ENV, "auto")
     clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", short)
     expected = dict(_DECODE_TWO_LEVEL)
     if short not in ("", "16384"):
@@ -256,8 +299,13 @@ def test_prefill_route_table_literal_matches_rules():
             assert _decide(kind, rows, start, ratio) == mark, (kind, rows, start)
 
 
-def test_prefill_route_through_two_level_route(clean_env):
-    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
+@pytest.mark.parametrize("source", ["variable", "default"])
+def test_prefill_route_through_two_level_route(clean_env, source):
+    ir = _ir()
+    if source == "variable":
+        clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
+    else:
+        clean_env.setitem(ir._UNSET, ir.PREFILL_ROUTE_ENV, "auto")
     for (kind, ratio) in _PREFILL_TABLE:
         for (rows, start), mark in _expected(kind, ratio).items():
             if mark == "-":
