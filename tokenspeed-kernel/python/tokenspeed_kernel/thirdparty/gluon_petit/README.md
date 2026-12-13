@@ -47,6 +47,22 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Decode modes
+
+A decode mode is a kernel choice that is bit-exact against the path it
+replaces and faster only for some calls. The launch module
+(`lib/moe/rocm/mega_moe.py`) chooses it per call from data: a table of
+`DecodeModeRegion` rows, each a geometry (ranks, experts, top-k, hidden size
+and padded intermediate width) with the rows a rank, `first..last`, where the
+mode was measured faster, and the measurement that placed them (`evidence`).
+A geometry without a row keeps the old path. `kFusedStage2Regions` places the
+fused stage two (stage two's tickets inside the stage-1 launch,
+`MegaMoEStage12`). Tests force a mode through `kDecodeModesForced` (mode name
+to a row bound, `0` off), which no environment variable sets. Startup's
+warm-up (`MegaMoeConfig.compile_variants`) compiles the kernels the same
+predicates select; `MegaMoeConfig.variant_key` names each mode that splits a
+count class.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
@@ -87,7 +103,9 @@ writes across peers, stage two interleaves row blocks across column tiles.
 For column tile `t`, expert-local block `b` swaps with `b ^ t` if that block
 exists. Otherwise it stays in place. The swap is its own inverse, so each
 tile runs once, including the final partial block. Each result goes to its
-original destination and the reduction order stays the same.
+original destination and the reduction order stays the same. The eight-wave
+fused stage two takes two adjacent column tiles a ticket and keeps each
+ticket's own row block, block-major (`GetStage2WideWork`).
 
 By default, the combine sums each token's routes on its source rank.
 `MegaMoeConfig.run_routes` copies them instead. After the combine handshake,
@@ -110,6 +128,8 @@ flag. Only Stage 1 takes the tile flags, and only Combine takes the route
 reduction flag. The launcher and Gluon compiler use the same builders to
 construct the device helpers from these values. Changing the Stage 1 tile
 leaves Stage 2 and Combine specializations unchanged for the same solution.
+The fused launch `MegaMoEStage12` takes Stage 1's arguments and builds Stage
+1's device helpers with stage two fused in.
 
 ## Tensor execution
 

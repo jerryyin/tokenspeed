@@ -20,11 +20,19 @@
 
 """CPU checks of the Gluon Petit kernel-variant enumeration startup compiles.
 
-Imports only the vendored ``petit_kernel`` package (no device needed).
+Imports the vendored ``petit_kernel`` package, and TokenSpeed's Petit profiles
+where a test names one (no device needed).
 """
 
 import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
+
+
+@pytest.fixture(autouse=True)
+def _decode_modes_off(monkeypatch):
+    # The enumerations below are the old kernels': force Petit's decode modes
+    # off whatever their region tables select.
+    monkeypatch.setattr(_launch_module(), "kDecodeModesForced", {"fused_stage2": 0})
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -93,6 +101,148 @@ def _launch_module():
     import lib.moe.rocm.mega_moe as forwarding
 
     return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
+
+
+def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
+    # kDecodeModesForced["fused_stage2"] = N: calls of 1..N rows a rank launch
+    # stage one with stage two inside, a stage-1 kernel of its own that
+    # startup must compile.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    base_keys = {
+        n: config.variant_key(n, reduce_routes=True)
+        for n in (0, 1, 466, 582, 1024, 1025)
+    }
+    assert all("f12" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kDecodeModesForced", {"fused_stage2": 1024})
+    for n, key in base_keys.items():
+        suffix = "/f12" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+
+
+def test_fused_stage2_kernels_replace_stage1_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            b1, b2, bc = adapter.Kernels(True, m64, w8, True)
+            f1, f2, fc = adapter.Kernels(True, m64, w8, True, fuse_stage2=True)
+            assert f1.cache_key != b1.cache_key
+            assert f2.cache_key == b2.cache_key and fc.cache_key == bc.cache_key
+            assert f1.kFuseStage2 and not b1.kFuseStage2
+            # Eight-wave stage-1 tiles run stage two as one block by two W2
+            # tiles a ticket; four-wave ones run stage two's own ticket.
+            assert f1.kStage2Wide == w8 and f1.kNumWarps == (8 if w8 else 4)
+            assert f1.Stage2Epilogue.kTileCols == (512 if w8 else 256)
+            assert f1.Scheduler.kLinear2Tiles % 2 == 0
+            # Stage two's staging and epilogue fit stage one's LDS union.
+            assert f1.kShmWords == b1.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Epilogue.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Input.kInputShmWords
+            # It waits on the same arrival masks over the same 32-row pool.
+            assert f1.kStage1TileCount == b2.kStage1TileCount
+            assert f1.kSortedTokenBlock == b2.kSortedTokenBlock == 32
+            # ... in 32-row blocks also where stage one's tile has 64 rows.
+            assert f1.kStage2BlockRows == b2.kStage2BlockRows == 32
+            assert f1.kRoutesPerBlock == (64 if m64 else 32)
+            assert f1.Stage2Tiles.cache_key == b2.Stage2Tiles.cache_key
+
+
+def test_fused_stage2_keeps_the_stage2_launch_for_biased_eight_wave_tiles(
+    monkeypatch,
+) -> None:
+    # gpt-oss-120b's stage two has a bias, which the eight-wave fused tickets'
+    # epilogue (MegaMoETwoStage2WideEpilogue) does not apply. Forced on for
+    # every row, its eight-wave calls (EP8 from 1,024 rows a rank) keep the
+    # stage-1, stage-2 and combine launches; its four-wave calls fuse.
+    from tokenspeed_kernel.ops.moe.gluon import _GPT_OSS_120B_PROFILE, _megamoe_config
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", {"fused_stage2": 4096})
+    config = _megamoe_config(_GPT_OSS_120B_PROFILE, 8, 4096)
+    for n, tile in ((466, "fused"), (1023, "fused"), (1024, "m32"), (2048, "m32")):
+        solution = config._solution_id_for_tokens(n)
+        assert module.MegaMoEStage2Tile(solution, n) == tile, n
+    assert "/f12" in config.variant_key(466, reduce_routes=True)[1]
+    assert "/f12" not in config.variant_key(1024, reduce_routes=True)[1]
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(1024))
+    assert adapter.Stage1Tile(1024) == (True, True)
+    assert not adapter.FusedStage2(1024)
+    adapter.Kernels(True, True, True, True, fuse_stage2=adapter.FusedStage2(1024))
+    # The kernel keeps its assert for a direct request.
+    with pytest.raises(AssertionError):
+        adapter.Kernels(True, True, True, True, fuse_stage2=True)
+
+
+@pytest.mark.parametrize("mode", ["fused_stage2"])
+def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
+    # Each region row turns its mode on exactly at its first and last rows a
+    # rank for its geometry, where the variant key changes class too (so
+    # startup compiles both sides), and names the measurement behind it; a
+    # geometry without a row keeps the old kernels.
+    from tokenspeed_kernel.ops.moe import gluon
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", {})
+    table, on, suffix = {
+        "fused_stage2": (
+            module.kFusedStage2Regions,
+            lambda adapter, n: adapter.FusedStage2(n),
+            "/f12",
+        ),
+    }[mode]
+    assert table
+    for region in table:
+        assert "r2-" in region.evidence
+        assert 0 < region.first <= region.last
+        geometry = (
+            region.num_ranks,
+            region.num_experts,
+            region.top_k,
+            region.hidden_size,
+            region.inter_dim,
+        )
+        config = _config(region.num_ranks, region.num_experts, region.top_k, 4096)
+        for n, expected in (
+            (region.first - 1, False),
+            (region.first, True),
+            (region.last, True),
+            (region.last + 1, False),
+        ):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+            C = adapter.Config
+            assert (
+                C.kNumRanks,
+                C.kNumExperts,
+                C.kTopK,
+                C.kHiddenSize,
+                C.kInterDim,
+            ) == geometry
+            assert on(adapter, n) == expected, (geometry, n)
+            key = config.variant_key(n, reduce_routes=True)
+            assert (suffix in key[1]) == expected, (geometry, n)
+    for profile in (
+        gluon._GPT_OSS_120B_PROFILE,
+        gluon._DSV4_PROFILE,
+        gluon._KIMI_K3_PROFILE,
+        gluon._MUSE_SPARK_PROFILE,
+    ):
+        config = gluon._megamoe_config(profile, 8, 4096)
+        for n in (1, 466, 1024):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+            assert not on(adapter, n), (profile.name, n)
 
 
 def test_device_views_name_callees_by_configuration() -> None:

@@ -617,7 +617,9 @@ def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
     )
 
 
-_PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
+_PETIT_KERNELS = frozenset(
+    {"MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"}
+)
 
 
 @pytest.mark.skipif(
@@ -687,7 +689,15 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
-    assert counts == expected[profile_name]
+    # The decode modes' region data name their calls' variants too (the fused
+    # stage two's stage-1 kernel): with every mode forced off the count
+    # classes are the old kernels', and each stays a class of its own.
+    launch = _petit_launch_module()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(launch, "kDecodeModesForced", _DECODE_MODES_OFF)
+        old_counts = workspace.config.variant_token_counts(reduce_routes=True)
+    assert old_counts == expected[profile_name]
+    assert set(old_counts) <= set(counts)
 
     compiled = []
     previous = triton.knobs.runtime.jit_cache_hook
@@ -1218,10 +1228,29 @@ def _dense_weights(layer, rank: int) -> None:
         )
 
 
+def _petit_launch_module():
+    """The module whose globals MegaMoESolutionAdapter.Invoke reads."""
+    petit._import_petit_kernel()
+    import lib.moe.rocm.mega_moe as forwarding
+
+    return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
+
+
+# Every decode mode forced off (the launch module's kDecodeModesForced): the
+# old kernels.
+_DECODE_MODES_OFF = {"fused_stage2": 0}
+
+
 def _decode_variants(capacity: int) -> dict:
     """test_distributed_petit_decode_variants_bit_exact's variants: name ->
-    its settings ("default": the kernels each call selects)."""
-    return {"default": {}}
+    the kDecodeModesForced it runs under ("default" every mode off, each
+    other variant its modes on for every call: row bounds ``capacity``)."""
+    c = capacity
+    on = {
+        "default": {},
+        "fused_stage2": dict(fused_stage2=c),
+    }
+    return {name: {**_DECODE_MODES_OFF, **modes} for name, modes in on.items()}
 
 
 @pytest.mark.skipif(
@@ -1229,7 +1258,7 @@ def _decode_variants(capacity: int) -> dict:
     reason="requires torchrun with four or eight gfx950 GPUs",
 )
 @pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
-def test_distributed_petit_decode_variants_bit_exact(profile_name):
+def test_distributed_petit_decode_variants_bit_exact(profile_name, monkeypatch):
     """Served decode calls are bit-identical across eager, routes, graph and
     padded replay, and every decode variant equals the default path bit for bit.
 
@@ -1246,6 +1275,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     ws = _WORLD_SIZE
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
@@ -1299,7 +1329,15 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         ids, weights = _served_decode_routing(count, rank, profile, device, 0)
         for kind, layer in layers.items():
             outputs = {}
-            for name in variants:
+            workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
+            for name, forced in variants.items():
+                monkeypatch.setattr(module, "kDecodeModesForced", forced)
+                if count:
+                    # The variant takes its path at this count.
+                    solution = workspace.config._solution_id_for_tokens(count)
+                    assert module.MegaMoEStage2Tile(solution, count) == (
+                        "fused" if forced["fused_stage2"] else "m32"
+                    )
 
                 def call(rows, ids_now, weights_now, do_finalize=True):
                     out = kernel_moe_apply(
