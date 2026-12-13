@@ -63,6 +63,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kFuseStage2=False,
         kFuseCombine=False,
         kReduceRoutes=True,
+        kPipelinedDispatch=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -71,12 +72,15 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # kFuseCombine (opt-in, with kFuseStage2): that launch
         # (MegaMoEStage12Combine) also runs the combine's cross-rank handoff
         # and reduction (kReduceRoutes as MegaMoECombineKernel's).
+        # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
+        # row a wave, each row loaded ahead of the previous row's stores.
         assert kFuseStage2 or not kFuseCombine
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("fuse_stage2",) if kFuseStage2 else ())
             + (("fuse_combine", kReduceRoutes) if kFuseCombine else ())
+            + (("pipelined_dispatch",) if kPipelinedDispatch else ())
         )
         self.Config = Config
         for field in (
@@ -96,7 +100,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
-        self.TokenDispatch = DirectPushTokenShuffle(Config, kExternalInputs, kInputBf16)
+        self.TokenDispatch = DirectPushTokenShuffle(
+            Config, kExternalInputs, kInputBf16, kPipelinedDispatch
+        )
         for field in (
             "kNumWarps",
             "kThreads",

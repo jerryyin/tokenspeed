@@ -5,6 +5,7 @@ from typing import NamedTuple
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
+    _resource_content,
     amdgcn_ballot,
     lds_load,
     lds_load_masked,
@@ -34,7 +35,40 @@ from lib.tal.tensor_ops import (
     wave_inclusive_sum,
 )
 from tokenspeed_kernel._triton import gl as l
+from tokenspeed_kernel._triton import gluon as g
 from tokenspeed_kernel._triton import tl
+
+
+@g.jit
+def _store_words_in_range(resource, voffset, values, width: l.constexpr, aux: l.constexpr, mask):
+    """store_words without a branch: a lane outside ``mask`` stores at offset
+    0xFFFFFFFF, past the resource's range, which the buffer store drops. No
+    exec-masked block, so the compiler's wait counts stay exact across it."""
+    offset = l.where(mask, (l.full((), 0, l.uint32) + voffset).to(l.uint32), 0xFFFFFFFF)
+    if width == 4:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.v4i32",
+            "void",
+            ("v4i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
+    elif width == 2:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.v2i32",
+            "void",
+            ("v2i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
+    else:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.i32",
+            "void",
+            ("i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
 
 
 class Shm(NamedTuple):
@@ -66,10 +100,16 @@ class DirectPushTokenShuffle(DeviceTemplate):
     workspace's top-k id rows, which this mode leaves to the caller's ids.
     """
 
-    def __init__(self, Config, kExternalInputs, kInputBf16=False):
-        self._key = (Config.cache_key, kExternalInputs) + (
-            ("input_bf16",) if kInputBf16 else ()
+    def __init__(self, Config, kExternalInputs, kInputBf16=False, kPipelinedDispatch=False):
+        # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
+        # every case and loads each row whole, one row ahead (its route two
+        # ahead), before storing the previous one (PushRowsPipelined).
+        self._key = (
+            (Config.cache_key, kExternalInputs)
+            + (("input_bf16",) if kInputBf16 else ())
+            + (("pipelined_dispatch",) if kPipelinedDispatch else ())
         )
+        self.kPipelinedDispatch = kPipelinedDispatch
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
@@ -99,6 +139,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             8,
             Config.kProducerBlocks,
         )
+        self.kRowPasses = (self.kRowVecs + 63) // 64
         self.kPeerCoherent = self.kDeviceStore = BufferResource.kSC1Bit
         self.kSystemStore = BufferResource.kSC0Bit | BufferResource.kSC1Bit
         self.kShmWords = self.kNumExperts * 2 + 4
@@ -825,7 +866,13 @@ class DirectPushTokenShuffle(DeviceTemplate):
         l.barrier()
         if self.kInputBf16:
             self.WaitForQuantizedRows(state)
-        if kDispatchBlocks == 56 and kDispatchBlocks >= self.kNumRanks:
+        # kPipelinedDispatch: every producer geometry splits an expert of 64
+        # rows or more over its destination's producers, as 56 producers do
+        # (with 192 producers at EP8 a hot expert's rows otherwise go from
+        # one block).
+        if (
+            kDispatchBlocks == 56 or self.kPipelinedDispatch
+        ) and kDispatchBlocks >= self.kNumRanks:
             kProducersPerDestination: l.constexpr = kDispatchBlocks // self.kNumRanks
             destination_producer = producer_slot // self.kNumRanks
             if wave_id() == 0:
@@ -937,7 +984,12 @@ class DirectPushTokenShuffle(DeviceTemplate):
         wtid,
     ):
         rows = ordinal_end - ordinal_begin
-        if rows >= self.kThreads // 64 * 2:
+        if self.kPipelinedDispatch:
+            self.PushRowsPipelined(
+                state, destination, local_expert, pool_base, ordinal_begin,
+                ordinal_end, wtid,
+            )
+        elif rows >= self.kThreads // 64 * 2:
             for ordinal in range(
                 ordinal_begin + wave_id(), ordinal_end, self.kThreads // 64
             ):
@@ -994,6 +1046,166 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 tid == 0,
             )
         l.barrier()
+
+    @device_method
+    def LoadRouteIndex(self, state, destination, local_expert, ordinal, valid):
+        """The route of ``destination``'s ``local_expert`` at ``ordinal`` (the
+        owner's plan), in every lane of the wave; 0 where not ``valid``."""
+        return load_words(
+            state.workspace_.local_,
+            self.Workspace.RouteIndexOffset(destination, local_expert, ordinal),
+            0,
+            1,
+            self.kPeerCoherent,
+            valid,
+        )
+
+    @device_method
+    def LoadPayloadRow(self, state, route, vec_lane, valid):
+        """``route``'s token row as CopyPayloadRow reads it, whole: lane
+        ``vec_lane`` holds pieces ``vec_lane + 64 p`` (kRowPasses of them),
+        lane 0 also the route weight. Nothing is read where not ``valid``."""
+        source_token = route // self.kTopK
+        source_row = (
+            self.Workspace.InputTokensOffset() + source_token * self.kInputTokenBytes
+        )
+        pieces = ()
+        for p in l.static_range(self.kRowPasses):
+            vec = p * 64 + vec_lane
+            piece_valid = valid & (vec < self.kRowVecs)
+            if self.kInputBf16:
+                value = load_words(
+                    state.workspace_.local_,
+                    source_row + vec * 16,
+                    0,
+                    4,
+                    self.kPeerCoherent,
+                    piece_valid,
+                )
+            elif self.kExternalInputs:
+                value = load_words(
+                    state.input_tokens_,
+                    source_token * self.kInputTokenBytes + vec * 16,
+                    0,
+                    4,
+                    BufferResource.kNone,
+                    piece_valid,
+                )
+            else:
+                value = load_words(
+                    state.workspace_.local_,
+                    source_row + vec * 16,
+                    0,
+                    4,
+                    BufferResource.kNone,
+                    piece_valid,
+                )
+            pieces += (value,)
+        header_valid = valid & (vec_lane == 0)
+        if self.kExternalInputs:
+            weight = load_words(
+                state.input_topk_weights_,
+                route * 4,
+                0,
+                1,
+                BufferResource.kNone,
+                header_valid,
+            )
+        else:
+            weight = load_words(
+                state.workspace_.local_,
+                self.Workspace.InputTokenTopKExpertWeightOffset() + route * 4,
+                0,
+                1,
+                BufferResource.kNone,
+                header_valid,
+            )
+        return pieces, weight
+
+    @device_method
+    def StorePayloadRow(self, state, destination, pool_index, route, row, vec_lane):
+        """Store a LoadPayloadRow row, its weight and metadata at
+        ``destination``'s pool row ``pool_index`` (wave-uniform): the bytes
+        and scopes of CopyPayloadRow's stores, issued without branches."""
+        pieces, weight = row
+        destination_row = self.Workspace.L1TokenRows(
+            state.workspace_, destination, pool_index, 1
+        )
+        for p in l.static_range(self.kRowPasses):
+            vec = p * 64 + vec_lane
+            _store_words_in_range(
+                destination_row,
+                vec * 16,
+                pieces[p],
+                4,
+                self.kSystemStore,
+                vec < self.kRowVecs,
+            )
+        header_owner = vec_lane == 0
+        _store_words_in_range(
+            self.Workspace.L1TokenWeights(state.workspace_, destination),
+            pool_index * 4,
+            weight,
+            1,
+            self.kSystemStore,
+            header_owner,
+        )
+        _store_words_in_range(
+            self.Workspace.TokenMetadata(state.workspace_, destination),
+            pool_index * 8,
+            (route, state.workspace_.rank_id_ + route * 0),
+            2,
+            self.kSystemStore,
+            header_owner,
+        )
+
+    @device_method
+    def PushRowsPipelined(
+        self,
+        state,
+        destination,
+        local_expert,
+        pool_base,
+        ordinal_begin,
+        ordinal_end,
+        wtid,
+    ):
+        """CopyPayloadRows' copies (kPipelinedDispatch), one row a wave: wave w
+        copies ordinals ordinal_begin + w, + kThreads / 64, ... Each row is
+        loaded whole one row ahead and its route two rows ahead, before the
+        previous row's stores issue, so the wait that retires a row's stores
+        to the peer (vmcnt counts loads and stores in order) comes after the
+        next row's loads are in flight, once a row instead of before every
+        16-byte piece: vLLM's fused EP dispatch holds the next token's row
+        in registers while it stores the current one. The same bytes go to
+        the same rows; the caller's completion wait and arrival bits follow.
+        """
+        kWaves: l.constexpr = self.kThreads // 64
+        lanes = wtid < 64
+        first_ordinal = ordinal_begin + wave_id()
+        route = self.LoadRouteIndex(
+            state, destination, local_expert, first_ordinal,
+            lanes & (first_ordinal < ordinal_end),
+        )
+        next_route = self.LoadRouteIndex(
+            state, destination, local_expert, first_ordinal + kWaves,
+            lanes & (first_ordinal + kWaves < ordinal_end),
+        )
+        row = self.LoadPayloadRow(
+            state, route, wtid, lanes & (first_ordinal < ordinal_end)
+        )
+        for ordinal in range(first_ordinal, ordinal_end, kWaves):
+            later_route = self.LoadRouteIndex(
+                state, destination, local_expert, ordinal + 2 * kWaves,
+                lanes & (ordinal + 2 * kWaves < ordinal_end),
+            )
+            next_row = self.LoadPayloadRow(
+                state, next_route, wtid, lanes & (ordinal + kWaves < ordinal_end)
+            )
+            self.StorePayloadRow(
+                state, destination, pool_base + ordinal, route, row, wtid
+            )
+            route, next_route, row = next_route, later_route, next_row
 
     @device_method
     def LoadInputExpert(self, state, route):
