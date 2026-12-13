@@ -20,10 +20,12 @@ from lib.moe.rocm.comm.barrier import (
 from lib.moe.rocm.fused_moe import ClearMat
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.mem.bias import NoopBiasLayout
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2Epilogue,
+    MegaMoETwoStage2WideEpilogue,
     SourceRouteReducer,
 )
 from lib.moe.rocm.ops.mega_moe.token_shuffle_direct_push import DirectPushTokenShuffle
@@ -53,11 +55,21 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     the same stream and workspace on every rank, including ranks with no tokens.
     """
 
-    def __init__(self, Config, kExternalInputs, kInputBf16=False):
+    def __init__(
+        self,
+        Config,
+        kExternalInputs,
+        kInputBf16=False,
+        kFuseStage2=False,
+    ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
-        self._key = (Config.cache_key, kExternalInputs) + (
-            ("input_bf16",) if kInputBf16 else ()
+        # kFuseStage2 (opt-in): the stage-1 launch (MegaMoEStage12) runs
+        # stage two's tickets too, each behind its own block's stage-1 tiles.
+        self._key = (
+            (Config.cache_key, kExternalInputs)
+            + (("input_bf16",) if kInputBf16 else ())
+            + (("fuse_stage2",) if kFuseStage2 else ())
         )
         self.Config = Config
         for field in (
@@ -90,10 +102,24 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         ):
             setattr(self, field, getattr(Config, field))
         self.kRoutesPerBlock = Config.kGroupM
+        # Stage two's blocks are the pool's 32-row blocks whatever stage
+        # one's tile (kGroupM is 64 in the M64 configs a fused stage two
+        # runs in).
+        self.kStage2BlockRows = Config.kSortedTokenBlock
         self.kK256Tiles = self.kInterDim // self.kGroupDim
         self.kStage1TileCount = self.kInterDim // Config.kStage1GroupN
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
+        # Fused stage 2 in an eight-wave stage-1 launch: a ticket is one
+        # 32-row block by two adjacent W2 tiles, one per four waves.
+        self.kFuseStage2 = kFuseStage2
+        self.kStage2Wide = kFuseStage2 and Config.kNumWarps == 8
+        if kFuseStage2:
+            assert Config.kNumWarps in (4, 8)
+            assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
+            assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
+        if self.kStage2Wide:
+            self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
@@ -213,6 +239,20 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         quant_shm = shm.to(l.pointer_type(l.float32))
         self.ActivationQuantizer.StoreAccumulator(quant_shm, hidden, wid, wtid)
         l.barrier()
+        # The separate stage-2 launch reads these rows after the kernel
+        # boundary; a fused stage two reads them in this launch, possibly on
+        # another XCD, whose L2 does not see this one's: store them through
+        # to memory and publish them as the dispatch publishes payload rows.
+        kStoreScope: l.constexpr = (
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit
+            if self.kFuseStage2
+            else BufferResource.kSC1Bit
+        )
+        kMaskScope: l.constexpr = (
+            BufferResource.kAtomicScopeSystem
+            if self.kFuseStage2
+            else BufferResource.kAtomicScopeAgent
+        )
         route_in_slice, col_lane = tid // 32, tid % 32
         # Skip slices containing no routed rows, as the original per-thread
         # predicate did. Keep the existing lane ownership and store masks.
@@ -235,7 +275,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     self.kInterDim,
                     self.Workspace.kL2ScaleCols,
                     quantized,
-                    BufferResource.kSC1Bit,
+                    kStoreScope,
                     route < work.work_m,
                 )
         complete_scoped_vmem()
@@ -247,7 +287,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 self.Workspace.L2ArrivalMaskOffset(work.pool_block + subblock),
                 0,
                 1 << work.tile,
-                BufferResource.kAtomicScopeAgent,
+                kMaskScope,
                 is_first_thread(tid),
             )
         l.barrier()
@@ -282,7 +322,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         wid,
         wtid,
     ):
-        pool_base = work.pool_block * self.kRoutesPerBlock
+        pool_base = work.pool_block * self.kStage2BlockRows
         weights = self.W2Weights.Initialize(
             w2, scales_w2, work.expert_idx, work.tile, 0
         )
@@ -328,6 +368,146 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Stage2Epilogue.WriteShm(shm, accum, wid, wtid)
         l.barrier()
         self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
+
+    @device_method
+    def RunStage2Fused(
+        self,
+        workspace,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        work,
+        tid,
+        wid,
+        wtid,
+    ):
+        """A stage-two ticket of the fused launch: RunStage2's, with eight
+        waves one 32-row block by W2 tiles ``work.tile`` and ``work.tile + 1``
+        (waves 0-3 the first, 4-7 the second), and each input K stage loaded
+        one stage ahead of its use.
+
+        Every wave loads its own 64 W2 columns (wave ``w`` of tile ``t`` is
+        wave ``w - 4`` of tile ``t + 1``) and runs the four-wave ticket's
+        scaled MFMAs in the same K order on the same staged inputs, which
+        waves 4-7 stage as duplicates of waves 0-3 (same bytes, same LDS
+        words), and the epilogue per column is the four-wave one, so every
+        output is bit-identical to RunStage2's.
+        """
+        kTiles: l.constexpr = self.kK256Tiles
+        pool_base = work.pool_block * self.kStage2BlockRows
+        weights = self.W2Weights.Initialize(
+            w2, scales_w2, work.expert_idx, work.tile, 0
+        )
+        tiles = self.Stage2Tiles.Construct(weights.w2_, tid)
+        tiles = self.Stage2Tiles.InitializeBias(
+            tiles, w2_bias, work.expert_idx, work.tile
+        )
+        accum = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        self.WaitL2Block(workspace, work.pool_block, tid)
+        stage_tid = tid % (4 * 64)
+        row, vector = (
+            stage_tid // self.Stage2Input.kVectorsPerRow,
+            stage_tid % self.Stage2Input.kVectorsPerRow,
+        )
+        value_voffset = (pool_base + row) * (self.kInterDim // 2) + vector * 16
+        value_soffset = self.Workspace.L2TokenBufferOffset(0)
+        scale_voffset = pool_base * self.Stage2Input.kScaleCols
+        scale_soffset = self.Workspace.L2ScaleBufferOffset()
+        tile_col = work.tile * self.Config.kGroupN
+        context = Context(workspace, pool_base, work.work_m)
+        route_weights = self.Stage2Epilogue.LoadRouteWeights(context, wtid)
+        bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
+        prefetched = self.Stage2Input.LoadTile(
+            workspace.local_,
+            value_voffset,
+            value_soffset,
+            scale_voffset,
+            scale_soffset,
+            0,
+            True,
+            wtid,
+            BufferResource.kSC1Bit,
+        )
+        for tile_k in l.static_range(kTiles):
+            stage: l.constexpr
+            stage = tile_k & 1
+            self.Stage2Input.StoreLds(shm, prefetched.value, stage, stage_tid)
+            scale = prefetched.scale
+            if tile_k + 1 < kTiles:
+                prefetched = self.Stage2Input.LoadTile(
+                    workspace.local_,
+                    value_voffset,
+                    value_soffset,
+                    scale_voffset,
+                    scale_soffset,
+                    tile_k + 1,
+                    True,
+                    wtid,
+                    BufferResource.kSC1Bit,
+                )
+            tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
+            l.barrier()
+            input_regs = self.Stage2Input.ReadLds(shm, stage, scale, wtid)
+            accum = self.Stage2Tiles.Matmul(tiles, accum, input_regs, stage, wtid)
+        l.barrier()
+        accum = self.Stage2Epilogue.Apply(accum, bias, route_weights)
+        self.Stage2Epilogue.WriteShm(shm, accum, wid, wtid)
+        l.barrier()
+        self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
+
+    @device_method
+    def ComputeStage2Fused(
+        self,
+        workspace,
+        scheduler,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        sm_id,
+        tid,
+        wid,
+        wtid,
+    ):
+        """Stage two's tickets in the stage-1 launch, after this CTA's last
+        stage-1 ticket: block-major from the second dynamic work queue, each
+        waiting only for its own block's stage-1 tiles (WaitL2Block).
+
+        A CTA reaches this loop only after its shard's stage-1 queue ran
+        out, so every stage-1 tile a ticket waits for is held by a running
+        CTA (the launch's CTAs are all resident, as for the dispatch).
+        """
+        l.barrier()
+        valid = l.full((), True, l.int1)
+        while valid:
+            logical_id = self.NextDynamicWork(workspace, shm, sm_id, tid, 0, 1)
+            if self.kStage2Wide:
+                valid, work = self.Scheduler.GetStage2WideWork(
+                    scheduler, wtid, logical_id
+                )
+            else:
+                valid, work = self.Scheduler.GetStage2Work(scheduler, wtid, logical_id)
+            if valid:
+                work = Work(
+                    work.phase,
+                    amdgcn_readfirstlane(work.expert_idx),
+                    amdgcn_readfirstlane(work.pool_block),
+                    amdgcn_readfirstlane(work.pool_row),
+                    amdgcn_readfirstlane(work.work_m),
+                    amdgcn_readfirstlane(work.tile),
+                )
+                self.RunStage2Fused(
+                    workspace,
+                    shm,
+                    w2,
+                    scales_w2,
+                    w2_bias,
+                    work,
+                    tid,
+                    wid,
+                    wtid,
+                )
 
     @device_method
     def ComputeStage1Only(
@@ -457,6 +637,66 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             w13,
             scales_w13,
             w13_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+
+    @device_method
+    def RunStage12Kernel(
+        self,
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+    ):
+        """RunStage1Kernel, then stage two's tickets in the same launch
+        (kFuseStage2): RunStage2Kernel's work, each ticket behind its own
+        block's stage-1 tiles instead of behind the whole stage-1 launch."""
+        wid, wtid = tid // 64, tid % 64
+        workspace = self.Workspace.Initialize(base, rank)
+        dispatch = self.TokenDispatch.Construct(
+            num_tokens, workspace, shm, input_tokens, input_topk_ids, input_topk_weights
+        )
+        dispatch, dispatch_epoch = self.TokenDispatch.Run(
+            dispatch, sm_id, tid, wid, wtid
+        )
+        self.TokenDispatch.WaitForLocalPlan(dispatch, dispatch_epoch, tid)
+        scheduler = self.Scheduler.Construct(workspace)
+        scheduler = self.Scheduler.FetchRecvSumPerExpert(scheduler, wtid)
+        self.ComputeStage1Only(
+            workspace,
+            scheduler,
+            shm,
+            dispatch,
+            dispatch_epoch,
+            w13,
+            scales_w13,
+            w13_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+        self.ComputeStage2Fused(
+            workspace,
+            scheduler,
+            shm,
+            w2,
+            scales_w2,
+            w2_bias,
             sm_id,
             tid,
             wid,
@@ -617,6 +857,44 @@ def _stage1(
 
 
 @g.jit
+def _stage12(
+    Kernel: l.constexpr,
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    shm,
+    sm_id,
+    tid,
+):
+    Kernel.RunStage12Kernel(
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+    )
+
+
+@g.jit
 def _stage2(Kernel: l.constexpr, w2, scales_w2, w2_bias, base, rank, shm, sm_id, tid):
     Kernel.RunStage2Kernel(None, w2, scales_w2, 0, w2_bias, base, rank, shm, sm_id, tid)
 
@@ -635,16 +913,19 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
-def raw_lds_attrs(Kernel):
+def raw_lds_attrs(Kernel, *Kernels):
     """LLVM function attributes reserving a stage's LDS from address 0.
 
     The stages address their LDS through raw byte addresses, which never
     reference Triton's shared-memory global. The AMD backend allocates LDS
     statically from that global, and LLVM drops the global when nothing
     references it, so a stage would launch without LDS. Request the storage's
-    bytes as the kernel's minimum LDS size instead.
+    bytes as the kernel's minimum LDS size instead. A launch that runs several
+    stages' code (MegaMoEStage12: stage one's, then stage two's tickets) passes
+    each stage's Kernel and reserves the largest of their storages.
     """
-    return (("amdgpu-lds-size", str((Kernel.kShmWords + 3) // 4 * 16)),)
+    words = max(K.kShmWords for K in (Kernel, *Kernels))
+    return (("amdgpu-lds-size", str((words + 3) // 4 * 16)),)
 
 
 @g.jit
@@ -687,6 +968,61 @@ def MegaMoEStage1(
         scales_w13,
         _live_rows(num_tokens, live_rows),
         w13_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        l.program_id(0).to(l.uint32),
+        tid,
+    )
+    storage._keep_alive()
+
+
+@g.jit
+def MegaMoEStage12(
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    live_rows,
+    Kernel: l.constexpr,
+):
+    """MegaMoEStage1 and MegaMoEStage2 in one launch (opt-in, Kernel built
+    with kFuseStage2): dispatch, W13 and activation, then stage two's tickets,
+    each waiting only for its own block's stage-1 tiles, so W2 tiles and
+    their returns to the source ranks run beside the last stage-1 tiles.
+
+    Arguments are MegaMoEStage1's with MegaMoEStage2's weights; launch
+    Kernel.kNumSMs CTAs on every rank, then MegaMoECombine as after stage two.
+    """
+    tid = l.arange(
+        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Kernel.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    _stage12(
+        Kernel,
+        w13,
+        scales_w13,
+        _live_rows(num_tokens, live_rows),
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
         base,
         rank,
         input_tokens,

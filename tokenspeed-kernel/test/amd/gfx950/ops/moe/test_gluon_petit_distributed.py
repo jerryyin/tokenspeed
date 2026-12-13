@@ -711,7 +711,13 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
-    assert counts == expected[profile_name]
+    if _petit_launch_module().kFusedStage2MaxTokens:
+        # TOKENSPEED_PETIT_FUSED_STAGE2 names its fused calls' variants too:
+        # the count classes split at its bound and between 0 rows and fused
+        # rows.
+        assert set(expected[profile_name]) <= set(counts)
+    else:
+        assert counts == expected[profile_name]
 
     compiled = []
     previous = triton.knobs.runtime.jit_cache_hook
@@ -1853,7 +1859,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
     instead of copies of them) and TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
     dispatch quantizes the BF16 rows it pushes instead of a separate quantize
-    launch), alone and together, must equal the default path bit for bit: eager,
+    launch) and TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the
+    stage-1 launch, each behind its own block's stage-1 tiles; eight-wave
+    stage-1 tiles take one block by two W2 tiles a ticket), alone and
+    together, must equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -1867,6 +1876,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     ws = _WORLD_SIZE
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
@@ -1884,16 +1894,20 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         layers[kind] = layer
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
-    # name: (TOKENSPEED_PETIT_DIRECT_ROUTES, TOKENSPEED_PETIT_FUSED_QUANT row bound)
+    # name: (TOKENSPEED_PETIT_DIRECT_ROUTES, TOKENSPEED_PETIT_FUSED_QUANT row bound,
+    # TOKENSPEED_PETIT_FUSED_STAGE2 row bound)
     variants = {
-        "default": (False, 0),
-        "direct_routes": (True, 0),
-        "fused_quant": (False, capacity),
-        "all": (True, capacity),
+        "default": (False, 0, 0),
+        "direct_routes": (True, 0, 0),
+        "fused_quant": (False, capacity, 0),
+        "all": (True, capacity, 0),
+        "fused_stage2": (False, 0, capacity),
+        "fused_all": (True, capacity, capacity),
     }
     initial = (
         petit._PETIT_DIRECT_ROUTES,
         petit._PETIT_FUSED_QUANT,
+        module.kFusedStage2MaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1911,11 +1925,16 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
-        for case, counts, padded_requests in (
+        cases = [
             ("served-466", [466] * ws, None),
             ("served-582", [582] * ws, 97),
             ("mixed", [1, 33, 64, 65, 0, 97, 466, 582][:ws], None),
-        ):
+        ]
+        if ws == 4:
+            # EP8's served rows an expert at EP4, where stage one's tile has
+            # eight waves (the fused stage two's two-tile tickets).
+            cases.append(("served-ep4-1164", [1164] * ws, None))
+        for case, counts, padded_requests in cases:
             count = counts[rank]
             values = torch.arange(count * profile.hidden, device=device)
             x = (
@@ -1933,11 +1952,16 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             for kind, layer in layers.items():
                 outputs = {}
                 workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
-                for name, (direct, fused) in variants.items():
+                for name, (direct, fused, fused12) in variants.items():
                     petit._PETIT_DIRECT_ROUTES = direct
                     petit._PETIT_FUSED_QUANT = fused
+                    module.kFusedStage2MaxTokens = fused12
                     if count:
                         # The variant takes its path at this count.
+                        solution = workspace.config._solution_id_for_tokens(count)
+                        assert module.MegaMoEStage2Tile(solution, count) == (
+                            "fused" if fused12 else "m32"
+                        )
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
@@ -2027,5 +2051,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         (
             petit._PETIT_DIRECT_ROUTES,
             petit._PETIT_FUSED_QUANT,
+            module.kFusedStage2MaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]

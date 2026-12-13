@@ -441,9 +441,12 @@ class MegaMoeConfig:
         geometry = _select_mega_moe_producer_geometry(
             self.num_experts, self.activation_function, num_tokens
         )
-        tile = ops.mega_moe_stage1_tile(
-            self._solution_id_for_tokens(num_tokens), num_tokens
-        )
+        solution_id = self._solution_id_for_tokens(num_tokens)
+        tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
+        # TOKENSPEED_PETIT_FUSED_STAGE2 runs stage two in the stage-1 launch:
+        # its own stage-1 kernel.
+        if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
+            tile += "/f12"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

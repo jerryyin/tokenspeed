@@ -259,3 +259,49 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         )
         return self.GetWork(state, wtid, total_blocks * self.kLinear1Tiles + stage2_id)
+
+    @device_method
+    def GetStage2WideWork(self, state, wtid, stage2_id):
+        """Map a stage-two ticket of the eight-wave fused launch to one 32-row
+        block and two adjacent W2 column tiles (``tile`` the first, even).
+
+        Tickets run block-major as GetStage2Work's, one per tile pair;
+        returns false after the last block's last pair.
+        """
+        wtid = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        kTilePairs: l.constexpr = self.kLinear2Tiles // 2
+        target_block = stage2_id // kTilePairs
+        tile = (stage2_id % kTilePairs) * 2
+        for i in l.static_range(self.kNumExpertsPerLane):
+            lane_tokens, lane_base = state.expert_metadata_[i]
+            lane_blocks = (
+                lane_tokens + self.kSortedTokenBlock - 1
+            ) // self.kSortedTokenBlock
+            matches = (
+                amdgcn_ballot(
+                    (i * 64 + wtid < self.kNumExpertsPerRank)
+                    & (lane_base <= target_block)
+                    & (target_block < lane_base + lane_blocks)
+                )
+                & self.kExpertLaneMask
+            )
+            matches = first(matches)
+            if matches != 0:
+                expert = amdgcn_ctz64(matches)
+                tokens = first(group_gather(lane_tokens, expert, 64))
+                block_base = first(group_gather(lane_base, expert, 64))
+                block_in_expert = target_block - block_base
+                return True, Work(
+                    l.full((), 1, l.uint32),
+                    i * 64 + expert,
+                    target_block,
+                    target_block * self.kSortedTokenBlock,
+                    l.minimum(
+                        self.kSortedTokenBlock,
+                        tokens - block_in_expert * self.kSortedTokenBlock,
+                    ),
+                    tile,
+                )
+        return False, self.EmptyWork()

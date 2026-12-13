@@ -23,8 +23,17 @@
 Imports only the vendored ``petit_kernel`` package (no device needed).
 """
 
+from types import SimpleNamespace
+
 import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
+
+
+@pytest.fixture(autouse=True)
+def _petit_switches_off(monkeypatch):
+    # The enumerations below are the default path's: pin the opt-in Petit
+    # switches off whatever the environment sets.
+    monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -95,6 +104,63 @@ def _launch_module():
     return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
 
 
+def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_FUSED_STAGE2=N: calls of 1..N rows a rank launch stage
+    # one with stage two inside, a stage-1 kernel of its own that startup
+    # must compile.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    base_keys = {
+        n: config.variant_key(n, reduce_routes=True)
+        for n in (0, 1, 466, 582, 1024, 1025)
+    }
+    assert all("f12" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/f12" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+
+
+def test_fused_stage2_kernels_replace_stage1_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            b1, b2, bc = adapter.Kernels(True, m64, w8, True)
+            f1, f2, fc = adapter.Kernels(True, m64, w8, True, fuse_stage2=True)
+            assert f1.cache_key != b1.cache_key
+            assert f2.cache_key == b2.cache_key and fc.cache_key == bc.cache_key
+            assert f1.kFuseStage2 and not b1.kFuseStage2
+            # Eight-wave stage-1 tiles run stage two as one block by two W2
+            # tiles a ticket; four-wave ones run stage two's own ticket.
+            assert f1.kStage2Wide == w8 and f1.kNumWarps == (8 if w8 else 4)
+            assert f1.Stage2Epilogue.kTileCols == (512 if w8 else 256)
+            assert f1.Scheduler.kLinear2Tiles % 2 == 0
+            # Stage two's staging and epilogue fit stage one's LDS union.
+            assert f1.kShmWords == b1.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Epilogue.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Input.kInputShmWords
+            # It waits on the same arrival masks over the same 32-row pool.
+            assert f1.kStage1TileCount == b2.kStage1TileCount
+            assert f1.kSortedTokenBlock == b2.kSortedTokenBlock == 32
+            # ... in 32-row blocks also where stage one's tile has 64 rows.
+            assert f1.kStage2BlockRows == b2.kStage2BlockRows == 32
+            assert f1.kRoutesPerBlock == (64 if m64 else 32)
+            assert f1.Stage2Tiles is b2.Stage2Tiles
+
+
 def test_device_views_name_callees_by_configuration() -> None:
     # The compiler names a called device method by its arguments; a
     # configuration's view must name it by the configuration, not by the
@@ -114,3 +180,89 @@ def test_device_views_name_callees_by_configuration() -> None:
         _CompileTimeView(m32.Stage2Tiles).mangle()
         == _CompileTimeView(w8.Stage2Tiles).mangle()
     )
+
+
+class _RecordedLaunch:
+    """A launch stand-in recording each launch's keywords (compile or not)."""
+
+    def __init__(self, name, launches):
+        self.name, self.launches = name, launches
+
+    def warmup(self, *args, **kwargs):
+        self.launches.append((self.name, kwargs))
+
+    def __getitem__(self, grid):
+        return self.warmup
+
+
+@pytest.mark.parametrize("ranks", (4, 8))
+@pytest.mark.parametrize("num_tokens", (1, 466, 600, 1024))
+@pytest.mark.parametrize("fused", (False, True))
+def test_every_stage_launch_reserves_its_lds(
+    monkeypatch, ranks, num_tokens, fused
+) -> None:
+    # The stages address their LDS through raw addresses, so every stage
+    # launch must request its storage (llvm_fn_attrs=raw_lds_attrs, #4809) or
+    # it launches without LDS. The fused stage-1/2 launch runs stage two's
+    # tickets in the same LDS: it reserves the larger of both stages'.
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024 if fused else 0)
+    launches = []
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _RecordedLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    config = _config(ranks, 384, 6, 4096)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=True,
+    )
+    assert adapter.Invoke(params, compile_only=True) == 0
+    stage1, stage2, _ = adapter.Kernels(
+        True,
+        *adapter.Stage1Tile(num_tokens),
+        True,
+        **({"fuse_stage2": True} if fused else {}),
+    )
+
+    def lds_bytes(*kernels):
+        return str((max(k.kShmWords for k in kernels) + 3) // 4 * 16)
+
+    expected = (
+        [("MegaMoEStage12", lds_bytes(stage1, stage2))]
+        if fused
+        else [
+            ("MegaMoEStage1", lds_bytes(stage1)),
+            ("MegaMoEStage2", lds_bytes(stage2)),
+        ]
+    )
+    stages = [(n, kw) for n, kw in launches if n != "MegaMoECombine"]
+    assert [n for n, _ in stages] == [n for n, _ in expected]
+    for (name, kwargs), (_, size) in zip(stages, expected):
+        assert kwargs["llvm_fn_attrs"] == (("amdgpu-lds-size", size),), name
+        assert int(size) >= 16 * 1024, name
+    assert [n for n, _ in launches][-1] == "MegaMoECombine"
