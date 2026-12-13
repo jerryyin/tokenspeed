@@ -687,10 +687,16 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
-    if _petit_launch_module().kFusedStage2MaxTokens:
-        # TOKENSPEED_PETIT_FUSED_STAGE2 names its fused calls' variants too:
-        # the count classes split at its bound and between 0 rows and fused
-        # rows (16 is the first fused count in 0's Triton class).
+    launch = _petit_launch_module()
+    if (
+        launch.kFusedStage2MaxTokens
+        or launch.kPipelinedDispatchMaxTokens
+        or launch.kLogicalInterMaxTokens
+    ):
+        # A decode switch that names its own calls' variants (the fused stage
+        # two, the pipelined dispatch, the logical width) splits the count
+        # classes at its bound and between 0 rows and its rows (16 is the
+        # first such count in 0's Triton class).
         assert set(expected[profile_name]) <= set(counts)
     else:
         assert counts == expected[profile_name]
