@@ -66,6 +66,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kReduceRoutes=True,
         kPipelinedDispatch=False,
         kFinishCombine=False,
+        kZeroFiller=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -81,7 +82,11 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # vLLM's fused EP kernel's (CombineFinish): write-through returns, a
         # finish counter the rank's last CTA signals from, no grid barrier.
         assert kFuseStage2 or not kFuseCombine
+        # kZeroFiller (opt-in, with kFuseCombine and kReduceRoutes): that
+        # combine stores zeros into a padded replay's filler rows of ``out``
+        # (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER).
         assert kFuseCombine or not kFinishCombine
+        assert kFuseCombine and kReduceRoutes or not kZeroFiller
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -89,6 +94,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("fuse_combine", kReduceRoutes) if kFuseCombine else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
             + (("finish_combine",) if kFinishCombine else ())
+            + (("zero_filler",) if kZeroFiller else ())
         )
         self.Config = Config
         for field in (
@@ -150,6 +156,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
         self.kFinishCombine = kFinishCombine
+        self.kZeroFiller = kZeroFiller
         if self.kStage2Wide:
             self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(
                 self.Stage2Tiles, kFinishCombine
@@ -1076,11 +1083,15 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         tid,
         out=None,
         output_row_stride=0,
+        padded_tokens=0,
     ):
         """RunStage1Kernel, then stage two's tickets in the same launch
         (kFuseStage2): RunStage2Kernel's work, each ticket behind its own
         block's stage-1 tiles instead of behind the whole stage-1 launch;
-        with kFuseCombine then the combine into ``out`` (CombineFused)."""
+        with kFuseCombine then the combine into ``out`` (CombineFused, or
+        CombineFinish with kFinishCombine). With kZeroFiller the CTAs first
+        store zeros into rows ``num_tokens`` (the rows dispatched) to
+        ``padded_tokens`` of ``out``."""
         wid, wtid = tid // 64, tid % 64
         workspace = self.Workspace.Initialize(base, rank)
         if self.Workspace.kTrace:
@@ -1136,6 +1147,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         if self.Workspace.kTrace:
             l.barrier()
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 1, 5, tid)
+        if self.kZeroFiller:
+            self.Reducer.ZeroRows(
+                out, num_tokens, padded_tokens, output_row_stride, sm_id, wid, wtid
+            )
         if self.kFinishCombine:
             self.CombineFinish(
                 workspace,
@@ -1202,11 +1217,29 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 class MegaMoECombineKernel(DeviceTemplate):
     kNumSMs, kNumWarps, kThreads, kOutputHandoffGridSyncIndex = 128, 8, 512, 4
 
-    def __init__(self, Config, kReduceRoutes):
-        self._key = (Config.cache_key, kReduceRoutes)
+    def __init__(self, Config, kReduceRoutes, kZeroFiller=False):
+        # kZeroFiller (opt-in, TOKENSPEED_PETIT_COMBINE_ZERO_FILLER): the
+        # launch also stores zeros into a padded replay's filler rows
+        # (ZeroFiller, before Run's handoff), MegaMoECombine calling both.
+        assert kReduceRoutes or not kZeroFiller
+        self._key = (Config.cache_key, kReduceRoutes) + (
+            ("zero_filler",) if kZeroFiller else ()
+        )
+        self.kZeroFiller = kZeroFiller
         self.Config, self.Workspace = Config, MegaMoEWorkspace(Config)
         self.Reducer = SourceRouteReducer(
             Config, self.kNumSMs, self.kThreads, kReduceRoutes
+        )
+
+    @device_method
+    def ZeroFiller(self, out, num_tokens, padded_tokens, output_row_stride, sm_id, tid):
+        """Store zeros into rows ``num_tokens`` (the rows stage one
+        dispatched) to ``padded_tokens`` of ``out``: a padded graph replay's
+        filler rows, which Run does not write. They need no peer, so the
+        stores go out before Run's grid sync and handoff."""
+        wid, wtid = tid // 64, tid % 64
+        self.Reducer.ZeroRows(
+            out, num_tokens, padded_tokens, output_row_stride, sm_id, wid, wtid
         )
 
     @device_method
@@ -1408,6 +1441,50 @@ def _stage12_combine(
 
 
 @g.jit
+def _stage12_combine_zero(
+    Kernel: l.constexpr,
+    w13,
+    scales_w13,
+    num_tokens,
+    padded_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    out,
+    output_row_stride,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    shm,
+    sm_id,
+    tid,
+):
+    Kernel.RunStage12Kernel(
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+        out,
+        output_row_stride,
+        padded_tokens,
+    )
+
+
+@g.jit
 def _stage2(Kernel: l.constexpr, w2, scales_w2, w2_bias, base, rank, shm, sm_id, tid):
     Kernel.RunStage2Kernel(None, w2, scales_w2, 0, w2_bias, base, rank, shm, sm_id, tid)
 
@@ -1423,6 +1500,22 @@ def _combine(
     sm_id,
     tid,
 ):
+    Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
+
+
+@g.jit
+def _combine_zero(
+    Kernel: l.constexpr,
+    out,
+    num_tokens,
+    padded_tokens,
+    output_row_stride,
+    base,
+    rank,
+    sm_id,
+    tid,
+):
+    Kernel.ZeroFiller(out, num_tokens, padded_tokens, output_row_stride, sm_id, tid)
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
@@ -1555,8 +1648,9 @@ def MegaMoEStage12Combine(
     """MegaMoEStage12 with MegaMoECombine in the same launch (opt-in, Kernel
     built with kFuseStage2 and kFuseCombine): one launch a layer. ``out`` and
     ``output_row_stride`` are MegaMoECombine's; only the first
-    num_tokens * live // padded rows are written. Launch Kernel.kNumSMs CTAs
-    on every rank, including ranks with no tokens; no combine follows.
+    num_tokens * live // padded rows are written (with Kernel.kZeroFiller the
+    rest are zeroed). Launch Kernel.kNumSMs CTAs on every rank, including
+    ranks with no tokens; no combine follows.
     """
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
@@ -1567,26 +1661,49 @@ def MegaMoEStage12Combine(
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
-    _stage12_combine(
-        Kernel,
-        w13,
-        scales_w13,
-        _live_rows(num_tokens, live_rows),
-        w13_bias,
-        w2,
-        scales_w2,
-        w2_bias,
-        out,
-        output_row_stride,
-        base,
-        rank,
-        input_tokens,
-        input_topk_ids,
-        input_topk_weights,
-        shm,
-        l.program_id(0).to(l.uint32),
-        tid,
-    )
+    if Kernel.kZeroFiller:
+        _stage12_combine_zero(
+            Kernel,
+            w13,
+            scales_w13,
+            _live_rows(num_tokens, live_rows),
+            num_tokens,
+            w13_bias,
+            w2,
+            scales_w2,
+            w2_bias,
+            out,
+            output_row_stride,
+            base,
+            rank,
+            input_tokens,
+            input_topk_ids,
+            input_topk_weights,
+            shm,
+            l.program_id(0).to(l.uint32),
+            tid,
+        )
+    else:
+        _stage12_combine(
+            Kernel,
+            w13,
+            scales_w13,
+            _live_rows(num_tokens, live_rows),
+            w13_bias,
+            w2,
+            scales_w2,
+            w2_bias,
+            out,
+            output_row_stride,
+            base,
+            rank,
+            input_tokens,
+            input_topk_ids,
+            input_topk_weights,
+            shm,
+            l.program_id(0).to(l.uint32),
+            tid,
+        )
     storage._keep_alive()
 
 
@@ -1629,7 +1746,8 @@ def MegaMoECombine(
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
 
     Only the rows stage one dispatched (num_tokens * live // padded, with
-    (live, padded) the int32 pair at live_rows) are written.
+    (live, padded) the int32 pair at live_rows) are written; with
+    Kernel.kZeroFiller the others (a padded replay's filler rows) are zeroed.
 
     Launch Kernel.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
@@ -1639,16 +1757,29 @@ def MegaMoECombine(
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
     ).to(l.uint32)
-    _combine(
-        Kernel,
-        out,
-        _live_rows(num_tokens, live_rows),
-        output_row_stride,
-        base,
-        rank,
-        l.program_id(0).to(l.uint32),
-        tid,
-    )
+    if Kernel.kZeroFiller:
+        _combine_zero(
+            Kernel,
+            out,
+            _live_rows(num_tokens, live_rows),
+            num_tokens,
+            output_row_stride,
+            base,
+            rank,
+            l.program_id(0).to(l.uint32),
+            tid,
+        )
+    else:
+        _combine(
+            Kernel,
+            out,
+            _live_rows(num_tokens, live_rows),
+            output_row_stride,
+            base,
+            rank,
+            l.program_id(0).to(l.uint32),
+            tid,
+        )
 
 
 class MegaMoETracePingKernel(DeviceTemplate):

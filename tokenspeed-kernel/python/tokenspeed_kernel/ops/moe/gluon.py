@@ -4196,7 +4196,10 @@ def gluon_petit_mxfp4_megamoe_apply(
         output = x.new_empty((num_tokens, profile.model_dim))
         # Before the launches: a trace then books the zeroing to the routed
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
-        _zero_filler_rows(output, num_tokens)
+        # With TOKENSPEED_PETIT_COMBINE_ZERO_FILLER the Combine (separate or
+        # fused) zeroes the filler rows itself, in its own grid.
+        if not _import_petit_kernel().ops.mega_moe_combine_zero_filler():
+            _zero_filler_rows(output, num_tokens)
     direct = None
     direct_routes = _direct_routes_on(workspace.config)
     fused_quant = _fused_quant_rows(workspace.config)

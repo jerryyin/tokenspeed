@@ -185,6 +185,22 @@ def _finish_combine() -> bool:
 kFinishCombine = _finish_combine()
 
 
+def _combine_zero_filler() -> bool:
+    """``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1`` (read once at import): the
+    combine that sums each token's routes (``MegaMoECombine``, or the fused
+    combine of TOKENSPEED_PETIT_FUSED_COMBINE) also stores zeros into the
+    output's filler rows, ``num_tokens * live // padded`` to ``num_tokens``,
+    of a padded graph replay, in its own grid before it waits for the peers,
+    so TokenSpeed no longer launches ``_zero_padded_moe_rows_kernel`` before
+    each finalized Petit call (``MegaMoECombineZeroFiller``). The live rows
+    and the zeros are bit-identical to that kernel's. Off (the default)
+    launches exactly the old kernels."""
+    return os.environ.get("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER", "0") == "1"
+
+
+kCombineZeroFiller = _combine_zero_filler()
+
+
 def _pipelined_dispatch_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
     at most N rows a rank launch a stage-1 kernel (any of MegaMoEStage1,
@@ -386,11 +402,14 @@ class MegaMoESolutionAdapter:
         pipelined_dispatch=False,
         compute_inter=0,
         finish_combine=False,
+        zero_filler=False,
     ):
         # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
         # finish_combine (TOKENSPEED_PETIT_FUSED_COMBINE=2, with fuse_combine):
         # the fused combine ends with vLLM's finish handoff.
+        # zero_filler (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER, reduced routes
+        # only): the combine, fused or not, zeroes a padded replay's filler rows.
         Config = (
             self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
         )
@@ -414,10 +433,15 @@ class MegaMoESolutionAdapter:
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
+        combine_kw = {}
+        if zero_filler and reduce_routes:
+            combine_kw["kZeroFiller"] = True
+            if fuse_combine:
+                stage1_kw["kZeroFiller"] = True
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Stage2, external),
-            MegaMoECombineKernel(self.Config, reduce_routes),
+            MegaMoECombineKernel(self.Config, reduce_routes, **combine_kw),
         )
 
     @cache
@@ -480,6 +504,13 @@ class MegaMoESolutionAdapter:
         (``TOKENSPEED_PETIT_FUSED_COMBINE=2``)."""
         return kFinishCombine and self.FusedCombine(num_tokens)
 
+    def CombineZeroFiller(self, num_tokens, reduce_routes):
+        """Whether a call's combine zeroes a padded replay's filler rows
+        (``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1``): every call that sums
+        its tokens' routes, fused or not, at any row count (eager calls run
+        at (1, 1), where there are none)."""
+        return kCombineZeroFiller and bool(reduce_routes)
+
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
         rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
@@ -538,6 +569,9 @@ class MegaMoESolutionAdapter:
             stage2_kw["fuse_combine"] = True
             if self.FinishCombine(p.num_tokens):
                 stage2_kw["finish_combine"] = True
+        zero_filler = self.CombineZeroFiller(p.num_tokens, p.reduce_routes)
+        if zero_filler:
+            stage2_kw["zero_filler"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
@@ -725,6 +759,13 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter.FusedStage2(int(num_tokens)):
         return "fused"
     return "m64" if adapter.Stage2M64(int(num_tokens)) else "m32"
+
+
+def MegaMoECombineZeroFiller():
+    """Whether the combine of every finalized (reduced) call zeroes a padded
+    replay's filler rows itself (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER), so the
+    caller need not."""
+    return bool(kCombineZeroFiller)
 
 
 def MegaMoEPipelinedDispatch(solution_id, num_tokens):

@@ -236,6 +236,34 @@ class SourceRouteReducer(DeviceTemplate):
         )
 
     @device_method
+    def ZeroRows(
+        self, output, first_row, end_row, output_row_stride, sm_id, wid, wtid
+    ):
+        """Store zeros into rows ``first_row`` to ``end_row`` (not included)
+        of ``output``, 16 bytes a thread over the whole grid, rows of
+        ``output_row_stride`` BF16 elements (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER:
+        a padded graph replay's filler rows, which Run does not write). The
+        bytes are those ``_zero_padded_moe_rows_kernel`` stores (BF16 +0.0)."""
+        first_row = (l.full((), 0, l.uint32) + first_row).to(l.uint32)
+        end_row = (l.full((), 0, l.uint32) + end_row).to(l.uint32)
+        output_row_stride = (l.full((), 0, l.uint32) + output_row_stride).to(l.uint32)
+        kWarpsPerBlock: l.constexpr = self.kThreads // 64
+        kGridThreads: l.constexpr = self.kNumSMs * self.kThreads
+        vecs = (end_row - l.minimum(first_row, end_row)) * self.kVecCols
+        thread = (sm_id * kWarpsPerBlock + wid) * 64 + wtid
+        zero = wtid * 0
+        for vec_base in range(0, vecs, kGridThreads):
+            index = vec_base + thread
+            row = first_row + index // self.kVecCols
+            vec_col = index % self.kVecCols
+            store_vector4(
+                output.to(l.pointer_type(l.uint32))
+                + (row * (output_row_stride // self.kElementsPerVec) + vec_col) * 4,
+                (zero, zero, zero, zero),
+                index < vecs,
+            )
+
+    @device_method
     def Run(self, workspace, output, num_tokens, output_row_stride, sm_id, wid, wtid):
         num_tokens = (l.full((), 0, l.uint32) + num_tokens).to(l.uint32)
         output_row_stride = (l.full((), 0, l.uint32) + output_row_stride).to(l.uint32)

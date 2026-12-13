@@ -10,6 +10,7 @@ from lib.moe.rocm.mega_moe import DecodeModesDefault as mega_moe_decode_modes_de
 from lib.moe.rocm.mega_moe import (
     kDecodeModesDefaultRows as mega_moe_decode_modes_default_rows,
 )
+from lib.moe.rocm.mega_moe import MegaMoECombineZeroFiller as mega_moe_combine_zero_filler
 from lib.moe.rocm.mega_moe.workspace import (
     MegaMoEWorkspaceTooLarge as MegaMoeWorkspaceTooLarge,
 )

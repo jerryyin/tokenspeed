@@ -1464,7 +1464,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     (the dispatch's producer blocks push one row a wave, each row loaded
     ahead of the previous row's stores) and TOKENSPEED_PETIT_LOGICAL_INTER
     (stages one and two compute only the logical 2,304 intermediate columns
-    of the zero-padded 2,560), alone and together, must equal the
+    of the zero-padded 2,560) and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER (the
+    combine, its own launch or fused, zeroes a padded replay's filler rows
+    instead of TokenSpeed's zeroing launch), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1500,36 +1502,38 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES,
     # TOKENSPEED_PETIT_FUSED_QUANT row bound, TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
     # TOKENSPEED_PETIT_FUSED_COMBINE, TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound,
-    # TOKENSPEED_PETIT_LOGICAL_INTER row bound, TOKENSPEED_PETIT_FUSED_COMBINE=2)
+    # TOKENSPEED_PETIT_LOGICAL_INTER row bound, TOKENSPEED_PETIT_FUSED_COMBINE=2,
+    # TOKENSPEED_PETIT_COMBINE_ZERO_FILLER)
+    f12pdli = (0, True, capacity, capacity, False, capacity, capacity)
     variants = {
-        "default": (0, False, 0, 0, False, 0, 0, False),
-        "stage2_m64": (capacity, False, 0, 0, False, 0, 0, False),
-        "direct_routes": (0, True, 0, 0, False, 0, 0, False),
-        "fused_quant": (0, False, capacity, 0, False, 0, 0, False),
-        "all": (capacity, True, capacity, 0, False, 0, 0, False),
-        "fused_stage2": (0, False, 0, capacity, False, 0, 0, False),
-        "fused_combine": (0, False, 0, capacity, True, 0, 0, False),
-        "fused_all": (capacity, True, capacity, capacity, True, 0, 0, False),
-        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0, False),
-        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0, False),
-        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0, False),
-        "logical_inter": (0, False, 0, 0, False, 0, capacity, False),
-        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity, False),
-        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity, False),
+        "default": (0, False, 0, 0, False, 0, 0, False, False),
+        "stage2_m64": (capacity, False, 0, 0, False, 0, 0, False, False),
+        "direct_routes": (0, True, 0, 0, False, 0, 0, False, False),
+        "fused_quant": (0, False, capacity, 0, False, 0, 0, False, False),
+        "all": (capacity, True, capacity, 0, False, 0, 0, False, False),
+        "fused_stage2": (0, False, 0, capacity, False, 0, 0, False, False),
+        "fused_combine": (0, False, 0, capacity, True, 0, 0, False, False),
+        "fused_all": (capacity, True, capacity, capacity, True, 0, 0, False, False),
+        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0, False, False),
+        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0, False, False),
+        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0)
+        + (False, False),
+        "logical_inter": (0, False, 0, 0, False, 0, capacity, False, False),
+        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity)
+        + (False, False),
+        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity)
+        + (False, False),
         # The served set f12pdli (r5-trace4).
-        "logical_pipelined_fused_p3": (
-            0,
-            True,
-            capacity,
-            capacity,
-            False,
-            capacity,
-            capacity,
-            False,
-        ),
-        "fused_finish": (0, False, 0, capacity, True, 0, 0, True),
+        "logical_pipelined_fused_p3": f12pdli + (False, False),
+        "fused_finish": (0, False, 0, capacity, True, 0, 0, True, False),
         # f12pdli with TOKENSPEED_PETIT_FUSED_COMBINE=2.
-        "f12pdli_finish": (0, True, capacity, capacity, True, capacity, capacity, True),
+        "f12pdli_finish": f12pdli[:4] + (True,) + f12pdli[5:] + (True, False),
+        "zero_filler": (0, False, 0, 0, False, 0, 0, False, True),
+        "fused_combine_zero": (0, False, 0, capacity, True, 0, 0, False, True),
+        # f12pdli with TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1.
+        "f12pdli_zero": f12pdli + (False, True),
+        # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2.
+        "f12pdli_finish_zero": f12pdli[:4] + (True,) + f12pdli[5:] + (True, True),
     }
     initial = (
         module.kStage2M64MaxTokens,
@@ -1540,6 +1544,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kPipelinedDispatchMaxTokens,
         module.kLogicalInterMaxTokens,
         module.kFinishCombine,
+        module.kCombineZeroFiller,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1593,6 +1598,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     pipelined,
                     logical,
                     finish,
+                    zero,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1602,6 +1608,8 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kPipelinedDispatchMaxTokens = pipelined
                     module.kLogicalInterMaxTokens = logical
                     module.kFinishCombine = finish
+                    module.kCombineZeroFiller = zero
+                    assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -1718,6 +1726,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kPipelinedDispatchMaxTokens,
             module.kLogicalInterMaxTokens,
             module.kFinishCombine,
+            module.kCombineZeroFiller,
         ) = initial
     assert pair.tolist() == [1, 1]
 

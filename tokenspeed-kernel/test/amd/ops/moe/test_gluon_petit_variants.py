@@ -35,6 +35,7 @@ def _stage2_m64_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kFusedCombine", False)
     monkeypatch.setattr(_launch_module(), "kFinishCombine", False)
+    monkeypatch.setattr(_launch_module(), "kCombineZeroFiller", False)
     monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
 
@@ -282,6 +283,66 @@ def test_finish_combine_switch(monkeypatch) -> None:
     with pytest.raises(AssertionError):
         module.MegaMoETwoStageCommComputeKernel(
             adapter.Config, True, kFuseStage2=True, kFinishCombine=True
+        )
+
+
+def test_combine_zero_filler_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1: the combine of every reduced
+    # call, its own launch or fused, zeroes a padded replay's filler rows, so
+    # TokenSpeed skips its zeroing launch. It splits no count class (startup
+    # compiles the same counts, each with its zeroing combine); route calls
+    # (unreduced) keep their kernels.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    config = _config(8, 384, 6, 4096)
+    counts = config.variant_token_counts()
+    keys = {n: config.variant_key(n) for n in (0, 1, 466, 1025)}
+    assert ops.mega_moe_combine_zero_filler() is False
+    monkeypatch.setattr(module, "kCombineZeroFiller", True)
+    assert ops.mega_moe_combine_zero_filler() is True
+    assert config.variant_token_counts() == counts
+    assert {n: config.variant_key(n) for n in keys} == keys
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    assert adapter.CombineZeroFiller(466, True)
+    assert adapter.CombineZeroFiller(0, True)
+    assert not adapter.CombineZeroFiller(466, False)
+    for reduce in (True, False):
+        s1, s2, cc = adapter.Kernels(True, True, True, reduce)
+        z1, z2, zc = adapter.Kernels(True, True, True, reduce, zero_filler=True)
+        assert not cc.kZeroFiller and zc.kZeroFiller == reduce
+        assert (zc.cache_key != cc.cache_key) == reduce
+        assert (z1.cache_key, z2.cache_key) == (s1.cache_key, s2.cache_key)
+        assert not z1.kZeroFiller
+        for finish in (False, True):
+            f1, _, fc = adapter.Kernels(
+                True,
+                True,
+                True,
+                reduce,
+                fuse_stage2=True,
+                fuse_combine=True,
+                finish_combine=finish,
+            )
+            g1, _, gc = adapter.Kernels(
+                True,
+                True,
+                True,
+                reduce,
+                fuse_stage2=True,
+                fuse_combine=True,
+                finish_combine=finish,
+                zero_filler=True,
+            )
+            assert not f1.kZeroFiller and g1.kZeroFiller == reduce
+            assert (g1.cache_key != f1.cache_key) == reduce
+            assert g1.kFinishCombine == finish
+            assert gc.kZeroFiller == reduce
+    with pytest.raises(AssertionError):
+        module.MegaMoECombineKernel(adapter.Config, False, kZeroFiller=True)
+    with pytest.raises(AssertionError):
+        module.MegaMoETwoStageCommComputeKernel(
+            adapter.Config, True, kFuseStage2=True, kZeroFiller=True
         )
 
 
