@@ -709,11 +709,16 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
     launch = _petit_launch_module()
-    if launch.kStage2M64MaxTokens or launch.kFusedStage2MaxTokens:
+    if (
+        launch.kStage2M64MaxTokens
+        or launch.kFusedStage2MaxTokens
+        or launch.kLogicalInterMaxTokens
+    ):
         # TOKENSPEED_PETIT_STAGE2_M64 names its paired calls' variants too: the
         # count classes split at its bound and between 0 rows and paired rows
         # (16 is the first paired count in 0's Triton class); likewise
-        # TOKENSPEED_PETIT_FUSED_STAGE2's fused calls.
+        # TOKENSPEED_PETIT_FUSED_STAGE2's fused calls and
+        # TOKENSPEED_PETIT_LOGICAL_INTER's logical-width ones.
         assert set(expected[profile_name]) <= set(counts)
     else:
         assert counts == expected[profile_name]
