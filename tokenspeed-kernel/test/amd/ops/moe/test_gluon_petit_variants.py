@@ -85,3 +85,32 @@ def test_routes_beyond_2gb_are_compiled() -> None:
     counts = (0, 1, 2, 480, 481, 512, 513, 1008, 1009)
     assert config.variant_token_counts(reduce_routes=True) == counts
     assert config.variant_token_counts(reduce_routes=False) == (*counts, 34953, 34960)
+
+
+def _launch_module():
+    import sys
+
+    import lib.moe.rocm.mega_moe as forwarding
+
+    return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
+
+
+def test_device_views_name_callees_by_configuration() -> None:
+    # The compiler names a called device method by its arguments; a
+    # configuration's view must name it by the configuration, not by the
+    # view's address (which a later view of another configuration can reuse
+    # within one compile, making the module reuse the wrong function).
+    module = _launch_module()
+    from lib.tal.device import _CompileTimeView
+
+    config = _config(8, 384, 6, 4096)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    m32, _, _ = adapter.Kernels(True, False, False, True)
+    w8, _, _ = adapter.Kernels(True, True, True, True)
+    first = _CompileTimeView(m32.Stage1Tiles).mangle()
+    assert first == _CompileTimeView(m32.Stage1Tiles).mangle()
+    assert first != _CompileTimeView(w8.Stage1Tiles).mangle()
+    assert (
+        _CompileTimeView(m32.Stage2Tiles).mangle()
+        == _CompileTimeView(w8.Stage2Tiles).mangle()
+    )
