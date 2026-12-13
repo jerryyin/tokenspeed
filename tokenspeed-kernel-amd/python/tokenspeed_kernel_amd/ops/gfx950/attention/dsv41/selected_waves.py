@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Eight-wave DeepSeek V4.1 selected attention for GFX950 (opt-in).
+"""Eight-wave DeepSeek V4.1 selected attention for GFX950.
 
 The work decomposition follows the 64-head sparse MLA decode of the
 Apache-2.0 amd-kernels package (``attention/sparse_mla_decode_fp8kv_h64_d512_rot64``,
@@ -51,8 +51,11 @@ What differs from ``selected.py``'s all-heads pass:
   kernel only for 64-head blocks.
 - A row with no selected key loads no query and no key and stores zeros.
 
-Opt-in: ``launch_gluon_dsv41_selected_attention_gfx950`` takes it only with
-``waves=True`` or ``TOKENSPEED_DSV41_SELECTED_WAVES=1``.
+``launch_gluon_dsv41_selected_attention_gfx950`` takes it with ``waves=True``
+or ``TOKENSPEED_DSV41_SELECTED_WAVES=1``, and by default wherever its FP8
+operand mode is on (``TOKENSPEED_DSV41_SELECTED_FP8``, on unless "0"): the
+FP8 mode is the default decode attention where the plan admits the shape,
+and the BF16 mode below stays opt-in (``waves=True`` with ``fp8=False``).
 
 With ``Q_ROPE`` (the RoPE width; the launcher's ``query_cos_sin``) the grid
 kernel also rotates the queries' RoPE tail in its prologue, bit for bit as the
@@ -1175,7 +1178,7 @@ def _waves_row(
 
 
 # ---------------------------------------------------------------------------
-# FP8 operand mode of the eight-wave row pass (opt-in: FP8=1).
+# FP8 operand mode of the eight-wave row pass (FP8=1; the launcher's default).
 #
 # The operands are those of vLLM's ROCm sparse MLA decode
 # (amd-kernels ``sparse_mla_decode_fp8kv_h64_d512_rot64/kernel_hg.py``, the

@@ -65,6 +65,21 @@ def test_fused_gluon_is_selected_on_supported_amd(op, traits):
     assert _selected_name(op, traits) == f"gluon_{op}_{arch}"
 
 
+@contextlib.contextmanager
+def _four_wave_kernel():
+    """Hold gfx950's launches that pass no ``waves`` on the four-wave kernel,
+    the launch's default before the FP8 eight-wave mode became it, so a case
+    that checks it within BF16 tolerances keeps testing it; elsewhere, and
+    on gfx1250, nothing changes."""
+    if not current_platform().is_cdna4:
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    with selected.use_selected_waves(False):
+        yield
+
+
 def _make_cache(x, fmt):
     width = {"swa": 528, "global": 288}[fmt]
     cache = torch.zeros(
@@ -318,6 +333,14 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
     q, sink = _padded_query(tokens, real_heads, heads, device, 11)
     expected = _gather_softmax(q, sink, segments).bfloat16()
     (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+    with _four_wave_kernel():
+        _check_decode_shape(
+            q, sink, segments, expected, tokens, device, with_rope
+        )
+
+
+def _check_decode_shape(q, sink, segments, expected, tokens, device, with_rope):
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
     out = dsv41.selected_attention(
         q,
         swa,
@@ -425,16 +448,17 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
             **rope,
         )
 
-    for tokens in (1, 24, 96, 192):
-        run(tokens)
     rows = (2, 5, 16, 17, 32, 33, 64, 150, 191)
     if platform.is_cdna5:
         # From 257 rows a row runs one split, which must reuse the kernel
         # compiled for split launches.
         rows += (257, 320)
-    with assert_no_triton_compile(*kernels):
-        for tokens in rows:
+    with _four_wave_kernel():
+        for tokens in (1, 24, 96, 192):
             run(tokens)
+        with assert_no_triton_compile(*kernels):
+            for tokens in rows:
+                run(tokens)
     torch.cuda.synchronize()
 
 
@@ -484,18 +508,62 @@ def test_selected_waves_plan(heads, swa_width, global_width, plan):
     assert selected.selected_waves_plan(heads, swa_width, global_width) == plan
 
 
-def test_selected_waves_switch_is_off_by_default():
-    selected, _ = _gfx950_selected()
+def _env_switch(name, unset):
+    """A switch's import-time value: "1" on, any other value off, ``unset``
+    when the variable is not set (selected._env_switch's rule)."""
     import os
 
-    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_WAVES", "0") == "1"
+    value = os.environ.get(name)
+    return unset if value is None else value == "1"
+
+
+def test_selected_waves_switch_follows_the_fp8_mode_by_default():
+    """Unset, the eight-wave kernel runs where the FP8 mode is on (None);
+    "1" / "0" (and the block override) take it or the four-wave kernel."""
+    selected, _ = _gfx950_selected()
+    expected = _env_switch("TOKENSPEED_DSV41_SELECTED_WAVES", None)
     assert selected._waves_default is expected
     with selected.use_selected_waves(True):
         assert selected._waves_default is True
         with selected.use_selected_waves(False):
             assert selected._waves_default is False
+            with selected.use_selected_waves(None):
+                assert selected._waves_default is None
+            assert selected._waves_default is False
         assert selected._waves_default is True
     assert selected._waves_default is expected
+
+
+@pytest.mark.parametrize(
+    ("waves_switch", "fp8_switch", "expected"),
+    [
+        # Unset: the eight-wave kernel exactly where its FP8 mode is on.
+        (None, True, ("waves", {"FP8": 1})),
+        (None, False, ("four", {})),
+        (True, True, ("waves", {"FP8": 1})),
+        (True, False, ("waves", {})),  # the opt-in BF16 eight-wave kernel
+        (False, True, ("four", {})),
+        (False, False, ("four", {})),
+    ],
+)
+def test_selected_waves_and_fp8_switches_pick_the_kernel(
+    monkeypatch, waves_switch, fp8_switch, expected
+):
+    """A launch that passes no waves / fp8 takes the kernel the two switches
+    give: by default (waves unset, FP8 on) the FP8 eight-wave kernel."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(705, 64, True, True)
+    with selected.use_selected_waves(waves_switch), selected.use_selected_fp8(
+        fp8_switch
+    ):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope)
+    short = {
+        "gluon_dsv41_selected_attention_waves_gfx950": "waves",
+        "gluon_dsv41_selected_attention_gfx950": "four",
+    }
+    name, _, kwargs, _ = launches[0]
+    assert (short[name], {k: v for k, v in kwargs.items() if k == "FP8"}) == expected
 
 
 class _HostTensor(torch.Tensor):
@@ -654,7 +722,9 @@ def test_selected_waves_compiles_at_two_waves_a_simd(
         monkeypatch, selected, selected_waves, compile_kernels=True
     )
     args, rope = _host_decode_args(rows, 64, with_global, with_rope)
-    selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, waves=True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, waves=True, fp8=False
+    )
     name, _, _, compiled = launches[0]
     assert name == "gluon_dsv41_selected_attention_waves_gfx950"
     asm = compiled.asm["amdgcn"]
@@ -666,7 +736,9 @@ def test_selected_waves_compiles_at_two_waves_a_simd(
     assert "s_waitcnt vmcnt(5)" in asm
 
 
-def _launch_selected(q, sink, segments, waves, rope=None):
+def _launch_selected(q, sink, segments, waves, rope=None, fp8=None):
+    """The eight-wave kernel (waves=True) in the operand mode ``fp8`` picks
+    (None: the FP8 switch's), or the four-wave kernel (waves=False)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
     (swa, swa_slots, swa_lens, _), *rest = segments
@@ -691,6 +763,7 @@ def _launch_selected(q, sink, segments, waves, rope=None):
         None,
         **(rope or {}),
         waves=waves,
+        fp8=fp8,
     )
 
 
@@ -766,7 +839,7 @@ def test_selected_waves_matches_reference_and_four_wave(
             lens[live:] = 0
     q, sink = _padded_query(tokens, heads, heads, device, 19)
     expected = _gather_softmax(q, sink, segments).bfloat16()
-    out = _launch_selected(q, sink, segments, True, None)
+    out = _launch_selected(q, sink, segments, True, None, fp8=False)
     four = _launch_selected(q, sink, segments, False, None)
     torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
     torch.testing.assert_close(out, four, rtol=0.008, atol=0.001)
@@ -778,7 +851,7 @@ def test_selected_waves_matches_reference_and_four_wave(
         ).to(device)
         cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
         rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
-        rotated = _launch_selected(q, sink, segments, True, rope)
+        rotated = _launch_selected(q, sink, segments, True, rope, fp8=False)
         rotated_four = _launch_selected(q, sink, segments, False, rope)
         # The launch rotates its own BF16 output: unrotated dims bit-equal to
         # the plain launch, the tail as rope_inplace of it.
@@ -819,6 +892,7 @@ def test_selected_waves_no_recompile_across_rows():
             cut,
             True,
             {k: (v[:rows] if k == "rope_positions" else v) for k, v in rope.items()},
+            fp8=False,
         )
 
     for rows in (6, 768):
@@ -857,9 +931,9 @@ def _launch_selected_into(q, sink, segments, out, rope):
     )
 
 
-# The default (non-opt-in) kernel alone against the torch reference on the
-# eight-wave tests' shapes and tolerances, so a tolerance failure there can be
-# placed on the kernel each tree serves by default.
+# The four-wave kernel (the default before the FP8 eight-wave mode) alone
+# against the torch reference on the eight-wave tests' shapes and tolerances,
+# so a tolerance failure there can be placed on it.
 
 
 def _rope_pairs_close(actual, expected, rope_dim, rtol, atol):
@@ -877,13 +951,15 @@ def _rope_pairs_close(actual, expected, rope_dim, rtol, atol):
 
 
 def _launch_default(q, sink, segments, rope=None):
+    """The four-wave kernel (waves=False): the launch's default before the
+    FP8 eight-wave mode became it."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
     (swa, swa_slots, swa_lens, _), *rest = segments
     glob, global_slots, global_lens = (rest[0][:3]) if rest else (None, None, None)
     return selected.launch_gluon_dsv41_selected_attention_gfx950(
         q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
-        512**-0.5, None, 256, None, None, None, **(rope or {}),
+        512**-0.5, None, 256, None, None, None, **(rope or {}), waves=False,
     )
 
 
@@ -949,11 +1025,9 @@ def test_default_selected_matches_reference_on_waves_shapes(
 # against the torch reference.
 
 
-def test_selected_fp8_switch_is_off_by_default():
+def test_selected_fp8_switch_is_on_by_default():
     selected, _ = _gfx950_selected()
-    import os
-
-    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8", "0") == "1"
+    expected = _env_switch("TOKENSPEED_DSV41_SELECTED_FP8", True)
     assert selected._fp8_default is expected
     with selected.use_selected_fp8(True):
         assert selected._fp8_default is True
@@ -974,13 +1048,16 @@ def test_selected_fp8_switch_is_off_by_default():
 )
 def test_selected_fp8_dispatch(monkeypatch, waves, fp8, expected):
     """fp8=True sends the eight-wave grid kernel FP8=1 and nothing else; the
-    switch does not reach the four-wave kernel."""
+    switch does not reach the four-wave kernel. fp8=None follows the switch,
+    held off here (test_selected_waves_and_fp8_switches_pick_the_kernel has
+    it on)."""
     selected, selected_waves = _gfx950_selected()
     launches = _record_launches(monkeypatch, selected, selected_waves)
     args, rope = _host_decode_args(768, 64, True, True)
-    selected.launch_gluon_dsv41_selected_attention_gfx950(
-        *args, **rope, waves=waves, fp8=fp8
-    )
+    with selected.use_selected_fp8(False):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, waves=waves, fp8=fp8
+        )
     name, _, kwargs, _ = launches[0]
     if expected is None:
         assert "FP8" not in kwargs
@@ -1271,15 +1348,18 @@ def test_selected_fp8_probes_match_emulation(fmt, kind, positions):
 # bit-identical to it.
 
 
-def test_selected_fp8_early_loads_switch_is_off_by_default():
+def test_selected_fp8_early_loads_switch_is_on_over_v41_rows_by_default():
+    """Unset (None) the early loads are on over the V4.1 rows and off over
+    E4M3 rows (test_selected_e4m3_dispatch); "1" / "0" set both."""
     selected, _ = _gfx950_selected()
-    import os
-
-    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS", "0") == "1"
+    expected = _env_switch("TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS", None)
     assert selected._fp8_early_loads_default is expected
     with selected.use_selected_fp8_early_loads(True):
         assert selected._fp8_early_loads_default is True
         with selected.use_selected_fp8_early_loads(False):
+            assert selected._fp8_early_loads_default is False
+            with selected.use_selected_fp8_early_loads(None):
+                assert selected._fp8_early_loads_default is None
             assert selected._fp8_early_loads_default is False
         assert selected._fp8_early_loads_default is True
     assert selected._fp8_early_loads_default is expected
@@ -1296,13 +1376,47 @@ def test_selected_fp8_early_loads_switch_is_off_by_default():
 )
 def test_selected_fp8_early_loads_dispatch(monkeypatch, fp8, early, expected):
     """fp8_early_loads reaches the eight-wave grid kernel as FP8_EARLY_LOADS,
-    and only with the FP8 mode."""
+    and only with the FP8 mode (None follows the switch, held off here; the
+    branch DMAs held off)."""
     selected, selected_waves = _gfx950_selected()
     launches = _record_launches(monkeypatch, selected, selected_waves)
     args, rope = _host_decode_args(705, 64, True, True)
-    selected.launch_gluon_dsv41_selected_attention_gfx950(
-        *args, **rope, waves=True, fp8=fp8, fp8_early_loads=early
-    )
+    with selected.use_selected_fp8_early_loads(
+        False
+    ), selected.use_selected_fp8_branch_dma(False):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, waves=True, fp8=fp8, fp8_early_loads=early
+        )
+    name, _, kwargs, _ = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert {k: v for k, v in kwargs.items() if k.startswith("FP8")} == expected
+
+
+@pytest.mark.parametrize(
+    ("early_switch", "branch_switch", "expected"),
+    [
+        # The switches' defaults when unset: both steps on over V4.1 rows.
+        (None, True, {"FP8": 1, "FP8_EARLY_LOADS": True, "FP8_BRANCH_DMA": True}),
+        (True, False, {"FP8": 1, "FP8_EARLY_LOADS": True}),
+        (False, True, {"FP8": 1, "FP8_BRANCH_DMA": True}),
+        (False, False, {"FP8": 1}),
+    ],
+)
+def test_selected_fp8_steps_follow_their_switches(
+    monkeypatch, early_switch, branch_switch, expected
+):
+    """A launch that passes no step keyword takes the switches' values: with
+    the early loads unset (None) and the branch DMAs on, as an environment
+    without the variables gives, both steps reach the FP8 mode."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_decode_args(705, 64, True, True)
+    with selected.use_selected_fp8_early_loads(
+        early_switch
+    ), selected.use_selected_fp8_branch_dma(branch_switch):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, waves=True, fp8=True
+        )
     name, _, kwargs, _ = launches[0]
     assert name == "gluon_dsv41_selected_attention_waves_gfx950"
     assert {k: v for k, v in kwargs.items() if k.startswith("FP8")} == expected
@@ -1576,11 +1690,9 @@ def test_selected_fp8_early_loads_no_recompile_across_rows():
 # bit-identical to the FP8 mode's, alone and with the early loads.
 
 
-def test_selected_fp8_branch_dma_switch_is_off_by_default():
+def test_selected_fp8_branch_dma_switch_is_on_by_default():
     selected, _ = _gfx950_selected()
-    import os
-
-    expected = os.environ.get("TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA", "0") == "1"
+    expected = _env_switch("TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA", True)
     assert selected._fp8_branch_dma_default is expected
     with selected.use_selected_fp8_branch_dma(True):
         assert selected._fp8_branch_dma_default is True
@@ -1606,18 +1718,19 @@ def test_selected_fp8_branch_dma_switch_is_off_by_default():
 )
 def test_selected_fp8_branch_dma_dispatch(monkeypatch, fp8, early, branch, expected):
     """fp8_branch_dma reaches the eight-wave grid kernel as FP8_BRANCH_DMA,
-    and only with the FP8 mode."""
+    and only with the FP8 mode (None follows the switch, held off here)."""
     selected, selected_waves = _gfx950_selected()
     launches = _record_launches(monkeypatch, selected, selected_waves)
     args, rope = _host_decode_args(705, 64, True, True)
-    selected.launch_gluon_dsv41_selected_attention_gfx950(
-        *args,
-        **rope,
-        waves=True,
-        fp8=fp8,
-        fp8_early_loads=early,
-        fp8_branch_dma=branch,
-    )
+    with selected.use_selected_fp8_branch_dma(False):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args,
+            **rope,
+            waves=True,
+            fp8=fp8,
+            fp8_early_loads=early,
+            fp8_branch_dma=branch,
+        )
     name, _, kwargs, _ = launches[0]
     assert name == "gluon_dsv41_selected_attention_waves_gfx950"
     assert {k: v for k, v in kwargs.items() if k.startswith("FP8")} == expected
@@ -1743,6 +1856,7 @@ def test_selected_query_rope_matches_separate_rope(
             segments,
             waves,
             {"rope_positions": positions, "rope_cos_sin": inverse},
+            fp8=None,
         )
         query = q.clone()
         actual = _launch_selected(
@@ -1755,6 +1869,7 @@ def test_selected_query_rope_matches_separate_rope(
                 "rope_cos_sin": inverse,
                 "query_cos_sin": forward,
             },
+            fp8=None,
         )
     assert not torch.equal(rotated[..., -64:], q[..., -64:])
     assert torch.equal(actual, expected)
@@ -2019,6 +2134,32 @@ def test_selected_e4m3_dispatch(monkeypatch, rows, heads, with_global, kwargs, e
     assert name == "gluon_dsv41_selected_attention_waves_gfx950"
     # The ring's slot count is the tuning switch's (2 unless set).
     want = dict(expected[1], FP8_E4M3_SLOTS=selected._E4M3_SLOTS)
+    assert {k: v for k, v in launch_kwargs.items() if k.startswith("FP8")} == want
+
+
+@pytest.mark.parametrize(
+    ("early_switch", "expected"),
+    [
+        # Unset (None): off over E4M3 rows, the launch they had before the
+        # early loads' default; "1" / "0" set it as over the V4.1 rows.
+        (None, {"FP8": 1}),
+        (True, {"FP8": 1, "FP8_EARLY_LOADS": True}),
+        (False, {"FP8": 1}),
+    ],
+)
+def test_selected_e4m3_early_loads_follow_their_switch(
+    monkeypatch, early_switch, expected
+):
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope = _host_e4m3_args(705, 64, True, True)
+    with selected.use_selected_fp8_early_loads(
+        early_switch
+    ), selected.use_selected_fp8_branch_dma(True):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope)
+    name, _, launch_kwargs, _ = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    want = dict(expected, FP8_E4M3_SLOTS=selected._E4M3_SLOTS)
     assert {k: v for k, v in launch_kwargs.items() if k.startswith("FP8")} == want
 
 

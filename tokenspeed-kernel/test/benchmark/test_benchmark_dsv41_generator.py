@@ -372,25 +372,56 @@ def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
 
 def test_dsv41_selected_waves_needs_a_gfx950_registration() -> None:
     with pytest.raises(BenchmarkCaseError, match="needs a gfx950 registration"):
-        dsv41_generator._with_selected_waves(
-            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None
+        dsv41_generator._with_selected_kernel(
+            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, "waves"
         )
 
 
-def test_dsv41_selected_waves_holds_the_switch_while_invoking() -> None:
+def test_dsv41_selected_default_elsewhere_is_the_call_itself() -> None:
+    def invoke():
+        return "out"
+
+    assert (
+        dsv41_generator._with_selected_kernel(
+            "gluon_dsv41_selected_attention_rope_gfx1250", invoke, "default"
+        )
+        is invoke
+    )
+
+
+def _selected_switches(selected):
+    return (
+        selected._waves_default,
+        selected._fp8_default,
+        selected._fp8_early_loads_default,
+        selected._fp8_branch_dma_default,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "held"),
+    [
+        # The four-wave kernel and the BF16 eight-wave kernel, whatever the
+        # launcher's defaults (the FP8 mode with its steps, by default).
+        ("default", (False, False, False, False)),
+        ("waves", (True, False, False, False)),
+    ],
+)
+def test_dsv41_selected_kernel_holds_the_switches_while_invoking(kind, held) -> None:
     pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
-    before = selected._waves_default
+    before = _selected_switches(selected)
     seen = []
-    invoke = dsv41_generator._with_selected_waves(
+    invoke = dsv41_generator._with_selected_kernel(
         "gluon_dsv41_selected_attention_rope_gfx950",
-        lambda: seen.append(selected._waves_default) or "out",
+        lambda: seen.append(_selected_switches(selected)) or "out",
+        kind,
     )
     assert invoke() == "out"
     assert invoke() == "out"
-    assert seen == [True, True]
-    assert selected._waves_default is before
+    assert seen == [held, held]
+    assert _selected_switches(selected) == before
 
 
 @pytest.mark.parametrize("contexts", [[200, 700, 130], "200,700,130"])
@@ -421,59 +452,33 @@ def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts
 
 def test_dsv41_selected_fp8_needs_a_gfx950_registration() -> None:
     with pytest.raises(BenchmarkCaseError, match="'fp8' needs a gfx950"):
-        dsv41_generator._with_selected_waves(
-            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, fp8=True
+        dsv41_generator._with_selected_kernel(
+            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, "fp8"
         )
-
-
-def test_dsv41_selected_fp8_holds_the_switches_while_invoking() -> None:
-    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
-    def state():
-        return (selected._waves_default, selected._fp8_default)
-
-    before = state()
-    seen = []
-    invoke = dsv41_generator._with_selected_waves(
-        "gluon_dsv41_selected_attention_rope_gfx950",
-        lambda: seen.append(state()) or "out",
-        fp8=True,
-    )
-    assert invoke() == "out"
-    assert seen == [(True, True)]
-    assert state() == before
 
 
 def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
     pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
-    def state():
-        return (
-            selected._waves_default,
-            selected._fp8_default,
-            selected._fp8_early_loads_default,
-            selected._fp8_branch_dma_default,
-        )
-
-    before = state()
+    before = _selected_switches(selected)
     seen = []
-    for early, branch in ((True, False), (True, True), (False, True)):
-        invoke = dsv41_generator._with_selected_waves(
+    for early, branch in ((False, False), (True, False), (True, True), (False, True)):
+        invoke = dsv41_generator._with_selected_kernel(
             "gluon_dsv41_selected_attention_rope_gfx950",
-            lambda: seen.append(state()) or "out",
-            fp8=True,
+            lambda: seen.append(_selected_switches(selected)) or "out",
+            "fp8",
             fp8_early_loads=early,
             fp8_branch_dma=branch,
         )
         assert invoke() == "out"
     assert seen == [
+        (True, True, False, False),
         (True, True, True, False),
         (True, True, True, True),
         (True, True, False, True),
     ]
-    assert state() == before
+    assert _selected_switches(selected) == before
 
 
 @pytest.mark.parametrize(

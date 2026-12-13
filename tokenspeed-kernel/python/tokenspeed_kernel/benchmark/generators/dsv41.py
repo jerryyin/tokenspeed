@@ -344,66 +344,52 @@ def _query_positions(
 _SELECTED_KERNELS = ("default", "waves", "fp8")
 
 
-def _with_selected_waves(
+def _with_selected_kernel(
     registration: str,
     invoke,
-    fp8: bool = False,
+    kind: str,
     fp8_early_loads: bool = False,
     fp8_branch_dma: bool = False,
 ):
-    """``invoke`` with the gfx950 selected attention's eight-wave kernel on
-    (and, with ``fp8``, its FP8 operand mode, with its opt-in early loads and
-    branch-chosen tile DMAs as ``fp8_early_loads`` and ``fp8_branch_dma``
-    say).
+    """``invoke`` with every switch of the gfx950 selected attention held, so a
+    case times the kernel it names whatever the launcher's defaults and the
+    environment say: ``kind`` "default" the four-wave kernel (the launch with
+    the eight-wave kernel off; on any other registration ``invoke`` itself),
+    "waves" the eight-wave kernel's BF16 mode, "fp8" its FP8 operand mode with
+    the early loads and branch-chosen tile DMAs as ``fp8_early_loads`` and
+    ``fp8_branch_dma`` say.
 
-    Only the gfx950 registrations have that kernel; any other registration is
-    not applicable. The switches are held while the call launches, so an
-    eager warmup and a graph capture both record the chosen kernel.
+    Only the gfx950 registrations have the eight-wave kernel; "waves" and
+    "fp8" on any other registration are not applicable. The switches are held
+    while the call launches, so an eager warmup and a graph capture both
+    record the chosen kernel.
     """
-    kind = "fp8" if fp8 else "waves"
-    if not registration.endswith("_gfx950"):
+    gfx950 = registration.endswith("_gfx950")
+    if kind == "default" and not gfx950:
+        return invoke
+    if not gfx950:
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
             f"selected_kernel '{kind}' needs a gfx950 registration, not {registration}",
         )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+        use_selected_fp8,
+        use_selected_fp8_branch_dma,
+        use_selected_fp8_early_loads,
         use_selected_waves,
     )
 
-    if fp8:
-        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
-            use_selected_fp8,
-        )
-
-        if fp8_early_loads or fp8_branch_dma:
-            from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
-                use_selected_fp8_branch_dma,
-                use_selected_fp8_early_loads,
-            )
-
-            def invoke_fp8_steps() -> object:
-                with use_selected_waves(True), use_selected_fp8(
-                    True
-                ), use_selected_fp8_early_loads(
-                    fp8_early_loads
-                ), use_selected_fp8_branch_dma(
-                    fp8_branch_dma
-                ):
-                    return invoke()
-
-            return invoke_fp8_steps
-
-        def invoke_fp8() -> object:
-            with use_selected_waves(True), use_selected_fp8(True):
-                return invoke()
-
-        return invoke_fp8
-
-    def invoke_waves() -> object:
-        with use_selected_waves(True):
+    def invoke_held() -> object:
+        with use_selected_waves(kind != "default"), use_selected_fp8(
+            kind == "fp8"
+        ), use_selected_fp8_early_loads(
+            fp8_early_loads
+        ), use_selected_fp8_branch_dma(
+            fp8_branch_dma
+        ):
             return invoke()
 
-    return invoke_waves
+    return invoke_held
 
 
 def prepare_dsv41_selected_attention(
@@ -422,13 +408,16 @@ def prepare_dsv41_selected_attention(
     which also applies the inverse RoPE to the output (CDNA4 decode does);
     ``graph_batch`` (default ``batch``) pads the query rows to a captured
     graph bucket of that many requests, whose rows past ``batch`` select
-    nothing. ``selected_kernel`` (default ``"default"``) set to ``"waves"``
-    runs the gfx950 registration with its opt-in eight-wave DMA-ring kernel
+    nothing. ``selected_kernel`` (default ``"default"``: the four-wave kernel
+    on gfx950, the registration's own elsewhere) set to ``"waves"`` runs the
+    gfx950 registration with the eight-wave DMA-ring kernel's BF16 mode
     (``use_selected_waves``), so one suite times both kernels on one call;
     ``"fp8"`` runs the eight-wave kernel's FP8 operand mode
-    (``use_selected_fp8``), with ``fp8_early_loads`` and ``fp8_branch_dma``
-    (booleans, default false) its opt-in steps
-    (``use_selected_fp8_early_loads``, ``use_selected_fp8_branch_dma``).
+    (``use_selected_fp8``, the launcher's default decode attention), with
+    ``fp8_early_loads`` and ``fp8_branch_dma`` (booleans, default false) its
+    steps (``use_selected_fp8_early_loads``, ``use_selected_fp8_branch_dma``).
+    Every switch is held as the case says (``_with_selected_kernel``), so a
+    case's kernel does not follow the launcher's defaults.
     ``cache_format`` ``"v41"`` (default) fills the caches with the V4.1 rows,
     ``"e4m3"`` with E4M3 rows at unit scale from the same values (with
     selected_kernel ``"fp8"`` only: the FP8 mode reads them in place).
@@ -632,14 +621,12 @@ def prepare_dsv41_selected_attention(
             None,
         )
 
-    chosen = invoke_rope if output_rope else invoke
-    if selected_kernel in ("waves", "fp8"):
-        chosen = _with_selected_waves(
-            spec.name,
-            chosen,
-            selected_kernel == "fp8",
-            **fp8_steps,
-        )
+    chosen = _with_selected_kernel(
+        spec.name,
+        invoke_rope if output_rope else invoke,
+        selected_kernel,
+        **fp8_steps,
+    )
 
     return PreparedBenchmark(
         registration=spec,

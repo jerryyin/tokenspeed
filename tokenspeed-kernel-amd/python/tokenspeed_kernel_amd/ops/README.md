@@ -2542,12 +2542,19 @@ them in a fixed order and adds the sink once; each of its workgroups owns one
 token, 16 heads and a 64-dim slice, so the merge of a small batch still spreads
 over many CUs.
 
-#### Eight-wave DMA-ring kernel (opt-in)
+#### Eight-wave DMA-ring kernel (the default in its FP8 mode)
 
 `gluon_dsv41_selected_attention_waves_gfx950` (`selected_waves.py`) runs when
 the launcher gets `waves=True`, or `waves=None` with
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` at import (`use_selected_waves(...)`
-overrides that default in a block); it is off by default. `selected_waves_plan` admits whole 64-head blocks with at most 256
+overrides that default in a block). With that variable unset it runs exactly
+where its FP8 mode (below) is on, which it is by default: a launch that passes
+no switch takes the FP8 eight-wave kernel wherever `selected_waves_plan`
+admits the shape. `TOKENSPEED_DSV41_SELECTED_WAVES=0` (or
+`TOKENSPEED_DSV41_SELECTED_FP8=0`) keeps the four-wave kernel above, the
+default before; the BF16 mode described here stays opt-in
+(`TOKENSPEED_DSV41_SELECTED_WAVES=1` with `TOKENSPEED_DSV41_SELECTED_FP8=0`).
+`selected_waves_plan` admits whole 64-head blocks with at most 256
 SWA and 1024 global slots a row; other shapes keep the kernel above. Split
 rule, partials and reduce kernel are the four-wave kernel's (every 16-head
 group is marked active).
@@ -2583,16 +2590,19 @@ four-wave kernel's.
 - LDS: 148,480 bytes (two ring slots, the BF16 tile, slot lists, maxima), one
   workgroup a CU. A row with no selected key loads no query and issues no copy.
 
-Opt-in modes of the eight-wave kernel (each off by default; the switches are
-read at import, and each has a `use_selected_*` block override and a launcher
+Modes of the eight-wave kernel (the switches are read at import; "1" is on and
+any other value off; each has a `use_selected_*` block override and a launcher
 argument):
 
-- FP8 operands (`fp8=True`, `TOKENSPEED_DSV41_SELECTED_FP8=1`): E4M3 queries,
-  keys, values and P on the scaled FP8 MFMAs, as vLLM's per-tensor E4M3 decode
-  does (it needs |K|, |V| <= 448). Its early loads
-  (`TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1`: every load of a row's start
-  issued before any wait) and branch-chosen tile DMAs
-  (`TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA=1`) change no output bit.
+- FP8 operands (`fp8=True`, `TOKENSPEED_DSV41_SELECTED_FP8`, on by default,
+  `=0` turns it off): E4M3 queries, keys, values and P on the scaled FP8
+  MFMAs, as vLLM's per-tensor E4M3 decode does (it needs |K|, |V| <= 448;
+  the lossy roundings keep every row's cosine to the exact attention at
+  0.99 or more in the tests). Its early loads
+  (`TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS`: every load of a row's start
+  issued before any wait; unset, on over the V4.1 rows and off over E4M3 rows)
+  and branch-chosen tile DMAs (`TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`, on
+  by default) change no output bit; `=0` turns each off.
 - The query's RoPE in the prologue (the launcher's `query_cos_sin`, which
   `selected_attention_qo_rope` passes; the runtime's
   `TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`): bit for bit the separate

@@ -94,26 +94,43 @@ _MAX_SPLITS = 16
 _REDUCE_DIM_BLOCK = 64
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
-# The opt-in eight-wave kernel (selected_waves.py) stages a row's slot list in
-# LDS: at most 256 SWA and 1024 global slots a row.
+
+
+def _env_switch(name, unset):
+    """A decode switch read once at import: "1" is on, any other value off,
+    and ``unset`` when the variable is not set."""
+    value = os.environ.get(name)
+    return unset if value is None else value == "1"
+
+
+# The eight-wave kernel (selected_waves.py) stages a row's slot list in LDS:
+# at most 256 SWA and 1024 global slots a row. "1" takes it (in the operand
+# mode the FP8 switch picks), "0" keeps the four-wave kernel; unset (None) it
+# runs exactly where its FP8 mode is on, so its BF16 mode stays opt-in.
 _WAVES_ENV = "TOKENSPEED_DSV41_SELECTED_WAVES"
 _WAVES_MAX_SWA_TILES = 4
 _WAVES_MAX_GLOBAL_TILES = 16
-_waves_default = os.environ.get(_WAVES_ENV, "0") == "1"
-# The eight-wave kernel's opt-in FP8 operand mode (selected_waves.py,
-# _waves_row_fp8): E4M3 queries, keys, values and P on the scaled FP8 MFMAs.
+_waves_default = _env_switch(_WAVES_ENV, None)
+# The eight-wave kernel's FP8 operand mode (selected_waves.py, _waves_row_fp8):
+# E4M3 queries, keys, values and P on the scaled FP8 MFMAs. On by default
+# ("0" turns it off): faster than the four-wave and the BF16 eight-wave
+# kernel at every benched decode shape, its loss within the tests' bounds.
 _FP8_ENV = "TOKENSPEED_DSV41_SELECTED_FP8"
-_fp8_default = os.environ.get(_FP8_ENV, "0") == "1"
-# The FP8 mode's opt-in early loads (selected_waves.py, _waves_row_fp8's
+_fp8_default = _env_switch(_FP8_ENV, True)
+# The FP8 mode's early loads (selected_waves.py, _waves_row_fp8's
 # EARLY_LOADS): every load of a row's start issued before any is waited for,
 # the first tiles' DMAs ahead of the query quantization. Same arithmetic.
+# Unset (None) they are on over the V4.1 rows, where they were measured
+# faster, and off over E4M3 rows (TOKENSPEED_DSV41_KV_E4M3=1), which were
+# timed with them on only; "1" or "0" sets both.
 _FP8_EARLY_LOADS_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS"
-_fp8_early_loads_default = os.environ.get(_FP8_EARLY_LOADS_ENV, "0") == "1"
-# The FP8 mode's opt-in branch-chosen tile DMAs (selected_waves.py,
-# _issue_tile's BRANCH): the SWA / global choice of a tile (uniform) by a
-# branch, one slot list read a tile, the row sizes constant. Same copies.
+_fp8_early_loads_default = _env_switch(_FP8_EARLY_LOADS_ENV, None)
+# The FP8 mode's branch-chosen tile DMAs (selected_waves.py, _issue_tile's
+# BRANCH): the SWA / global choice of a tile (uniform) by a branch, one slot
+# list read a tile, the row sizes constant. Same copies. On by default ("0"
+# turns them off); the E4M3 rows' tiles have no such choice.
 _FP8_BRANCH_DMA_ENV = "TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA"
-_fp8_branch_dma_default = os.environ.get(_FP8_BRANCH_DMA_ENV, "0") == "1"
+_fp8_branch_dma_default = _env_switch(_FP8_BRANCH_DMA_ENV, True)
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -131,10 +148,11 @@ def selected_waves_plan(heads, swa_width, global_width):
 
 @contextlib.contextmanager
 def use_selected_fp8(enabled):
-    """Make eight-wave launches that pass no ``fp8`` run (or not) the FP8
-    operand mode inside the block; the default is
-    ``TOKENSPEED_DSV41_SELECTED_FP8`` at import (off unless "1"). It applies
-    only where the eight-wave grid kernel runs."""
+    """Make launches that pass no ``fp8`` run (or not) the FP8 operand mode
+    inside the block; the default is ``TOKENSPEED_DSV41_SELECTED_FP8`` at
+    import (on unless set to anything but "1"). It applies only where the
+    eight-wave grid kernel runs, which with ``TOKENSPEED_DSV41_SELECTED_WAVES``
+    unset is exactly where the FP8 mode is on."""
     global _fp8_default
     saved, _fp8_default = _fp8_default, bool(enabled)
     try:
@@ -146,11 +164,14 @@ def use_selected_fp8(enabled):
 @contextlib.contextmanager
 def use_selected_fp8_early_loads(enabled):
     """Make FP8-mode launches that pass no ``fp8_early_loads`` issue (or not)
-    every load of a row's start before any wait inside the block; the
-    default is ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS`` at import (off
-    unless "1"). It applies only where the FP8 mode runs."""
+    every load of a row's start before any wait inside the block, over both
+    row formats; the default is ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS``
+    at import ("1" on, "0" off; unset: on over the V4.1 rows, off over E4M3
+    rows). It applies only where the FP8 mode runs. ``None`` restores the
+    unset variable's rule inside the block."""
     global _fp8_early_loads_default
-    saved, _fp8_early_loads_default = _fp8_early_loads_default, bool(enabled)
+    enabled = None if enabled is None else bool(enabled)
+    saved, _fp8_early_loads_default = _fp8_early_loads_default, enabled
     try:
         yield
     finally:
@@ -161,8 +182,9 @@ def use_selected_fp8_early_loads(enabled):
 def use_selected_fp8_branch_dma(enabled):
     """Make FP8-mode launches that pass no ``fp8_branch_dma`` choose (or
     not) each tile DMA's cache by a branch inside the block; the default is
-    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` at import (off unless "1").
-    It applies only where the FP8 mode runs."""
+    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` at import (on unless set to
+    anything but "1"). It applies only where the FP8 mode runs over the V4.1
+    rows."""
     global _fp8_branch_dma_default
     saved, _fp8_branch_dma_default = _fp8_branch_dma_default, bool(enabled)
     try:
@@ -175,9 +197,11 @@ def use_selected_fp8_branch_dma(enabled):
 def use_selected_waves(enabled):
     """Make launches that pass no ``waves`` take (or not) the eight-wave
     kernel inside the block; the default is ``TOKENSPEED_DSV41_SELECTED_WAVES``
-    at import (off unless "1")."""
+    at import ("1" on, "0" off; unset: wherever the FP8 mode is on). ``None``
+    restores the unset variable's rule inside the block."""
     global _waves_default
-    saved, _waves_default = _waves_default, bool(enabled)
+    enabled = None if enabled is None else bool(enabled)
+    saved, _waves_default = _waves_default, enabled
     try:
         yield
     finally:
@@ -1694,21 +1718,28 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     ``query_cos_sin``'s inverse (the same cosines, the negated sines): the
     E4M3 kernel rotates its output back by the query table.
 
-    ``waves=True`` (or ``None`` with ``TOKENSPEED_DSV41_SELECTED_WAVES=1`` /
-    ``use_selected_waves(True)``) runs the eight-wave DMA-ring kernel of
-    ``selected_waves.py`` where ``selected_waves_plan`` allows it; it uses the
-    same split rule and reduce kernel. ``fp8=True`` (or ``None`` with
-    ``TOKENSPEED_DSV41_SELECTED_FP8=1`` / ``use_selected_fp8(True)``) runs the
-    eight-wave grid kernel with FP8 operands (selected_waves.py's FP8 mode:
-    E4M3 queries, keys, values and P; it needs |K|, |V| <= 448, as vLLM's
-    per-tensor E4M3 cache does) where it runs. ``fp8_early_loads=True`` (or
-    ``None`` with ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1`` /
-    ``use_selected_fp8_early_loads(True)``) makes that mode issue every load
-    of a row's start before any wait (same arithmetic, same output bits).
-    ``fp8_branch_dma=True`` (or ``None`` with
-    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA=1`` /
-    ``use_selected_fp8_branch_dma(True)``) makes it choose each tile DMA's
-    cache by a branch (the same copies, the same output bits).
+    ``waves=True`` runs the eight-wave DMA-ring kernel of
+    ``selected_waves.py`` where ``selected_waves_plan`` allows it (whole
+    64-head blocks, at most 256 SWA and 1024 global slots a row; other shapes
+    take the four-wave kernel); it uses the same split rule and reduce kernel.
+    ``waves=None`` follows ``TOKENSPEED_DSV41_SELECTED_WAVES`` /
+    ``use_selected_waves``, and with neither set takes the eight-wave kernel
+    exactly where the FP8 mode is on. ``fp8=True`` runs the eight-wave grid
+    kernel with FP8 operands (selected_waves.py's FP8 mode: E4M3 queries,
+    keys, values and P; it needs |K|, |V| <= 448, as vLLM's per-tensor E4M3
+    cache does) where it runs; ``fp8=None`` follows
+    ``TOKENSPEED_DSV41_SELECTED_FP8`` / ``use_selected_fp8``, on by default,
+    so a launch that passes neither switch runs the FP8 mode wherever the
+    plan allows and the four-wave kernel elsewhere. ``fp8_early_loads=True``
+    makes that mode issue every load of a row's start before any wait (same
+    arithmetic, same output bits); ``None`` follows
+    ``TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS`` /
+    ``use_selected_fp8_early_loads`` (unset: on over the V4.1 rows, off over
+    E4M3 rows). ``fp8_branch_dma=True`` makes it choose each tile DMA's cache
+    by a branch (the same copies, the same output bits); ``None`` follows
+    ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` /
+    ``use_selected_fp8_branch_dma``, on by default. Setting each variable to
+    "0" (or passing False) gives the launch it had before these defaults.
     """
     attn_sink = attn_sink[: q.shape[1]]
     for table in (rope_cos_sin, query_cos_sin):
@@ -1931,15 +1962,19 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_cos_sin,
             plan,
             True,
-            _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
+            bool(_fp8_early_loads_default) if fp8_early_loads is None else fp8_early_loads,
             False,
             query_cos_sin=query_cos_sin,
             query_positions=rope_positions,
             e4m3_slots=_E4M3_SLOTS,
         )
 
+    fp8 = _fp8_default if fp8 is None else fp8
+    if waves is None:
+        # Unset, the eight-wave kernel runs exactly where its FP8 mode is on.
+        waves = fp8 if _waves_default is None else _waves_default
     plan = None
-    if _waves_default if waves is None else waves:
+    if waves:
         plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
     if query_cos_sin is not None and plan is None:
         # Only the eight-wave grid kernel rotates the queries in its prologue.
@@ -1966,8 +2001,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_positions,
             rope_cos_sin,
             plan,
-            _fp8_default if fp8 is None else fp8,
-            _fp8_early_loads_default if fp8_early_loads is None else fp8_early_loads,
+            fp8,
+            (
+                _fp8_early_loads_default is not False
+                if fp8_early_loads is None
+                else fp8_early_loads
+            ),
             _fp8_branch_dma_default if fp8_branch_dma is None else fp8_branch_dma,
             query_cos_sin,
             rope_positions,
