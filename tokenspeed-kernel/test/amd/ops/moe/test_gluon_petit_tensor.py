@@ -264,7 +264,7 @@ def test_partial_scale_load_preserves_lds(num_tokens):
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
     stage1, _, _ = mega._MegaMoESolution(
         config._solution_id_for_tokens(num_tokens)
-    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
+    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True, False)
     policy = stage1.Input
     source = torch.arange(
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
@@ -414,7 +414,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
     )
     solution_id = config._solution_id_for_tokens(1)
     adapter = mega_moe._MegaMoESolution(solution_id)
-    stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
+    stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes, False)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
     int32 = torch.empty(1, dtype=torch.int32, device=device)

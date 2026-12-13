@@ -87,7 +87,9 @@ writes across peers, stage two interleaves row blocks across column tiles.
 For column tile `t`, expert-local block `b` swaps with `b ^ t` if that block
 exists. Otherwise it stays in place. The swap is its own inverse, so each
 tile runs once, including the final partial block. Each result goes to its
-original destination and the reduction order stays the same.
+original destination and the reduction order stays the same. The eight-wave
+fused stage two (`TOKENSPEED_PETIT_FUSED_STAGE2`) takes two adjacent column
+tiles a ticket and swaps by the pair's index `p` instead (`b ^ p`).
 
 By default, the combine sums each token's routes on its source rank.
 `MegaMoeConfig.run_routes` copies them instead. After the combine handshake,
@@ -110,6 +112,8 @@ flag. Only Stage 1 takes the tile flags, and only Combine takes the route
 reduction flag. The launcher and Gluon compiler use the same builders to
 construct the device helpers from these values. Changing the Stage 1 tile
 leaves Stage 2 and Combine specializations unchanged for the same solution.
+The fused launch `MegaMoEStage12` (`TOKENSPEED_PETIT_FUSED_STAGE2`) takes Stage
+1's arguments and builds Stage 1's device helpers with stage two fused in.
 
 ## Tensor execution
 

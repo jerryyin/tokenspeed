@@ -86,6 +86,60 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
                 )
 
 
+class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
+    """The stage-2 epilogue of an eight-wave ticket: one 32-row block by two
+    adjacent 256-column W2 tiles, waves 0-3 the first tile and 4-7 the second.
+
+    Each wave's accumulators, bias, route weight and BF16 conversion are the
+    four-wave epilogue's for its 64 columns; only the LDS staging tile is
+    512 columns wide and the write-back covers both tiles. Used by the fused
+    stage 1 + stage 2 launch (TOKENSPEED_PETIT_FUSED_STAGE2) of eight-wave
+    stage-1 tiles.
+    """
+
+    def __init__(self, TileSchedule):
+        super().__init__(TileSchedule)
+        self._key = (TileSchedule.cache_key, "wide")
+        self.kNumWarps, self.kTileCols = 8, 2 * self.Config.kGroupN
+        self.kOutputWords = self.kTileRows * self.kTileCols // 2
+        self.kShmWords = self.kOutputWords + 2 * self.kTileRows
+        assert self.kTileCols == 512
+
+    @device_method
+    def WriteBack(self, context, shm, tile_col, wid, wtid):
+        output = shm.to(l.pointer_type(l.uint32))
+        row_bytes: l.constexpr = self.Config.kHiddenSize * 2
+        token_metadata = self.Workspace.TokenMetadata(
+            context.workspace, context.workspace.rank_id_
+        )
+        for row_group in l.static_range(self.kTileRows // self.kNumWarps):
+            row = wid + row_group * self.kNumWarps
+            valid = row < context.work_m
+            metadata = load_words(
+                token_metadata,
+                0,
+                (context.pool_base + row) * 8,
+                2,
+                self.kPayloadLoadAux,
+                valid,
+            )
+            src_rank = amdgcn_readfirstlane(metadata[1])
+            token_topk_idx = amdgcn_readfirstlane(metadata[0])
+            output_row = self.Workspace.RouteOutputRows(
+                context.workspace, src_rank, token_topk_idx, 1
+            )
+            output_row = BufferResource.WithRange(
+                output_row, l.where(valid, row_bytes, 0)
+            )
+            for col_part in l.static_range(self.kTileCols // 128):
+                pair_col = col_part * 64 + wtid
+                value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
+                col = tile_col + pair_col * 2
+                BufferResource.StoreU32(
+                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                )
+
+
 class SourceRouteReducer(DeviceTemplate):
     """Read each local token's returned routes with system-coherent loads.
 
