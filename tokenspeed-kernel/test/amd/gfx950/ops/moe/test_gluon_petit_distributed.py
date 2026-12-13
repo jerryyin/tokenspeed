@@ -1438,7 +1438,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     ticket) with or without TOKENSPEED_PETIT_FUSED_COMBINE (the combine in
     that launch too: one launch a layer) and TOKENSPEED_PETIT_PIPELINED_DISPATCH
     (the dispatch's producer blocks push one row a wave, each row loaded
-    ahead of the previous row's stores), alone and together, must equal the
+    ahead of the previous row's stores) and TOKENSPEED_PETIT_LOGICAL_INTER
+    (stages one and two compute only the logical 2,304 intermediate columns
+    of the zero-padded 2,560), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1473,19 +1475,32 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     capacity = _capacity(profile, ws)
     # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES,
     # TOKENSPEED_PETIT_FUSED_QUANT row bound, TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
-    # TOKENSPEED_PETIT_FUSED_COMBINE, TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound)
+    # TOKENSPEED_PETIT_FUSED_COMBINE, TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound,
+    # TOKENSPEED_PETIT_LOGICAL_INTER row bound)
     variants = {
-        "default": (0, False, 0, 0, False, 0),
-        "stage2_m64": (capacity, False, 0, 0, False, 0),
-        "direct_routes": (0, True, 0, 0, False, 0),
-        "fused_quant": (0, False, capacity, 0, False, 0),
-        "all": (capacity, True, capacity, 0, False, 0),
-        "fused_stage2": (0, False, 0, capacity, False, 0),
-        "fused_combine": (0, False, 0, capacity, True, 0),
-        "fused_all": (capacity, True, capacity, capacity, True, 0),
-        "pipelined_dispatch": (0, False, 0, 0, False, capacity),
-        "pipelined_p3": (0, True, capacity, 0, False, capacity),
-        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity),
+        "default": (0, False, 0, 0, False, 0, 0),
+        "stage2_m64": (capacity, False, 0, 0, False, 0, 0),
+        "direct_routes": (0, True, 0, 0, False, 0, 0),
+        "fused_quant": (0, False, capacity, 0, False, 0, 0),
+        "all": (capacity, True, capacity, 0, False, 0, 0),
+        "fused_stage2": (0, False, 0, capacity, False, 0, 0),
+        "fused_combine": (0, False, 0, capacity, True, 0, 0),
+        "fused_all": (capacity, True, capacity, capacity, True, 0, 0),
+        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0),
+        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0),
+        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0),
+        "logical_inter": (0, False, 0, 0, False, 0, capacity),
+        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity),
+        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity),
+        "logical_pipelined_fused_p3": (
+            0,
+            True,
+            capacity,
+            capacity,
+            False,
+            capacity,
+            capacity,
+        ),
     }
     initial = (
         module.kStage2M64MaxTokens,
@@ -1494,6 +1509,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kFusedStage2MaxTokens,
         module.kFusedCombine,
         module.kPipelinedDispatchMaxTokens,
+        module.kLogicalInterMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1545,6 +1561,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     fused12,
                     combine,
                     pipelined,
+                    logical,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1552,6 +1569,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kFusedStage2MaxTokens = fused12
                     module.kFusedCombine = combine
                     module.kPipelinedDispatchMaxTokens = pipelined
+                    module.kLogicalInterMaxTokens = logical
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -1563,6 +1581,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
                             pipelined
                         )
+                        # The weights are padded from the logical 2,304 columns
+                        # to 2,560; the switch computes the 2,304 only.
+                        assert workspace.config.logical_inter_dim == 2304
+                        assert module.MegaMoEComputeInterDim(
+                            solution, count, workspace.config.logical_inter_dim
+                        ) == (2304 if logical else 0)
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
@@ -1656,6 +1680,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kFusedStage2MaxTokens,
             module.kFusedCombine,
             module.kPipelinedDispatchMaxTokens,
+            module.kLogicalInterMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
 

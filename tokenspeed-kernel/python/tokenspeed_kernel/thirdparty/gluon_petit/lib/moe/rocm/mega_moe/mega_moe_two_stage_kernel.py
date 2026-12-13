@@ -121,8 +121,13 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # one's tile (kGroupM is 64 in the M64 configs a fused stage two
         # runs in).
         self.kStage2BlockRows = Config.kSortedTokenBlock
-        self.kK256Tiles = self.kInterDim // self.kGroupDim
-        self.kStage1TileCount = self.kInterDim // Config.kStage1GroupN
+        # kInterDim is every layout's width (weights, pool rows, scales);
+        # MegaMoEComputeInterConfig (TOKENSPEED_PETIT_LOGICAL_INTER) computes
+        # only its first kComputeInterDim columns: fewer stage-1 tiles a
+        # block and stage-2 K steps, the same strides.
+        kComputeInterDim = getattr(Config, "kComputeInterDim", self.kInterDim)
+        self.kK256Tiles = kComputeInterDim // self.kGroupDim
+        self.kStage1TileCount = kComputeInterDim // Config.kStage1GroupN
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
         # The fused combine's grid-sync slot (MegaMoECombineKernel takes 4).
         self.kFusedCombineGridSyncIndex = 3
