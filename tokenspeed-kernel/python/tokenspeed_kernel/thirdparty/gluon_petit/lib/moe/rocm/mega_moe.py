@@ -97,9 +97,14 @@ def _pipelined_dispatch_max_tokens() -> int:
     MegaMoEStage12) whose dispatch producer blocks
     copy one payload row a wave and load each row whole one row ahead (its
     route two rows ahead) of the previous row's stores, so no wave waits for
-    a store to a peer to complete before its next load. Outputs are
-    bit-identical (the same bytes to the same pool rows, the same arrival
-    bits). Unset or 0 (the default) launches exactly the old kernels."""
+    a store to a peer to complete before its next load, and split an expert
+    of 64 rows or more over the destination's producers at every producer
+    count; and whose owner block loads its route experts four a thread and
+    every source rank's counts at once before counting, planning and listing
+    them, instead of one load and its wait at a time. Outputs are
+    bit-identical (the same bytes to the same pool rows' sets, the same
+    arrival bits). Unset or 0 (the default) launches exactly the old
+    kernels."""
     value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
     if value < 0:
         raise ValueError(f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}")

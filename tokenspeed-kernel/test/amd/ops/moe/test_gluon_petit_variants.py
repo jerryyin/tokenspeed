@@ -331,3 +331,6 @@ def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
                     # lane (DSv4.1: 2,560 + 160 bytes, 170 pieces, 3 passes).
                     assert pd.kRowPasses * 64 >= pd.kRowVecs > (pd.kRowPasses - 1) * 64
                     assert pd.kThreads % 64 == 0
+                    # The owner block's loops load several routes a thread
+                    # before counting (the plan's counts: every source's).
+                    assert pd.kRouteLoadsAhead > 1
