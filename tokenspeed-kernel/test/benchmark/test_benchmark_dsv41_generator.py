@@ -179,9 +179,21 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "gfx950-dsv41-dep8-prefill.json"
     )
     # 42 served steps, 18 of them again with the query and output RoPE
-    # (separate and fused), 54 small steps of short histories, and the six
-    # E4M3-cache twins of the FP8 history gathers.
-    assert len(suite.cases) == 42 + 18 + 54 + 6
+    # (separate and fused), 54 small steps of short histories, the six
+    # E4M3-cache twins of the FP8 history gathers and six of the BF16 ones
+    # (the BF16 prefill workspace over E4M3 rows, the default cache at DEP8).
+    assert len(suite.cases) == 42 + 18 + 54 + 6 + 6
+    twins = {
+        case.id.split("/")[1]: case.request.parameters
+        for case in suite.cases
+        if case.id.endswith("-kv")
+    }
+    for step in ("s2k", "s8k", "s32k"):
+        for ratio in ("csa2", "csa1"):
+            for dtype in ("fp8", "bf16"):
+                parameters = twins[f"{step}-{ratio}-{dtype}-kv"]
+                assert parameters["cache_format"] == "e4m3"
+                assert parameters.get("out_dtype", "bf16") == dtype
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
