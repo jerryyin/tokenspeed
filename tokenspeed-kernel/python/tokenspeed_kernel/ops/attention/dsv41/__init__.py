@@ -49,6 +49,8 @@ the block's ids, positions, HC mix and workspace addressing.
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 from tokenspeed_kernel import platform
 from tokenspeed_kernel.ops.attention.dsv41._inputs import (
@@ -116,6 +118,7 @@ __all__ = [
     "index_score",
     "index_topk",
     "prefill_topk_writes_slots",
+    "index_route_defaults",
     "prepare_index_topk",
     "new_index_metadata",
     "index_logit_rows",
@@ -1303,6 +1306,21 @@ def index_query_split_min_rows() -> int:
         rows prefill 4.8 ms (8%) faster split. 4096 elsewhere.
     """
     return 256 if platform.current_platform().is_cdna4 else 4096
+
+
+def index_route_defaults(index: str, prefill: str):
+    """A context in which index_topk calls read an unset
+    TOKENSPEED_DSV41_INDEX_ROUTE as ``index`` and an unset
+    TOKENSPEED_DSV41_PREFILL_ROUTE as ``prefill`` (``auto`` or ``off``): the
+    gfx950 indexer's shape routes (``indexer_route.unset_defaults``). Where
+    the AMD kernel package is absent, or both are ``off``, nothing changes."""
+    if index == "off" and prefill == "off":
+        return contextlib.nullcontext()
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+    except ImportError:
+        return contextlib.nullcontext()
+    return indexer_route.unset_defaults(index, prefill)
 
 
 def index_topk(

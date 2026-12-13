@@ -518,5 +518,146 @@ def test_real_server_args_prepare_cache_pool_and_backend(runtime_config, overlap
     assert backend.cuda_graph_support.prefill_graph
 
 
+def test_index_route_defaults_where_the_grids_measured(monkeypatch):
+    """Unset TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE: a gfx950 server
+    without KV parallelism takes the prefill route (its grid covers windows
+    of any context), and the decode route only over the decode tables its
+    grid measured (8,192 ratio-2 and 16,384 ratio-1 pages: a 1M-token context,
+    as served at --max-model-len 1,048,558 with DSpark's 18-token pad) and at
+    most 160 requests a rank; elsewhere off (the one-level path)."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+    from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
+        v41_table_widths,
+    )
+
+    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    served = 1_048_558 + 18
+    assert {
+        gid: v41_table_widths(served, 0)[gid]
+        for gid in config.V41_INDEX_ROUTE_DECODE_PAGES
+    } == config.V41_INDEX_ROUTE_DECODE_PAGES
+    for context in (1_048_513, served):
+        for max_bs in (1, 160):
+            assert config.v41_index_route_defaults(args, context, max_bs) == (
+                "auto",
+                "auto",
+            )
+    for context in (1_048_512, 1_048_577, 65_536 + 18, 524_288):
+        assert config.v41_index_route_defaults(args, context, 160) == ("off", "auto")
+    for max_bs in (0, 161, 1280):
+        assert config.v41_index_route_defaults(args, served, max_bs) == (
+            "off",
+            "auto",
+        )
+    args.mapping.attn.kvp_size = 2
+    assert config.v41_index_route_defaults(args, served, 160) == ("off", "off")
+    args.mapping.attn.kvp_size = 1
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    assert config.v41_index_route_defaults(args, served, 160) == ("off", "off")
+    # a config built without generate() keeps the old path
+    fields = DeepseekV41AttnConfig.__dataclass_fields__
+    assert fields["index_route_defaults"].default == ("off", "off")
+
+
+@pytest.mark.parametrize(
+    "defaults", [("auto", "auto"), ("off", "auto"), ("auto", "off"), ("off", "off")]
+)
+def test_backend_index_calls_take_the_route_defaults(monkeypatch, defaults):
+    """The backend makes its index_topk calls inside its spec's route
+    defaults; a set variable (the old value, off or 0) keeps its meaning."""
+    from types import SimpleNamespace
+
+    indexer_route = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route"
+    )
+    monkeypatch.delenv(indexer_route.INDEX_ROUTE_ENV, raising=False)
+    monkeypatch.delenv(indexer_route.PREFILL_ROUTE_ENV, raising=False)
+    backend = object.__new__(DeepseekV41AttentionBackend)
+    backend.spec = SimpleNamespace(index_route_defaults=defaults)
+    with backend._index_routes():
+        assert (
+            indexer_route.index_route_auto(),
+            indexer_route.prefill_route_auto(),
+        ) == (
+            defaults[0] == "auto",
+            defaults[1] == "auto",
+        )
+        for off in ("off", "0"):
+            monkeypatch.setenv(indexer_route.INDEX_ROUTE_ENV, off)
+            monkeypatch.setenv(indexer_route.PREFILL_ROUTE_ENV, off)
+            assert not indexer_route.index_route_auto()
+            assert not indexer_route.prefill_route_auto()
+        monkeypatch.delenv(indexer_route.INDEX_ROUTE_ENV)
+        monkeypatch.delenv(indexer_route.PREFILL_ROUTE_ENV)
+    assert not indexer_route.index_route_auto()
+    assert not indexer_route.prefill_route_auto()
+    backend.spec = SimpleNamespace()
+    with backend._index_routes():
+        assert not indexer_route.index_route_auto()
+
+
+def _served_dep8_server_args(**overrides):
+    """The traced starts' server arguments as far as the V4.1 attention
+    config reads them: attention DP 8 (attention and dense TP 1) with MoE EP
+    8, 1,280 requests (160 a rank), DSpark with five drafts (six verify rows,
+    an 18-token context pad), 32,768-token chunks."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    kwargs = dict(
+        model="x",
+        device="cpu",
+        attn_tp_size=1,
+        data_parallel_size=8,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        ep_size=8,
+        max_num_seqs=1280,
+        chunked_prefill_size=32768,
+        max_prefill_tokens=32768,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        speculative_num_steps=5,
+        disaggregation_mode="null",
+        pipeline_parallel_size=1,
+        kv_cache_quant_method="none",
+        deepseek_v41_attention_query_swa_min_tokens=4096,
+        deepseek_v41_attention_query_min_tokens=1024,
+        deepseek_v41_attention_query_parallel_size=1,
+        deepseek_v41_indexer_query_parallel_size=1,
+    )
+    kwargs.update(overrides)
+    return ServerArgs(**kwargs)
+
+
+def test_served_dep8_server_takes_the_index_routes(monkeypatch):
+    """At the served --max-model-len 1,048,558 (1,048,576 with the pad) and
+    160 requests a rank, a gfx950 DEP8 server's index calls take both routes
+    when the variables are unset; at the recipe's default 65,536 tokens only
+    the prefill route."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    args = _served_dep8_server_args()
+    assert args.spec_context_pad == 18
+    max_bs = args.max_num_seqs // args.mapping.attn.dp_size
+    assert max_bs == 160
+    context = 1_048_558 + args.spec_context_pad
+    assert config.v41_index_route_defaults(args, context, max_bs) == ("auto", "auto")
+    assert config.v41_index_route_defaults(
+        args, 65_536 + args.spec_context_pad, max_bs
+    ) == ("off", "auto")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -2581,7 +2581,11 @@ the prefill32 scorer and the two-level selection too. Forcing switches:
 `TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
 `TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; routes by shape:
 `TOKENSPEED_DSV41_INDEX_ROUTE=auto` and `TOKENSPEED_DSV41_PREFILL_ROUTE=auto`
-(`indexer_route.py`). A shape the path cannot serve (other heads, cache rows,
+(`indexer_route.py`; `off` or `0` is the one-level path). Unset, a route is
+`off` unless the caller's `unset_defaults` says otherwise: a DeepSeek V4.1
+server on gfx950 takes the prefill route by default, and the decode route
+where its grid was measured (1M-token decode tables, at most 160 requests a
+rank; the runtime's `v41_index_route_defaults`). A shape the path cannot serve (other heads, cache rows,
 `topk` above 512, scratch beyond the one-level path's peak) keeps the
 one-level path.
 

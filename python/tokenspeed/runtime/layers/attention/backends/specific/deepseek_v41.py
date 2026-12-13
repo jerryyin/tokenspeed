@@ -2622,11 +2622,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 None,
                 geometry.kernel_metadata,
             )
-            if slot_request is None:
-                dsv41.index_topk(*topk_args)
-            else:
-                dsv41.index_topk(*topk_args, slots=slot_request[start:stop])
-                selected_slots = slot_request.out
+            with self._index_routes():
+                if slot_request is None:
+                    dsv41.index_topk(*topk_args)
+                else:
+                    dsv41.index_topk(*topk_args, slots=slot_request[start:stop])
+                    selected_slots = slot_request.out
             del scoring_cache
         if partition is not None:
             rows, lens = partition.gather_selection(rows, lens, query_group)
@@ -4815,6 +4816,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             "V4.1 model layers call forward_v41 with explicit positions"
         )
 
+    def _index_routes(self):
+        """The context of this backend's index_topk calls: an unset
+        TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE means the server's
+        default (``DeepseekV41Config.index_route_defaults``, resolved by
+        ``v41_index_route_defaults``)."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        defaults = getattr(self.spec, "index_route_defaults", ("off", "off"))
+        return dsv41.index_route_defaults(*defaults)
+
     def _index_history_bound(self, positions, requests, mode) -> int | None:
         if mode.is_decode_or_idle() or mode.is_mixed():
             # Decode records one fixed indexer path, including eager execution.
@@ -5208,21 +5219,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             ),
             (None, self.spec.candidate_topk, None, slots),
         ):
-            dsv41.index_topk(
-                index_q,
-                weights,
-                scratch_cache,
-                table,
-                visible_lens,
-                blocks,
-                self.spec.index_topk,
-                capacity,
-                self.spec.candidate_block_size,
-                1,
-                256,
-                None,
-                None,
-                None,
-                index_metadata=metadata,
-                slots=selection_slots,
-            )
+            # The server's routes, so their kernels compile here.
+            with self._index_routes():
+                dsv41.index_topk(
+                    index_q,
+                    weights,
+                    scratch_cache,
+                    table,
+                    visible_lens,
+                    blocks,
+                    self.spec.index_topk,
+                    capacity,
+                    self.spec.candidate_block_size,
+                    1,
+                    256,
+                    None,
+                    None,
+                    None,
+                    index_metadata=metadata,
+                    slots=selection_slots,
+                )

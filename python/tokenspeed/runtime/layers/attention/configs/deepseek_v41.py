@@ -31,8 +31,11 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 )
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_CACHE_FORMATS,
+    V41_GLOBAL_R1_GROUP_ID,
+    V41_GLOBAL_R2_GROUP_ID,
     v41_layer_mapping,
     v41_prefill_kv_workspace_rows,
+    v41_table_widths,
 )
 
 
@@ -43,6 +46,49 @@ def is_deepseek_v41_config(hf_config) -> bool:
         "deepseek_v41",
         "deepseek_v41_text",
     ) or ("DeepseekV41ForCausalLM" in (getattr(hf_config, "architectures", None) or ()))
+
+
+# The gfx950 indexer's shape routes (TOKENSPEED_DSV41_INDEX_ROUTE for decode
+# and verify calls, TOKENSPEED_DSV41_PREFILL_ROUTE for prefill windows) were
+# measured no slower than the one-level path at every point of their grids:
+# decode calls of 1-160 requests (6 rows each) over the page tables of a
+# 1M-token context, 8,192 ratio-2 and 16,384 ratio-1 pages, and prefill
+# windows of 1-8,192 rows over histories to 1M tokens. A server whose decode
+# tables are those (a --max-model-len of 1,048,513-1,048,576 tokens with its
+# pad, as served) and whose ranks decode at most 160 requests takes the decode
+# route by default; other tables and batches keep the one-level path unless
+# the variable says auto.
+V41_INDEX_ROUTE_DECODE_PAGES = {
+    V41_GLOBAL_R2_GROUP_ID: 8192,
+    V41_GLOBAL_R1_GROUP_ID: 16384,
+}
+V41_INDEX_ROUTE_MAX_DECODE_REQUESTS = 160
+
+
+def v41_index_route_defaults(
+    server_args, context_len: int, max_bs: int
+) -> tuple[str, str]:
+    """What unset TOKENSPEED_DSV41_INDEX_ROUTE and TOKENSPEED_DSV41_PREFILL_ROUTE
+    mean for this server's index calls, ``(decode, prefill)``, each ``"auto"``
+    or ``"off"`` (a set variable keeps its own value).
+
+    The routes exist on gfx950 only and are unmeasured with KV parallelism
+    (its windows gather histories per request), so both are ``off`` elsewhere.
+    Prefill windows are routed by their own rows and history, which the
+    prefill grid covers at any context: ``auto``. Decode calls see the
+    capacity-wide tables, so ``auto`` only at the measured tables
+    (``V41_INDEX_ROUTE_DECODE_PAGES``, ``v41_table_widths(context_len, 0)``)
+    and at most ``V41_INDEX_ROUTE_MAX_DECODE_REQUESTS`` requests a rank
+    (``max_bs``).
+    """
+    if not current_platform().is_cdna4 or server_args.mapping.attn.kvp_size > 1:
+        return ("off", "off")
+    widths = v41_table_widths(context_len, 0)
+    decode = (
+        all(widths[gid] == pages for gid, pages in V41_INDEX_ROUTE_DECODE_PAGES.items())
+        and 0 < max_bs <= V41_INDEX_ROUTE_MAX_DECODE_REQUESTS
+    )
+    return ("auto" if decode else "off", "auto")
 
 
 @dataclass(kw_only=True)
@@ -64,6 +110,10 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     attention_query_group: tuple[int, ...]
     indexer_query_rank: int
     indexer_query_group: tuple[int, ...]
+    # (decode, prefill): what unset TOKENSPEED_DSV41_INDEX_ROUTE and
+    # TOKENSPEED_DSV41_PREFILL_ROUTE mean for the backend's index calls
+    # (v41_index_route_defaults; generate() resolves the server's).
+    index_route_defaults: tuple[str, str] = ("off", "off")
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool) -> AttnConfig:
@@ -212,6 +262,9 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             # not V4.1, and the portable kernels read either, so sm90 stores the
             # wider V4 rows and trades token capacity for the native reader.
             cache_format="v4" if current_platform().is_hopper else "v41",
+            index_route_defaults=v41_index_route_defaults(
+                server_args, kwargs["context_len"], kwargs["max_bs"]
+            ),
         )
         return AttnConfig(
             components=(spec,),

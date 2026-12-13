@@ -49,15 +49,16 @@ _QUERY_CHUNK_CAP = 256
 # tables (decode and verify; prefill windows share one row) of at most this
 # many rows to run_dsv41_csa2_index_topk_two_level, whatever their shape;
 # TOKENSPEED_DSV41_INDEX_ROUTE=auto only the shapes where it was measured no
-# slower than the one-level path (indexer_route.decode_two_level). Both off by
-# default.
+# slower than the one-level path (indexer_route.decode_two_level). Unset, both
+# are off unless the caller's dsv41.index_route_defaults says otherwise (a V4.1
+# server's backend: v41_index_route_defaults).
 _TWO_LEVEL_MAX_ROWS = 4096
 # TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the shared-table calls (prefill
 # windows, one request's rows; at most V41_INDEXER_MAX_QUERY_CHUNK rows a call)
 # there too: the walk reads each key once for three consecutive rows and the
 # fused select reads block maxima instead of a [rows, history] logits row;
 # TOKENSPEED_DSV41_PREFILL_ROUTE=auto only by shape
-# (indexer_route.prefill_two_level). Off by default.
+# (indexer_route.prefill_two_level). Unset, as INDEX_ROUTE.
 _TWO_LEVEL_PREFILL_MAX_ROWS = 8192
 
 
