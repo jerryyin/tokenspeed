@@ -17,6 +17,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
     MegaMoEStage1,
     MegaMoEStage2,
+    MegaMoEStage12,
     combine_kernel,
     raw_lds_attrs,
     stage1_kernel,
@@ -30,6 +31,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
     kMegaMoETwoStageMxFp4SiluSolutionId,
     kMegaMoETwoStageMxFp4SolutionId,
 )
+from lib.moe.rocm.mem.bias import NoopBiasLayout
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from lib.tal.device import source_key
 from tokenspeed_kernel._triton import gl as l
@@ -58,6 +60,139 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+
+
+@dataclass(frozen=True)
+class DecodeModeRegion:
+    """Rows a rank, ``first``..``last`` inclusive, where a decode mode runs for
+    one Petit geometry: the solution's ranks, experts, top-k, hidden size and
+    padded intermediate width. ``evidence`` names the measurement that placed
+    the rows."""
+
+    num_ranks: int
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    inter_dim: int
+    first: int
+    last: int
+    evidence: str
+
+
+# Decode modes forced for tests and tools: mode name -> row bound, the mode on
+# for calls of 1..N rows a rank and off with 0; a mode not named here follows
+# its region table. Empty by default and never read from the environment; set
+# it before the first Petit call (and before the startup warm-up).
+kDecodeModesForced: dict[str, int] = {}
+
+
+def _decode_mode_on(regions, mode, config, num_tokens) -> bool:
+    """Whether decode mode ``mode`` runs for a call of ``num_tokens`` rows a
+    rank of the adapter's ``config``: kDecodeModesForced's bound when it names
+    the mode, else a row of ``regions`` for the geometry that holds the count.
+    Never for an empty call."""
+    if num_tokens <= 0:
+        return False
+    forced = kDecodeModesForced.get(mode)
+    if forced is not None:
+        return num_tokens <= forced
+    geometry = (
+        config.kNumRanks,
+        config.kNumExperts,
+        config.kTopK,
+        config.kHiddenSize,
+        config.kInterDim,
+    )
+    return any(
+        geometry
+        == (
+            region.num_ranks,
+            region.num_experts,
+            region.top_k,
+            region.hidden_size,
+            region.inter_dim,
+        )
+        and region.first <= num_tokens <= region.last
+        for region in regions
+    )
+
+
+# Stage two inside the stage-1 launch (MegaMoEStage12): after a CTA's last
+# stage-1 ticket it takes stage two's tickets block-major, each waiting only
+# for its own block's stage-1 tiles, so a layer launches one kernel fewer and
+# W2 tiles and their returns run beside the last stage-1 tiles. Bit-identical
+# to the two launches, and faster only in a row region: a row is on where the
+# mean of the test, skew 0.5 and uniform routings' pooled fused on/off ratios
+# (one MoE layer, the toolkit's petit_layer.py) is below 1 beyond the lease's
+# identical-kernel floor; an unmeasured row is on only between two measured
+# rows that are, and so is a measured row whose mean is even (within the
+# floor) between two, since one interval is the simpler table. Each row's
+# evidence names its measurement.
+kFusedStage2Regions = (
+    DecodeModeRegion(
+        4,
+        384,
+        6,
+        5120,
+        2560,
+        128,
+        1536,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep8b block (4b), DeepSeek V4.1 "
+            "Flash at EP4, fused on/off in the stack, mean over routings "
+            "(floor 0.3 %): 128 0.9635, 256 0.9619, 384 0.9274, 466 0.9003, "
+            "1164 0.9518, 1536 0.9739 lower; 2048 1.0257 higher; nothing "
+            "measured below 128"
+        ),
+    ),
+    DecodeModeRegion(
+        4,
+        128,
+        3,
+        5120,
+        2560,
+        80,
+        1024,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep8b block (5), DeepSeek V4.1 "
+            "Flash DSpark at EP4, fused on/off in the stack, mean over routings "
+            "(floor 0.3 %): 5 1.0560 higher; 80 0.9371, 466 0.7868, 1024 "
+            "0.9210 lower; nothing measured above 1024"
+        ),
+    ),
+    DecodeModeRegion(
+        8,
+        384,
+        6,
+        5120,
+        2560,
+        8,
+        1024,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r3-ep8 block (4), DeepSeek V4.1 "
+            "Flash at EP8, fused on/off in the stack (N-pdlif/N-pdli), mean "
+            "over routings (floor 0.3 %): 1 1.0230 higher; 8 0.9366, 16 "
+            "0.9390, 32 0.9476, 128 0.9785, 768 0.9730 lower; 896 0.9984 even, "
+            "joined; 1024 0.9853 lower; 1536 1.0150, 2048 1.0117 higher"
+        ),
+    ),
+    DecodeModeRegion(
+        8,
+        128,
+        3,
+        5120,
+        2560,
+        255,
+        1024,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r3-ep8 block (4), DeepSeek V4.1 "
+            "Flash DSpark at EP8, fused on/off in the stack (N-pdlif/N-pdli), "
+            "mean over routings (floor 0.5 %): 5 1.0376, 16 1.0670, 80 "
+            "1.0403, 128 1.0339 higher; 255 0.9056, 256 0.9668, 466 0.8160, "
+            "1024 0.9696 lower; nothing measured above 1024"
+        ),
+    ),
+)
 
 
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
@@ -188,9 +323,9 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes):
+    def Kernels(self, external, m64, w8, reduce_routes, *, fuse_stage2=False):
         return (
-            stage1_kernel(self.solution_id, external, m64, w8),
+            stage1_kernel(self.solution_id, external, m64, w8, fuse_stage2),
             stage2_kernel(self.solution_id, external),
             combine_kernel(self.solution_id, reduce_routes),
         )
@@ -222,8 +357,22 @@ class MegaMoESolutionAdapter:
         C = self.Config
         return num_tokens >= C.kM64MinTokens, num_tokens >= C.kM64W8MinTokens
 
+    def FusedStage2(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank runs stage two inside
+        the stage-1 launch: its geometry's kFusedStage2Regions row holds the
+        count (or kDecodeModesForced["fused_stage2"] does); never with an
+        eight-wave stage-1 tile when stage two has a bias, which the two-tile
+        tickets' epilogue (MegaMoETwoStage2WideEpilogue) does not apply."""
+        if not _decode_mode_on(
+            kFusedStage2Regions, "fused_stage2", self.Config, num_tokens
+        ):
+            return False
+        _, w8 = self.Stage1Tile(num_tokens)
+        return not w8 or isinstance(self.Config.Stage2Bias, NoopBiasLayout)
+
     def Invoke(self, params, compile_only):
-        """Launch the three kernels, or with ``compile_only`` only compile them.
+        """Launch the three kernels (two when FusedStage2 fuses stage two into
+        the stage-1 launch), or with ``compile_only`` only compile them.
 
         ``compile_only`` builds exactly the specializations a launch with the
         same params would (tile, producer geometry, rank, Triton's integer
@@ -248,7 +397,10 @@ class MegaMoESolutionAdapter:
             return kFusedMoEErrorInvalidArgument
         external = external_input_count == 3
         m64, w8 = self.Stage1Tile(p.num_tokens)
-        stage1, stage2, combine = self.Kernels(external, m64, w8, p.reduce_routes)
+        fuse_stage2 = self.FusedStage2(p.num_tokens)
+        stage1, stage2, combine = self.Kernels(
+            external, m64, w8, p.reduce_routes, fuse_stage2=fuse_stage2
+        )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
         import torch
@@ -264,41 +416,68 @@ class MegaMoESolutionAdapter:
             return {"grid": blocks} if compile_only else {}
 
         with torch.cuda.stream(native_stream(p.stream, p.workspace.device)):
-            Launch(MegaMoEStage1, (C.kNumSMs,))(
-                p.w13,
-                p.scales_w13,
-                p.num_tokens,
-                p.w13_bias,
-                p.workspace,
-                p.rank,
-                p.input_tokens,
-                p.input_topk_ids,
-                p.input_topk_weights,
-                live_rows,
-                SOLUTION_ID=self.solution_id,
-                SOURCES=sources,
-                EXTERNAL=external,
-                M64=m64,
-                W8=w8,
-                num_warps=stage1.kNumWarps,
-                enable_fp_fusion=False,
-                llvm_fn_attrs=raw_lds_attrs(stage1),
-                **Grid((C.kNumSMs,)),
-            )
-            Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
-                p.w2,
-                p.scales_w2,
-                p.w2_bias,
-                p.workspace,
-                p.rank,
-                SOLUTION_ID=self.solution_id,
-                SOURCES=sources,
-                EXTERNAL=external,
-                num_warps=stage2.kNumWarps,
-                enable_fp_fusion=False,
-                llvm_fn_attrs=raw_lds_attrs(stage2),
-                **Grid((stage2.kStage2GridBlocks,)),
-            )
+            if fuse_stage2:
+                # Stage one and stage two in one launch (FusedStage2).
+                Launch(MegaMoEStage12, (C.kNumSMs,))(
+                    p.w13,
+                    p.scales_w13,
+                    p.num_tokens,
+                    p.w13_bias,
+                    p.w2,
+                    p.scales_w2,
+                    p.w2_bias,
+                    p.workspace,
+                    p.rank,
+                    p.input_tokens,
+                    p.input_topk_ids,
+                    p.input_topk_weights,
+                    live_rows,
+                    SOLUTION_ID=self.solution_id,
+                    SOURCES=sources,
+                    EXTERNAL=external,
+                    M64=m64,
+                    W8=w8,
+                    num_warps=stage1.kNumWarps,
+                    enable_fp_fusion=False,
+                    llvm_fn_attrs=raw_lds_attrs(stage1),
+                    **Grid((C.kNumSMs,)),
+                )
+            else:
+                Launch(MegaMoEStage1, (C.kNumSMs,))(
+                    p.w13,
+                    p.scales_w13,
+                    p.num_tokens,
+                    p.w13_bias,
+                    p.workspace,
+                    p.rank,
+                    p.input_tokens,
+                    p.input_topk_ids,
+                    p.input_topk_weights,
+                    live_rows,
+                    SOLUTION_ID=self.solution_id,
+                    SOURCES=sources,
+                    EXTERNAL=external,
+                    M64=m64,
+                    W8=w8,
+                    num_warps=stage1.kNumWarps,
+                    enable_fp_fusion=False,
+                    llvm_fn_attrs=raw_lds_attrs(stage1),
+                    **Grid((C.kNumSMs,)),
+                )
+                Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
+                    p.w2,
+                    p.scales_w2,
+                    p.w2_bias,
+                    p.workspace,
+                    p.rank,
+                    SOLUTION_ID=self.solution_id,
+                    SOURCES=sources,
+                    EXTERNAL=external,
+                    num_warps=stage2.kNumWarps,
+                    enable_fp_fusion=False,
+                    llvm_fn_attrs=raw_lds_attrs(stage2),
+                    **Grid((stage2.kStage2GridBlocks,)),
+                )
             Launch(MegaMoECombine, (combine.kNumSMs,))(
                 p.out,
                 p.num_tokens,
@@ -349,6 +528,15 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
         raise ValueError("unsupported MegaMoE solution_id")
     m64, w8 = adapter.Stage1Tile(int(num_tokens))
     return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
+
+
+def MegaMoEStage2Tile(solution_id, num_tokens):
+    """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
+    ``fused`` (stage two inside the stage-1 launch, FusedStage2) or ``m32``."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

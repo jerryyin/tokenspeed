@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import importlib
+import sys
 
 import pytest
 import torch
@@ -342,9 +343,16 @@ def test_tensor_quantization_padding_and_zero_groups(groups):
 
 
 @pytest.mark.parametrize("mode", ("warn", "error"))
-def test_petit_compile_monitor(mode):
+def test_petit_compile_monitor(mode, monkeypatch):
     """The server installs the monitor before its first Petit warmup."""
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    # The counts below are the old kernels': force Petit's decode modes off
+    # whatever their region tables select.
+    monkeypatch.setattr(
+        sys.modules[mega.MegaMoESolutionAdapter.__module__],
+        "kDecodeModesForced",
+        {"fused_stage2": 0},
+    )
     config = _megamoe_config(
         _DSV41_FLASH_PROFILE, world_size=4, max_tokens_per_rank=1024
     )
