@@ -21,6 +21,8 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoEStage2,
     MegaMoEStage12,
     MegaMoEStage12Combine,
+    MegaMoETracePing,
+    MegaMoETracePingKernel,
     MegaMoETwoStageCommComputeKernel,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
@@ -138,6 +140,20 @@ def _pipelined_dispatch_max_tokens() -> int:
 kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
 
 
+def _petit_trace() -> bool:
+    """Per-hop instrumentation: ``TOKENSPEED_PETIT_TRACE=1`` (read once at
+    import) stamps ``s_memrealtime`` at fixed sites of stage 1 (and of a fused
+    stage two), stage 2 and the combine into an 8-call ring in each rank's
+    local workspace (``MegaMoEWorkspace.TraceOffset``;
+    ``MegaMoEWorkspaceInfo.trace_offset`` and ``trace_bytes`` locate it) and
+    enables ``MegaMoETracePingRun``. Off (the default) leaves keys, workspace
+    bytes and kernels unchanged."""
+    return os.environ.get("TOKENSPEED_PETIT_TRACE", "0") == "1"
+
+
+kPetitTrace = _petit_trace()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -190,6 +206,10 @@ class MegaMoEWorkspaceInfo:
     hidden_size: int
     compute_hidden_size: int
     act_dtype: object
+    # TOKENSPEED_PETIT_TRACE: byte offset of the trace region in the rank's
+    # heap and its size (0, 0 when off); layout in MegaMoEWorkspace.TraceOffset.
+    trace_offset: int = 0
+    trace_bytes: int = 0
 
 
 @cache
@@ -261,7 +281,11 @@ def _MegaMoESolutions():
 
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
-        self.Config = MegaMoEConfigSelector(solution)
+        self.Config = (
+            MegaMoEConfigSelector(solution, kTrace=True)
+            if kPetitTrace
+            else MegaMoEConfigSelector(solution)
+        )
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
@@ -322,6 +346,11 @@ class MegaMoESolutionAdapter:
             C.kHiddenSize,
             C.kComputeHiddenSize,
             C.kActDType,
+            *(
+                (W.kLocalOffsetBase + W.TraceOffset(0, 0, 0, 0), W.kTraceBytes)
+                if W.kTrace
+                else ()
+            ),
         )
 
     def Stage1Tile(self, num_tokens):
@@ -522,6 +551,28 @@ def MegaMoECompute(params, solution_id, compile_only):
     if not IsGfx950(params.stream, params.workspace.device):
         return kFusedMoEErrorUnsupported
     return adapter.Invoke(params, compile_only)
+
+
+def MegaMoETracePingRun(solution_id, workspace, rank, phase, seq_base, stream=None):
+    """Clock alignment for TOKENSPEED_PETIT_TRACE (a collective: launch on
+    every rank). Rank 0 and each peer r exchange ``kTracePingIters`` store /
+    poll round trips with the protocol's system-scope stores and polls; rank 0
+    stamps each send and each reply seen, rank r each ping seen and each reply
+    sent, into the trace region's ping block ``phase`` (0 before, 1 after a
+    traced replay). ``seq_base`` must grow by at least ``kTracePingIters`` per
+    call on the same workspace (the words are never reset). Returns 0, or an
+    error when the switch is off."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        return kFusedMoEErrorInvalidSolution
+    if not adapter.Workspace.kTrace or phase not in (0, 1):
+        return kFusedMoEErrorInvalidArgument
+    from lib.streams import native_stream
+
+    kernel = MegaMoETracePingKernel(adapter.Config)
+    with torch.cuda.stream(native_stream(stream, workspace.device)):
+        MegaMoETracePing[(1,)](workspace, rank, phase, seq_base, kernel, num_warps=1)
+    return 0
 
 
 def MegaMoEStage1Tile(solution_id, num_tokens):

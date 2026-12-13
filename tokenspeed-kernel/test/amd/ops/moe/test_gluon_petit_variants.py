@@ -293,3 +293,44 @@ def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
                     # The owner block's loops load several routes a thread
                     # before counting (the plan's counts: every source's).
                     assert pd.kRouteLoadsAhead > 1
+
+
+def test_trace_region_is_opt_in_and_matches_its_layout() -> None:
+    # TOKENSPEED_PETIT_TRACE=1 builds the adapter's config with kTrace: a
+    # region after the local area (8 calls x 3 kernels x 256 CTAs x 16 sites
+    # of u64 stamps, then 2 x 8 x 64 x 2 ping stamps); off, the workspace and
+    # keys are the untraced ones.
+    module = _launch_module()
+    from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+    from lib.moe.rocm.mega_moe_config_selector import MegaMoEConfigSelector
+
+    for ranks, capacity in ((8, 32768), (4, 1024)):
+        config = _config(ranks, 384, 6, capacity)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+        solution = adapter.Config.kSolution
+        off = MegaMoEWorkspace(MegaMoEConfigSelector(solution))
+        on = MegaMoEWorkspace(MegaMoEConfigSelector(solution, kTrace=True))
+        assert not off.kTrace and on.kTrace
+        assert getattr(adapter.Config, "kTrace", False) == module.kPetitTrace
+        same = (
+            MegaMoEConfigSelector(solution, kTrace=True)
+            if module.kPetitTrace
+            else MegaMoEConfigSelector(solution)
+        )
+        assert same.cache_key == adapter.Config.cache_key
+        assert MegaMoEConfigSelector(solution, kTrace=True).cache_key != (
+            MegaMoEConfigSelector(solution).cache_key
+        )
+        assert on.kTraceBytes == 8 * 3 * 256 * 16 * 8 + 2 * 8 * 64 * 2 * 8
+        assert on.kTraceLocalOffset >= off.kLocalBytes
+        assert on.kLocalBytes == on.kTraceLocalOffset + on.kTraceBytes < 1 << 32
+        assert on.kTraceLocalOffset % 4096 == 0
+        assert on.TraceOffset(5, 2, 7, 3) == on.kTraceLocalOffset + (
+            ((5 * 3 + 2) * 256 + 7) * 16 + 3
+        ) * 8
+        assert on.TracePingStampOffset(1, 3, 9, 1) == on.kTraceLocalOffset + (
+            8 * 3 * 256 * 16 + ((1 * 8 + 3) * 64 + 9) * 2 + 1
+        ) * 8
+        # The ping words sit after the control record's dispatch words.
+        assert on.kDirectControlOffset + on.kDirectControlBytes <= on.kTracePingWordOffset
+        assert on.TracePingWordOffset(ranks - 1, 1, 7) + 4 <= ranks * on.kXGpuBarrierRecordBytes
