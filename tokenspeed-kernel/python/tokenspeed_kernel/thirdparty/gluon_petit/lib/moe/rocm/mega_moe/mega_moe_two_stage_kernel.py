@@ -68,7 +68,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # kFuseStage2 (opt-in): the stage-1 launch (MegaMoEStage12) runs
         # stage two's tickets too, each behind its own block's stage-1 tiles.
         # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
-        # row a wave, each row loaded ahead of the previous row's stores.
+        # row a wave, each row loaded ahead of the previous row's stores, and
+        # its owner block loads routes and counts ahead of their use.
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
