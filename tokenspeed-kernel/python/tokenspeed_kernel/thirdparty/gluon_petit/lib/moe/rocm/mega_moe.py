@@ -158,11 +158,31 @@ def _fused_combine() -> bool:
     (``MegaMoEStage12Combine``): after its last stage-2 ticket every CTA
     joins the cross-rank handoff, waits for the slowest rank there and sums
     its tokens' routes, so a layer is one launch. Outputs are bit-identical.
+    ``=2`` fuses it too, with vLLM's finish handoff (``_finish_combine``).
     Off (the default) keeps the combine's own launch."""
-    return os.environ.get("TOKENSPEED_PETIT_FUSED_COMBINE", "0") == "1"
+    return os.environ.get("TOKENSPEED_PETIT_FUSED_COMBINE", "0") in ("1", "2")
 
 
 kFusedCombine = _fused_combine()
+
+
+def _finish_combine() -> bool:
+    """``TOKENSPEED_PETIT_FUSED_COMBINE=2`` (read once at import): the fused
+    combine of ``=1`` ends the launch as vLLM's fused EP MoE kernel does
+    (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``): stage two's
+    epilogues return their rows with system-scope write-through stores
+    (sc0 sc1) instead of non-temporal ones, each CTA that runs out of stage-2
+    tickets drains its own stores (``s_waitcnt vmcnt(0)``) and counts itself
+    on the rank's finish counter with an agent-scope atomic, and the rank's
+    last CTA alone stores the call's epoch into every rank's finish signal.
+    No CTA issues a system-scope release (no L2 write-back while others still
+    stream W2) and none waits for the others of its rank at a grid barrier;
+    every CTA then waits for all ranks' finish signals and sums its tokens'
+    routes as the combine does. Outputs are bit-identical."""
+    return os.environ.get("TOKENSPEED_PETIT_FUSED_COMBINE", "0") == "2"
+
+
+kFinishCombine = _finish_combine()
 
 
 def _pipelined_dispatch_max_tokens() -> int | None:
@@ -365,9 +385,12 @@ class MegaMoESolutionAdapter:
         fuse_combine=False,
         pipelined_dispatch=False,
         compute_inter=0,
+        finish_combine=False,
     ):
         # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
+        # finish_combine (TOKENSPEED_PETIT_FUSED_COMBINE=2, with fuse_combine):
+        # the fused combine ends with vLLM's finish handoff.
         Config = (
             self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
         )
@@ -386,6 +409,8 @@ class MegaMoESolutionAdapter:
             # ... and the combine (MegaMoEStage12Combine); the combine kernel
             # returned is not launched either.
             stage1_kw.update(kFuseCombine=True, kReduceRoutes=reduce_routes)
+            if finish_combine:
+                stage1_kw["kFinishCombine"] = True
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
@@ -450,6 +475,11 @@ class MegaMoESolutionAdapter:
         (``TOKENSPEED_PETIT_FUSED_COMBINE=1``)."""
         return kFusedCombine and self.FusedStage2(num_tokens)
 
+    def FinishCombine(self, num_tokens):
+        """Whether such a call's fused combine ends with vLLM's finish handoff
+        (``TOKENSPEED_PETIT_FUSED_COMBINE=2``)."""
+        return kFinishCombine and self.FusedCombine(num_tokens)
+
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
         rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
@@ -506,6 +536,8 @@ class MegaMoESolutionAdapter:
             stage2_kw["fuse_stage2"] = True
         if fuse_combine:
             stage2_kw["fuse_combine"] = True
+            if self.FinishCombine(p.num_tokens):
+                stage2_kw["finish_combine"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
@@ -680,11 +712,14 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
     ``fused`` (stage two inside the stage-1 launch,
     TOKENSPEED_PETIT_FUSED_STAGE2), ``fused_combine`` (the combine too,
-    TOKENSPEED_PETIT_FUSED_COMBINE), ``m64`` (an expert's adjacent 32-row
+    TOKENSPEED_PETIT_FUSED_COMBINE=1), ``fused_finish`` (the combine too, with
+    vLLM's finish handoff, TOKENSPEED_PETIT_FUSED_COMBINE=2), ``m64`` (an expert's adjacent 32-row
     blocks paired, TOKENSPEED_PETIT_STAGE2_M64) or ``m32``."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
+    if adapter.FinishCombine(int(num_tokens)):
+        return "fused_finish"
     if adapter.FusedCombine(int(num_tokens)):
         return "fused_combine"
     if adapter.FusedStage2(int(num_tokens)):

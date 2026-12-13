@@ -65,6 +65,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kFuseCombine=False,
         kReduceRoutes=True,
         kPipelinedDispatch=False,
+        kFinishCombine=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -76,13 +77,18 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
         # row a wave, each row loaded ahead of the previous row's stores, and
         # its owner block loads routes and counts ahead of their use.
+        # kFinishCombine (opt-in, with kFuseCombine): that combine starts as
+        # vLLM's fused EP kernel's (CombineFinish): write-through returns, a
+        # finish counter the rank's last CTA signals from, no grid barrier.
         assert kFuseStage2 or not kFuseCombine
+        assert kFuseCombine or not kFinishCombine
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("fuse_stage2",) if kFuseStage2 else ())
             + (("fuse_combine", kReduceRoutes) if kFuseCombine else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
+            + (("finish_combine",) if kFinishCombine else ())
         )
         self.Config = Config
         for field in (
@@ -143,8 +149,13 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert Config.kNumWarps in (4, 8) and not self.kStage2PairBlocks
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
+        self.kFinishCombine = kFinishCombine
         if self.kStage2Wide:
-            self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+            self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(
+                self.Stage2Tiles, kFinishCombine
+            )
+        elif kFinishCombine:
+            self.Stage2Epilogue = MegaMoETwoStage2Epilogue(self.Stage2Tiles, True)
         self.kFuseCombine = kFuseCombine
         if kFuseCombine:
             self.Reducer = SourceRouteReducer(
@@ -952,6 +963,100 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 5, tid)
 
     @device_method
+    def CombineFinish(
+        self, workspace, shm, out, num_tokens, output_row_stride, sm_id, tid, wid, wtid
+    ):
+        """The fused combine as vLLM's fused EP MoE kernel ends its launch
+        (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``,
+        ``kernel.py`` lines 1086-1097 and ``_retire_fin_for``): this CTA's
+        stage-2 returns were write-through (sc0 sc1) stores, so it drains
+        them (``s_waitcnt vmcnt(0)``, every wave) and counts itself on the
+        rank's finish counter with one agent-scope atomic, without a release
+        fence and without waiting for the rank's other CTAs. The CTA whose
+        count completes the rank's (every other CTA's returns are then
+        complete) stores the call's epoch into every rank's finish signal.
+        Every CTA waits for all ranks' signals, spinning inside this running
+        launch whose CTAs are all resident, and the reducer then sums each
+        token's returned routes, as CombineFused's does.
+
+        The finish counter is the fused combine's grid-sync slot, counted as
+        tensor_grid_sync counts it (CTA 0 adds the toggle), so it returns to
+        its state after each call whichever fused combine ran."""
+        if self.Workspace.kTrace:
+            trace_entry = TraceNow()
+        complete_scoped_vmem()
+        l.barrier()
+        dispatch_epoch = BufferResource.LoadU32(
+            workspace.control_,
+            self.Workspace.DirectPushEpochGateOffset(workspace.rank_id_),
+            0,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+        )
+        if self.Workspace.kTrace:
+            self.Workspace.TraceStore(workspace, dispatch_epoch, 2, 0, trace_entry, tid)
+            self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 1, tid)
+        count_offset = (
+            self.Workspace.GridSyncBarrierOffset() + self.kFusedCombineGridSyncIndex * 4
+        )
+        first_sm = (sm_id.to(l.uint32) - 1) >> 31
+        delta = 1 + first_sm * (0x80000000 - self.kNumSMs)
+        leader = is_first_thread(tid)
+        old = atomic_add(
+            workspace.local_,
+            count_offset,
+            0,
+            delta,
+            BufferResource.kAtomicScopeAgent,
+            leader,
+        ).to(l.uint32)
+        # The count that toggles the top bit is the rank's last.
+        last = (((old + delta) ^ old) >> 31).to(l.uint32)
+        lds_store_masked(
+            self.WorkId(shm) + l.full(tid.shape, 0, l.uint32, tid.type.layout),
+            last,
+            leader,
+        )
+        l.barrier()
+        is_last = lds_load(self.WorkId(shm)) != 0
+        if self.Workspace.kTrace:
+            self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 2, tid)
+        if wave_id() == 0:
+            if is_last:
+                store_words(
+                    workspace.control_,
+                    self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
+                    0,
+                    dispatch_epoch,
+                    1,
+                    BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+                    tid < self.Config.kNumRanks,
+                )
+                if self.Workspace.kTrace:
+                    amdgcn_s_waitcnt(0, -1, 0)
+                    self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 3, tid)
+            wave_barrier()
+            peer = l.arange(
+                0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+            ).to(l.uint32)
+            wait_tensor_signal(
+                workspace.control_,
+                self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
+                dispatch_epoch,
+                peer < self.Config.kNumRanks,
+                True,
+            )
+            wave_barrier()
+        l.barrier()
+        if self.Workspace.kTrace:
+            self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 4, tid)
+        self.Reducer.Run(
+            workspace, out, num_tokens, output_row_stride, sm_id, wid, wtid
+        )
+        if self.Workspace.kTrace:
+            l.barrier()
+            self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 5, tid)
+
+    @device_method
     def RunStage12Kernel(
         self,
         w13,
@@ -1031,7 +1136,19 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         if self.Workspace.kTrace:
             l.barrier()
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 1, 5, tid)
-        if self.kFuseCombine:
+        if self.kFinishCombine:
+            self.CombineFinish(
+                workspace,
+                shm,
+                out,
+                num_tokens,
+                output_row_stride,
+                sm_id,
+                tid,
+                wid,
+                wtid,
+            )
+        elif self.kFuseCombine:
             self.CombineFused(
                 workspace, out, num_tokens, output_row_stride, sm_id, tid, wid, wtid
             )

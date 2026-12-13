@@ -639,7 +639,15 @@ def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
     )
 
 
-_PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
+_PETIT_KERNELS = frozenset(
+    {
+        "MegaMoEStage1",
+        "MegaMoEStage2",
+        "MegaMoECombine",
+        "MegaMoEStage12",
+        "MegaMoEStage12Combine",
+    }
+)
 
 
 @pytest.mark.skipif(
@@ -1450,7 +1458,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     (stage two's tickets in the stage-1 launch, each behind its own block's
     stage-1 tiles; eight-wave stage-1 tiles take one block by two W2 tiles a
     ticket) with or without TOKENSPEED_PETIT_FUSED_COMBINE (the combine in
-    that launch too: one launch a layer) and TOKENSPEED_PETIT_PIPELINED_DISPATCH
+    that launch too: one launch a layer; =2 with vLLM's finish handoff:
+    write-through returns and a per-rank finish signal from the rank's last
+    CTA, no grid barrier) and TOKENSPEED_PETIT_PIPELINED_DISPATCH
     (the dispatch's producer blocks push one row a wave, each row loaded
     ahead of the previous row's stores) and TOKENSPEED_PETIT_LOGICAL_INTER
     (stages one and two compute only the logical 2,304 intermediate columns
@@ -1490,22 +1500,23 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES,
     # TOKENSPEED_PETIT_FUSED_QUANT row bound, TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
     # TOKENSPEED_PETIT_FUSED_COMBINE, TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound,
-    # TOKENSPEED_PETIT_LOGICAL_INTER row bound)
+    # TOKENSPEED_PETIT_LOGICAL_INTER row bound, TOKENSPEED_PETIT_FUSED_COMBINE=2)
     variants = {
-        "default": (0, False, 0, 0, False, 0, 0),
-        "stage2_m64": (capacity, False, 0, 0, False, 0, 0),
-        "direct_routes": (0, True, 0, 0, False, 0, 0),
-        "fused_quant": (0, False, capacity, 0, False, 0, 0),
-        "all": (capacity, True, capacity, 0, False, 0, 0),
-        "fused_stage2": (0, False, 0, capacity, False, 0, 0),
-        "fused_combine": (0, False, 0, capacity, True, 0, 0),
-        "fused_all": (capacity, True, capacity, capacity, True, 0, 0),
-        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0),
-        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0),
-        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0),
-        "logical_inter": (0, False, 0, 0, False, 0, capacity),
-        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity),
-        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity),
+        "default": (0, False, 0, 0, False, 0, 0, False),
+        "stage2_m64": (capacity, False, 0, 0, False, 0, 0, False),
+        "direct_routes": (0, True, 0, 0, False, 0, 0, False),
+        "fused_quant": (0, False, capacity, 0, False, 0, 0, False),
+        "all": (capacity, True, capacity, 0, False, 0, 0, False),
+        "fused_stage2": (0, False, 0, capacity, False, 0, 0, False),
+        "fused_combine": (0, False, 0, capacity, True, 0, 0, False),
+        "fused_all": (capacity, True, capacity, capacity, True, 0, 0, False),
+        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0, False),
+        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0, False),
+        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0, False),
+        "logical_inter": (0, False, 0, 0, False, 0, capacity, False),
+        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity, False),
+        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity, False),
+        # The served set f12pdli (r5-trace4).
         "logical_pipelined_fused_p3": (
             0,
             True,
@@ -1514,7 +1525,11 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             False,
             capacity,
             capacity,
+            False,
         ),
+        "fused_finish": (0, False, 0, capacity, True, 0, 0, True),
+        # f12pdli with TOKENSPEED_PETIT_FUSED_COMBINE=2.
+        "f12pdli_finish": (0, True, capacity, capacity, True, capacity, capacity, True),
     }
     initial = (
         module.kStage2M64MaxTokens,
@@ -1524,6 +1539,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kFusedCombine,
         module.kPipelinedDispatchMaxTokens,
         module.kLogicalInterMaxTokens,
+        module.kFinishCombine,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1576,6 +1592,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     combine,
                     pipelined,
                     logical,
+                    finish,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1584,11 +1601,16 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kFusedCombine = combine
                     module.kPipelinedDispatchMaxTokens = pipelined
                     module.kLogicalInterMaxTokens = logical
+                    module.kFinishCombine = finish
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
                         assert module.MegaMoEStage2Tile(solution, count) == (
-                            ("fused_combine" if combine else "fused")
+                            (
+                                "fused_finish"
+                                if finish
+                                else "fused_combine" if combine else "fused"
+                            )
                             if fused12
                             else "m64" if m64_rows else "m32"
                         )
@@ -1695,6 +1717,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kFusedCombine,
             module.kPipelinedDispatchMaxTokens,
             module.kLogicalInterMaxTokens,
+            module.kFinishCombine,
         ) = initial
     assert pair.tolist() == [1, 1]
 

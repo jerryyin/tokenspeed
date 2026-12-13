@@ -8,11 +8,12 @@ from lib.gemm.rocm.intrinsics import (
     amdgcn_pk_add_f32,
     amdgcn_readfirstlane,
     lds_load,
+    lds_load_vector,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.ops.op_stages import TwoStageStage2Epilogue
 from lib.tal.device import DeviceTemplate, device_method
-from lib.tal.tensor_ops import load_words, store_vector4
+from lib.tal.tensor_ops import load_words, store_vector4, store_words
 from tokenspeed_kernel._triton import gl as l
 
 
@@ -23,7 +24,7 @@ class Context(NamedTuple):
 
 
 class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
-    def __init__(self, TileSchedule):
+    def __init__(self, TileSchedule, kWriteThrough=False):
         super().__init__(TileSchedule)
         self.Workspace = MegaMoEWorkspace(self.Config)
         self.kPayloadLoadAux = (
@@ -31,6 +32,19 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
             if self.Config.kNumRanks > 1
             else BufferResource.kNone
         )
+        # kWriteThrough (TOKENSPEED_PETIT_FUSED_COMBINE=2): the returned rows
+        # are system-scope write-through stores (sc0 sc1) of 16 bytes a lane,
+        # as vLLM's fused EP kernel's GEMM2 epilogue stores them
+        # (WriteBackWriteThrough), so a drain of the CTA's own stores, not an
+        # L2 write-back, completes them for the peers.
+        self.kWriteThrough = kWriteThrough
+        self.kReturnStoreAux = (
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit
+            if kWriteThrough
+            else BufferResource.kNTBit
+        )
+        if kWriteThrough:
+            self._key = (self._key, "write_through")
 
     @device_method
     def LoadRouteWeights(self, context, wtid):
@@ -50,7 +64,56 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
         )
 
     @device_method
+    def WriteBackWriteThrough(self, context, shm, tile_col, wid, wtid):
+        """WriteBack's rows as 16-byte write-through stores (kWriteThrough):
+        lane ``i`` of the row's wave stores the row's BF16 columns
+        ``8 i`` to ``8 i + 7`` of the tile (an LDS read of 16 bytes), the
+        same bytes to the same addresses as WriteBack's 4-byte stores."""
+        output = shm.to(l.pointer_type(l.uint32))
+        row_bytes: l.constexpr = self.Config.kHiddenSize * 2
+        kLanes: l.constexpr = self.kTileCols // 8
+        l.static_assert(kLanes <= 64)
+        token_metadata = self.Workspace.TokenMetadata(
+            context.workspace, context.workspace.rank_id_
+        )
+        lane = l.minimum(wtid, kLanes - 1)
+        for row_group in l.static_range(self.kTileRows // self.kNumWarps):
+            row = wid + row_group * self.kNumWarps
+            valid = row < context.work_m
+            metadata = load_words(
+                token_metadata,
+                0,
+                (context.pool_base + row) * 8,
+                2,
+                self.kPayloadLoadAux,
+                valid,
+            )
+            src_rank = amdgcn_readfirstlane(metadata[1])
+            token_topk_idx = amdgcn_readfirstlane(metadata[0])
+            output_row = self.Workspace.RouteOutputRows(
+                context.workspace, src_rank, token_topk_idx, 1
+            )
+            output_row = BufferResource.WithRange(
+                output_row, l.where(valid, row_bytes, 0)
+            )
+            words = lds_load_vector(
+                output + row * (self.kTileCols // 2) + lane * 4, "v4i32"
+            )
+            store_words(
+                output_row,
+                tile_col * 2 + lane * 16,
+                0,
+                words,
+                4,
+                self.kReturnStoreAux,
+                wtid < kLanes,
+            )
+
+    @device_method
     def WriteBack(self, context, shm, tile_col, wid, wtid):
+        if self.kWriteThrough:
+            self.WriteBackWriteThrough(context, shm, tile_col, wid, wtid)
+            return
         output = shm.to(l.pointer_type(l.uint32))
         row_bytes: l.constexpr = self.Config.kHiddenSize * 2
         token_metadata = self.Workspace.TokenMetadata(
@@ -82,7 +145,7 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
                 value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
                 col = tile_col + pair_col * 2
                 BufferResource.StoreU32(
-                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                    output_row, col * 2, 0, value, self.kReturnStoreAux
                 )
 
 
@@ -97,9 +160,11 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
     stage-1 tiles.
     """
 
-    def __init__(self, TileSchedule):
-        super().__init__(TileSchedule)
-        self._key = (TileSchedule.cache_key, "wide")
+    def __init__(self, TileSchedule, kWriteThrough=False):
+        super().__init__(TileSchedule, kWriteThrough)
+        self._key = (TileSchedule.cache_key, "wide") + (
+            ("write_through",) if kWriteThrough else ()
+        )
         self.kNumWarps, self.kTileCols = 8, 2 * self.Config.kGroupN
         self.kOutputWords = self.kTileRows * self.kTileCols // 2
         self.kShmWords = self.kOutputWords + 2 * self.kTileRows
@@ -107,6 +172,9 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
 
     @device_method
     def WriteBack(self, context, shm, tile_col, wid, wtid):
+        if self.kWriteThrough:
+            self.WriteBackWriteThrough(context, shm, tile_col, wid, wtid)
+            return
         output = shm.to(l.pointer_type(l.uint32))
         row_bytes: l.constexpr = self.Config.kHiddenSize * 2
         token_metadata = self.Workspace.TokenMetadata(
@@ -136,7 +204,7 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
                 value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
                 col = tile_col + pair_col * 2
                 BufferResource.StoreU32(
-                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                    output_row, col * 2, 0, value, self.kReturnStoreAux
                 )
 
 

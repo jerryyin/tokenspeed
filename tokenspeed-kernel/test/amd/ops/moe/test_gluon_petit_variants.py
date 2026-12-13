@@ -34,6 +34,7 @@ def _stage2_m64_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kStage2M64MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kFusedCombine", False)
+    monkeypatch.setattr(_launch_module(), "kFinishCombine", False)
     monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
 
@@ -222,6 +223,66 @@ def test_fused_combine_switch(monkeypatch) -> None:
             # Its grid sync is not the combine kernel's.
             assert c1.kFusedCombineGridSyncIndex != cc.kOutputHandoffGridSyncIndex
             assert c1.kFusedCombineGridSyncIndex < c1.Config.kGridSyncSlots
+
+
+def test_finish_combine_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_FUSED_COMBINE=2: the calls TOKENSPEED_PETIT_FUSED_STAGE2
+    # fuses run the combine in that launch with vLLM's finish handoff, a
+    # stage-1 kernel of its own (write-through returns, the finish counter);
+    # =1's kernels and every other call are unchanged.
+    module = _launch_module()
+    from lib.gemm.rocm.intrinsics import BufferResource
+
+    config = _config(8, 384, 6, 4096)
+    monkeypatch.setattr(module, "kFusedCombine", True)
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    fused = {n: config.variant_key(n) for n in (0, 1, 466, 1025)}
+    monkeypatch.setattr(module, "kFinishCombine", True)
+    for n, key in fused.items():
+        if 0 < n <= 1024:
+            assert key[1].endswith("/f12c")
+            assert config.variant_key(n) == (key[0], key[1] + "f", *key[2:])
+        else:
+            assert config.variant_key(n) == key
+    solution = config._solution_id_for_tokens(466)
+    assert module.MegaMoEStage2Tile(solution, 466) == "fused_finish"
+    assert module.MegaMoEStage2Tile(solution, 1025) == "m32"
+    # Without the fused combine (=2 implies it when read from the environment)
+    # nothing is fused into the combine.
+    monkeypatch.setattr(module, "kFusedCombine", False)
+    assert module.MegaMoEStage2Tile(solution, 466) == "fused"
+    adapter = module._MegaMoESolution(solution)
+    system = BufferResource.kSC0Bit | BufferResource.kSC1Bit
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        for reduce in (True, False):
+            c1, c2, cc = adapter.Kernels(
+                True, m64, w8, reduce, fuse_stage2=True, fuse_combine=True
+            )
+            f1, f2, fc = adapter.Kernels(
+                True,
+                m64,
+                w8,
+                reduce,
+                fuse_stage2=True,
+                fuse_combine=True,
+                finish_combine=True,
+            )
+            assert f1.kFinishCombine and f1.kFuseCombine and not c1.kFinishCombine
+            assert f1.cache_key != c1.cache_key
+            # The returns: =1's non-temporal stores, =2's write-through ones.
+            assert c1.Stage2Epilogue.kReturnStoreAux == BufferResource.kNTBit
+            assert f1.Stage2Epilogue.kReturnStoreAux == system
+            assert f1.Stage2Epilogue.cache_key != c1.Stage2Epilogue.cache_key
+            assert type(f1.Stage2Epilogue) is type(c1.Stage2Epilogue)
+            assert f1.Reducer.cache_key == c1.Reducer.cache_key
+            # Its finish counter is the fused combine's grid-sync slot.
+            assert f1.kFusedCombineGridSyncIndex == c1.kFusedCombineGridSyncIndex
+            # The stage-2 and combine kernels it returns (not launched) are =1's.
+            assert (f2.cache_key, fc.cache_key) == (c2.cache_key, cc.cache_key)
+    with pytest.raises(AssertionError):
+        module.MegaMoETwoStageCommComputeKernel(
+            adapter.Config, True, kFuseStage2=True, kFinishCombine=True
+        )
 
 
 def test_device_views_name_callees_by_configuration() -> None:
