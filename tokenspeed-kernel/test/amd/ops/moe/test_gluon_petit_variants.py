@@ -32,6 +32,7 @@ def _stage2_m64_off(monkeypatch):
     # The enumerations below are the default path's: pin
     # TOKENSPEED_PETIT_STAGE2_M64 off whatever the environment sets.
     monkeypatch.setattr(_launch_module(), "kStage2M64MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -135,6 +136,56 @@ def test_stage2_m64_kernels_replace_stage2_only() -> None:
             assert s2.kComputeWords >= 2 * s2.Stage2Input.kInputShmWords
             assert s2.kShmWords == b2.kShmWords
             assert s2.Stage2Tiles is b2.Stage2Tiles
+
+
+def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_FUSED_STAGE2=N: calls of 1..N rows a rank launch stage
+    # one with stage two inside, a stage-1 kernel of its own that startup
+    # must compile; it takes precedence over TOKENSPEED_PETIT_STAGE2_M64.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts()
+    base_keys = {n: config.variant_key(n) for n in (0, 1, 466, 582, 1024, 1025)}
+    assert all("f12" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    monkeypatch.setattr(module, "kStage2M64MaxTokens", 4096)
+    for n, key in base_keys.items():
+        fused = 0 < n <= 1024
+        suffix = "/f12" if fused else "/s2m64" if n else ""
+        assert config.variant_key(n) == (key[0], key[1] + suffix, *key[2:])
+    counts = config.variant_token_counts()
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n) for n in counts}
+    assert {config.variant_key(n) for n in range(0, 4097, 13)} <= keys
+
+
+def test_fused_stage2_kernels_replace_stage1_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            b1, b2, bc = adapter.Kernels(True, m64, w8, True)
+            f1, f2, fc = adapter.Kernels(True, m64, w8, True, fuse_stage2=True)
+            assert f1.cache_key != b1.cache_key
+            assert f2.cache_key == b2.cache_key and fc.cache_key == bc.cache_key
+            assert f1.kFuseStage2 and not b1.kFuseStage2
+            # Eight-wave stage-1 tiles run stage two as one block by two W2
+            # tiles a ticket; four-wave ones run stage two's own ticket.
+            assert f1.kStage2Wide == w8 and f1.kNumWarps == (8 if w8 else 4)
+            assert f1.Stage2Epilogue.kTileCols == (512 if w8 else 256)
+            assert f1.Scheduler.kLinear2Tiles % 2 == 0
+            # Stage two's staging and epilogue fit stage one's LDS union.
+            assert f1.kShmWords == b1.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Epilogue.kShmWords
+            assert f1.kComputeWords >= f1.Stage2Input.kInputShmWords
+            # It waits on the same arrival masks over the same 32-row pool.
+            assert f1.kStage1TileCount == b2.kStage1TileCount
+            assert f1.kSortedTokenBlock == b2.kSortedTokenBlock == 32
+            # ... in 32-row blocks also where stage one's tile has 64 rows.
+            assert f1.kStage2BlockRows == b2.kStage2BlockRows == 32
+            assert f1.kRoutesPerBlock == (64 if m64 else 32)
+            assert f1.Stage2Tiles is b2.Stage2Tiles
 
 
 def test_device_views_name_callees_by_configuration() -> None:

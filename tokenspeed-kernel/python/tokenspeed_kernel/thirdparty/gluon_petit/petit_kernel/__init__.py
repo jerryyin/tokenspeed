@@ -437,8 +437,13 @@ class MegaMoeConfig:
         tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
         # TOKENSPEED_PETIT_STAGE2_M64 pairs stage 2's blocks on calls up to its
         # row count: those compile their own stage-2 kernel.
-        if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "m64":
+        # TOKENSPEED_PETIT_FUSED_STAGE2 runs stage two in the stage-1 launch:
+        # its own stage-1 kernel.
+        stage2_tile = ops.mega_moe_stage2_tile(solution_id, num_tokens)
+        if stage2_tile == "m64":
             tile += "/s2m64"
+        elif stage2_tile == "fused":
+            tile += "/f12"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
