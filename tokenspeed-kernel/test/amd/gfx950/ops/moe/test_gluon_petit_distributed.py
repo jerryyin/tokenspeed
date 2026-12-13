@@ -1240,6 +1240,7 @@ _PETIT_SWITCHES = {
     "fused": ("caller", "_PETIT_FUSED_QUANT"),  # FUSED_QUANT row bound
     "fused12": ("launch", "kFusedStage2MaxTokens"),  # FUSED_STAGE2 row bound
     "pipelined": ("launch", "kPipelinedDispatchMaxTokens"),  # PIPELINED_DISPATCH
+    "logical": ("launch", "kLogicalInterMaxTokens"),  # LOGICAL_INTER row bound
 }
 
 
@@ -1272,7 +1273,7 @@ def _decode_variants(capacity: int) -> dict:
     every field of _PETIT_SWITCHES ("default" every switch off, each other
     variant its fields on top). Row bounds take ``capacity`` (every call)."""
     c = capacity
-    off = dict(direct=False, fused=0, fused12=0, pipelined=0)
+    off = dict(direct=False, fused=0, fused12=0, pipelined=0, logical=0)
     on = {
         "default": {},
         "direct_routes": dict(direct=True),
@@ -1283,6 +1284,8 @@ def _decode_variants(capacity: int) -> dict:
         "pipelined_dispatch": dict(pipelined=c),
         "pipelined_direct_quant": dict(direct=True, fused=c, pipelined=c),
         "pipelined_all": dict(direct=True, fused=c, fused12=c, pipelined=c),
+        "logical_inter": dict(logical=c),
+        "logical_all": dict(direct=True, fused=c, fused12=c, pipelined=c, logical=c),
     }
     return {name: {**off, **fields} for name, fields in on.items()}
 
@@ -1300,10 +1303,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     dispatch quantizes the BF16 rows it pushes instead of a separate quantize
     launch), TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the stage-1
     launch, each behind its own block's stage-1 tiles; eight-wave stage-1
-    tiles take one block by two W2 tiles a ticket) and
+    tiles take one block by two W2 tiles a ticket),
     TOKENSPEED_PETIT_PIPELINED_DISPATCH (the dispatch's producer blocks push
-    one row a wave, each row loaded ahead of the previous row's stores), alone
-    and together, must equal the default path bit for bit: eager, deferred
+    one row a wave, each row loaded ahead of the previous row's stores) and
+    TOKENSPEED_PETIT_LOGICAL_INTER (stages one and two compute only the
+    logical 2,304 intermediate columns of the zero-padded 2,560), alone and
+    together, must equal the default path bit for bit: eager, deferred
     routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, a served decode step's mean live and DP-maximum rows) are drawn from
@@ -1391,6 +1396,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
                             switches["pipelined"]
                         )
+                        # The weights are padded from the logical 2,304 columns
+                        # to 2,560; the switch computes the 2,304 only.
+                        assert workspace.config.logical_inter_dim == 2304
+                        assert module.MegaMoEComputeInterDim(
+                            solution, count, workspace.config.logical_inter_dim
+                        ) == (2304 if switches["logical"] else 0)
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )

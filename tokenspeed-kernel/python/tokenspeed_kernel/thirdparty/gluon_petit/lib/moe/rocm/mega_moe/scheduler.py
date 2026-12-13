@@ -48,7 +48,12 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         self.kNumExpertsPerRank = Config.kNumExperts // Config.kNumRanks
         self.kNumExpertsPerLane = (self.kNumExpertsPerRank + 63) // 64
         assert self.kNumExpertsPerLane <= 2
-        self.kLinear1Tiles = Config.kInterDim // Config.kStage1GroupN
+        # Stage-1 tiles a block: MegaMoEComputeInterConfig's computed columns
+        # (TOKENSPEED_PETIT_LOGICAL_INTER), else every column.
+        self.kLinear1Tiles = (
+            getattr(Config, "kComputeInterDim", Config.kInterDim)
+            // Config.kStage1GroupN
+        )
         self.kLinear2Tiles = Config.kComputeHiddenSize // Config.kGroupN
         self.kStage1M = Config.kGroupM
         # Each expert's receive count and first pool block are two words, so
