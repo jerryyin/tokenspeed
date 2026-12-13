@@ -1861,8 +1861,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     dispatch quantizes the BF16 rows it pushes instead of a separate quantize
     launch) and TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the
     stage-1 launch, each behind its own block's stage-1 tiles; eight-wave
-    stage-1 tiles take one block by two W2 tiles a ticket), alone and
-    together, must equal the default path bit for bit: eager,
+    stage-1 tiles take one block by two W2 tiles a ticket) and
+    TOKENSPEED_PETIT_PIPELINED_DISPATCH (the dispatch's producer blocks push
+    one row a wave, each row loaded ahead of the previous row's stores), alone
+    and together, must equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -1895,19 +1897,24 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
     # name: (TOKENSPEED_PETIT_DIRECT_ROUTES, TOKENSPEED_PETIT_FUSED_QUANT row bound,
-    # TOKENSPEED_PETIT_FUSED_STAGE2 row bound)
+    # TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
+    # TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound)
     variants = {
-        "default": (False, 0, 0),
-        "direct_routes": (True, 0, 0),
-        "fused_quant": (False, capacity, 0),
-        "all": (True, capacity, 0),
-        "fused_stage2": (False, 0, capacity),
-        "fused_all": (True, capacity, capacity),
+        "default": (False, 0, 0, 0),
+        "direct_routes": (True, 0, 0, 0),
+        "fused_quant": (False, capacity, 0, 0),
+        "all": (True, capacity, 0, 0),
+        "fused_stage2": (False, 0, capacity, 0),
+        "fused_all": (True, capacity, capacity, 0),
+        "pipelined_dispatch": (False, 0, 0, capacity),
+        "pipelined_p3": (True, capacity, 0, capacity),
+        "pipelined_fused_p3": (True, capacity, capacity, capacity),
     }
     initial = (
         petit._PETIT_DIRECT_ROUTES,
         petit._PETIT_FUSED_QUANT,
         module.kFusedStage2MaxTokens,
+        module.kPipelinedDispatchMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1952,15 +1959,24 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             for kind, layer in layers.items():
                 outputs = {}
                 workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
-                for name, (direct, fused, fused12) in variants.items():
+                for name, (
+                    direct,
+                    fused,
+                    fused12,
+                    pipelined,
+                ) in variants.items():
                     petit._PETIT_DIRECT_ROUTES = direct
                     petit._PETIT_FUSED_QUANT = fused
                     module.kFusedStage2MaxTokens = fused12
+                    module.kPipelinedDispatchMaxTokens = pipelined
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
                         assert module.MegaMoEStage2Tile(solution, count) == (
                             "fused" if fused12 else "m32"
+                        )
+                        assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
+                            pipelined
                         )
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
@@ -2052,5 +2068,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             petit._PETIT_DIRECT_ROUTES,
             petit._PETIT_FUSED_QUANT,
             module.kFusedStage2MaxTokens,
+            module.kPipelinedDispatchMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]

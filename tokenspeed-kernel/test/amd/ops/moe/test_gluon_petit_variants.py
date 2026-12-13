@@ -34,6 +34,7 @@ def _petit_switches_off(monkeypatch):
     # The enumerations below are the default path's: pin the opt-in Petit
     # switches off whatever the environment sets.
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -266,3 +267,67 @@ def test_every_stage_launch_reserves_its_lds(
         assert kwargs["llvm_fn_attrs"] == (("amdgpu-lds-size", size),), name
         assert int(size) >= 16 * 1024, name
     assert [n for n, _ in launches][-1] == "MegaMoECombine"
+
+
+def test_pipelined_dispatch_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_PIPELINED_DISPATCH=N: calls of 1..N rows a rank launch a
+    # stage-1 kernel whose dispatch pushes pipelined rows, a variant of its
+    # own (with or without the fused stage two) that startup must compile.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    base_keys = {
+        n: config.variant_key(n, reduce_routes=True)
+        for n in (0, 1, 466, 582, 1024, 1025)
+    }
+    assert all("/pd" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/pd" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/f12/pd" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+
+
+def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for fused in ({}, {"fuse_stage2": True}):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, **fused)
+                    p1, p2, pc = adapter.Kernels(
+                        True, m64, w8, True, pipelined_dispatch=True, **fused
+                    )
+                    assert p1.cache_key != b1.cache_key
+                    assert p2.cache_key == b2.cache_key and pc.cache_key == bc.cache_key
+                    pd, bd = p1.TokenDispatch, b1.TokenDispatch
+                    assert pd.kPipelinedDispatch and not bd.kPipelinedDispatch
+                    assert pd.cache_key != bd.cache_key
+                    # Only the dispatch changes: the same workspace, LDS and
+                    # producer geometry.
+                    assert p1.kShmWords == b1.kShmWords
+                    assert pd.kShmWords == bd.kShmWords
+                    assert pd.kProducerBlocks == bd.kProducerBlocks
+                    # A wave holds a whole row: kRowPasses 16-byte pieces a
+                    # lane (DSv4.1: 2,560 + 160 bytes, 170 pieces, 3 passes).
+                    assert pd.kRowPasses * 64 >= pd.kRowVecs > (pd.kRowPasses - 1) * 64
+                    assert pd.kThreads % 64 == 0

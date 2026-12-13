@@ -447,6 +447,9 @@ class MegaMoeConfig:
         # its own stage-1 kernel.
         if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
             tile += "/f12"
+        # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
+        if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
+            tile += "/pd"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
