@@ -296,6 +296,10 @@ class MegaMoeConfig:
     has_bias: bool = True
     # Rows one rank may send per call; sizes the symmetric heap.
     max_tokens_per_rank: int = field(kw_only=True)
+    # The model's intermediate width when the weights are zero-padded to
+    # inter_dim (0: inter_dim). Calls TOKENSPEED_PETIT_LOGICAL_INTER covers
+    # compute only it, rounded up to 256 columns.
+    logical_inter_dim: int = field(default=0, kw_only=True)
     _solution_id: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -389,6 +393,8 @@ class MegaMoeConfig:
         )
         if not supported:
             raise ValueError("unsupported registered MegaMoE configuration")
+        if not 0 <= self.logical_inter_dim <= self.inter_dim:
+            raise ValueError("MegaMoE logical_inter_dim must be in [0, inter_dim]")
         object.__setattr__(
             self,
             "_solution_id",
@@ -450,6 +456,12 @@ class MegaMoeConfig:
         # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"
+        # TOKENSPEED_PETIT_LOGICAL_INTER: stage-1 and stage-2 kernels of their
+        # own, computing only the logical intermediate columns.
+        if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(
+            solution_id, num_tokens, self.logical_inter_dim
+        ):
+            tile += "/li"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
@@ -725,4 +737,9 @@ class MegaMoeConfig:
             input_topk_weights,
             compile_only=compile_only,
             **({"input_bf16": True} if input_bf16 else {}),
+            **(
+                {"logical_inter_dim": self.logical_inter_dim}
+                if self.logical_inter_dim
+                else {}
+            ),
         )

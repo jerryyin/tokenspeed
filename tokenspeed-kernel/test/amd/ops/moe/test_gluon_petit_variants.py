@@ -35,9 +35,12 @@ def _petit_switches_off(monkeypatch):
     # switches off whatever the environment sets.
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
 
 
-def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
+def _config(
+    world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs
+):
     # DSv4.1 Flash (384 experts, top 6) and its DSpark draft (128, top 3).
     return pk.MegaMoeConfig(
         world_size=world_size,
@@ -50,6 +53,7 @@ def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
         inter_dim=2560,
         has_bias=False,
         max_tokens_per_rank=capacity,
+        **kwargs,
     )
 
 
@@ -334,3 +338,110 @@ def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
                     # The owner block's loops load several routes a thread
                     # before counting (the plan's counts: every source's).
                     assert pd.kRouteLoadsAhead > 1
+
+
+def test_logical_inter_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_LOGICAL_INTER=N: calls of 1..N rows a rank of a model
+    # whose weights are padded past its logical width (DSv4.1: 2,304 of
+    # 2,560) launch stage-1 and stage-2 kernels computing only the logical
+    # columns, variants of their own that startup must compile. A config
+    # without a narrower logical width keeps its keys.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096, logical_inter_dim=2304)
+    padded = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    assert base_counts == padded.variant_token_counts(reduce_routes=True)
+    base_keys = {
+        n: config.variant_key(n, reduce_routes=True)
+        for n in (0, 1, 466, 582, 1024, 1025)
+    }
+    assert base_keys == {
+        n: padded.variant_key(n, reduce_routes=True) for n in base_keys
+    }
+    assert all("/li" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kLogicalInterMaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/li" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+        assert padded.variant_key(n, reduce_routes=True) == key
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/f12/pd/li" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    # The logical width rounds up to the 256-column tile; one at the padded
+    # width, or past it, computes every column or is refused.
+    solution = config._solution_id_for_tokens(466)
+    for logical, expected in ((2304, 2304), (2200, 2304), (2305, 2560), (2560, 0)):
+        computed = module.MegaMoEComputeInterDim(solution, 466, logical)
+        assert computed == (0 if expected == 2560 else expected)
+    assert module.MegaMoEComputeInterDim(solution, 0, 2304) == 0
+    assert module.MegaMoEComputeInterDim(solution, 1025, 2304) == 0
+    with pytest.raises(ValueError):
+        _config(8, 384, 6, 4096, logical_inter_dim=2561)
+
+
+def test_logical_inter_kernels_compute_the_logical_columns() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for extra in (
+                    {},
+                    {"fuse_stage2": True},
+                    {"fuse_stage2": True, "pipelined_dispatch": True},
+                ):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, **extra)
+                    l1, l2, lc = adapter.Kernels(
+                        True, m64, w8, True, compute_inter=2304, **extra
+                    )
+                    assert l1.cache_key != b1.cache_key
+                    assert l2.cache_key != b2.cache_key
+                    assert lc.cache_key == bc.cache_key
+                    for base, narrow in ((b1, l1), (b2, l2)):
+                        # 9 stage-1 tiles a block and 9 stage-2 K steps of
+                        # 256 columns instead of 10, over the same layouts.
+                        assert (base.kStage1TileCount, narrow.kStage1TileCount) == (
+                            10,
+                            9,
+                        )
+                        assert (base.kK256Tiles, narrow.kK256Tiles) == (10, 9)
+                        assert narrow.Scheduler.kLinear1Tiles == 9
+                        assert base.Scheduler.kLinear1Tiles == 10
+                        assert narrow.kInterDim == base.kInterDim == 2560
+                        assert narrow.Config.kComputeInterDim == 2304
+                        assert not hasattr(base.Config, "kComputeInterDim")
+                        assert (
+                            narrow.Scheduler.kLinear2Tiles
+                            == base.Scheduler.kLinear2Tiles
+                        )
+                        assert narrow.kShmWords == base.kShmWords
+                        assert narrow.Stage2Tiles is base.Stage2Tiles
+                        assert (
+                            narrow.Workspace.kL2ScaleCols == base.Workspace.kL2ScaleCols
+                        )
+                    # Stage two waits for the tiles stage one computes.
+                    assert l2.kStage1TileCount == l1.kStage1TileCount
+                    for flag in ("kFuseStage2", "kStage2Wide"):
+                        assert getattr(l1, flag) == getattr(b1, flag)
+                        assert getattr(l2, flag) == getattr(b2, flag)
+                    assert (
+                        l1.TokenDispatch.kPipelinedDispatch
+                        == b1.TokenDispatch.kPipelinedDispatch
+                    )

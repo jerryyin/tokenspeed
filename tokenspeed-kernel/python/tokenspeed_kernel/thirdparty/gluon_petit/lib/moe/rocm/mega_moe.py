@@ -25,6 +25,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
+    MegaMoEComputeInterConfig,
     MegaMoEConfigSelector,
     MegaMoEStage1M64W4Config,
     MegaMoEStage1M64W8Config,
@@ -64,6 +65,10 @@ class MegaMoEParams:
     # into the workspace's input rows (TOKENSPEED_PETIT_FUSED_QUANT) instead
     # of MXFP4-packed rows; it needs external top-k ids and weights.
     input_bf16: bool = False
+    # The model's logical intermediate width when the weights are padded to
+    # inter_dim (0: inter_dim); TOKENSPEED_PETIT_LOGICAL_INTER computes only
+    # it (rounded up to 256 columns) on the calls it covers.
+    logical_inter_dim: int = 0
 
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -112,6 +117,27 @@ def _pipelined_dispatch_max_tokens() -> int:
 
 
 kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
+
+
+def _logical_inter_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_LOGICAL_INTER=N`` (read once at import): calls of at
+    most N rows a rank whose weights are padded past the model's logical
+    intermediate width (``MegaMoEParams.logical_inter_dim``; DeepSeek V4.1
+    Flash: 2,304 of 2,560) compute only that width rounded up to 256 columns
+    (``MegaMoEComputeInterConfig``): 9 stage-1 tiles a block instead of 10 and
+    9 stage-2 K steps instead of 10, so the zero padding of W13 and W2 is no
+    longer streamed or multiplied. The weights, scales and workspace keep
+    their padded layout (prefill's calls share them). Outputs are
+    bit-identical (the padded columns contributed exact zeros, added last).
+    It applies to whichever stage-1, stage-2 or fused launch the call makes.
+    Unset or 0 (the default) launches exactly the old kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_LOGICAL_INTER", "0") or 0)
+    if value < 0:
+        raise ValueError(f"TOKENSPEED_PETIT_LOGICAL_INTER must be >= 0; got {value}")
+    return value
+
+
+kLogicalInterMaxTokens = _logical_inter_max_tokens()
 
 
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
@@ -263,8 +289,13 @@ class MegaMoESolutionAdapter:
         input_bf16=False,
         fuse_stage2=False,
         pipelined_dispatch=False,
+        compute_inter=0,
     ):
-        Config = self.Config
+        # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
+        # compute that many intermediate columns; the combine is unchanged.
+        Config = (
+            self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
+        )
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
             if w8
@@ -281,8 +312,12 @@ class MegaMoESolutionAdapter:
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Config, external),
-            MegaMoECombineKernel(Config, reduce_routes),
+            MegaMoECombineKernel(self.Config, reduce_routes),
         )
+
+    @cache
+    def ComputeInterConfig(self, compute_inter):
+        return MegaMoEComputeInterConfig(self.Config, compute_inter)
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
@@ -323,6 +358,18 @@ class MegaMoESolutionAdapter:
         that count."""
         return 0 < num_tokens <= kPipelinedDispatchMaxTokens
 
+    def ComputeInterDim(self, num_tokens, logical_inter_dim):
+        """The intermediate columns a call of ``num_tokens`` rows a rank
+        computes when narrower than ``kInterDim``, else 0 (all of them):
+        ``TOKENSPEED_PETIT_LOGICAL_INTER`` set to at least that count and the
+        weights' logical width ``logical_inter_dim`` (rounded up to the
+        256-column tile) below ``kInterDim``."""
+        C = self.Config
+        if not (0 < num_tokens <= kLogicalInterMaxTokens) or logical_inter_dim <= 0:
+            return 0
+        compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
+        return compute if compute < C.kInterDim else 0
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
         fused stage two), or with ``compile_only`` only compile them.
@@ -345,6 +392,7 @@ class MegaMoESolutionAdapter:
             or p.hidden_size != C.kComputeHiddenSize
             or p.output_row_stride not in (C.kHiddenSize, C.kComputeHiddenSize)
             or p.inter_dim != C.kInterDim
+            or not 0 <= p.logical_inter_dim <= C.kInterDim
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
@@ -356,6 +404,9 @@ class MegaMoESolutionAdapter:
             stage2_kw["fuse_stage2"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
+        compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
+        if compute_inter:
+            stage2_kw["compute_inter"] = compute_inter
         if p.input_bf16:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
@@ -498,6 +549,16 @@ def MegaMoEPipelinedDispatch(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.PipelinedDispatch(int(num_tokens))
+
+
+def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
+    """The intermediate columns one rank's call of ``num_tokens`` rows
+    computes with weights of logical width ``logical_inter_dim``
+    (TOKENSPEED_PETIT_LOGICAL_INTER), or 0 when it computes all of them."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.ComputeInterDim(int(num_tokens), int(logical_inter_dim))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):
