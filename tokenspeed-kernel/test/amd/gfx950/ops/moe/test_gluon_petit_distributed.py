@@ -124,7 +124,24 @@ _PROFILES = {
             ("dsv41_flash_dspark", 128, 3),
         )
     },
+    # DeepSeek V4.1 Flash's 384 experts with 32 redundant slots (416, EP8
+    # only): a replicated placement's layer.
+    "dsv41_flash_r32": _BenchmarkProfile(
+        name="dsv41_flash_r32",
+        experts=416,
+        top_k=6,
+        hidden=5120,
+        logical_intermediate=2304,
+        compute_intermediate=2560,
+        activation="swiglu",
+        has_bias=False,
+        clamp=10.0,
+        world_sizes=(8,),
+    ),
 }
+# A replicated profile's logical experts: the routes it serves are drawn and
+# checked as this profile's.
+_LOGICAL_PROFILE = {"dsv41_flash_r32": "dsv41_flash"}
 
 
 def _parameter(shape: tuple[int, ...], device: torch.device) -> torch.nn.Parameter:
@@ -952,13 +969,45 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
         dist.barrier()
 
 
+def _replicated_slots(experts: int, slots: int, ws: int) -> torch.Tensor:
+    """A seeded replicated placement: the logical expert of each of ``slots``
+    slots (rank-major). The ``slots - experts`` replicas go to the experts
+    hottest in the recorded decode load, D'Hondt-style (the hottest takes
+    the most), and the whole is shuffled, so some replicas share a rank."""
+    load = torch.tensor(_SERVED_DECODE_SLOT_WEIGHTS, dtype=torch.float64)
+    load = load.view(-1, experts).sum(dim=0)
+    count = torch.ones(experts, dtype=torch.int64)
+    for _ in range(slots - experts):
+        count[int(torch.argmax(load / count))] += 1
+    logical = torch.repeat_interleave(torch.arange(experts), count)
+    order = torch.randperm(slots, generator=torch.Generator().manual_seed(20261214))
+    return logical[order].to(torch.int32)
+
+
+def _replica_tables(slot_experts: torch.Tensor, experts: int, device):
+    """``ExpertDispatch`` of a placement (each logical expert's slots)."""
+    from tokenspeed_kernel.ops.moe import ExpertDispatch
+
+    count = torch.bincount(slot_experts.long(), minlength=experts)
+    replicas = torch.full((experts, int(count.max())), -1, dtype=torch.int32)
+    for expert in range(experts):
+        found = (slot_experts == expert).nonzero().flatten().to(torch.int32)
+        replicas[expert, : found.numel()] = found
+    return ExpertDispatch(
+        replicas.to(device).contiguous(), count.to(torch.int32).to(device)
+    )
+
+
 @pytest.mark.skipif(
     _WORLD_SIZE not in (4, 8) or not is_cdna4(),
     reason="requires torchrun with four or eight gfx950 GPUs",
 )
-@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+@pytest.mark.parametrize(
+    "profile_name", ("dsv41_flash", "dsv41_flash_dspark", "dsv41_flash_r32")
+)
 def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
-    """A static expert permutation changes no output bit.
+    """A static expert permutation, or a placement with replicas, changes no
+    output bit.
 
     DeepSeek V4.1 serves a per-layer expert permutation under Petit
     (``--init-expert-location``): slot ``p`` holds logical expert ``perm[p]``,
@@ -970,10 +1019,23 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     (eager, and on CUDA graph replay with refreshed routes, including routes
     concentrated on one rank's logical experts that the permutation spreads)
     and passes the reference on the logical ids.
+
+    ``dsv41_flash_r32``: DeepSeek V4.1 Flash's 384 experts placed on 416
+    slots with 32 replicas of its hottest experts (``--ep-num-redundant-experts
+    32``). Replicas hold identical weights and each route takes one replica
+    (``dispatch_topk_ids_hashed``, vLLM's per-route hash, as
+    ``DeepseekV4MoE.replica_dispatch`` serves it; the launch's ids equal its
+    tensor-op form), so the replicated layer equals the trivial 384-expert
+    layer bit for bit too; the served decode shapes (466 and 582 rows a rank
+    under the recorded decode load) are among its cases.
     """
-    profile = _PROFILES[profile_name]
+    from tokenspeed_kernel.ops.moe import dispatch_topk_ids_hashed, replica_hash_salt
+
+    placed_profile = _PROFILES[profile_name]
+    profile = _PROFILES[_LOGICAL_PROFILE.get(profile_name, profile_name)]
+    replicated = placed_profile is not profile
     ws = _WORLD_SIZE
-    if ws not in profile.world_sizes:
+    if ws not in placed_profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -982,19 +1044,31 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     rank = dist.get_rank()
     device = torch.device("cuda", local_rank)
     local_experts = profile.experts // ws
-    # The same permutation on every rank (a seeded CPU generator).
-    perm = torch.randperm(
-        profile.experts, generator=torch.Generator().manual_seed(20261206)
-    ).to(torch.int32)
-    assert (perm != torch.arange(profile.experts, dtype=torch.int32)).any()
-    slot_of = torch.empty_like(perm)
-    slot_of[perm.long()] = torch.arange(profile.experts, dtype=torch.int32)
-    slot_of = slot_of.to(device)
+    placed_local = placed_profile.experts // ws
+    if replicated:
+        # The same replicated placement on every rank (seeded).
+        perm = _replicated_slots(profile.experts, placed_profile.experts, ws)
+        assert torch.bincount(perm.long()).max() > 1
+        tables = _replica_tables(perm, profile.experts, device)
+        salt = replica_hash_salt(3, rank)
+        slot_of = None
+    else:
+        # The same permutation on every rank (a seeded CPU generator).
+        perm = torch.randperm(
+            profile.experts, generator=torch.Generator().manual_seed(20261206)
+        ).to(torch.int32)
+        assert (perm != torch.arange(profile.experts, dtype=torch.int32)).any()
+        slot_of = torch.empty_like(perm)
+        slot_of[perm.long()] = torch.arange(profile.experts, dtype=torch.int32)
+        slot_of = slot_of.to(device)
     layers, plans = {}, {}
-    for name, slot_experts in (("trivial", None), ("placed", perm)):
-        layers[name] = _TestMoeLayer(profile, ws, device)
-        _weights(layers[name], profile, rank, ws, slot_experts=slot_experts)
-        plans[name] = _make_plan(profile, ws)
+    for name, slot_experts, layer_profile in (
+        ("trivial", None, profile),
+        ("placed", perm, placed_profile),
+    ):
+        layers[name] = _TestMoeLayer(layer_profile, ws, device)
+        _weights(layers[name], layer_profile, rank, ws, slot_experts=slot_experts)
+        plans[name] = _make_plan(layer_profile, ws)
         kernel_moe_process_weights(plans[name], layers[name])
     # The workspace build created the device's (live, padded) pair eagerly:
     # the placed call below is captured before any eager Petit call, and a
@@ -1015,12 +1089,17 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
             raise error
         assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
-    for case, counts in (
+    cases = [
         ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
         ("balanced", [256] * ws),
         ("stage1_m64_w4", [640] * ws),
         ("one_busy", [1024] + [0] * (ws - 1)),
-    ):
+    ]
+    if replicated:
+        # The served decode shapes under the recorded decode load (r2-trace5's
+        # mean live and DP-maximum rows a rank).
+        cases += [("served-466", [466] * ws), ("served-582", [582] * ws)]
+    for case, counts in cases:
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
         ids, weights = _routing(count, rank, profile, ws, device)
@@ -1029,14 +1108,28 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         def refresh(step):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
             x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
-            new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
-            if step:
+            if case.startswith("served"):
+                new_ids, new_weights = _served_decode_routing(
+                    count, rank, profile, device, step
+                )
+            else:
+                new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
+            if step and not case.startswith("served"):
                 # Every route on one rank's logical experts (trivially one
                 # destination; the permutation spreads them).
                 new_ids = (new_ids % local_experts) + (step % ws) * local_experts
             ids.copy_(new_ids)
             weights.copy_(new_weights)
-            slots.copy_(slot_of[ids.long()])
+            if replicated:
+                # The served launch, checked against its tensor-op form.
+                chosen = dispatch_topk_ids_hashed(ids, tables, salt)
+                assert torch.equal(
+                    chosen, dispatch_topk_ids_hashed(ids, tables, salt, tensor_ops=True)
+                )
+                assert torch.equal(perm.to(device)[chosen.long()], ids)
+                slots.copy_(chosen)
+            else:
+                slots.copy_(slot_of[ids.long()])
 
         def run(name, topk_ids):
             return kernel_moe_apply(
@@ -1070,13 +1163,16 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
             graph.replay()
             replayed = captured.clone()
             torch.cuda.synchronize()
-            moved = int((slots // local_experts != ids // local_experts).sum())
+            moved = int((slots // placed_local != ids // local_experts).sum())
             diff = (
                 (placed.float() - trivial.float()).abs().max().item() if count else 0.0
             )
+            # This rank's routes per destination rank under the placement.
+            sent = torch.bincount(slots.flatten().long() // placed_local, minlength=ws)
             print(
                 f"[placement] rank {rank} {profile_name} {case} step {step} "
-                f"rows {count} routes moved {moved} max|placed-trivial| {diff}"
+                f"rows {count} routes moved {moved} max|placed-trivial| {diff} "
+                f"sent {sent.tolist()}"
             )
 
             def check():
@@ -2114,6 +2210,11 @@ def test_distributed_petit_graph_soak(variant):
         ).split(",")
         if r
     )
+    # PETIT_SOAK_TARGET=dsv41_flash_r32 (opt-in): the target's layers hold
+    # 416 slots, a replicated placement of its 384 experts (_replicated_slots),
+    # and every drawn route takes a replica as DeepseekV4MoE.replica_dispatch
+    # serves it (dispatch_topk_ids_hashed, the layer's salt on this rank).
+    target_name = os.environ.get("PETIT_SOAK_TARGET", "dsv41_flash")
     module = _petit_launch_module()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -2140,7 +2241,22 @@ def test_distributed_petit_graph_soak(variant):
         module.kPipelinedDispatchMaxTokens,
     ) = _SOAK_VARIANTS[variant]
     pair = petit.gluon_petit_live_requests(device)
-    target, draft = _PROFILES["dsv41_flash"], _PROFILES["dsv41_flash_dspark"]
+    target, draft = _PROFILES[target_name], _PROFILES["dsv41_flash_dspark"]
+    routed = {"target": _PROFILES[_LOGICAL_PROFILE.get(target_name, target_name)], "draft": draft}
+    to_slots = {"draft": lambda ids: ids}
+    slot_experts = None
+    if routed["target"] is target:
+        to_slots["target"] = lambda ids: ids
+    else:
+        from tokenspeed_kernel.ops.moe import dispatch_topk_ids_hashed, replica_hash_salt
+
+        slot_experts = _replicated_slots(routed["target"].experts, target.experts, ws)
+        tables = _replica_tables(slot_experts, routed["target"].experts, device)
+        salt = replica_hash_salt(3, rank)
+        to_slots["target"] = lambda ids: dispatch_topk_ids_hashed(ids, tables, salt)
+        if rank == 0:
+            print(f"[soak] {variant} target {target_name}: {target.experts} slots, "
+                  f"replicas {torch.bincount(slot_experts.long()).tolist()}", flush=True)
     per_request = _DECODE_ROWS_PER_REQUEST
     state = {"replay": 0, "time": time.monotonic(), "last": None, "armed": False}
 
@@ -2167,7 +2283,10 @@ def test_distributed_petit_graph_soak(variant):
         layer_set = {}
         for name, profile in (("target", target), ("draft", draft)):
             layer = _TestMoeLayer(profile, ws, device)
-            _weights(layer, profile, rank, ws)
+            _weights(
+                layer, profile, rank, ws,
+                slot_experts=slot_experts if profile is not routed[name] else None,
+            )
             _dense_weights(layer, rank)
             plan = _make_plan(profile, ws)
             kernel_moe_process_weights(plan, layer)
@@ -2202,7 +2321,9 @@ def test_distributed_petit_graph_soak(variant):
                 .to(torch.bfloat16)
             )
 
-        def bank(profile, rows):
+        def bank(name, rows):
+            # The routed (logical) profile draws; each route then takes its slot.
+            profile = routed[name]
             draws = [_served_decode_routing(rows, rank, profile, device, s) for s in (0, 1, 2)]
             ids, weights = _served_decode_routing(rows, rank, profile, device, 3)
             if rows:
@@ -2212,7 +2333,7 @@ def test_distributed_petit_graph_soak(variant):
                 has_hot = (ids == hot).any(dim=1)
                 ids[:, -1] = torch.where(has_hot, ids[:, -1], torch.full_like(ids[:, -1], hot))
             draws.append((ids.contiguous(), weights))
-            return draws
+            return [(to_slots[name](i).contiguous(), w) for i, w in draws]
 
         graphs = []
         side = torch.cuda.Stream(device)
@@ -2227,8 +2348,8 @@ def test_distributed_petit_graph_soak(variant):
                 "requests": padded_rows // per_request,
                 "x": inputs(target, padded_rows, 0),
                 "dx": inputs(draft, draft_rows, 1),
-                "bank": bank(target, padded_rows),
-                "dbank": bank(draft, draft_rows),
+                "bank": bank("target", padded_rows),
+                "dbank": bank("draft", draft_rows),
             }
             g["ids"], g["weights"] = (t.clone() for t in g["bank"][0])
             g["dids"], g["dweights"] = (t.clone() for t in g["dbank"][0])
@@ -2283,8 +2404,9 @@ def test_distributed_petit_graph_soak(variant):
                 if key not in eager_inputs:
                     profile = layer_set[name][0]
                     ids, weights = _served_decode_routing(
-                        rows, rank, profile, device, 5 + rows % 7
+                        rows, rank, routed[name], device, 5 + rows % 7
                     )
+                    ids = to_slots[name](ids).contiguous()
                     eager_inputs[key] = (inputs(profile, rows, 2), ids, weights)
                 return eager_inputs[key]
 
