@@ -2070,6 +2070,33 @@ def test_distributed_petit_graph_soak(variant):
     ) or _SOAK_PADDED_ROWS
     min_live = int(os.environ.get("PETIT_SOAK_MIN_LIVE", "0"))
     fork = os.environ.get("PETIT_SOAK_FORK", "1") != "0"
+    # Served prefill-carrying steps (opt-in): PETIT_SOAK_EAGER is the share of
+    # iterations (decided alike on every rank, as a served step's eager or
+    # graph phase is) that run an eager step instead of a graph replay: as
+    # many target calls as a graph and the draft's 3, each rank drawing its
+    # own rows a call from PETIT_SOAK_EAGER_ROWS (target) and
+    # PETIT_SOAK_EAGER_DRAFT_ROWS (draft), 0 rows (the two-launch path's empty
+    # rank) and prefill-sized calls past the fused bound included, with the
+    # shared expert's GEMM on the auxiliary stream beside the routed experts
+    # on the main stream, as a served eager forward forks it.
+    # PETIT_SOAK_EAGER_PER_STEP=1 draws a rank's rows once a step (a served
+    # step's rows), else once a call.
+    eager_share = float(os.environ.get("PETIT_SOAK_EAGER", "0") or 0)
+    eager_per_step = os.environ.get("PETIT_SOAK_EAGER_PER_STEP", "0") == "1"
+    eager_rows = tuple(
+        int(r)
+        for r in os.environ.get(
+            "PETIT_SOAK_EAGER_ROWS", "0,1,36,200,255,256,700,1024,1025,4096,32768"
+        ).split(",")
+        if r
+    )
+    eager_draft_rows = tuple(
+        int(r)
+        for r in os.environ.get(
+            "PETIT_SOAK_EAGER_DRAFT_ROWS", "0,1,6,50,255,256,600,1023"
+        ).split(",")
+        if r
+    )
     module = _petit_launch_module()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -2223,6 +2250,45 @@ def test_distributed_petit_graph_soak(variant):
             dist.barrier()
             if rank == 0:
                 print(f"[soak] {variant} captured {padded_rows} rows a rank", flush=True)
+        eager_inputs = {}
+        if eager_share > 0:
+
+            def eager_input(name, rows):
+                key = (name, rows)
+                if key not in eager_inputs:
+                    profile = layer_set[name][0]
+                    ids, weights = _served_decode_routing(
+                        rows, rank, profile, device, 5 + rows % 7
+                    )
+                    eager_inputs[key] = (inputs(profile, rows, 2), ids, weights)
+                return eager_inputs[key]
+
+            def eager_step(target_rows, draft_rows):
+                main = torch.cuda.current_stream(device)
+                for rows in target_rows:
+                    x, ids, weights = eager_input("target", rows)
+                    side.wait_stream(main)
+                    with torch.cuda.stream(side):
+                        shared = x @ gemm_b
+                    out = moe("target", x, ids, weights, rows * ws, max(eager_rows))
+                    main.wait_stream(side)
+                    out.add_(shared[:, :1].to(out.dtype))
+                for rows in draft_rows:
+                    x, ids, weights = eager_input("draft", rows)
+                    moe("draft", x, ids, weights, rows * ws, max(eager_draft_rows))
+
+            # Compile every eager variant on every rank before the watchdog:
+            # each row count once, the same on every rank.
+            for rows in eager_rows:
+                eager_step((rows,), ())
+            for rows in eager_draft_rows:
+                eager_step((), (rows,))
+            torch.cuda.synchronize()
+            dist.barrier()
+            if rank == 0:
+                print(f"[soak] {variant} eager steps compiled: target {eager_rows} draft {eager_draft_rows}", flush=True)
+        shared_rng = random.Random(seed * 7919 + 104729)
+        eager_steps = 0
         words = [None] * ws
         try:
             own_words = _soak_words(module, rank)
@@ -2249,6 +2315,22 @@ def test_distributed_petit_graph_soak(variant):
                 dist.broadcast(stop, 0)
                 if int(stop.item()):
                     break
+            if eager_share > 0 and shared_rng.random() < eager_share:
+                if eager_per_step:
+                    target_rows = [rng.choice(eager_rows)] * layers_per_graph
+                    draft_rows = [rng.choice(eager_draft_rows)] * 3
+                else:
+                    target_rows = [rng.choice(eager_rows) for _ in range(layers_per_graph)]
+                    draft_rows = [rng.choice(eager_draft_rows) for _ in range(3)]
+                state["last"] = ("eager", target_rows[-1], draft_rows)
+                eager_step(target_rows, draft_rows)
+                replays += 1
+                eager_steps += 1
+                calls += layers_per_graph + 3
+                if replays % 2 == 0:
+                    torch.cuda.synchronize()
+                    state["replay"], state["time"] = replays, time.monotonic()
+                continue
             g = graphs[rng.randrange(len(graphs))]
             live = rng.choice((0, g["requests"], rng.randint(0, g["requests"])))
             live = max(live, min(min_live, g["requests"]))
@@ -2292,7 +2374,8 @@ def test_distributed_petit_graph_soak(variant):
         dist.barrier()
         print(
             f"[soak] {variant} rank {rank} done {time.monotonic() - start:.0f}s replays {replays} "
-            f"calls {calls} checks {checks} hot {hot_replays} idle {idle_replays} per-size {per_size}",
+            f"calls {calls} checks {checks} hot {hot_replays} idle {idle_replays} per-size {per_size}"
+            f" eager {eager_steps}",
             flush=True,
         )
     finally:
