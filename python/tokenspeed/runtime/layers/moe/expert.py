@@ -381,7 +381,20 @@ class MoELayer(torch.nn.Module):
                     f"{mapping.world_size}, moe.ep_size={mapping.moe.ep_size}, "
                     f"layer ep_size={self.ep_size}"
                 )
-            if global_server_args_dict["enable_eplb"] or self.ep_num_redundant_experts:
+            installed_placement = _installed_expert_placement()
+            # Redundant experts need a caller that maps each route to one
+            # replica's slot over a placement of num_experts slots (DeepSeek
+            # V4.1 at a registered slot count); a layer built without a
+            # placement (a draft, with the target's hidden) holds its own
+            # num_experts / ep_size experts whatever the flag says.
+            if global_server_args_dict["enable_eplb"] or (
+                self.ep_num_redundant_experts
+                and installed_placement is not None
+                and not (
+                    routes_physical_experts
+                    and installed_placement.num_physical_experts == num_experts
+                )
+            ):
                 raise ValueError(
                     "Gluon Petit MegaMoE requires trivial expert placement "
                     "without EPLB or redundant experts: it holds num_experts / "
@@ -390,10 +403,7 @@ class MoELayer(torch.nn.Module):
             # Judge the placement installed for this model (load recording
             # builds one too; a draft is built with the target's hidden), not
             # the --init-expert-location flag.
-            if (
-                not routes_physical_experts
-                and _installed_expert_placement() is not None
-            ):
+            if not routes_physical_experts and installed_placement is not None:
                 raise ValueError(
                     "Gluon Petit MegaMoE requires trivial expert placement "
                     "unless its caller maps the router's expert ids to the "

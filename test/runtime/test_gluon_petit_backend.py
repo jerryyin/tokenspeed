@@ -367,7 +367,11 @@ def test_petit_shared_parallelism(petit_args, attn_tp, dense_tp) -> None:
         ({}, {}, {}, {"ep_size": 4}, True, "world_size=ep_size in"),
         ({}, {}, {}, {"ep_size": 1, "tp_size": 2}, True, "MoE tensor parallel size 1"),
         ({}, {}, {"enable_eplb": True}, {}, True, "trivial expert placement"),
-        ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, "trivial expert placement"),
+        # The flag alone is no placement: a layer built without one (a draft,
+        # built with the target's placement hidden) holds its own trivial
+        # layout (test_petit_layer_serves_a_placement_only_for_a_slot_router
+        # judges redundant experts under an installed placement).
+        ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, None),
         # The layer judges the installed placement, not the flag: a draft is
         # built with the target's placement hidden
         # (test_petit_layer_serves_a_placement_only_for_a_slot_router).
@@ -462,27 +466,32 @@ def test_petit_layer_constraints(
             weights.assert_called_once()
 
 
+@pytest.mark.parametrize("redundant", [0, 32])
 @pytest.mark.parametrize("routes_physical_experts", [False, True])
 @pytest.mark.parametrize("installed", [False, True])
 def test_petit_layer_serves_a_placement_only_for_a_slot_router(
-    petit_args, installed, routes_physical_experts
+    petit_args, installed, routes_physical_experts, redundant
 ) -> None:
     """Verify Petit admits an installed placement only for a caller mapping ids.
 
     DeepSeek V4.1 maps the router's logical ids to the placement's slots
     (static dispatch), so Petit, which takes global slot ids, serves the
     permutation as is; a layer that routes logical ids keeps refusing it.
+    With redundant experts the layer is built with the placement's slot
+    count (here 128 = 96 routed + 32 replicas) and serves it under the same
+    rule; a layer without an installed placement (the draft) keeps its own.
     """
-    # 128 experts over EP8, every layer's experts in reverse order.
+    # 128 slots over EP8, every layer's slots in reverse order.
     placement = SimpleNamespace(
-        physical_to_logical_map=torch.arange(127, -1, -1).repeat(2, 1)
+        physical_to_logical_map=torch.arange(127, -1, -1).repeat(2, 1),
+        num_physical_experts=128,
     )
     with (
         mock.patch.dict(
             expert_module.global_server_args_dict,
             mapping=petit_args.mapping,
             enable_eplb=False,
-            ep_num_redundant_experts=0,
+            ep_num_redundant_experts=redundant,
             init_expert_location="placement.pt" if installed else "trivial",
             moe_mxfp4_fp8_activation=False,
             chunked_prefill_size=petit_args.chunked_prefill_size,
@@ -529,10 +538,19 @@ def test_petit_layer_serves_a_placement_only_for_a_slot_router(
             routes_physical_experts=routes_physical_experts,
         )
         if installed and not routes_physical_experts:
-            with pytest.raises(ValueError, match="this layer routes logical ids"):
+            error = (
+                "without EPLB or redundant experts"
+                if redundant
+                else "this layer routes logical ids"
+            )
+            with pytest.raises(ValueError, match=error):
                 MoELayer(**args)
         else:
             assert MoELayer(**args).num_experts == 128
+        if installed and routes_physical_experts and redundant:
+            # A layer whose slot count is not the placement's is refused.
+            with pytest.raises(ValueError, match="without EPLB or redundant experts"):
+                MoELayer(**{**args, "num_experts": 96})
 
 
 def _model_config(architecture: str, hf_config: PretrainedConfig) -> SimpleNamespace:
