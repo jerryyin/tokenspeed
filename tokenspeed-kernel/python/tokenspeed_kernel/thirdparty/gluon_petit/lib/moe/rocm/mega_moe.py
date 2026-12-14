@@ -205,6 +205,30 @@ def _combine_zero_filler() -> bool:
 kCombineZeroFiller = _combine_zero_filler()
 
 
+def _combine_reducers() -> int:
+    """``TOKENSPEED_PETIT_COMBINE_REDUCERS=R`` (read once at import): the
+    fused combine of ``TOKENSPEED_PETIT_FUSED_COMBINE=2`` waits for every
+    rank and sums the routes in CTAs 0..R-1 only; every other CTA leaves the
+    launch once its stage-two tickets are counted on the rank's finish
+    count (and, were it the rank's last, after its epoch store), so its CU
+    is free for the auxiliary stream's work (the shared expert's tail)
+    while the reducers wait for the slowest rank. R is a multiple of 8 up
+    to the launch's 256 CTAs. Outputs are bit-identical (each token's
+    routes are summed in slot order by one wave either way). Unset or 0
+    (the default) launches exactly the old kernels; without ``=2`` it does
+    nothing."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_COMBINE_REDUCERS", "0") or 0)
+    if value < 0 or value % 8:
+        raise ValueError(
+            "TOKENSPEED_PETIT_COMBINE_REDUCERS must be 0 or a positive "
+            f"multiple of 8; got {value}"
+        )
+    return value
+
+
+kCombineReducers = _combine_reducers()
+
+
 def _pipelined_dispatch_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
     at most N rows a rank launch a stage-1 kernel (any of MegaMoEStage1,
@@ -491,9 +515,12 @@ class MegaMoESolutionAdapter:
         share_w2=False,
         lists_ahead=False,
         weight_policy=False,
+        combine_reducers=0,
     ):
         # weight_policy (TOKENSPEED_PETIT_WEIGHT_POLICY, with fuse_stage2):
         # each ticket's weight loads cached or streamed by its expert's blocks.
+        # combine_reducers (TOKENSPEED_PETIT_COMBINE_REDUCERS, with
+        # finish_combine): only that many CTAs wait and reduce.
         # lists_ahead (TOKENSPEED_PETIT_PUSH_LISTS_AHEAD, with
         # pipelined_dispatch): the producers push their lists back to back.
         # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
@@ -528,6 +555,8 @@ class MegaMoESolutionAdapter:
             stage1_kw.update(kFuseCombine=True, kReduceRoutes=reduce_routes)
             if finish_combine:
                 stage1_kw["kFinishCombine"] = True
+                if combine_reducers:
+                    stage1_kw["kCombineReducers"] = combine_reducers
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
@@ -625,6 +654,11 @@ class MegaMoESolutionAdapter:
         (``TOKENSPEED_PETIT_FUSED_COMBINE=2``)."""
         return kFinishCombine and self.FusedCombine(num_tokens)
 
+    def CombineReducers(self, num_tokens):
+        """The CTAs that wait and reduce in such a call's finish handoff
+        (``TOKENSPEED_PETIT_COMBINE_REDUCERS``), or 0: all of them."""
+        return kCombineReducers if self.FinishCombine(num_tokens) else 0
+
     def CombineZeroFiller(self, num_tokens, reduce_routes):
         """Whether a call's combine zeroes a padded replay's filler rows
         (``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1``): every call that sums
@@ -709,6 +743,11 @@ class MegaMoESolutionAdapter:
             stage2_kw["fuse_combine"] = True
             if self.FinishCombine(p.num_tokens):
                 stage2_kw["finish_combine"] = True
+                # Only a call the switch covers names combine_reducers.
+                if self.CombineReducers(p.num_tokens):
+                    stage2_kw["combine_reducers"] = self.CombineReducers(
+                        p.num_tokens
+                    )
         zero_filler = self.CombineZeroFiller(p.num_tokens, p.reduce_routes)
         if zero_filler:
             stage2_kw["zero_filler"] = True

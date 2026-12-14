@@ -73,6 +73,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kShareW2=False,
         kListsAhead=False,
         kWeightPolicy=False,
+        kCombineReducers=0,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -104,6 +105,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # block count: cached for an expert with several blocks of the
         # ticket's rows, non-temporal for a lone one (``Streamed``).
         assert kFuseStage2 or not kWeightPolicy
+        # kCombineReducers (opt-in, with kFinishCombine;
+        # TOKENSPEED_PETIT_COMBINE_REDUCERS): only CTAs 0..kCombineReducers-1
+        # wait for every rank's finish signal and reduce; the others leave
+        # the launch once their stage-two tickets are counted, so their CUs
+        # take other queues' work (the auxiliary stream's shared expert)
+        # during the wait for the slowest rank. 0 (the default): every CTA
+        # waits and reduces.
+        assert kFinishCombine or not kCombineReducers
+        assert (
+            0 <= kCombineReducers <= Config.kNumSMs and kCombineReducers % 8 == 0
+        ), kCombineReducers
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -115,6 +127,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("share_w2",) if kShareW2 else ())
             + (("lists_ahead",) if kListsAhead else ())
             + (("weight_policy",) if kWeightPolicy else ())
+            + (("combine_reducers", kCombineReducers) if kCombineReducers else ())
         )
         self.Config = Config
         for field in (
@@ -191,6 +204,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
         self.kFinishCombine = kFinishCombine
+        self.kCombineReducers = kCombineReducers
         self.kZeroFiller = kZeroFiller
         self.kShareW2 = kShareW2
         assert self.kStage2Wide or not kShareW2
@@ -202,8 +216,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             self.Stage2Epilogue = MegaMoETwoStage2Epilogue(self.Stage2Tiles, True)
         self.kFuseCombine = kFuseCombine
         if kFuseCombine:
+            # The reducer's grid: the CTAs that reduce (kCombineReducers), or
+            # all of the launch's.
             self.Reducer = SourceRouteReducer(
-                Config, Config.kNumSMs, Config.kThreads, kReduceRoutes
+                Config, kCombineReducers or Config.kNumSMs, Config.kThreads, kReduceRoutes
             )
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
@@ -218,6 +234,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         assert Config.kGroupN == 256 and Config.kStage1GroupN in (128, 256)
         assert self.kInterDim % 512 == 0 and self.kK256Tiles >= 2
         assert self.kNumSMs % self.kWorkShards == 0
+        assert kCombineReducers % self.kWorkShards == 0
         assert (
             self.Stage1Tiles.kAccumFragments == self.ActivationQuantizer.kInputFragments
         )
@@ -1321,7 +1338,15 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         that releases the other CTAs, so a CTA with no tickets can reach
         this point before the gate's store is visible and read the previous
         call's epoch; were that CTA the rank's last, it would publish the
-        previous epoch and its peers would wait for this one forever."""
+        previous epoch and its peers would wait for this one forever.
+
+        With kCombineReducers (TOKENSPEED_PETIT_COMBINE_REDUCERS) a CTA at or
+        above it leaves after its add (and, were it the rank's last, its
+        epoch store): only the reducers wait and sum, over their own grid.
+        No CTA waits for another CTA of its rank, so a CTA that left is never
+        waited for; the launch still ends with its last reducer, so stream
+        order keeps the next call (and the next call's returns into this
+        rank's route rows) behind every read of this call's routes."""
         if self.Workspace.kTrace:
             trace_entry = TraceNow()
         complete_scoped_vmem()
@@ -1374,21 +1399,96 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         is_last = lds_load(self.WorkId(shm)) != 0
         if self.Workspace.kTrace:
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 2, tid)
-        if wave_id() == 0:
-            if is_last:
-                store_words(
-                    workspace.control_,
-                    self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
-                    0,
+        if self.kCombineReducers:
+            # Every CTA's tickets are counted; the rank's last stores the
+            # epoch (it may be a CTA that then leaves). Only the reducers
+            # (CTAs 0..kCombineReducers-1, CTA 0 among them) wait for all
+            # ranks and sum the routes; the launch ends with its last
+            # reducer, as before with its last CTA. Stamp 2,2 is a leaving
+            # CTA's last.
+            if wave_id() == 0:
+                if is_last:
+                    store_words(
+                        workspace.control_,
+                        self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
+                        0,
+                        dispatch_epoch,
+                        1,
+                        BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+                        tid < self.Config.kNumRanks,
+                    )
+                    if self.Workspace.kTrace:
+                        amdgcn_s_waitcnt(0, -1, 0)
+                        self.Workspace.TraceStamp(
+                            workspace, dispatch_epoch, 2, 3, tid
+                        )
+                wave_barrier()
+            if sm_id < self.kCombineReducers:
+                self.FinishWaitReduce(
+                    workspace,
+                    out,
+                    num_tokens,
+                    output_row_stride,
                     dispatch_epoch,
-                    1,
-                    BufferResource.kSC0Bit | BufferResource.kSC1Bit,
-                    tid < self.Config.kNumRanks,
+                    sm_id,
+                    tid,
+                    wid,
+                    wtid,
                 )
-                if self.Workspace.kTrace:
-                    amdgcn_s_waitcnt(0, -1, 0)
-                    self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 3, tid)
-            wave_barrier()
+        else:
+            if wave_id() == 0:
+                if is_last:
+                    store_words(
+                        workspace.control_,
+                        self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
+                        0,
+                        dispatch_epoch,
+                        1,
+                        BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+                        tid < self.Config.kNumRanks,
+                    )
+                    if self.Workspace.kTrace:
+                        amdgcn_s_waitcnt(0, -1, 0)
+                        self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 3, tid)
+                wave_barrier()
+                peer = l.arange(
+                    0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+                ).to(l.uint32)
+                wait_tensor_signal(
+                    workspace.control_,
+                    self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
+                    dispatch_epoch,
+                    peer < self.Config.kNumRanks,
+                    True,
+                )
+                wave_barrier()
+            l.barrier()
+            if self.Workspace.kTrace:
+                self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 4, tid)
+            self.Reducer.Run(
+                workspace, out, num_tokens, output_row_stride, sm_id, wid, wtid
+            )
+            if self.Workspace.kTrace:
+                l.barrier()
+                self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 5, tid)
+
+    @device_method
+    def FinishWaitReduce(
+        self,
+        workspace,
+        out,
+        num_tokens,
+        output_row_stride,
+        dispatch_epoch,
+        sm_id,
+        tid,
+        wid,
+        wtid,
+    ):
+        """A reducer's part of CombineFinish with kCombineReducers: wait for
+        every rank's finish signal, then sum this CTA's share of the tokens'
+        routes over the reducers' grid."""
+        if wave_id() == 0:
             peer = l.arange(
                 0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
             ).to(l.uint32)
@@ -1495,9 +1595,22 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             l.barrier()
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 1, 5, tid)
         if self.kZeroFiller:
-            self.Reducer.ZeroRows(
-                out, num_tokens, padded_tokens, output_row_stride, sm_id, wid, wtid
-            )
+            if self.kCombineReducers:
+                # The filler rows are partitioned over the reducers' grid.
+                if sm_id < self.kCombineReducers:
+                    self.Reducer.ZeroRows(
+                        out,
+                        num_tokens,
+                        padded_tokens,
+                        output_row_stride,
+                        sm_id,
+                        wid,
+                        wtid,
+                    )
+            else:
+                self.Reducer.ZeroRows(
+                    out, num_tokens, padded_tokens, output_row_stride, sm_id, wid, wtid
+                )
         if self.kFinishCombine:
             self.CombineFinish(
                 workspace,

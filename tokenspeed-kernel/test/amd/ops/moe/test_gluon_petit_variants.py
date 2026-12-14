@@ -41,6 +41,7 @@ def _stage2_m64_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kPushListsAheadMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kCombineReducers", 0)
 
 
 def _config(
@@ -1008,3 +1009,107 @@ def test_weight_policy_switch(monkeypatch) -> None:
     assert not getattr(b1, "kWeightPolicy", False) and not hasattr(b1, "Streamed")
     with pytest.raises(AssertionError):
         module.MegaMoETwoStageCommComputeKernel(adapter.Config, True, kWeightPolicy=True)
+
+
+def test_combine_reducers_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_COMBINE_REDUCERS=R: the finish handoff's calls
+    # (TOKENSPEED_PETIT_FUSED_COMBINE=2) wait and reduce in CTAs 0..R-1 only,
+    # a stage-1 kernel of its own whose reducer's grid is R CTAs; the others
+    # leave after their tickets. It splits no count class (startup compiles
+    # the same counts); every other kernel, and every call with the switch
+    # off or without =2, keeps its kernels.
+    module = _launch_module()
+    from lib.gemm.rocm.intrinsics import BufferResource
+
+    monkeypatch.delenv("TOKENSPEED_PETIT_COMBINE_REDUCERS", raising=False)
+    assert module._combine_reducers() == 0
+    for value, reducers in (("0", 0), ("", 0), ("128", 128), ("8", 8), ("256", 256)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_COMBINE_REDUCERS", value)
+        assert module._combine_reducers() == reducers
+    for value in ("-8", "100", "1"):
+        monkeypatch.setenv("TOKENSPEED_PETIT_COMBINE_REDUCERS", value)
+        with pytest.raises(ValueError):
+            module._combine_reducers()
+    counts = (0, 1, 466, 582, 1024, 1025)
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, None)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        token_counts = config.variant_token_counts()
+        monkeypatch.setattr(module, "kCombineReducers", 128)
+        # without FUSED_COMBINE=2 it does nothing
+        assert all(adapter.CombineReducers(n) == 0 for n in counts)
+        monkeypatch.setattr(module, "kFusedCombine", True)
+        monkeypatch.setattr(module, "kFinishCombine", True)
+        keys = {n: config.variant_key(n) for n in counts}
+        for n in counts:
+            # the decode modes' default fuses 1..1,024 rows at 8 ranks
+            fused = ranks == 8 and 0 < n <= 1024
+            assert adapter.CombineReducers(n) == (128 if fused else 0), (ranks, n)
+        # the same count classes and keys with the switch off
+        monkeypatch.setattr(module, "kCombineReducers", 0)
+        assert all(adapter.CombineReducers(n) == 0 for n in counts)
+        assert {n: config.variant_key(n) for n in counts} == keys
+        assert config.variant_token_counts() == token_counts
+        monkeypatch.setattr(module, "kFusedCombine", False)
+        monkeypatch.setattr(module, "kFinishCombine", False)
+    # The kernels: only the finish handoff's stage-1 kernel changes.
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    system = BufferResource.kSC0Bit | BufferResource.kSC1Bit
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        for reduce in (True, False):
+            for extra in (
+                {},
+                {"zero_filler": True},
+                {"zero_filler": True, "share_w2": w8, "pipelined_dispatch": True},
+            ):
+                kw = dict(fuse_stage2=True, fuse_combine=True, finish_combine=True)
+                f1, f2, fc = adapter.Kernels(True, m64, w8, reduce, **kw, **extra)
+                r1, r2, rc = adapter.Kernels(
+                    True, m64, w8, reduce, **kw, combine_reducers=128, **extra
+                )
+                assert f1.kCombineReducers == 0 and r1.kCombineReducers == 128
+                assert r1.cache_key != f1.cache_key
+                assert (r2.cache_key, rc.cache_key) == (f2.cache_key, fc.cache_key)
+                # the reducer's grid: 128 CTAs of the launch's 256, the same
+                # threads and reduce mode; the default's is the launch's
+                assert f1.Reducer.kNumSMs == f1.kNumSMs == r1.kNumSMs == 256
+                assert r1.Reducer.kNumSMs == 128
+                assert r1.Reducer.kThreads == f1.Reducer.kThreads == r1.kThreads
+                assert r1.Reducer.kReduceRoutes == reduce
+                assert r1.Reducer.cache_key != f1.Reducer.cache_key
+                # the protocol is the finish handoff's: its returns, its
+                # count slot and tiles a ticket, its zero filler
+                assert r1.kFinishCombine and r1.kFuseCombine
+                assert r1.Stage2Epilogue.kReturnStoreAux == system
+                assert r1.Stage2Epilogue.cache_key == f1.Stage2Epilogue.cache_key
+                assert r1.kFinishTicketSlot == f1.kFinishTicketSlot
+                assert r1.kStage2TicketTiles == f1.kStage2TicketTiles
+                assert r1.kZeroFiller == f1.kZeroFiller
+                assert r1.kShareW2 == f1.kShareW2
+                assert r1.kShmWords == f1.kShmWords
+            # combine_reducers without the finish handoff is not built by
+            # Kernels: =1's fused combine and the unfused launch keep theirs
+            for kw in ({"fuse_stage2": True}, {"fuse_stage2": True, "fuse_combine": True}):
+                c1, _, _ = adapter.Kernels(True, m64, w8, reduce, **kw)
+                d1, _, _ = adapter.Kernels(True, m64, w8, reduce, combine_reducers=128, **kw)
+                assert d1.cache_key == c1.cache_key
+                assert getattr(d1, "kCombineReducers", 0) == 0
+    # the kernel refuses it without the finish handoff, off a multiple of the
+    # eight work shards, or above the launch's CTAs
+    for kw, reducers in (
+        ({"kFuseStage2": True, "kFuseCombine": True}, 128),
+        ({"kFuseStage2": True, "kFuseCombine": True, "kFinishCombine": True}, 100),
+        ({"kFuseStage2": True, "kFuseCombine": True, "kFinishCombine": True}, 264),
+    ):
+        with pytest.raises(AssertionError):
+            module.MegaMoETwoStageCommComputeKernel(
+                adapter.Config, True, kCombineReducers=reducers, **kw
+            )
