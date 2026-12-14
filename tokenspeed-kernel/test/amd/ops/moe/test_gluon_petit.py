@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.moe.gluon import (
     _DSV4_PROFILE,
     _DSV41_FLASH_DSPARK_PROFILE,
     _DSV41_FLASH_PROFILE,
+    _DSV41_FLASH_R32_PROFILE,
     _GPT_OSS_120B_PROFILE,
     _KIMI_K3_PROFILE,
     _MUSE_SPARK_PROFILE,
@@ -40,6 +41,7 @@ from tokenspeed_kernel.ops.moe.gluon import (
     _megamoe_config,
     _Profile,
     _validate_layer,
+    gluon_petit_capacity,
     gluon_petit_mxfp4_megamoe_apply,
     gluon_petit_mxfp4_megamoe_weights,
 )
@@ -324,6 +326,61 @@ def test_megamoe_config_sizes_the_workspace_for_its_capacity() -> None:
 def test_capacity_holds_a_32k_token_prefill_step(profile, ep_size) -> None:
     # A rank's 32,768-token prefill step fits the workspace.
     assert _largest_max_tokens_per_rank(profile, ep_size) >= 32768
+
+
+def test_replicated_dsv41_geometry_is_registered_at_ep8_only() -> None:
+    """DeepSeek V4.1 Flash's 384 experts with 32 redundant slots: 416 slots,
+    52 a rank, registered at EP8 beside the 384-expert geometry.
+
+    Petit's solution id encodes the expert count as ``num_experts // 32 - 1``
+    (four bits at 26, the fifth at 50), so 416 is the smallest replicated
+    count above 384 it can name. Nothing else of the geometry changes: the
+    same top-k, widths and activation, so a rank's launches take the same
+    producer geometries, tiles and variants as at 384 slots, and its
+    workspace still holds a 32,768-token prefill step.
+    """
+    profile = _DSV41_FLASH_R32_PROFILE
+    assert (profile.num_experts, profile.top_k) == (416, 6)
+    assert (profile.model_dim, profile.logical_intermediate, profile.inter_dim) == (
+        _DSV41_FLASH_PROFILE.model_dim,
+        _DSV41_FLASH_PROFILE.logical_intermediate,
+        _DSV41_FLASH_PROFILE.inter_dim,
+    )
+    assert profile.activation == _DSV41_FLASH_PROFILE.activation
+    layer = _dsv41_layer(profile, 8)
+    assert layer.num_local_experts == 52
+    assert _validate_layer(layer) == profile
+    capacity = gluon_petit_capacity(416, 6, 5120, 2304, 8)
+    assert capacity.profile == "dsv41_flash_r32"
+    assert capacity.max_tokens_per_rank >= 32768
+    # EP8 only: no EP4 geometry for the replicated slots.
+    assert gluon_petit_capacity(416, 6, 5120, 2304, 4) is None
+    with pytest.raises(ValueError, match="supports EP8 for dsv41_flash_r32; got EP4"):
+        _validate_layer(_dsv41_layer(profile, 4))
+    with pytest.raises(ValueError, match="unsupported registered MegaMoE"):
+        _megamoe_config(profile, 4, 1024)
+    # 392 slots (vLLM's one replica a rank) has no solution id.
+    assert gluon_petit_capacity(392, 6, 5120, 2304, 8) is None
+
+    replicated = _megamoe_config(profile, 8, 32768)
+    plain = _megamoe_config(_DSV41_FLASH_PROFILE, 8, 32768)
+    sid = replicated._solution_id
+    assert ((sid >> 26) & 15) | (((sid >> 50) & 1) << 4) == 416 // 32 - 1
+    mega_moe = importlib.import_module("lib.moe.rocm.mega_moe")
+    assert all(
+        mega_moe._MegaMoESolution(replicated._solution_id_for_tokens(n)) is not None
+        for n in (1, 466, 582)
+    )
+    # The same launch choices at every count a served rank sends.
+    for reduce in (True, False):
+        assert replicated.variant_token_counts(
+            reduce_routes=reduce
+        ) == plain.variant_token_counts(reduce_routes=reduce)
+    for count in (0, 1, 2, 466, 511, 512, 582, 1024, 1025, 4096, 32768):
+        for reduce in (True, False):
+            assert replicated.variant_key(
+                count, reduce_routes=reduce
+            ) == plain.variant_key(count, reduce_routes=reduce)
 
 
 def test_workspace_names_the_area_past_one_buffer_resource() -> None:

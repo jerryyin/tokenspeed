@@ -233,7 +233,9 @@ def _select_mega_moe_producer_geometry(
     ):
         if num_experts == 256 and 12 <= num_tokens < 1024:
             return _MegaMoeProducerGeometry.cta192
-        if num_experts == 384 and num_tokens < 512:
+        # 416: DeepSeek V4.1 Flash's 384 experts with 32 replicas, whose
+        # dispatch sends the same rows a rank as the 384 slots.
+        if num_experts in (384, 416) and num_tokens < 512:
             return _MegaMoeProducerGeometry.cta192
     if num_tokens < 12:
         return _MegaMoeProducerGeometry.cta128
@@ -361,8 +363,14 @@ class MegaMoeConfig:
             and activation_function is MegaMoeActivationFunction.silu
         )
         deepseek_v41_config = (
-            self.world_size in (4, 8)
-            and (self.num_experts, self.topk) in ((384, 6), (128, 3))
+            (
+                (
+                    self.world_size in (4, 8)
+                    and (self.num_experts, self.topk) in ((384, 6), (128, 3))
+                )
+                # The target's 384 experts with 32 redundant slots, EP8 only.
+                or (self.world_size == 8 and (self.num_experts, self.topk) == (416, 6))
+            )
             and self.model_dim == 5120
             and self.inter_dim == 2560
             and not self.has_bias
