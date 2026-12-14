@@ -28,7 +28,9 @@ far the busiest rank's routed rows sit above the mean rank's under the
 placement the records were counted with and under the derived one -- the
 expert-load part of the wait at an EP collective is that excess on the
 critical path. ``--out`` writes the derived ``physical_to_logical_map``,
-which ``--init-expert-location`` then pins exactly.
+which ``--init-expert-location`` then pins exactly; planned from a DSpark
+draft's ``*.draft-expert-load.pt`` records (given as files), it is the
+draft's plan, which ``--init-draft-expert-location`` pins.
 
 Records split by step kind (decode-only and prefill-carrying steps, as the
 recorder writes them without online EPLB) are previewed per objective too:
@@ -262,6 +264,18 @@ def synthetic_load(sigma: float, layers: int, experts: int, seed: int) -> torch.
     return (1000 * torch.exp(sigma * draws)).round().long()
 
 
+def _pinning_flag(paths: list[str] | None) -> str:
+    """The server flag that pins a plan of these records: the draft's for a
+    draft's records (every file a ``*.draft-expert-load.pt``)."""
+    from tokenspeed.runtime.moe.expert_location import DRAFT_EXPERT_LOAD_RECORD_SUFFIX
+
+    if paths and all(
+        str(path).endswith(DRAFT_EXPERT_LOAD_RECORD_SUFFIX) for path in paths
+    ):
+        return "--init-draft-expert-location"
+    return "--init-expert-location"
+
+
 def _records(paths: list[str]) -> dict:
     # Deferred: the record format lives with the runtime's placement tables.
     from tokenspeed.runtime.moe.expert_location import (
@@ -479,7 +493,7 @@ def run(args: argparse.Namespace) -> int:
             f"correlation median {summary['correlation_median']:.3f}"
         )
     if args.out is not None:
-        print(f"wrote {args.out}: pass it to --init-expert-location")
+        print(f"wrote {args.out}: pass it to {_pinning_flag(args.records)}")
     return 0
 
 

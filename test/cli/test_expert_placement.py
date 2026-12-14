@@ -128,6 +128,40 @@ def test_records_are_merged_planned_and_pinned(tmp_path, capsys):
     assert [row.busiest_before for row in rows] == [0, 0]
 
 
+def test_a_drafts_records_give_the_drafts_plan(tmp_path, capsys):
+    """A DSpark draft's records (as files) plan the draft, pinned by
+    --init-draft-expert-location; the target's by --init-expert-location."""
+    torch.manual_seed(0)
+    counts = [torch.randint(0, 50, (3, 8)) for _ in range(2)]
+    counts[0][:, :2] += 400
+    _write_records(tmp_path, counts, 2)
+    for path in sorted(tmp_path.glob(f"*{EXPERT_LOAD_RECORD_SUFFIX}")):
+        path.rename(
+            path.with_name(path.name.replace(".expert-load", ".draft-expert-load"))
+        )
+    drafts = sorted(str(p) for p in tmp_path.glob("*.draft-expert-load.pt"))
+    assert len(drafts) == 2
+    plan = tmp_path / "draft-plan.pt"
+    out = _run(
+        capsys, "--records", *drafts, "--algorithm", "vector_lpt", "--out", str(plan)
+    )
+    assert f"wrote {plan}: pass it to --init-draft-expert-location" in out
+    pinned = torch.load(plan, weights_only=True)["physical_to_logical_map"]
+    assert pinned.shape == (3, 8)
+    assert all(sorted(row.tolist()) == list(range(8)) for row in pinned)
+    _write_records(tmp_path, counts, 2)
+    out = _run(
+        capsys,
+        "--records",
+        str(tmp_path),
+        "--algorithm",
+        "vector_lpt",
+        "--out",
+        str(plan),
+    )
+    assert f"wrote {plan}: pass it to --init-expert-location" in out
+
+
 def test_a_synthetic_load_needs_its_shape(capsys):
     with pytest.raises(SystemExit, match="needs --ep-size"):
         expert_placement.main(["--synthetic-lognormal", "1", "--algorithm", "deepseek"])
