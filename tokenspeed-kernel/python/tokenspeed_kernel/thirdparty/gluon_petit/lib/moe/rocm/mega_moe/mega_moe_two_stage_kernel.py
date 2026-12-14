@@ -1,5 +1,7 @@
 """Native three-launch MegaMoE: dispatch/stage one, stage two, and combine."""
 
+import copy
+
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
@@ -20,6 +22,7 @@ from lib.moe.rocm.comm.barrier import (
 from lib.moe.rocm.fused_moe import ClearMat
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.mega_moe_config_selector import MegaMoEStreamWeightsConfig
 from lib.moe.rocm.mem.bias import NoopBiasLayout
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
@@ -63,6 +66,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kFuseStage2=False,
         kPipelinedDispatch=False,
         kShareW2=False,
+        kWeightPolicy=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -76,12 +80,19 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # two adjacent 32-row blocks of one expert by two W2 tiles and loads
         # each W2 K stage once for both blocks (RunStage2FusedPair).
         assert kFuseStage2 or not kShareW2
+        # kWeightPolicy (opt-in, with kFuseStage2;
+        # TOKENSPEED_PETIT_WEIGHT_POLICY): each stage-1 and fused stage-2
+        # ticket picks its weight loads' cache policy from its expert's
+        # block count: cached for an expert with several blocks of the
+        # ticket's rows, non-temporal for a lone one (``Streamed``).
+        assert kFuseStage2 or not kWeightPolicy
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("fuse_stage2",) if kFuseStage2 else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
             + (("share_w2",) if kShareW2 else ())
+            + (("weight_policy",) if kWeightPolicy else ())
         )
         self.Config = Config
         for field in (
@@ -156,6 +167,21 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         assert (
             self.Stage1Tiles.kAccumFragments == self.ActivationQuantizer.kInputFragments
         )
+        self.kWeightPolicy = kWeightPolicy
+        if kWeightPolicy:
+            # This kernel with every weight tile streamed non-temporally: its
+            # RunStage1, RunStage2Fused and RunStage2FusedPair run an
+            # expert's lone block. Only the tile schedules (and the stage-1
+            # op over them) differ; their configs keep their own fields.
+            streamed = copy.copy(self)
+            streamed._key = self._key + ("streamed",)
+            stage1 = MegaMoEStreamWeightsConfig(self.Stage1Tiles.Config)
+            stage2 = MegaMoEStreamWeightsConfig(self.Stage2Tiles.Config)
+            streamed.Stage1Tiles = stage1.Stage1Tiles
+            streamed.Stage1Op = stage1.Stage1Op
+            streamed.Stage2Tiles = stage2.Stage2Tiles
+            streamed.kWeightPolicy = False
+            self.Streamed = streamed
 
     @device_method
     def WorkId(self, shm):
@@ -603,6 +629,28 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Stage2Epilogue.WriteBack(context1, shm, tile_col, wid, wtid)
 
     @device_method
+    def RunStage2FusedTicket(
+        self, workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+    ):
+        """One fused stage-two ticket as ComputeStage2Fused runs it: with
+        kShareW2 a pair ticket (33-64 rows) by RunStage2FusedPair and an
+        expert's last single block by RunStage2Fused, else RunStage2Fused
+        (kWeightPolicy calls it on this kernel or on ``Streamed``)."""
+        if self.kShareW2:
+            if work.work_m > self.kStage2BlockRows:
+                self.RunStage2FusedPair(
+                    workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                )
+            else:
+                self.RunStage2Fused(
+                    workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                )
+        else:
+            self.RunStage2Fused(
+                workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+            )
+
+    @device_method
     def ComputeStage2Fused(
         self,
         workspace,
@@ -647,7 +695,21 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     amdgcn_readfirstlane(work.work_m),
                     amdgcn_readfirstlane(work.tile),
                 )
-                if self.kShareW2:
+                if self.kWeightPolicy:
+                    # An expert with several of the ticket's blocks (64 rows
+                    # with kShareW2's pairs, else 32) reads its W2 tiles
+                    # through the cache, so its concurrent tickets share them
+                    # in L2; a lone block streams them non-temporally.
+                    tokens = self.Scheduler.ExpertTokens(scheduler, work.expert_idx)
+                    if tokens > self.kStage2BlockRows * (2 if self.kShareW2 else 1):
+                        self.RunStage2FusedTicket(
+                            workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                        )
+                    else:
+                        self.Streamed.RunStage2FusedTicket(
+                            workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                        )
+                elif self.kShareW2:
                     # A pair of blocks shares its W2 loads; an expert's
                     # last single block (1-32 rows) runs the one-block ticket.
                     if work.work_m > self.kStage2BlockRows:
@@ -719,19 +781,56 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                         amdgcn_readfirstlane(work.work_m),
                         amdgcn_readfirstlane(work.tile),
                     )
-                    self.RunStage1(
-                        workspace,
-                        shm,
-                        dispatch,
-                        dispatch_epoch,
-                        w13,
-                        scales_w13,
-                        w13_bias,
-                        work,
-                        tid,
-                        wid,
-                        wtid,
-                    )
+                    if self.kWeightPolicy:
+                        # An expert with several stage-1 blocks reads its
+                        # W13 tiles through the cache, so its concurrent
+                        # blocks share them in L2; a lone block streams
+                        # them non-temporally.
+                        tokens = self.Scheduler.ExpertTokens(
+                            scheduler, work.expert_idx
+                        )
+                        if tokens > self.Config.kGroupM:
+                            self.RunStage1(
+                                workspace,
+                                shm,
+                                dispatch,
+                                dispatch_epoch,
+                                w13,
+                                scales_w13,
+                                w13_bias,
+                                work,
+                                tid,
+                                wid,
+                                wtid,
+                            )
+                        else:
+                            self.Streamed.RunStage1(
+                                workspace,
+                                shm,
+                                dispatch,
+                                dispatch_epoch,
+                                w13,
+                                scales_w13,
+                                w13_bias,
+                                work,
+                                tid,
+                                wid,
+                                wtid,
+                            )
+                    else:
+                        self.RunStage1(
+                            workspace,
+                            shm,
+                            dispatch,
+                            dispatch_epoch,
+                            w13,
+                            scales_w13,
+                            w13_bias,
+                            work,
+                            tid,
+                            wid,
+                            wtid,
+                        )
 
     @device_method
     def ComputeStage2Only(

@@ -229,6 +229,34 @@ class MegaMoEStage1M64W8Config(DeviceTemplate):
         )(self.Stage1Tiles)
 
 
+class MegaMoEStreamWeightsConfig(DeviceTemplate):
+    """A tile config whose weight tiles stream non-temporally (opt-in,
+    decode: TOKENSPEED_PETIT_WEIGHT_POLICY).
+
+    The base's fields, with ``kWeightLoadAux`` the non-temporal policy
+    (``BufferResource.kNTBit``, CDNA4's TargetWeightLoadPolicy) instead of
+    the cached one, and the stage-1 and stage-2 tile schedules (and the
+    stage-1 op) rebuilt on it, so only the W13 and W2 value loads' cache
+    bits differ: the same loads, MFMAs and epilogues in the same order, so
+    every output equals the cached tiles' bit for bit. A fused launch runs
+    an expert's lone block on these tiles and an expert's several blocks on
+    the base's, as vLLM's fused EP kernel (amd-kernels
+    ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``, ``kernel.py`` 528-533 and
+    716-727) runs a lone block's loads non-temporally (``run(2)``) and
+    several blocks' through the cache (``run(0)``), so concurrent blocks of
+    a hot expert share its weights in L2 while lone blocks do not evict
+    them.
+    """
+
+    def __init__(self, Base):
+        self.__dict__.update(Base.__dict__)
+        self._key = (Base.cache_key, "stream_weights")
+        self.kWeightLoadAux = BufferResource.kNTBit
+        self.Stage1Tiles = W13TileSchedule(NativeMxFp4TileOps(self, self.W13))
+        self.Stage2Tiles = W2TileSchedule(NativeMxFp4TileOps(self, self.W2))
+        self.Stage1Op = type(Base.Stage1Op)(self.Stage1Tiles)
+
+
 class MegaMoEComputeInterConfig(DeviceTemplate):
     """Stage one and two computing only an expert's first kComputeInterDim
     intermediate columns (opt-in, decode: TOKENSPEED_PETIT_LOGICAL_INTER).

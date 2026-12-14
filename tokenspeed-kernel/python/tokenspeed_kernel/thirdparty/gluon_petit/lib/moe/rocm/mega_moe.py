@@ -162,6 +162,29 @@ def _stage2_share_w2_max_tokens() -> int:
 kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
 
 
+def _weight_policy_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_WEIGHT_POLICY=N`` (read once at import): calls of at
+    most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
+    into the stage-1 launch pick each ticket's weight-load cache policy
+    from its expert's block count, as vLLM's fused EP kernel does for its
+    hot experts (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``,
+    ``kernel.py`` 528-533 and 716-727): a stage-1 ticket of an expert with
+    more rows than one stage-1 tile, and a stage-2 ticket of an expert with
+    more rows than one ticket (64 with TOKENSPEED_PETIT_STAGE2_SHARE_W2's
+    pairs, else 32), loads its W13 or W2 tiles through the cache, so the
+    concurrent blocks of a hot expert share them in L2; a lone block streams
+    them non-temporally, so it does not evict them. Outputs are
+    bit-identical (only the loads' cache bits differ). Unset or 0 (the
+    default) launches exactly the old kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_WEIGHT_POLICY", "0") or 0)
+    if value < 0:
+        raise ValueError(f"TOKENSPEED_PETIT_WEIGHT_POLICY must be >= 0; got {value}")
+    return value
+
+
+kWeightPolicyMaxTokens = _weight_policy_max_tokens()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -313,7 +336,10 @@ class MegaMoESolutionAdapter:
         pipelined_dispatch=False,
         compute_inter=0,
         share_w2=False,
+        weight_policy=False,
     ):
+        # weight_policy (TOKENSPEED_PETIT_WEIGHT_POLICY, with fuse_stage2):
+        # each ticket's weight loads cached or streamed by its expert's blocks.
         # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
         # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
@@ -333,6 +359,8 @@ class MegaMoESolutionAdapter:
             stage1_kw["kFuseStage2"] = True
             if share_w2:
                 stage1_kw["kShareW2"] = True
+            if weight_policy:
+                stage1_kw["kWeightPolicy"] = True
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
@@ -391,6 +419,15 @@ class MegaMoESolutionAdapter:
             and self.Stage1Tile(num_tokens)[1]
         )
 
+    def WeightPolicy(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank picks each ticket's
+        weight-load cache policy from its expert's block count:
+        ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count and a
+        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses."""
+        return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(
+            num_tokens
+        )
+
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
         rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
@@ -445,6 +482,9 @@ class MegaMoESolutionAdapter:
             # old Kernels cache entries and kernels.
             if self.ShareW2(p.num_tokens):
                 stage2_kw["share_w2"] = True
+            # Only a call the switch covers names weight_policy.
+            if self.WeightPolicy(p.num_tokens):
+                stage2_kw["weight_policy"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
@@ -593,6 +633,16 @@ def MegaMoEStage2ShareW2(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.ShareW2(int(num_tokens))
+
+
+def MegaMoEWeightPolicy(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows picks each ticket's
+    weight-load cache policy from its expert's block count
+    (TOKENSPEED_PETIT_WEIGHT_POLICY)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.WeightPolicy(int(num_tokens))
 
 
 def MegaMoEPipelinedDispatch(solution_id, num_tokens):

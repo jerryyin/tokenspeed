@@ -1868,8 +1868,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     TOKENSPEED_PETIT_LOGICAL_INTER (stages one and two compute only the
     logical 2,304 intermediate columns of the zero-padded 2,560) and
     TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the fused eight-wave tickets take two
-    blocks of one expert and load W2 once for both), alone and together,
-    must equal the default path bit for bit: eager,
+    blocks of one expert and load W2 once for both) and
+    TOKENSPEED_PETIT_WEIGHT_POLICY (each fused ticket's weight loads cached
+    for an expert with several blocks, non-temporal for a lone one), alone
+    and together, must equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -1930,6 +1932,17 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             "f12pdli_w2": f12pdli + (capacity,),
         }
     )
+    # ... and the TOKENSPEED_PETIT_WEIGHT_POLICY row bound (off above): each
+    # fused ticket's weight-load cache policy from its expert's block count.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            # the served set with it
+            "f12pdli_wp": f12pdli + (0, capacity),
+            # ... with TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the served set since r6-w2)
+            "f12pdli_w2_wp": f12pdli + (capacity, capacity),
+        }
+    )
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -1946,6 +1959,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kPipelinedDispatchMaxTokens,
         module.kLogicalInterMaxTokens,
         module.kStage2ShareW2MaxTokens,
+        module.kWeightPolicyMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1997,6 +2011,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     pipelined,
                     logical,
                     share,
+                    policy,
                 ) in variants.items():
                     petit._PETIT_DIRECT_ROUTES = direct
                     petit._PETIT_FUSED_QUANT = fused
@@ -2004,6 +2019,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kPipelinedDispatchMaxTokens = pipelined
                     module.kLogicalInterMaxTokens = logical
                     module.kStage2ShareW2MaxTokens = share
+                    module.kWeightPolicyMaxTokens = policy
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -2018,6 +2034,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                             bool(share)
                             and bool(fused12)
                             and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
+                        )
+                        assert module.MegaMoEWeightPolicy(solution, count) == (
+                            bool(policy) and bool(fused12)
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
@@ -2118,5 +2137,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kPipelinedDispatchMaxTokens,
             module.kLogicalInterMaxTokens,
             module.kStage2ShareW2MaxTokens,
+            module.kWeightPolicyMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
