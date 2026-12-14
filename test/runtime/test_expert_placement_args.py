@@ -55,6 +55,17 @@ def test_placement_is_requested_only_when_it_changes_routing():
     assert expert_placement_requested(args(init_expert_location="/tmp/load.pt"))
     assert expert_placement_requested(args(expert_distribution_recorder_mode="stat"))
     assert expert_placement_requested(args(enable_eplb=True))
+    # A draft's own plan needs the placement tables too (the draft's).
+    assert expert_placement_requested(args(init_draft_expert_location="/tmp/d.pt"))
+    assert not expert_placement_requested(args(init_draft_expert_location="trivial"))
+    # ... the draft's only: the target alone is not placed by it.
+    assert not expert_placement_requested(
+        args(init_draft_expert_location="/tmp/d.pt"), draft_plan=False
+    )
+    assert expert_placement_requested(
+        args(init_draft_expert_location="/tmp/d.pt", enable_eplb=True),
+        draft_plan=False,
+    )
 
 
 def test_dispatch_algorithm_vocabulary_is_defined_once():

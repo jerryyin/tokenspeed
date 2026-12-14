@@ -326,6 +326,46 @@ def test_draft_checkpoint_strict_shards(monkeypatch, rank):
         model.load_weights([("mtp.3.norm.weight", torch.ones(config.hidden_size))])
 
 
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_pinned_draft_plan_loads_each_stages_own_experts(monkeypatch, rank):
+    """Under a pinned draft placement whose rows differ per stage, each stage's
+    local slot holds the expert its own row assigns this rank (mtp.<stage> is
+    draft layer <stage>), not the trivial one: the loader reads the same
+    stage index the placement and the records use."""
+    from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.moe import expert_location
+
+    config = _draft_config()
+    # MegaMoE's width: the loaded slots are the checkpoint's tensors unpadded.
+    config.moe_intermediate_size = 512
+    plan = torch.tensor([[3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]])
+    mapping = Mapping(rank, 4, attn_dp_size=4, dense_tp_size=1, moe_ep_size=4)
+    placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        plan, 4, ep_size=4, ep_rank=rank, ep_rank_nodes=(0,) * 4
+    )
+    monkeypatch.setattr(expert_location, "_global_expert_location_metadata", placement)
+    monkeypatch.setitem(global_server_args_dict, "ep_dispatch_algorithm", "static")
+    _mock_loader_hardware(monkeypatch, mapping)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = DeepseekV41ForCausalLMDSpark(
+            SimpleNamespace(text_config=config), mapping, _quant()
+        )
+    assert model.model.expert_placement is placement
+    weights = _draft_checkpoint(model.model)
+    model.load_weights(weights.items())
+    layers = model.routed_experts_weights_of_layer
+    assert sorted(layers) == [0, 1, 2]
+    for stage, (w13, s13, w2, s2) in layers.items():
+        expert = int(plan[stage, rank])
+        prefix = f"mtp.{stage}.ffn.experts.{expert}."
+        for field, pair, down in (("weight", w13, w2), ("scale", s13, s2)):
+            for proj, slots in zip(("w1", "w3", "w2"), (*pair.chunk(2, dim=1), down)):
+                raw = weights[f"{prefix}{proj}.{field}"].view(torch.uint8)
+                assert torch.equal(slots, raw.expand_as(slots)), (stage, proj, field)
+
+
 def _paged_slots(positions, rows_per_page):
     """Map absolute positions onto pages 1.. of a fake window field; -1 stays."""
     slots = rows_per_page + positions
@@ -1226,6 +1266,240 @@ def test_online_eplb_draft_choice(dspark_checkpoint_dir):
     args.eplb_balance_draft = True
     placement = build_expert_placement(args, draft, draft=True)
     assert placement.num_logical_experts == draft.hf_text_config.dspark_n_routed_experts
+
+
+# The DSpark draft of _draft_config: 3 MoE layers of 4 routed experts, here
+# over EP2 (two slots a rank). Each row is a permutation; rows differ.
+_DRAFT_PLAN = torch.tensor([[3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]])
+
+
+def _draft_plan_args(checkpoint, plan, **overrides):
+    """DSpark at DP2/EP2 on the CPU with ``--init-draft-expert-location``."""
+    kwargs = dict(
+        model=checkpoint,
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        speculative_algorithm="DSPARK",
+        ep_dispatch_algorithm="static",
+        init_draft_expert_location=str(plan),
+    )
+    kwargs.update(overrides)
+    args = ServerArgs(**kwargs)
+    args.mapping.rank = 0
+    return args
+
+
+def _target_and_draft(args):
+    return (
+        ModelConfig(args.model, model_override_args="{}", server_args=args),
+        ModelConfig(
+            args.model,
+            model_override_args="{}",
+            server_args=args,
+            is_draft_worker=True,
+        ),
+    )
+
+
+def test_pinned_draft_placement_is_loaded_and_opt_in(dspark_checkpoint_dir, tmp_path):
+    """``--init-draft-expert-location`` pins the draft's placement exactly,
+    leaves the target's routing as it was, and without it nothing changes."""
+    plan = tmp_path / "draft-plan.pt"
+    torch.save({"physical_to_logical_map": _DRAFT_PLAN}, plan)
+    args = _draft_plan_args(dspark_checkpoint_dir, plan)
+    target, draft = _target_and_draft(args)
+    # A draft plan alone: the target keeps logical routing (no placement).
+    assert build_expert_placement(args, target, draft=False) is None
+    placement = build_expert_placement(args, draft, draft=True)
+    assert torch.equal(placement.physical_to_logical_map.cpu(), _DRAFT_PLAN)
+    assert (placement.num_layers, placement.num_physical_experts) == (3, 4)
+    assert placement.ep_size == 2 and placement.physical_load is None
+    for layer in range(3):
+        for rank in range(2):
+            assert (
+                placement.local_slot_logical_experts(layer, rank)
+                == _DRAFT_PLAN[layer, 2 * rank : 2 * rank + 2].tolist()
+            )
+    # With load recording the draft's routes are counted in its pinned slots
+    # and the target keeps its own (trivial) recording placement.
+    recording = _draft_plan_args(
+        dspark_checkpoint_dir, plan, expert_distribution_recorder_mode="stat"
+    )
+    recorded = build_expert_placement(recording, draft, draft=True)
+    assert torch.equal(recorded.physical_to_logical_map.cpu(), _DRAFT_PLAN)
+    assert recorded.physical_load is not None
+    target_placement = build_expert_placement(recording, target, draft=False)
+    assert (
+        target_placement.num_logical_experts == target.hf_text_config.n_routed_experts
+    )
+    assert torch.equal(
+        target_placement.physical_to_logical_map.cpu(),
+        torch.arange(target_placement.num_physical_experts).repeat(
+            target_placement.num_layers, 1
+        ),
+    )
+    # Unchanged without the flag: the default is trivial, the draft has no
+    # placement of its own, and with recording it keeps the trivial one.
+    assert ServerArgs.init_draft_expert_location == "trivial"
+    plain = _draft_plan_args(
+        dspark_checkpoint_dir, "trivial", ep_dispatch_algorithm=None
+    )
+    assert build_expert_placement(plain, draft, draft=True) is None
+    assert build_expert_placement(plain, target, draft=False) is None
+    trivial = build_expert_placement(
+        _draft_plan_args(
+            dspark_checkpoint_dir, "trivial", expert_distribution_recorder_mode="stat"
+        ),
+        draft,
+        draft=True,
+    )
+    assert torch.equal(
+        trivial.physical_to_logical_map.cpu(), torch.arange(4).repeat(3, 1)
+    )
+
+
+def test_pinned_draft_placement_from_the_drafts_own_records(
+    dspark_checkpoint_dir, tmp_path
+):
+    """A directory names the draft's ``*.draft-expert-load.pt`` records, never
+    the target's ``*.expert-load.pt`` beside them; a target-shaped map is
+    refused by its shape."""
+    records = tmp_path / "records"
+    records.mkdir()
+    # Each layer's hottest expert (3, 0, 1) on rank 1 of a trivial placement.
+    logical = torch.tensor([[1, 1, 1, 90], [90, 1, 1, 1], [1, 90, 1, 1]])
+    for rank in range(2):
+        torch.save(
+            {
+                "physical_count": logical // 2,
+                "logical_count": logical // 2,
+                "physical_to_logical_map": torch.arange(4).repeat(3, 1),
+                "ep_size": 2,
+                "ep_rank": rank,
+            },
+            records / f"1.0-DP{rank}-TP0.draft-expert-load.pt",
+        )
+        # A target record that would not fit the draft's geometry.
+        torch.save({"not": "read"}, records / f"1.0-DP{rank}-TP0.expert-load.pt")
+    args = _draft_plan_args(dspark_checkpoint_dir, records)
+    _, draft = _target_and_draft(args)
+    placement = build_expert_placement(args, draft, draft=True)
+    maps = placement.physical_to_logical_map.cpu()
+    assert sorted(maps.flatten().tolist()) == sorted(list(range(4)) * 3)
+    target_shaped = tmp_path / "target-plan.pt"
+    torch.save({"physical_to_logical_map": torch.arange(4).repeat(5, 1)}, target_shaped)
+    with pytest.raises(ValueError, match="physical_to_logical_map has shape"):
+        build_expert_placement(
+            _draft_plan_args(dspark_checkpoint_dir, target_shaped), draft, draft=True
+        )
+
+
+def test_draft_plan_flag_refusals(dspark_checkpoint_dir, tmp_path):
+    """The draft plan is a permutation pinned at start, for a draft that has
+    its own placement; the flag parses from the command line."""
+    import argparse
+
+    plan = tmp_path / "draft-plan.pt"
+    torch.save({"physical_to_logical_map": _DRAFT_PLAN}, plan)
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    opts = parser.parse_args(["--model", "x"])
+    assert opts.init_draft_expert_location == "trivial"
+    opts = parser.parse_args(["--model", "x", "--init-draft-expert-location", "p.pt"])
+    assert opts.init_draft_expert_location == "p.pt"
+    for overrides, match in (
+        (dict(speculative_algorithm=None), "--speculative-algorithm"),
+        (dict(ep_dispatch_algorithm=None), "--ep-dispatch-algorithm is required"),
+        (dict(ep_num_redundant_experts=2), "permutation of the draft's routed"),
+        (
+            dict(
+                enable_eplb=True,
+                expert_distribution_recorder_mode="stat",
+                eplb_rebalance_num_iterations=10,
+                eplb_balance_draft=True,
+            ),
+            "--enable-eplb rebalances",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _draft_plan_args(dspark_checkpoint_dir, plan, **overrides)
+    # The recipes name the draft by --speculative-config, which resolves the
+    # algorithm before the placement options are checked.
+    configured = _draft_plan_args(
+        dspark_checkpoint_dir,
+        plan,
+        speculative_algorithm=None,
+        speculative_config='{"method": "dspark", "num_speculative_tokens": 5}',
+    )
+    assert configured.speculative_algorithm == "DSPARK"
+    args = _draft_plan_args(dspark_checkpoint_dir, plan)
+    target, _ = _target_and_draft(args)
+    # A draft without a placement of its own refuses a plan instead of
+    # ignoring it (the target architecture stands in for such a draft).
+    with pytest.raises(ValueError, match="no placement of its own"):
+        build_expert_placement(args, target, draft=True)
+
+
+def test_pinned_draft_placement_routes_each_draft_layers_petit_call(
+    monkeypatch, dspark_checkpoint_dir, tmp_path
+):
+    """Every draft MoE layer maps the router's logical ids to the slots its own
+    row of the draft plan gives, as the target's layers do with its plan
+    (``DeepseekV4MoE.static_dispatch``), and the loader fills those slots."""
+    from test.runtime.test_deepseek_v41_model import _fake_moe_topk, _router_moe
+
+    from tokenspeed.runtime.layers.moe.loader import (
+        ExpertCheckpointSchema,
+        _build_placed_expert_plan,
+    )
+    from tokenspeed.runtime.layers.moe.topk import ExpertLocationDispatchInfo
+    from tokenspeed.runtime.models import deepseek_v41_moe as v4
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    plan = tmp_path / "draft-plan.pt"
+    torch.save({"physical_to_logical_map": _DRAFT_PLAN}, plan)
+    args = _draft_plan_args(dspark_checkpoint_dir, plan)
+    _, draft = _target_and_draft(args)
+    placement = build_expert_placement(args, draft, draft=True)
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk([]))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk([]))
+    rows = 3
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    for layer in range(3):
+        moe = _router_moe()
+        moe.use_mega_moe, moe.use_gluon_petit = False, True
+        moe.shared_expert_fused, moe.shared_experts = False, None
+        moe.stream_fork = StreamFork(None)
+        moe.experts.supports_deferred_cuda_finalize = False
+        moe.experts.overlaps_shared_experts = False
+        moe.static_dispatch = ExpertLocationDispatchInfo.init_new(
+            layer_id=layer,
+            ep_dispatch_algorithm="static",
+            expert_location_metadata=placement,
+            all_to_all_ep=True,
+        )
+        moe.forward_normal(
+            torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows
+        )
+        ((kwargs),) = moe.experts.calls
+        slot_of = torch.empty(4, dtype=torch.long)
+        slot_of[_DRAFT_PLAN[layer]] = torch.arange(4)
+        assert torch.equal(kwargs["topk_output"].topk_ids.long(), slot_of[logical])
+    schema = ExpertCheckpointSchema(
+        gate_proj_name="w1", up_proj_name="w3", down_proj_name="w2"
+    )
+    for rank in range(2):
+        entries = _build_placed_expert_plan(
+            schema, expert_placement=placement, ep_rank=rank
+        )
+        held = {
+            (e.layer_id, e.local_expert_id): e.checkpoint_weight_name for e in entries
+        }
+        for layer in range(3):
+            for local in range(2):
+                expert = int(_DRAFT_PLAN[layer, 2 * rank + local])
+                assert held[(layer, local)].startswith(f"experts.{expert}.")
 
 
 def test_checkpoint_model_config_and_no_draft_paged_attention(

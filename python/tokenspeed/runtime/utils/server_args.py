@@ -163,17 +163,23 @@ REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
 DRAFT_SAMPLE_METHODS = ("greedy", "probabilistic")
 
 
-def expert_placement_requested(server_args) -> bool:
+def expert_placement_requested(server_args, *, draft_plan: bool = True) -> bool:
     """Whether serving needs an expert placement beyond the trivial identity.
 
-    Redundant experts, a non-trivial initial location, load recording and
-    online rebalancing all need the placement tables
-    (``moe/expert_location.py``); plain EP serving does not and keeps its
-    routing untouched.
+    Redundant experts, a non-trivial initial location (the target's or a
+    draft's), load recording and online rebalancing all need the placement
+    tables (``moe/expert_location.py``); plain EP serving does not and keeps
+    its routing untouched. ``draft_plan=False`` asks for the target alone,
+    which a draft's own plan (``--init-draft-expert-location``) leaves as it is.
     """
     return (
         server_args.ep_num_redundant_experts > 0
         or server_args.init_expert_location != "trivial"
+        or (
+            draft_plan
+            and getattr(server_args, "init_draft_expert_location", "trivial")
+            != "trivial"
+        )
         or server_args.expert_distribution_recorder_mode is not None
         or server_args.enable_eplb
     )
@@ -694,6 +700,9 @@ class ServerArgs:
     # Expert parallelism
     ep_size: int = 1
     init_expert_location: str = "trivial"
+    # A supported draft's own pinned placement (DSpark), in
+    # --init-expert-location's forms over the draft's layers and experts.
+    init_draft_expert_location: str = "trivial"
     ep_num_redundant_experts: int = 0
     ep_dispatch_algorithm: (
         Literal[
@@ -3922,12 +3931,35 @@ class ServerArgs:
                 f"layers run with ep_size={self.mapping.moe.ep_size}; enable "
                 "expert parallelism (--ep-size > 1) or drop the redundant experts."
             )
+        if self.init_draft_expert_location != "trivial":
+            # The draft's plan is a permutation of its routed experts, pinned
+            # at start: online EPLB places the draft itself, and redundant
+            # experts would give the draft replicated slots the plan lacks.
+            if self.speculative_algorithm is None:
+                raise ValueError(
+                    "--init-draft-expert-location places a draft model's experts; "
+                    "pass --speculative-algorithm with a draft that has routed "
+                    "experts."
+                )
+            if self.enable_eplb:
+                raise ValueError(
+                    "--init-draft-expert-location pins the draft's placement, "
+                    "which --enable-eplb rebalances online; use one of them."
+                )
+            if self.ep_num_redundant_experts > 0:
+                raise ValueError(
+                    "--init-draft-expert-location pins a permutation of the "
+                    "draft's routed experts; --ep-num-redundant-experts "
+                    f"{self.ep_num_redundant_experts} would give the draft "
+                    "replicated slots the plan does not hold."
+                )
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
                     "--ep-dispatch-algorithm is required with "
                     "--ep-num-redundant-experts, a non-trivial "
-                    "--init-expert-location or --expert-distribution-recorder-mode: "
+                    "--init-expert-location or --init-draft-expert-location, "
+                    "or --expert-distribution-recorder-mode: "
                     "static_with_zero_expert for models with zero experts, "
                     "static otherwise."
                 )
@@ -3944,7 +3976,8 @@ class ServerArgs:
             raise ValueError(
                 f"--ep-dispatch-algorithm {self.ep_dispatch_algorithm} has no effect "
                 "without an expert placement (--ep-num-redundant-experts, "
-                "--init-expert-location or --expert-distribution-recorder-mode)."
+                "--init-expert-location, --init-draft-expert-location or "
+                "--expert-distribution-recorder-mode)."
             )
 
     def validate_engram_group(self) -> None:
@@ -5364,6 +5397,18 @@ class ServerArgs:
             "[layers, experts] load record derives the placement with the EPLB "
             "algorithm, a 'physical_to_logical_map' [layers, slots] pins it "
             "exactly. The EXPERT_LOAD profile activity writes load records.",
+        )
+        parser.add_argument(
+            "--init-draft-expert-location",
+            type=str,
+            default=ServerArgs.init_draft_expert_location,
+            help="A speculative draft's own expert placement (a draft that "
+            "supports it: DeepSeek V4.1 DSpark), in --init-expert-location's "
+            "forms over the draft's MoE layers and routed experts: a "
+            "'physical_to_logical_map' [draft layers, experts] pins it (ts "
+            "expert-placement --records *.draft-expert-load.pt --out); a "
+            "directory is scanned for *.draft-expert-load.pt records. "
+            "'trivial' (the default) leaves the draft as it is.",
         )
         parser.add_argument(
             "--ep-num-redundant-experts",

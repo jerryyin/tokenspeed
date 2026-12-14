@@ -33,7 +33,9 @@ placement can be derived (``--init-expert-location <records>``).
 
 The placement is installed while a model is built. The target remains the
 process global for profiling; an opt-in draft captures its own placement in
-its MoE layers before the target's global is restored. Models opt in explicitly (``BaseCausalLM.supports_expert_placement``,
+its MoE layers before the target's global is restored. A draft's placement is
+trivial unless ``--init-draft-expert-location`` pins one from the draft's own
+records or plan (``*.draft-expert-load.pt``). Models opt in explicitly (``BaseCausalLM.supports_expert_placement``,
 or the same class attribute on a model class outside ``BaseCausalLM``) by
 building their MoE layers from the placement; the placement is refused for
 any other model. Zero experts (LongCat) never enter these tables: the router
@@ -1042,16 +1044,23 @@ def _draft_placement_requested(server_args: ServerArgs) -> bool:
     """Whether a draft that supports it gets a placement of its own.
 
     Online EPLB balances the draft unless ``--no-eplb-balance-draft``. Without
-    it, the load recorder counts the draft's routes apart from the target's
-    in a trivial placement, while the target's placement is a permutation
-    (no redundant experts, which would also give the draft replicated slots).
+    it, ``--init-draft-expert-location`` pins the draft's own placement, and
+    the load recorder counts the draft's routes apart from the target's in
+    the draft's placement (trivial unless pinned), while the target's
+    placement is a permutation (no redundant experts, which would also give
+    the draft replicated slots).
     """
     if server_args.enable_eplb:
         return server_args.eplb_balance_draft is not False
-    return (
+    return _draft_plan_given(server_args) or (
         server_args.expert_distribution_recorder_mode is not None
         and server_args.ep_num_redundant_experts == 0
     )
+
+
+def _draft_plan_given(server_args: ServerArgs) -> bool:
+    """Whether ``--init-draft-expert-location`` names a draft placement."""
+    return getattr(server_args, "init_draft_expert_location", "trivial") != "trivial"
 
 
 def build_expert_placement(
@@ -1060,8 +1069,8 @@ def build_expert_placement(
     """Build the serving placement, or None when routing stays untouched.
 
     The placement exists when serving asks for redundant experts, a
-    non-trivial initial location or load recording
-    (``expert_placement_requested``). The model must opt in
+    non-trivial initial location (the draft's for the draft only) or load
+    recording (``expert_placement_requested``). The model must opt in
     (``supports_expert_placement``): a placement only a model's MoE layers
     consume is otherwise a silent no-op, so any other model is refused. Load
     recording allocates the counters the router bumps.
@@ -1069,13 +1078,16 @@ def build_expert_placement(
     Args:
         server_args: Serving options that control placement and load recording.
         model_config: Configuration for the runner whose placement is built.
-        draft: Build a separate trivial placement for a supported draft with
-            online draft EPLB enabled, or with load recording over a
-            permutation (``_draft_placement_requested``), or return None if
-            that path is disabled or unsupported. When false, use the target's
-            configured placement.
+        draft: Build a separate placement for a supported draft with
+            online draft EPLB enabled, with ``--init-draft-expert-location``,
+            or with load recording over a permutation
+            (``_draft_placement_requested``): the pinned draft plan if given,
+            else trivial; or return None if that path is disabled or
+            unsupported (a draft plan for a draft that does not support one is
+            refused). When false, use the target's configured placement.
     """
-    if not expert_placement_requested(server_args) or (
+    # A draft plan alone leaves the target's routing untouched.
+    if not expert_placement_requested(server_args, draft_plan=draft) or (
         draft and not _draft_placement_requested(server_args)
     ):
         return None
@@ -1087,6 +1099,12 @@ def build_expert_placement(
     is_causal_lm = issubclass(model_class, BaseCausalLM)
     if draft:
         if not (is_causal_lm and model_class.supports_draft_eplb):
+            if _draft_plan_given(server_args):
+                raise ValueError(
+                    f"--init-draft-expert-location: the draft {architecture} has "
+                    "no placement of its own (supports_draft_eplb); it applies "
+                    "to a draft that routes through one (DeepSeek V4.1 DSpark)."
+                )
             return None
         if server_args.enable_eplb and server_args.eplb_balance_draft is None:
             raise ValueError(
@@ -1113,12 +1131,16 @@ def build_expert_placement(
             "Expert placement was requested for a model without routed experts."
         )
     # A target profile contains target logical ids. The draft starts with its
-    # own trivial rows and learns its placement from its own online samples.
-    placement = (
-        ExpertLocationMetadata.init_trivial(server_args, model_config)
-        if draft
-        else compute_initial_expert_location_metadata(server_args, model_config)
-    )
+    # own rows: the plan --init-draft-expert-location pins (from the draft's
+    # records), else trivial, from which online EPLB learns its placement.
+    if not draft:
+        placement = compute_initial_expert_location_metadata(server_args, model_config)
+    elif _draft_plan_given(server_args):
+        placement = compute_initial_expert_location_metadata(
+            server_args, model_config, draft=True
+        )
+    else:
+        placement = ExpertLocationMetadata.init_trivial(server_args, model_config)
     if server_args.expert_distribution_recorder_mode is not None:
         windowed = (
             server_args.enable_eplb
@@ -1283,18 +1305,27 @@ def init_expert_location_form(data: str) -> InitExpertLocationForm:
     return "glob"
 
 
-def _expert_load_record_paths(data: str, form: InitExpertLocationForm) -> list[str]:
-    """The record files a ``directory`` or ``glob`` form names (at least one)."""
+def _expert_load_record_paths(
+    data: str,
+    form: InitExpertLocationForm,
+    suffix: str = EXPERT_LOAD_RECORD_SUFFIX,
+    flag: str = "--init-expert-location",
+) -> list[str]:
+    """The record files a ``directory`` or ``glob`` form names (at least one).
+
+    A directory is scanned for ``suffix`` (the draft's records for
+    ``--init-draft-expert-location``).
+    """
     if form == "directory":
-        paths = sorted(str(p) for p in Path(data).glob(f"*{EXPERT_LOAD_RECORD_SUFFIX}"))
+        paths = sorted(str(p) for p in Path(data).glob(f"*{suffix}"))
         if not paths:
-            raise ValueError(f"{data} holds no *{EXPERT_LOAD_RECORD_SUFFIX} records")
+            raise ValueError(f"{data} holds no *{suffix} records")
         return paths
     if form == "glob":
         paths = sorted(glob.glob(data))
         if not paths:
             raise ValueError(
-                f"--init-expert-location {data!r} is not 'trivial', inline JSON, "
+                f"{flag} {data!r} is not 'trivial', inline JSON, "
                 "a directory or a file, and matches no expert load record as a glob"
             )
         return paths
@@ -1302,17 +1333,34 @@ def _expert_load_record_paths(data: str, form: InitExpertLocationForm) -> list[s
 
 
 def compute_initial_expert_location_metadata(
-    server_args: ServerArgs, model_config: ModelConfig
+    server_args: ServerArgs, model_config: ModelConfig, *, draft: bool = False
 ) -> ExpertLocationMetadata:
-    data = server_args.init_expert_location
+    """The placement ``--init-expert-location`` names for the target, or with
+    ``draft`` the one ``--init-draft-expert-location`` names for the draft
+    (``model_config`` the draft's: its layers and experts; a directory is
+    scanned for ``*.draft-expert-load.pt``)."""
+    if draft:
+        data = server_args.init_draft_expert_location
+        flag, name, suffix = (
+            "--init-draft-expert-location",
+            "init_draft_expert_location",
+            DRAFT_EXPERT_LOAD_RECORD_SUFFIX,
+        )
+    else:
+        data = server_args.init_expert_location
+        flag, name, suffix = (
+            "--init-expert-location",
+            "init_expert_location",
+            EXPERT_LOAD_RECORD_SUFFIX,
+        )
     form = init_expert_location_form(data)
     if form == "trivial":
         return ExpertLocationMetadata.init_trivial(server_args, model_config)
 
     if form in ("directory", "glob"):
-        record_paths = _expert_load_record_paths(data, form)
+        record_paths = _expert_load_record_paths(data, form, suffix, flag)
         logger.info(
-            f"init_expert_location: EPLB placement from {len(record_paths)} merged "
+            f"{name}: EPLB placement from {len(record_paths)} merged "
             f"expert load records in {data}"
         )
         return ExpertLocationMetadata.init_by_eplb(
@@ -1329,24 +1377,20 @@ def compute_initial_expert_location_metadata(
         data_dict = json.loads(Path(data).read_text())
     else:
         raise ValueError(
-            f"--init-expert-location file {data!r} must be a .pt or .json "
-            "record or placement map"
+            f"{flag} file {data!r} must be a .pt or .json " "record or placement map"
         )
 
     # A load record (EXPERT_LOAD profile) carries both its counts and the
     # placement that produced them; the counts win, since the point of the
     # record is to derive a better placement. A bare map pins one exactly.
     if "logical_count" in data_dict:
-        logger.info(
-            f"init_expert_location: EPLB placement from the logical_count in {data!s}"
-        )
+        logger.info(f"{name}: EPLB placement from the logical_count in {data!s}")
         return ExpertLocationMetadata.init_by_eplb(
             server_args, model_config, logical_count=data_dict["logical_count"]
         )
     elif "physical_to_logical_map" in data_dict:
         logger.info(
-            f"init_expert_location: placement pinned by the physical_to_logical_map "
-            f"in {data!s}"
+            f"{name}: placement pinned by the physical_to_logical_map in {data!s}"
         )
         return ExpertLocationMetadata.init_by_mapping(
             server_args,
@@ -1354,6 +1398,4 @@ def compute_initial_expert_location_metadata(
             physical_to_logical_map=data_dict["physical_to_logical_map"],
         )
     else:
-        raise NotImplementedError(
-            f"Unknown init_expert_location format ({list(data_dict.keys())=})"
-        )
+        raise NotImplementedError(f"Unknown {name} format ({list(data_dict.keys())=})")

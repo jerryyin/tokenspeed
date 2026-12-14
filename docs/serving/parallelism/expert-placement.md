@@ -178,7 +178,25 @@ replica and counts live routes. When you use its DSpark draft, choose
 explicitly whether to rebalance it. `--eplb-balance-draft` starts the draft
 with a trivial placement and gives it its own redundant slots, staging
 buffer, and apply chunks. `--no-eplb-balance-draft` keeps the draft on its
-ordinary layout. Offline `EXPERT_LOAD` profiles record the target.
+ordinary layout. Offline `EXPERT_LOAD` profiles record the target, and with
+a permutation placement the draft too, in its own
+`*.draft-expert-load.pt` records beside the target's.
+
+A static draft placement is pinned the way the target's is, with its own
+flag. Derive it from the draft's records and pass it beside the target's
+plan (here `/tmp/expert-load` holds one profile's records of both):
+
+```bash
+ts expert-placement --records /tmp/expert-load/*.draft-expert-load.pt \
+  --algorithm vector_lpt --objectives 2d --out /tmp/draft-plan.pt
+# on the server launch, beside --init-expert-location /tmp/plan.pt:
+--init-draft-expert-location /tmp/draft-plan.pt \
+--ep-dispatch-algorithm static
+```
+
+Under Gluon Petit the draft's plan, like the target's, must be a
+permutation of its routed experts. The draft's MoE layers map their routes
+to the plan's slots and the loader fills each rank's slots from the plan.
 
 ## Dynamic expert rebalancing
 
