@@ -1809,9 +1809,12 @@ _SOAK_PACKET_TYPES = {1: "INVALID", 2: "KERNEL_DISPATCH", 3: "BARRIER_AND", 4: "
 
 def _soak_packets(rocgdb_queues: str, packets: int) -> tuple[list[str], list[tuple]]:
     """rocgdb -ex commands that read up to ``packets`` AQL packets from each HSA
-    queue's read index (from an ``info queues`` listing), and their keys."""
+    queue's read index (from an ``info queues`` listing), and their keys. With
+    PETIT_SOAK_DUMP_BEFORE=n, n packets before the read index too (a queue's
+    read index can lag the packets its processor already consumed)."""
     import re
 
+    before = int(os.environ.get("PETIT_SOAK_DUMP_BEFORE", "0"))
     commands, keys = [], []
     pattern = re.compile(
         r"AMDGPU Queue (\S+) \(QID (\d+)\)\s+HSA\s+(\d+)\s+(\d+)\s+(\d+)\s+(0x[0-9a-f]+)"
@@ -1819,10 +1822,11 @@ def _soak_packets(rocgdb_queues: str, packets: int) -> tuple[list[str], list[tup
     for match in pattern.finditer(rocgdb_queues):
         name, _, read, write, size, address = match.groups()
         read, write, slots = int(read), int(write), int(size) // 64
-        for i in range(min(packets, write - read)):
-            slot = (read + i) % slots
+        first = max(0, read - before) if write > read else read
+        for index in range(first, min(read + packets, write)):
+            slot = index % slots
             commands += ["-ex", f"x/16xw {int(address, 16) + slot * 64:#x}"]
-            keys.append((name, read + i))
+            keys.append((name, index))
     return commands, keys
 
 
@@ -1850,29 +1854,148 @@ def _soak_decode_packets(text: str, keys: list[tuple]) -> tuple[list[str], list[
             deps = [q for q in quads[1:6] if q]
             signals += deps
             detail = f"deps {[hex(d) for d in deps]} completion {quads[7]:#x}"
+        elif quads[3] == 0x7FFFFFFFFFFFFFFF and quads[1]:
+            # An AMD barrier-value packet (hipStreamWaitEvent across queues),
+            # also once its header reads INVALID (consumed): signal, value,
+            # mask, condition (2: less than), completion.
+            signals.append(quads[1])
+            if quads[7]:
+                signals.append(quads[7])
+            detail = (
+                f"barrier-value signal {quads[1]:#x} value {quads[2]} cond {packet[8]} "
+                f"completion {quads[7]:#x}"
+            )
+        elif packet[1] & 0xFFFF and packet[3]:
+            # A consumed kernel dispatch (header INVALID): workgroup, grid,
+            # private and group segment bytes, kernel object, completion.
+            if quads[7]:
+                signals.append(quads[7])
+            detail = (
+                f"dispatch wg {packet[1] & 0xFFFF} grid {packet[3]} private {packet[6]} "
+                f"group {packet[7]} kernel_object {quads[4]:#x} completion {quads[7]:#x}"
+            )
         else:
             detail = " ".join(f"{w:#010x}" for w in packet)
         lines.append(f"queue {key[0]} packet {key[1]}: {kind} barrier={barrier} {detail}")
     return lines, signals
 
 
-def _soak_dump(dump_dir: str, rank: int, peer: int, peer_pid: int, note: str) -> None:
+def _soak_words(module, rank: int) -> list[tuple[str, int, int]]:
+    """(label, address, words) of the Petit protocol words of this rank's
+    workspaces (one per profile), read by the soak's stall dump: the rank's
+    control record (dispatch entry counts per CTA, the epoch signals from each
+    source, count-done, plan-ready, the epoch gate, launch-ready), the head of
+    its local area (grid-sync and finish counters, work heads), and the other
+    ranks' entry counts as this rank maps them."""
+    words = []
+    for (_, profile), workspace in sorted(
+        petit._workspace_cache.items(), key=lambda item: str(item[0][1].name)
+    ):
+        adapter = module._MegaMoESolution(workspace.config._solution_id)
+        W = adapter.Workspace
+        base = workspace.inputs.expert_ids.data_ptr() - (
+            W.kLocalOffsetBase + W.InputTokenTopKExpertIDOffset()
+        )
+        name = profile.name
+        sms = W.Layout.kNumSMs
+        words += [
+            (f"{name} entry-count[0..{sms})", base + W.DirectPushEntryCountOffset(rank, 0), sms),
+            (f"{name} epoch-signal[src 0..8)", base + W.XGpuEpochSignalOffset(rank, 0), W.kNumRanks),
+            (
+                f"{name} count-done[parity][src]",
+                base + W.DirectPushCountDoneOffset(rank, 0, 0),
+                2 * W.kNumRanks,
+            ),
+            (
+                f"{name} plan-ready[parity][dst]",
+                base + W.DirectPushPlanReadyOffset(rank, 0, 0),
+                2 * W.kNumRanks,
+            ),
+            (f"{name} gate, launch-ready[src]", base + W.DirectPushEpochGateOffset(rank), 1 + W.kNumRanks),
+            (f"{name} local grid-sync slots", base + W.kLocalOffsetBase, 8),
+            (
+                f"{name} local work heads[set][shard]",
+                base + W.kLocalOffsetBase + W.DirectPushWorkHeadOffset(0, 0),
+                W.kDirectWorkHeadBytes // 4,
+            ),
+        ]
+        # Every rank's entry counts, read through this rank's mapping of their
+        # control records: a rank whose own process the debugger cannot attach
+        # to still shows which of its CTAs entered the call.
+        words += [
+            (f"{name} rank {peer} entry-count[0..{sms})", base + W.DirectPushEntryCountOffset(peer, 0), sms)
+            for peer in range(W.kNumRanks)
+            if peer != rank
+        ]
+    return words
+
+
+def _soak_waves(text: str) -> tuple[list[str], str | None, list[tuple[int, str]]]:
+    """Summarize rocgdb ``info threads``: waves a dispatch, their workgroups and
+    program counters; also the id of a wave thread (for device memory reads) and
+    one wave per frequent PC."""
+    import re
+    from collections import Counter, defaultdict
+
+    wave = re.compile(
+        r"^\*?\s*(\d+)\s+AMDGPU Wave (\d+):(\d+):(\d+):(\d+) \((\d+),(\d+),(\d+)\)/(\d+).*?(0x[0-9a-f]+) in (\S+)"
+    )
+    per_dispatch, groups, pcs, sample = Counter(), defaultdict(set), Counter(), {}
+    first = None
+    for line in text.splitlines():
+        m = wave.match(line)
+        if not m:
+            continue
+        tid, agent, queue, dispatch, _, gx, _, _, _, pc, fn = m.groups()
+        key = f"{agent}:{queue}:{dispatch} {fn}"
+        per_dispatch[key] += 1
+        groups[key].add(int(gx))
+        pcs[(key, pc)] += 1
+        sample.setdefault((key, pc), tid)
+        first = first or tid
+    lines = []
+    for key, n in sorted(per_dispatch.items()):
+        g = groups[key]
+        lines.append(
+            f"waves {key}: {n} waves, {len(g)} workgroups (x {min(g)}..{max(g)})"
+        )
+    top = pcs.most_common(12)
+    for (key, pc), n in top:
+        lines.append(f"  pc {key} {pc}: {n} waves")
+    return lines, first, [(int(sample[(key, pc)]), pc) for (key, pc), _ in top[:6]]
+
+
+def _soak_dump(
+    dump_dir: str, rank: int, peer: int, peer_pid: int, note: str, words=()
+) -> None:
     """A hung soak's evidence of one peer rank: py-spy (Python and native),
     rocgdb's queues and dispatches, the first AQL packets after each queue's read
-    index decoded, and the values of the signals those barriers wait on."""
+    index decoded, and the values of the signals those barriers wait on; with
+    PETIT_SOAK_DUMP_WAVES=1 also the resident waves by dispatch and program
+    counter, the code at the most frequent ones, and ``words`` (the peer's
+    Petit protocol words, _soak_words) read in a wave's address space."""
     import subprocess
 
-    def run(cmd):
+    def run(cmd, timeout=180):
         try:
-            done = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             return done.stdout + done.stderr
         except Exception as exc:  # noqa: BLE001 - evidence, never a failure
             return f"{cmd[0]} failed: {exc!r}\n"
 
     path = Path(dump_dir) / f"stall-rank{peer}-by-rank{rank}.txt"
     gdb = ["rocgdb", "-p", str(peer_pid), "-batch", "-nx"]
-    with open(path, "w") as out:
+    # Line-buffered: a dump cut short by the step's timeout keeps what it read.
+    with open(path, "w", buffering=1) as out:
         out.write(note + "\n")
+        # KFD's count of the peer's resident waves per GPU (cu_occupancy), sampled
+        # before any debugger attach suspends its queues.
+        for stats in sorted(Path(f"/sys/class/kfd/kfd/proc/{peer_pid}").glob("stats_*")):
+            try:
+                samples = [(stats / "cu_occupancy").read_text().strip() for _ in range(3)]
+            except OSError as exc:
+                samples = [repr(exc)]
+            out.write(f"cu_occupancy {stats.name}: {' '.join(samples)}\n")
         out.write(run(["py-spy", "dump", "--native", "--pid", str(peer_pid)]))
         queues = run(gdb + ["-ex", "info agents", "-ex", "info queues", "-ex", "info dispatches"])
         out.write(queues)
@@ -1883,8 +2006,22 @@ def _soak_dump(dump_dir: str, rank: int, peer: int, peer_pid: int, note: str) ->
             out.write("\n".join(lines) + "\n")
             if signals:
                 # amd_signal_t: kind at +0, value at +8 (int64).
+                signals = list(dict.fromkeys(signals))
                 values = run(gdb + [a for s in signals for a in ("-ex", f"x/2gx {s:#x}")])
                 out.write("signals (kind, value):\n" + values)
+        if os.environ.get("PETIT_SOAK_DUMP_WAVES", "0") == "1":
+            threads = run(gdb + ["-ex", "info threads"], timeout=400)
+            lines, first, sample = _soak_waves(threads)
+            out.write("waves:\n" + "\n".join(lines) + "\n")
+            if first is None:
+                out.write("no wave thread: " + threads[-2000:] + "\n")
+            else:
+                cmds = ["-ex", f"thread {first}"]
+                for label, address, count in words:
+                    cmds += ["-ex", f"echo word {label} at {address:#x}\\n", "-ex", f"x/{count}xw {address:#x}"]
+                for tid, pc in sample:
+                    cmds += ["-ex", f"thread {tid}", "-ex", f"echo code at {pc}\\n", "-ex", f"x/24i {int(pc, 16) - 64:#x}"]
+                out.write(run(gdb + cmds, timeout=400))
     (Path(dump_dir) / f"done-rank{rank}").touch()
 
 
@@ -1925,6 +2062,14 @@ def test_distributed_petit_graph_soak(variant):
     stall_after = float(os.environ.get("PETIT_SOAK_STALL", "180"))
     seed = int(os.environ.get("PETIT_SOAK_SEED", "0"))
     dump_dir = os.environ.get("PETIT_SOAK_DUMP_DIR", os.getcwd())
+    # Separations: PETIT_SOAK_ROWS (comma list) replaces the padded sizes,
+    # PETIT_SOAK_MIN_LIVE raises each draw's live requests to at least that,
+    # PETIT_SOAK_FORK=0 runs the MoE on the capturing stream (no fork).
+    padded_sizes = tuple(
+        int(r) for r in os.environ.get("PETIT_SOAK_ROWS", "").split(",") if r
+    ) or _SOAK_PADDED_ROWS
+    min_live = int(os.environ.get("PETIT_SOAK_MIN_LIVE", "0"))
+    fork = os.environ.get("PETIT_SOAK_FORK", "1") != "0"
     module = _petit_launch_module()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -1966,7 +2111,7 @@ def test_distributed_petit_graph_soak(variant):
                     f"dumping rank {peer} pid {pids[peer]}"
                 )
                 print(note, flush=True)
-                _soak_dump(dump_dir, rank, peer, pids[peer], note)
+                _soak_dump(dump_dir, rank, peer, pids[peer], note, words[peer])
                 deadline = time.monotonic() + 600
                 while time.monotonic() < deadline and len(
                     list(Path(dump_dir).glob("done-rank*"))
@@ -2027,7 +2172,7 @@ def test_distributed_petit_graph_soak(variant):
 
         graphs = []
         side = torch.cuda.Stream(device)
-        for padded_rows in _SOAK_PADDED_ROWS:
+        for padded_rows in padded_sizes:
             draft_rows = padded_rows // per_request
             g = {
                 "rows": padded_rows,
@@ -2039,12 +2184,19 @@ def test_distributed_petit_graph_soak(variant):
             }
             g["ids"], g["weights"] = (t.clone() for t in g["bank"][0])
             g["dids"], g["dweights"] = (t.clone() for t in g["dbank"][0])
-            rows_max = max(_SOAK_PADDED_ROWS)
+            rows_max = max(padded_sizes)
 
             def body(g=g, rows_max=rows_max):
                 outs, sink = [], None
                 main = torch.cuda.current_stream(device)
                 for _ in range(layers_per_graph):
+                    if not fork:
+                        outs.append(
+                            moe("target", g["x"], g["ids"], g["weights"], g["rows"] * ws, rows_max)
+                        )
+                        shared = g["x"] @ gemm_b
+                        sink = shared if sink is None else sink + shared
+                        continue
                     side.wait_stream(main)
                     with torch.cuda.stream(side):
                         outs.append(
@@ -2071,11 +2223,20 @@ def test_distributed_petit_graph_soak(variant):
             dist.barrier()
             if rank == 0:
                 print(f"[soak] {variant} captured {padded_rows} rows a rank", flush=True)
+        words = [None] * ws
+        try:
+            own_words = _soak_words(module, rank)
+        except Exception as exc:  # noqa: BLE001 - dump evidence, never a failure
+            print(f"[soak] rank {rank} protocol words unavailable: {exc!r}", flush=True)
+            own_words = []
+        dist.all_gather_object(words, own_words)
+        if rank == 0:
+            print(f"[soak] protocol words of rank 0: {own_words}", flush=True)
         threading.Thread(target=watchdog, daemon=True).start()
         rng = random.Random(seed * 7919 + rank)
         start = time.monotonic()
         last_print, replays, calls, checks, hot_replays, idle_replays = start, 0, 0, 0, 0, 0
-        per_size = {r: 0 for r in _SOAK_PADDED_ROWS}
+        per_size = {r: 0 for r in padded_sizes}
         state["armed"] = True
         while True:
             # Every rank stops after the same replay: rank 0's clock decides.
@@ -2090,6 +2251,7 @@ def test_distributed_petit_graph_soak(variant):
                     break
             g = graphs[rng.randrange(len(graphs))]
             live = rng.choice((0, g["requests"], rng.randint(0, g["requests"])))
+            live = max(live, min(min_live, g["requests"]))
             choice = rng.randrange(len(g["bank"]))
             g["ids"].copy_(g["bank"][choice][0])
             g["weights"].copy_(g["bank"][choice][1])
