@@ -34,7 +34,9 @@ from tokenspeed_kernel.ops.moe import (
     MaskedGateRouting,
     MegaMoEStagingBuffers,
     dispatch_topk_ids_eplb,
+    dispatch_topk_ids_hashed,
     moe_topk,
+    replica_hash_salt,
     warmup_dispatch_topk_ids_eplb,
 )
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
@@ -292,6 +294,13 @@ def _deepseek_v4_routed_expert_quant_config(
     )
 
 
+# Gluon Petit's registered geometries with redundant experts: (routed
+# experts, EP size) -> physical slots. Its solution id encodes the slot count
+# as num_experts // 32 - 1, so 32 replicas (416 slots, 52 a rank) is the one
+# replicated count it holds for the 384 experts at EP8.
+PETIT_REPLICATED_SLOTS = {(384, 8): 416}
+
+
 def check_v41_expert_placement(
     placement,
     *,
@@ -310,12 +319,15 @@ def check_v41_expert_placement(
     per-row hash) and counts the routes, so it needs attention TP1 (each rank
     routes its own rows) and the static replica choice. MegaMoE serves any
     placement, replicas and online EPLB included. Gluon Petit owns
-    ``n_routed_experts / ep_size`` contiguous slots per rank and takes global
-    slot ids, so it serves a permutation of the routed experts (the trivial
-    one included, which load recording builds), static or rebalanced online
-    (``--enable-eplb``: the same routing launch maps and counts the routes
-    before Petit, and the expert mover moves Petit's repacked slots); no
-    redundant experts, for which Petit has no solution registered.
+    ``num_physical_experts / ep_size`` contiguous slots per rank and takes
+    global slot ids, so it serves a permutation of the routed experts (the
+    trivial one included, which load recording builds) and, where it
+    registers the slot count, redundant experts (``PETIT_REPLICATED_SLOTS``:
+    416 slots for 384 experts at EP8; under a static placement each route
+    chooses a replica by ``dispatch_topk_ids_hashed``), static or rebalanced
+    online (``--enable-eplb``: the routing launch before Petit maps and
+    counts the routes by MegaMoE's per-row hash, and the expert mover moves
+    Petit's repacked slots).
 
     Args:
         placement: The ``ExpertLocationMetadata`` the layer is built under.
@@ -347,13 +359,51 @@ def check_v41_expert_placement(
             "V4.1 expert placement does not match the routed expert geometry"
         )
     if gluon_petit:
-        if placement.num_physical_experts != num_routed_experts:
+        replicated = PETIT_REPLICATED_SLOTS.get((num_routed_experts, ep_size))
+        if placement.num_physical_experts not in (num_routed_experts, replicated):
             raise ValueError(
                 "Gluon Petit serves a permutation of the routed experts only "
-                f"({num_routed_experts // ep_size} slots per rank); "
-                f"{placement.num_physical_experts} slots need "
-                "--ep-num-redundant-experts, which Petit has no solution for"
+                f"({num_routed_experts // ep_size} slots per rank)"
+                + (
+                    f" or {replicated} slots with redundant experts "
+                    "(--ep-num-redundant-experts "
+                    f"{replicated - num_routed_experts})"
+                    if replicated
+                    else ""
+                )
+                + f"; {placement.num_physical_experts} slots have no Petit solution"
             )
+
+
+def petit_replica_dispatch(
+    static_dispatch: ExpertLocationDispatchInfo,
+    *,
+    num_routed_experts: int,
+    layer_index: int,
+    ep_rank: int,
+) -> tuple[ExpertDispatch, int] | None:
+    """Gluon Petit's per-route replica choice for a placement with replicas.
+
+    The static all-to-all map sends all of a rank's routes of an expert to
+    one replica (its own, else the node's first: on one node most ranks send
+    a hot expert's routes to the same replica). Petit instead gives each
+    route a replica by vLLM's hash (``dispatch_topk_ids_hashed``), salted by
+    the layer and this source rank, so a hot expert's routes spread evenly
+    over its replicas.
+
+    Returns:
+        The layer's replica tables and this rank's salt, or None for a
+        permutation (no replicas: the static map is exact).
+    """
+    if static_dispatch.num_physical_experts == num_routed_experts:
+        return None
+    return (
+        ExpertDispatch(
+            static_dispatch.partial_logical_to_all_physical_map,
+            static_dispatch.partial_logical_to_all_physical_map_num_valid,
+        ),
+        replica_hash_salt(layer_index, ep_rank),
+    )
 
 
 def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Tensor:
@@ -378,6 +428,9 @@ def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Ten
 
 
 class DeepseekV4MoE(nn.Module):
+    # Gluon Petit with redundant experts (petit_replica_dispatch), else None.
+    replica_dispatch: tuple[ExpertDispatch, int] | None = None
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -437,6 +490,13 @@ class DeepseekV4MoE(nn.Module):
                     expert_location_metadata=placement,
                     all_to_all_ep=True,
                 )
+                if self.use_gluon_petit:
+                    self.replica_dispatch = petit_replica_dispatch(
+                        self.static_dispatch,
+                        num_routed_experts=config.n_routed_experts,
+                        layer_index=layer_index,
+                        ep_rank=mapping.moe.ep_rank,
+                    )
         if self.use_mega_moe:
             if mapping.moe.ep_size <= 1:
                 raise ValueError("DeepSeek V4 MegaMoE requires expert parallelism.")
@@ -718,6 +778,11 @@ class DeepseekV4MoE(nn.Module):
                 topk_output = topk_output._replace(topk_ids=ids)
             else:
                 routing_prepared = dispatch, record_rows
+        elif (replica := getattr(self, "replica_dispatch", None)) is not None:
+            # One launch: the filler rows' clamp and the per-route replica.
+            ids = dispatch_topk_ids_hashed(topk_output.topk_ids, *replica)
+            record_expert_load(self.static_dispatch.load, ids)
+            topk_output = topk_output._replace(topk_ids=ids)
         elif self.static_dispatch is not None:
             if not routing_staged:
                 table = self.static_dispatch.partial_logical_to_all_physical_map
