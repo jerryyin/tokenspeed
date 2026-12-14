@@ -36,6 +36,8 @@ def _petit_switches_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
 
 
 def _config(
@@ -445,3 +447,86 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                         l1.TokenDispatch.kPipelinedDispatch
                         == b1.TokenDispatch.kPipelinedDispatch
                     )
+
+
+def test_stage2_share_w2_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_STAGE2_SHARE_W2=N: calls of 1..N rows a rank whose
+    # stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses into an eight-wave
+    # stage-1 tile take tickets of two blocks of one expert by two W2 tiles,
+    # a stage-1 kernel of its own (/w2) that startup must compile; every
+    # other call, and every call with the switch off, keeps its kernels.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.delenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", raising=False)
+    assert module._stage2_share_w2_max_tokens() == 0
+    for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", value)
+        assert module._stage2_share_w2_max_tokens() == rows
+    monkeypatch.setenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "-1")
+    with pytest.raises(ValueError):
+        module._stage2_share_w2_max_tokens()
+    counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
+    # the decode modes set as served (1,024 rows a rank; they are opt-in)
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, 1024)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
+        for n in counts:
+            # the decode modes, set, fuse 1..1,024 rows at any rank count;
+            # the eight-wave stage-1 tile (m64_w8) takes the shared tickets
+            fused = 0 < n <= 1024
+            w8 = adapter.Stage1Tile(n)[1]
+            share = fused and w8
+            assert adapter.ShareW2(n) == share, (ranks, experts, n)
+            assert ops.mega_moe_stage2_share_w2(solution, n) == share
+            expected = (
+                keys[n][1].replace("/f12/", "/f12/w2/") if share else keys[n][1]
+            )
+            assert config.variant_key(n, reduce_routes=True) == (
+                keys[n][0],
+                expected,
+                *keys[n][2:],
+            )
+            # the stage-2 tile name keeps naming the fused launch
+            assert module.MegaMoEStage2Tile(solution, n) == (
+                "fused" if fused else "m32"
+            )
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        assert {n: config.variant_key(n, reduce_routes=True) for n in counts} == keys
+    # The kernels: only the fused eight-wave stage-1 kernel changes.
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    for extra in ({}, {"pipelined_dispatch": True, "compute_inter": 2304}):
+        f1, f2, fc = adapter.Kernels(True, True, True, True, fuse_stage2=True, **extra)
+        s1, s2, sc = adapter.Kernels(
+            True, True, True, True, fuse_stage2=True, share_w2=True, **extra
+        )
+        assert s1.kShareW2 and not f1.kShareW2
+        assert s1.cache_key != f1.cache_key
+        assert (s2.cache_key, sc.cache_key) == (f2.cache_key, fc.cache_key)
+        assert s1.kStage2Wide and s1.kNumWarps == 8
+        # both blocks' staged inputs fit stage one's LDS union, unchanged
+        assert s1.kComputeWords >= 2 * s1.Stage2Input.kInputShmWords
+        assert s1.kShmWords == f1.kShmWords
+        assert s1.Stage2Epilogue.cache_key == f1.Stage2Epilogue.cache_key
+        # a pair of 32-row blocks is one 64-row stage-1 tile's rows
+        assert s1.kRoutesPerBlock == 2 * s1.kStage2BlockRows == 64
+    # share_w2 without the fused stage two is not built by Kernels, and the
+    # kernel refuses it without an eight-wave fused stage two
+    b1, _, _ = adapter.Kernels(True, True, True, True, share_w2=True)
+    assert not b1.kFuseStage2 and not getattr(b1, "kShareW2", False)
+    with pytest.raises(AssertionError):
+        module.MegaMoETwoStageCommComputeKernel(adapter.Config, True, kShareW2=True)
+    with pytest.raises(AssertionError):
+        module.MegaMoETwoStageCommComputeKernel(
+            adapter.Config, True, kFuseStage2=True, kShareW2=True
+        )

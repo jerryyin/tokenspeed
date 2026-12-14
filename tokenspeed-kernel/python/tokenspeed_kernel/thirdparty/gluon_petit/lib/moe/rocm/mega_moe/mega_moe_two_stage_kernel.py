@@ -62,6 +62,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kInputBf16=False,
         kFuseStage2=False,
         kPipelinedDispatch=False,
+        kShareW2=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -70,11 +71,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
         # row a wave, each row loaded ahead of the previous row's stores, and
         # its owner block loads routes and counts ahead of their use.
+        # kShareW2 (opt-in, with kFuseStage2 and an eight-wave stage-1 tile;
+        # TOKENSPEED_PETIT_STAGE2_SHARE_W2): a fused stage-two ticket takes
+        # two adjacent 32-row blocks of one expert by two W2 tiles and loads
+        # each W2 K stage once for both blocks (RunStage2FusedPair).
+        assert kFuseStage2 or not kShareW2
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("fuse_stage2",) if kFuseStage2 else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
+            + (("share_w2",) if kShareW2 else ())
         )
         self.Config = Config
         for field in (
@@ -130,13 +137,15 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert Config.kNumWarps in (4, 8)
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
+        self.kShareW2 = kShareW2
+        assert self.kStage2Wide or not kShareW2
         if self.kStage2Wide:
             self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
             self.Stage2Epilogue.kShmWords,
-            self.Stage2Input.kInputShmWords,
+            self.Stage2Input.kInputShmWords * (2 if kShareW2 else 1),
         )
         self.kUnionWords = max(self.kComputeWords, self.TokenDispatch.kShmWords, 1)
         self.kWorkIdWord = 0 if self.kOverlapStage1WorkId else self.kUnionWords
@@ -469,6 +478,131 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
 
     @device_method
+    def RunStage2FusedPair(
+        self,
+        workspace,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        work,
+        tid,
+        wid,
+        wtid,
+    ):
+        """RunStage2Fused for two adjacent 32-row blocks of one expert
+        (33-64 rows, ``work.pool_block`` and the next; kShareW2): each wave
+        loads its 64 W2 columns of a K stage once and multiplies them into
+        both blocks' accumulators, as vLLM's fused EP kernel's 64- and
+        128-row GEMM2 blocks read an expert's W2 once for all their rows.
+
+        Waves 0-3 stage the first block's input K stage and waves 4-7 the
+        second's, each into its own LDS area at the one-block ticket's offsets
+        (the same bytes, one load a thread instead of a duplicate), one stage
+        ahead of its use; every wave reads both blocks' scales. Each block's
+        accumulators see the one-block ticket's scaled MFMAs on the same
+        staged inputs and W2 values in the same K order, and its epilogue is
+        that ticket's, so every output is bit-identical to RunStage2Fused's.
+        """
+        kTiles: l.constexpr = self.kK256Tiles
+        kBlockRows: l.constexpr = self.kStage2BlockRows
+        kBlockShmWords: l.constexpr = self.Stage2Input.kInputShmWords
+        pool_base = work.pool_block * kBlockRows
+        weights = self.W2Weights.Initialize(
+            w2, scales_w2, work.expert_idx, work.tile, 0
+        )
+        tiles = self.Stage2Tiles.Construct(weights.w2_, tid)
+        tiles = self.Stage2Tiles.InitializeBias(
+            tiles, w2_bias, work.expert_idx, work.tile
+        )
+        accum0 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        accum1 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        self.WaitL2Block(workspace, work.pool_block, tid)
+        self.WaitL2Block(workspace, work.pool_block + 1, tid)
+        stage_tid = tid % (4 * 64)
+        half = tid // (4 * 64)
+        row, vector = (
+            stage_tid // self.Stage2Input.kVectorsPerRow,
+            stage_tid % self.Stage2Input.kVectorsPerRow,
+        )
+        value_voffset = (pool_base + half * kBlockRows + row) * (
+            self.kInterDim // 2
+        ) + vector * 16
+        value_soffset = self.Workspace.L2TokenBufferOffset(0)
+        scale_voffset0 = pool_base * self.Stage2Input.kScaleCols
+        scale_voffset1 = (pool_base + kBlockRows) * self.Stage2Input.kScaleCols
+        scale_soffset = self.Workspace.L2ScaleBufferOffset()
+        tile_col = work.tile * self.Config.kGroupN
+        context0 = Context(workspace, pool_base, l.minimum(work.work_m, kBlockRows))
+        context1 = Context(workspace, pool_base + kBlockRows, work.work_m - kBlockRows)
+        route_weights0 = self.Stage2Epilogue.LoadRouteWeights(context0, wtid)
+        route_weights1 = self.Stage2Epilogue.LoadRouteWeights(context1, wtid)
+        bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
+        stage_shm = shm + half * kBlockShmWords
+        shm1 = shm + kBlockShmWords
+        prefetched = self.Stage2Input.LoadTile(
+            workspace.local_,
+            value_voffset,
+            value_soffset,
+            scale_voffset0,
+            scale_soffset,
+            0,
+            True,
+            wtid,
+            BufferResource.kSC1Bit,
+        )
+        prefetched_scale1 = self.Stage2Input.LoadScaleWord(
+            workspace.local_,
+            scale_voffset1,
+            scale_soffset,
+            0,
+            wtid,
+            BufferResource.kSC1Bit,
+        )
+        for tile_k in l.static_range(kTiles):
+            stage: l.constexpr
+            stage = tile_k & 1
+            self.Stage2Input.StoreLds(stage_shm, prefetched.value, stage, stage_tid)
+            scale0 = prefetched.scale
+            scale1 = prefetched_scale1
+            if tile_k + 1 < kTiles:
+                prefetched = self.Stage2Input.LoadTile(
+                    workspace.local_,
+                    value_voffset,
+                    value_soffset,
+                    scale_voffset0,
+                    scale_soffset,
+                    tile_k + 1,
+                    True,
+                    wtid,
+                    BufferResource.kSC1Bit,
+                )
+                prefetched_scale1 = self.Stage2Input.LoadScaleWord(
+                    workspace.local_,
+                    scale_voffset1,
+                    scale_soffset,
+                    tile_k + 1,
+                    wtid,
+                    BufferResource.kSC1Bit,
+                )
+            tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
+            l.barrier()
+            input_regs0 = self.Stage2Input.ReadLds(shm, stage, scale0, wtid)
+            accum0 = self.Stage2Tiles.Matmul(tiles, accum0, input_regs0, stage, wtid)
+            input_regs1 = self.Stage2Input.ReadLds(shm1, stage, scale1, wtid)
+            accum1 = self.Stage2Tiles.Matmul(tiles, accum1, input_regs1, stage, wtid)
+        l.barrier()
+        accum0 = self.Stage2Epilogue.Apply(accum0, bias, route_weights0)
+        self.Stage2Epilogue.WriteShm(shm, accum0, wid, wtid)
+        l.barrier()
+        self.Stage2Epilogue.WriteBack(context0, shm, tile_col, wid, wtid)
+        l.barrier()
+        accum1 = self.Stage2Epilogue.Apply(accum1, bias, route_weights1)
+        self.Stage2Epilogue.WriteShm(shm, accum1, wid, wtid)
+        l.barrier()
+        self.Stage2Epilogue.WriteBack(context1, shm, tile_col, wid, wtid)
+
+    @device_method
     def ComputeStage2Fused(
         self,
         workspace,
@@ -494,7 +628,11 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         valid = l.full((), True, l.int1)
         while valid:
             logical_id = self.NextDynamicWork(workspace, shm, sm_id, tid, 0, 1)
-            if self.kStage2Wide:
+            if self.kShareW2:
+                valid, work = self.Scheduler.GetStage2WidePairWork(
+                    scheduler, wtid, logical_id
+                )
+            elif self.kStage2Wide:
                 valid, work = self.Scheduler.GetStage2WideWork(
                     scheduler, wtid, logical_id
                 )
@@ -509,17 +647,45 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     amdgcn_readfirstlane(work.work_m),
                     amdgcn_readfirstlane(work.tile),
                 )
-                self.RunStage2Fused(
-                    workspace,
-                    shm,
-                    w2,
-                    scales_w2,
-                    w2_bias,
-                    work,
-                    tid,
-                    wid,
-                    wtid,
-                )
+                if self.kShareW2:
+                    # A pair of blocks shares its W2 loads; an expert's
+                    # last single block (1-32 rows) runs the one-block ticket.
+                    if work.work_m > self.kStage2BlockRows:
+                        self.RunStage2FusedPair(
+                            workspace,
+                            shm,
+                            w2,
+                            scales_w2,
+                            w2_bias,
+                            work,
+                            tid,
+                            wid,
+                            wtid,
+                        )
+                    else:
+                        self.RunStage2Fused(
+                            workspace,
+                            shm,
+                            w2,
+                            scales_w2,
+                            w2_bias,
+                            work,
+                            tid,
+                            wid,
+                            wtid,
+                        )
+                else:
+                    self.RunStage2Fused(
+                        workspace,
+                        shm,
+                        w2,
+                        scales_w2,
+                        w2_bias,
+                        work,
+                        tid,
+                        wid,
+                        wtid,
+                    )
 
     @device_method
     def ComputeStage1Only(

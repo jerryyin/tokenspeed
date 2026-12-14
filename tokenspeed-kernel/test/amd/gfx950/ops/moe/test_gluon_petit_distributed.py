@@ -1866,8 +1866,10 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     TOKENSPEED_PETIT_PIPELINED_DISPATCH (the dispatch's producer blocks push
     one row a wave, each row loaded ahead of the previous row's stores) and
     TOKENSPEED_PETIT_LOGICAL_INTER (stages one and two compute only the
-    logical 2,304 intermediate columns of the zero-padded 2,560), alone and
-    together, must equal the default path bit for bit: eager,
+    logical 2,304 intermediate columns of the zero-padded 2,560) and
+    TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the fused eight-wave tickets take two
+    blocks of one expert and load W2 once for both), alone and together,
+    must equal the default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -1903,6 +1905,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     # TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
     # TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound,
     # TOKENSPEED_PETIT_LOGICAL_INTER row bound)
+    f12pdli = (True, capacity, capacity, capacity, capacity)
     variants = {
         "default": (False, 0, 0, 0, 0),
         "direct_routes": (True, 0, 0, 0, 0),
@@ -1915,14 +1918,34 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         "pipelined_fused_p3": (True, capacity, capacity, capacity, 0),
         "logical_inter": (False, 0, 0, 0, capacity),
         "logical_fused_stage2": (False, 0, capacity, 0, capacity),
-        "logical_pipelined_fused_p3": (True, capacity, capacity, capacity, capacity),
+        # The served set f12pdli (r5-trace4).
+        "logical_pipelined_fused_p3": f12pdli,
     }
+    # ... and the TOKENSPEED_PETIT_STAGE2_SHARE_W2 row bound (off above): the
+    # fused eight-wave tickets of two blocks of one expert sharing W2.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            # the served set with it
+            "f12pdli_w2": f12pdli + (capacity,),
+        }
+    )
+    # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
+    selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
+    if selected:
+        names = [n for n in selected.split(",") if n]
+        assert set(names) <= set(variants), sorted(set(names) - set(variants))
+        variants = {
+            n: v for n, v in variants.items() if n == "default" or n in names
+        }
+    print(f"[decode-variants] {profile_name} variants {','.join(variants)}")
     initial = (
         petit._PETIT_DIRECT_ROUTES,
         petit._PETIT_FUSED_QUANT,
         module.kFusedStage2MaxTokens,
         module.kPipelinedDispatchMaxTokens,
         module.kLogicalInterMaxTokens,
+        module.kStage2ShareW2MaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1973,12 +1996,14 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     fused12,
                     pipelined,
                     logical,
+                    share,
                 ) in variants.items():
                     petit._PETIT_DIRECT_ROUTES = direct
                     petit._PETIT_FUSED_QUANT = fused
                     module.kFusedStage2MaxTokens = fused12
                     module.kPipelinedDispatchMaxTokens = pipelined
                     module.kLogicalInterMaxTokens = logical
+                    module.kStage2ShareW2MaxTokens = share
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -1987,6 +2012,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         )
                         assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
                             pipelined
+                        )
+                        # The shared-W2 tickets need the fused eight-wave tile.
+                        assert module.MegaMoEStage2ShareW2(solution, count) == (
+                            bool(share)
+                            and bool(fused12)
+                            and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
@@ -2086,5 +2117,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kFusedStage2MaxTokens,
             module.kPipelinedDispatchMaxTokens,
             module.kLogicalInterMaxTokens,
+            module.kStage2ShareW2MaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]

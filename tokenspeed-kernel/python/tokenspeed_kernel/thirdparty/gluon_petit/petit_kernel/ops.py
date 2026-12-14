@@ -6,6 +6,7 @@ from lib.moe.rocm.mega_moe import MegaMoEStage1Tile as mega_moe_stage1_tile
 from lib.moe.rocm.mega_moe import MegaMoEStage2Tile as mega_moe_stage2_tile
 from lib.moe.rocm.mega_moe import MegaMoEPipelinedDispatch as mega_moe_pipelined_dispatch
 from lib.moe.rocm.mega_moe import MegaMoEComputeInterDim as mega_moe_compute_inter_dim
+from lib.moe.rocm.mega_moe import MegaMoEStage2ShareW2 as mega_moe_stage2_share_w2
 from lib.moe.rocm.mega_moe.workspace import (
     MegaMoEWorkspaceTooLarge as MegaMoeWorkspaceTooLarge,
 )
