@@ -1466,7 +1466,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     (stages one and two compute only the logical 2,304 intermediate columns
     of the zero-padded 2,560) and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER (the
     combine, its own launch or fused, zeroes a padded replay's filler rows
-    instead of TokenSpeed's zeroing launch), alone and together, must equal the
+    instead of TokenSpeed's zeroing launch) and TOKENSPEED_PETIT_STAGE2_SHARE_W2
+    (the fused eight-wave tickets take two blocks of one expert and load W2
+    once for both), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1535,6 +1537,30 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2.
         "f12pdli_finish_zero": f12pdli[:4] + (True,) + f12pdli[5:] + (True, True),
     }
+    # ... and the TOKENSPEED_PETIT_STAGE2_SHARE_W2 row bound (off above): the
+    # fused eight-wave tickets of two blocks of one expert sharing W2.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            "f12pdli_w2": f12pdli + (False, False, capacity),
+            # the served set (f12pdli with COMBINE_ZERO_FILLER=1) with it
+            "f12pdli_zero_w2": f12pdli + (False, True, capacity),
+            # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2
+            "f12pdli_finish_zero_w2": f12pdli[:4]
+            + (True,)
+            + f12pdli[5:]
+            + (True, True, capacity),
+        }
+    )
+    # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
+    selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
+    if selected:
+        names = [n for n in selected.split(",") if n]
+        assert set(names) <= set(variants), sorted(set(names) - set(variants))
+        variants = {
+            n: v for n, v in variants.items() if n == "default" or n in names
+        }
+    print(f"[decode-variants] {profile_name} variants {','.join(variants)}")
     initial = (
         module.kStage2M64MaxTokens,
         petit._PETIT_DIRECT_ROUTES,
@@ -1545,6 +1571,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kLogicalInterMaxTokens,
         module.kFinishCombine,
         module.kCombineZeroFiller,
+        module.kStage2ShareW2MaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1599,6 +1626,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     logical,
                     finish,
                     zero,
+                    share,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1609,6 +1637,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kLogicalInterMaxTokens = logical
                     module.kFinishCombine = finish
                     module.kCombineZeroFiller = zero
+                    module.kStage2ShareW2MaxTokens = share
                     assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
                     if count:
                         # The variant takes its path at this count.
@@ -1624,6 +1653,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         )
                         assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
                             pipelined
+                        )
+                        # The shared-W2 tickets need the fused eight-wave tile.
+                        assert module.MegaMoEStage2ShareW2(solution, count) == (
+                            bool(share)
+                            and bool(fused12)
+                            and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
@@ -1727,6 +1762,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kLogicalInterMaxTokens,
             module.kFinishCombine,
             module.kCombineZeroFiller,
+            module.kStage2ShareW2MaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
 

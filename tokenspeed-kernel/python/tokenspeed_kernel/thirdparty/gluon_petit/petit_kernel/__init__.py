@@ -454,6 +454,12 @@ class MegaMoeConfig:
             tile += "/f12c"
         elif stage2_tile == "fused_finish":
             tile += "/f12cf"
+        # TOKENSPEED_PETIT_STAGE2_SHARE_W2: the fused launch's own stage-1
+        # kernel, whose stage-two tickets share W2 across two blocks.
+        if stage2_tile.startswith("fused") and ops.mega_moe_stage2_share_w2(
+            solution_id, num_tokens
+        ):
+            tile += "/w2"
         # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"

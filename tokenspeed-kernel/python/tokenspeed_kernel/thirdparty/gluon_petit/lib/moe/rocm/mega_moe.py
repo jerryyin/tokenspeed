@@ -240,6 +240,28 @@ def _logical_inter_max_tokens() -> int | None:
 kLogicalInterMaxTokens = _logical_inter_max_tokens()
 
 
+def _stage2_share_w2_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_STAGE2_SHARE_W2=N`` (read once at import): calls of
+    at most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
+    into an eight-wave stage-1 launch take two adjacent 32-row blocks of one
+    expert (one 64-row stage-1 tile's rows) by two W2 tiles a ticket and load
+    each W2 K stage once for both blocks, so an expert's W2 tiles are
+    streamed once per 64 of its rows instead of once per 32, as vLLM's fused
+    EP kernel's 64- and 128-row GEMM2 blocks stream them once per block. An
+    expert's last single block runs the one-block ticket. Outputs are
+    bit-identical. Unset or 0 (the default) launches exactly the old
+    kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "0") or 0)
+    if value < 0:
+        raise ValueError(
+            f"TOKENSPEED_PETIT_STAGE2_SHARE_W2 must be >= 0; got {value}"
+        )
+    return value
+
+
+kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
+
+
 def _petit_trace() -> bool:
     """Per-hop instrumentation: ``TOKENSPEED_PETIT_TRACE=1`` (read once at
     import) stamps ``s_memrealtime`` at fixed sites of stage 1 (and of a fused
@@ -403,7 +425,10 @@ class MegaMoESolutionAdapter:
         compute_inter=0,
         finish_combine=False,
         zero_filler=False,
+        share_w2=False,
     ):
+        # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
+        # the fused stage two's tickets share W2 across two blocks.
         # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
         # finish_combine (TOKENSPEED_PETIT_FUSED_COMBINE=2, with fuse_combine):
@@ -424,6 +449,8 @@ class MegaMoESolutionAdapter:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
             # stage-2 kernel returned is not launched.
             stage1_kw["kFuseStage2"] = True
+            if share_w2:
+                stage1_kw["kShareW2"] = True
         if fuse_combine:
             # ... and the combine (MegaMoEStage12Combine); the combine kernel
             # returned is not launched either.
@@ -493,6 +520,18 @@ class MegaMoESolutionAdapter:
         the stage-1 launch: ``TOKENSPEED_PETIT_FUSED_STAGE2`` set to at least
         that count (decode), or unset the decode modes' default."""
         return 0 < num_tokens <= _decode_mode_bound(kFusedStage2MaxTokens, self.Config)
+
+    def ShareW2(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank shares W2 across two
+        blocks of an expert in its fused stage two:
+        ``TOKENSPEED_PETIT_STAGE2_SHARE_W2`` set to at least that count, a
+        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses, and an eight-wave
+        stage-1 tile (the fused tickets of two W2 tiles)."""
+        return (
+            0 < num_tokens <= kStage2ShareW2MaxTokens
+            and self.FusedStage2(num_tokens)
+            and self.Stage1Tile(num_tokens)[1]
+        )
 
     def FusedCombine(self, num_tokens):
         """Whether such a call runs the combine in that launch too
@@ -565,6 +604,10 @@ class MegaMoESolutionAdapter:
         fuse_combine = self.FusedCombine(p.num_tokens)
         if fuse_stage2:
             stage2_kw["fuse_stage2"] = True
+            # Only a call the switch covers names share_w2, so off keeps the
+            # old Kernels cache entries and kernels.
+            if self.ShareW2(p.num_tokens):
+                stage2_kw["share_w2"] = True
         if fuse_combine:
             stage2_kw["fuse_combine"] = True
             if self.FinishCombine(p.num_tokens):
@@ -759,6 +802,16 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter.FusedStage2(int(num_tokens)):
         return "fused"
     return "m64" if adapter.Stage2M64(int(num_tokens)) else "m32"
+
+
+def MegaMoEStage2ShareW2(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows shares W2 across two
+    blocks of an expert in its fused stage two
+    (TOKENSPEED_PETIT_STAGE2_SHARE_W2)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.ShareW2(int(num_tokens))
 
 
 def MegaMoECombineZeroFiller():
