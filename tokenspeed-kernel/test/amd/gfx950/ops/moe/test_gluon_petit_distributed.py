@@ -1568,7 +1568,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     dispatch's producers push their lists back to back, the next list's first
     loads ahead of the current list's drain) and TOKENSPEED_PETIT_WEIGHT_POLICY
     (each fused ticket's weight loads cached for an expert with several
-    blocks, non-temporal for a lone one), alone and together, must equal the
+    blocks, non-temporal for a lone one) and TOKENSPEED_PETIT_COMBINE_REDUCERS
+    (the finish handoff's CTAs from 128 up leave after their tickets; 128
+    wait and reduce), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1679,6 +1681,18 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             + (True, True, capacity, 0, capacity),
         }
     )
+    # ... and the TOKENSPEED_PETIT_COMBINE_REDUCERS count (0 above: every CTA
+    # waits and reduces): the finish handoff reduces with 128 CTAs.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            # f12pdli_finish_zero_w2 with it
+            "f12pdli_finish_zero_w2_r128": f12pdli[:4]
+            + (True,)
+            + f12pdli[5:]
+            + (True, True, capacity, 0, 0, 128),
+        }
+    )
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -1701,6 +1715,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kStage2ShareW2MaxTokens,
         module.kPushListsAheadMaxTokens,
         module.kWeightPolicyMaxTokens,
+        module.kCombineReducers,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1758,6 +1773,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     share,
                     ahead,
                     policy,
+                    reducers,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1771,6 +1787,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kStage2ShareW2MaxTokens = share
                     module.kPushListsAheadMaxTokens = ahead
                     module.kWeightPolicyMaxTokens = policy
+                    module.kCombineReducers = reducers
                     assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
                     if count:
                         # The variant takes its path at this count.
@@ -1799,6 +1816,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         assert module.MegaMoEWeightPolicy(solution, count) == (
                             bool(policy) and bool(fused12)
                         )
+                        assert module._MegaMoESolution(solution).CombineReducers(
+                            count
+                        ) == (reducers if finish and fused12 else 0)
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
                         assert workspace.config.logical_inter_dim == 2304
@@ -1904,6 +1924,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kStage2ShareW2MaxTokens,
             module.kPushListsAheadMaxTokens,
             module.kWeightPolicyMaxTokens,
+            module.kCombineReducers,
         ) = initial
     assert pair.tolist() == [1, 1]
 
