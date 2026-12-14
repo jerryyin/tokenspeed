@@ -13,6 +13,7 @@ from lib.moe.rocm.mega_moe import (
 from lib.moe.rocm.mega_moe import MegaMoECombineZeroFiller as mega_moe_combine_zero_filler
 from lib.moe.rocm.mega_moe import MegaMoEStage2ShareW2 as mega_moe_stage2_share_w2
 from lib.moe.rocm.mega_moe import MegaMoEPushListsAhead as mega_moe_push_lists_ahead
+from lib.moe.rocm.mega_moe import MegaMoEWeightPolicy as mega_moe_weight_policy
 from lib.moe.rocm.mega_moe.workspace import (
     MegaMoEWorkspaceTooLarge as MegaMoeWorkspaceTooLarge,
 )

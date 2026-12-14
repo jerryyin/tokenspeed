@@ -1566,7 +1566,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     (the fused eight-wave tickets take two blocks of one expert and load W2
     once for both) and TOKENSPEED_PETIT_PUSH_LISTS_AHEAD (the pipelined
     dispatch's producers push their lists back to back, the next list's first
-    loads ahead of the current list's drain), alone and together, must equal the
+    loads ahead of the current list's drain) and TOKENSPEED_PETIT_WEIGHT_POLICY
+    (each fused ticket's weight loads cached for an expert with several
+    blocks, non-temporal for a lone one), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1661,6 +1663,22 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             "f12pdli_zero_w2_la": f12pdli + (False, True, capacity, capacity),
         }
     )
+    # ... and the TOKENSPEED_PETIT_WEIGHT_POLICY row bound (off above): each
+    # fused ticket's weight-load cache policy from its expert's block count.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            # the served set with it
+            "f12pdli_zero_wp": f12pdli + (False, True, 0, 0, capacity),
+            # ... with TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the served set since r6-w2)
+            "f12pdli_zero_w2_wp": f12pdli + (False, True, capacity, 0, capacity),
+            # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2
+            "f12pdli_finish_zero_w2_wp": f12pdli[:4]
+            + (True,)
+            + f12pdli[5:]
+            + (True, True, capacity, 0, capacity),
+        }
+    )
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -1682,6 +1700,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kCombineZeroFiller,
         module.kStage2ShareW2MaxTokens,
         module.kPushListsAheadMaxTokens,
+        module.kWeightPolicyMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1738,6 +1757,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     zero,
                     share,
                     ahead,
+                    policy,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1750,6 +1770,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kCombineZeroFiller = zero
                     module.kStage2ShareW2MaxTokens = share
                     module.kPushListsAheadMaxTokens = ahead
+                    module.kWeightPolicyMaxTokens = policy
                     assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
                     if count:
                         # The variant takes its path at this count.
@@ -1774,6 +1795,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         )
                         assert module.MegaMoEPushListsAhead(solution, count) == (
                             bool(ahead) and bool(pipelined)
+                        )
+                        assert module.MegaMoEWeightPolicy(solution, count) == (
+                            bool(policy) and bool(fused12)
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
@@ -1879,6 +1903,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kCombineZeroFiller,
             module.kStage2ShareW2MaxTokens,
             module.kPushListsAheadMaxTokens,
+            module.kWeightPolicyMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
 

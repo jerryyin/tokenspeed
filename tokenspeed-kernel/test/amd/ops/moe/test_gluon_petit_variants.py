@@ -40,6 +40,7 @@ def _stage2_m64_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kPushListsAheadMaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
 
 
 def _config(
@@ -886,3 +887,124 @@ def test_push_lists_ahead_switch(monkeypatch) -> None:
     assert not b1.TokenDispatch.kListsAhead
     with pytest.raises(AssertionError):
         type(b1.TokenDispatch)(adapter.Config, True, False, False, True)
+
+
+def test_weight_policy_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_WEIGHT_POLICY=N: calls of 1..N rows a rank whose stage
+    # two TOKENSPEED_PETIT_FUSED_STAGE2 fuses pick each ticket's weight-load
+    # cache policy from its expert's block count, a stage-1 kernel of its
+    # own (/wp) that startup must compile; every other call, and every call
+    # with the switch off, keeps its kernels.
+    module = _launch_module()
+    from lib.gemm.rocm.intrinsics import BufferResource
+    from lib.tal.device import _CompileTimeView
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.delenv("TOKENSPEED_PETIT_WEIGHT_POLICY", raising=False)
+    assert module._weight_policy_max_tokens() == 0
+    for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_WEIGHT_POLICY", value)
+        assert module._weight_policy_max_tokens() == rows
+    monkeypatch.setenv("TOKENSPEED_PETIT_WEIGHT_POLICY", "-1")
+    with pytest.raises(ValueError):
+        module._weight_policy_max_tokens()
+    counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, None)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        keys = {n: config.variant_key(n) for n in counts}
+        monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 1024)
+        for n in counts:
+            # the decode modes' default fuses (and pipelines) 1..1,024 rows
+            # at 8 ranks, at every stage-1 tile
+            on = ranks == 8 and 0 < n <= 1024
+            assert adapter.WeightPolicy(n) == on, (ranks, experts, n)
+            assert ops.mega_moe_weight_policy(solution, n) == on
+            expected = keys[n][1].replace("/pd", "/wp/pd") if on else keys[n][1]
+            assert config.variant_key(n) == (keys[n][0], expected, *keys[n][2:])
+            assert module.MegaMoEStage2Tile(solution, n) == ("fused" if on else "m32")
+        # with TOKENSPEED_PETIT_STAGE2_SHARE_W2 and the fused combine too
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
+        monkeypatch.setattr(module, "kFusedCombine", True)
+        monkeypatch.setattr(module, "kFinishCombine", True)
+        if ranks == 8:
+            key = config.variant_key(582)[1]
+            w2 = "/w2" if adapter.Stage1Tile(582)[1] else ""
+            assert f"/f12cf{w2}/wp/pd" in key, key
+        for name in ("kFusedCombine", "kFinishCombine"):
+            monkeypatch.setattr(module, name, False)
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        # off with the fused stage two off
+        monkeypatch.setattr(module, "kFusedStage2MaxTokens", 0)
+        assert not adapter.WeightPolicy(466)
+        monkeypatch.setattr(module, "kFusedStage2MaxTokens", None)
+        monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 0)
+        assert {n: config.variant_key(n) for n in counts} == keys
+    # The kernels: only the fused stage-1 kernel changes, and its streamed
+    # copy differs from it in the weight tiles' cache bits only.
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        for extra in (
+            {},
+            {"share_w2": True},
+            {"fuse_combine": True, "finish_combine": True, "zero_filler": True},
+            {"pipelined_dispatch": True, "compute_inter": 2304},
+        ):
+            if "share_w2" in extra and not w8:
+                continue
+            f1, f2, fc = adapter.Kernels(True, m64, w8, True, fuse_stage2=True, **extra)
+            p1, p2, pc = adapter.Kernels(
+                True, m64, w8, True, fuse_stage2=True, weight_policy=True, **extra
+            )
+            assert p1.kWeightPolicy and not f1.kWeightPolicy
+            assert not hasattr(f1, "Streamed")
+            assert p1.cache_key != f1.cache_key
+            assert (p2.cache_key, pc.cache_key) == (f2.cache_key, fc.cache_key)
+            assert p1.kShmWords == f1.kShmWords
+            # the cached tiles are the base kernel's
+            for field in ("Stage1Tiles", "Stage1Op", "Stage2Tiles", "Stage2Epilogue"):
+                assert getattr(p1, field).cache_key == getattr(f1, field).cache_key
+            streamed = p1.Streamed
+            assert not streamed.kWeightPolicy
+            assert streamed.cache_key not in (p1.cache_key, f1.cache_key)
+            for field in ("Stage1Tiles", "Stage2Tiles"):
+                cached, nt = getattr(p1, field), getattr(streamed, field)
+                assert cached.TileOps.kWeightLoadAux == BufferResource.kNone
+                assert nt.TileOps.kWeightLoadAux == BufferResource.kNTBit
+                assert nt.cache_key != cached.cache_key
+                assert (
+                    _CompileTimeView(nt).mangle() != _CompileTimeView(cached).mangle()
+                )
+                # the same tile shapes, weights and input
+                assert nt.TileOps.Weight is cached.TileOps.Weight
+                assert nt.TileOps.Input is cached.TileOps.Input
+                assert nt.Config.kNumWarps == cached.Config.kNumWarps
+                assert nt.Config.kGroupM == cached.Config.kGroupM
+            assert type(streamed.Stage1Op) is type(p1.Stage1Op)
+            assert streamed.Stage1Op.Tiles is streamed.Stage1Tiles
+            # everything else is the kernel's own
+            for field in (
+                "Stage2Epilogue",
+                "Scheduler",
+                "Workspace",
+                "TokenDispatch",
+                "Input",
+                "ActivationQuantizer",
+                "Stage2Input",
+            ):
+                assert getattr(streamed, field) is getattr(p1, field)
+            assert streamed.kShmWords == p1.kShmWords
+    # weight_policy without the fused stage two is not built by Kernels, and
+    # the kernel refuses it
+    b1, _, _ = adapter.Kernels(True, True, True, True, weight_policy=True)
+    assert not getattr(b1, "kWeightPolicy", False) and not hasattr(b1, "Streamed")
+    with pytest.raises(AssertionError):
+        module.MegaMoETwoStageCommComputeKernel(adapter.Config, True, kWeightPolicy=True)

@@ -468,6 +468,12 @@ class MegaMoeConfig:
             solution_id, num_tokens
         ):
             tile += "/w2"
+        # TOKENSPEED_PETIT_WEIGHT_POLICY: the fused launch's own stage-1
+        # kernel, whose tickets pick their weight loads' cache policy.
+        if stage2_tile.startswith("fused") and ops.mega_moe_weight_policy(
+            solution_id, num_tokens
+        ):
+            tile += "/wp"
         # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"

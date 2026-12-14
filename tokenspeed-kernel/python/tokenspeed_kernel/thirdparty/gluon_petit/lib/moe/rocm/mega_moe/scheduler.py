@@ -118,6 +118,20 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         )
 
     @device_method
+    def ExpertTokens(self, state, expert):
+        """Expert ``expert``'s receive count (a runtime, wave-uniform expert
+        index; ExpertMetadata's count for a constexpr one), as
+        GetStage1Work's M64 loop reads it."""
+        lane_tokens = state.expert_metadata_[0][0]
+        if self.kNumExpertsPerLane == 2:
+            lane_tokens = l.where(
+                expert < 64,
+                state.expert_metadata_[0][0],
+                state.expert_metadata_[1][0],
+            )
+        return first(group_gather(lane_tokens, expert % 64, 64))
+
+    @device_method
     def EmptyWork(self):
         zero = l.full((), 0, l.uint32)
         return Work(zero, zero, zero, zero, zero, zero)
