@@ -648,3 +648,70 @@ def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> N
     config = _config(8, 384, 6, 4096)
     solution = config._solution_id_for_tokens(466)
     assert module.MegaMoEStage2Tile(solution, 466) == "fused"
+
+
+def test_combine_switches_stay_opt_in_over_the_decode_modes_default(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_FUSED_COMBINE=2 and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1
+    # stay opt-in where the decode modes are on by default (DSv4.1 Flash at 8
+    # ranks, every decode-mode variable unset): unset, a call of 1..1,024 rows
+    # takes f12pdli with the combine's own launch and TokenSpeed's zeroing;
+    # each switch read from the environment acts on top of the default.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    for name, read, on in (
+        ("TOKENSPEED_PETIT_FUSED_COMBINE", module._finish_combine, "2"),
+        ("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER", module._combine_zero_filler, "1"),
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert read() is False
+        monkeypatch.setenv(name, on)
+        assert read() is True
+        monkeypatch.setenv(name, "0")
+        assert read() is False
+    monkeypatch.delenv("TOKENSPEED_PETIT_FUSED_COMBINE", raising=False)
+    assert module._fused_combine() is False
+    monkeypatch.setenv("TOKENSPEED_PETIT_FUSED_COMBINE", "2")
+    assert module._fused_combine() is True
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, None)
+    counts = (0, 1, 466, 582, 1024, 1025)
+    for ranks in (8, 4):
+        on = ranks == 8
+        config = _config(ranks, 384, 6, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        # unset: the default's kernels only
+        keys = {n: config.variant_key(n) for n in counts}
+        for n in counts:
+            assert "/f12c" not in keys[n][1]
+            assert keys[n][1].endswith("/f12/pd/li") == (on and 0 < n <= 1024)
+        assert not adapter.FinishCombine(466)
+        assert not adapter.CombineZeroFiller(466, True)
+        assert ops.mega_moe_combine_zero_filler() is False
+        assert module.MegaMoEStage2Tile(solution, 466) == ("fused" if on else "m32")
+        # the zero filler on top: every reduced call, the same variant keys
+        monkeypatch.setattr(module, "kCombineZeroFiller", True)
+        assert ops.mega_moe_combine_zero_filler() is True
+        assert {n: config.variant_key(n) for n in counts} == keys
+        assert adapter.CombineZeroFiller(466, True)
+        assert not adapter.CombineZeroFiller(466, False)
+        assert module.MegaMoEStage2Tile(solution, 466) == ("fused" if on else "m32")
+        # FUSED_COMBINE=2 on top: the default's fused calls end with the
+        # finish handoff (f12cf); the others keep their kernels
+        monkeypatch.setattr(module, "kFusedCombine", True)
+        monkeypatch.setattr(module, "kFinishCombine", True)
+        for n in counts:
+            fused = on and 0 < n <= 1024
+            assert adapter.FinishCombine(n) == fused
+            expected = keys[n][1].replace("/f12/", "/f12cf/") if fused else keys[n][1]
+            assert config.variant_key(n) == (keys[n][0], expected, *keys[n][2:])
+        assert module.MegaMoEStage2Tile(solution, 466) == (
+            "fused_finish" if on else "m32"
+        )
+        for name in ("kFusedCombine", "kFinishCombine", "kCombineZeroFiller"):
+            monkeypatch.setattr(module, name, False)
