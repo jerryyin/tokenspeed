@@ -68,6 +68,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kFinishCombine=False,
         kZeroFiller=False,
         kShareW2=False,
+        kListsAhead=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -102,6 +103,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("finish_combine",) if kFinishCombine else ())
             + (("zero_filler",) if kZeroFiller else ())
             + (("share_w2",) if kShareW2 else ())
+            + (("lists_ahead",) if kListsAhead else ())
         )
         self.Config = Config
         for field in (
@@ -121,8 +123,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
-        self.TokenDispatch = DirectPushTokenShuffle(
-            Config, kExternalInputs, kInputBf16, kPipelinedDispatch
+        # kListsAhead (opt-in, with kPipelinedDispatch;
+        # TOKENSPEED_PETIT_PUSH_LISTS_AHEAD): the producers push their lists
+        # back to back (DirectPushTokenShuffle.PushListsAhead).
+        self.TokenDispatch = (
+            DirectPushTokenShuffle(
+                Config, kExternalInputs, kInputBf16, kPipelinedDispatch, True
+            )
+            if kListsAhead
+            else DirectPushTokenShuffle(
+                Config, kExternalInputs, kInputBf16, kPipelinedDispatch
+            )
         )
         for field in (
             "kNumWarps",

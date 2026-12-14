@@ -39,6 +39,7 @@ def _stage2_m64_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kPushListsAheadMaxTokens", 0)
 
 
 def _config(
@@ -802,3 +803,72 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
         module.MegaMoETwoStageCommComputeKernel(
             adapter.Config, True, kFuseStage2=True, kShareW2=True
         )
+
+
+def test_push_lists_ahead_switch(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_PUSH_LISTS_AHEAD=N: calls of 1..N rows a rank whose
+    # dispatch TOKENSPEED_PETIT_PIPELINED_DISPATCH pipelines push each
+    # producer's lists back to back, a stage-1 kernel of its own (/la) that
+    # startup must compile; every other call, and every call with the switch
+    # off, keeps its kernels.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.delenv("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", raising=False)
+    assert module._push_lists_ahead_max_tokens() == 0
+    for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
+        monkeypatch.setenv("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", value)
+        assert module._push_lists_ahead_max_tokens() == rows
+    monkeypatch.setenv("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", "-1")
+    with pytest.raises(ValueError):
+        module._push_lists_ahead_max_tokens()
+    counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
+    for name in (
+        "kFusedStage2MaxTokens",
+        "kPipelinedDispatchMaxTokens",
+        "kLogicalInterMaxTokens",
+    ):
+        monkeypatch.setattr(module, name, None)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        keys = {n: config.variant_key(n) for n in counts}
+        monkeypatch.setattr(module, "kPushListsAheadMaxTokens", 1024)
+        for n in counts:
+            # the decode modes' default pipelines 1..1,024 rows at 8 ranks
+            on = ranks == 8 and 0 < n <= 1024
+            assert adapter.PushListsAhead(n) == on, (ranks, experts, n)
+            assert ops.mega_moe_push_lists_ahead(solution, n) == on
+            expected = keys[n][1].replace("/pd", "/pd/la") if on else keys[n][1]
+            assert config.variant_key(n) == (keys[n][0], expected, *keys[n][2:])
+        # with TOKENSPEED_PETIT_STAGE2_SHARE_W2 too: both suffixes
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
+        key = config.variant_key(466)[1]
+        if ranks == 8:
+            assert "/pd/la" in key and ("/w2/" in key) == adapter.Stage1Tile(466)[1]
+        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        monkeypatch.setattr(module, "kPushListsAheadMaxTokens", 0)
+        assert {n: config.variant_key(n) for n in counts} == keys
+    # The kernels: only the stage-1 kernels' dispatch changes.
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        for extra in ({}, {"fuse_stage2": True}, {"fuse_stage2": True, "fuse_combine": True}):
+            p1, p2, pc = adapter.Kernels(True, m64, w8, True, pipelined_dispatch=True, **extra)
+            a1, a2, ac = adapter.Kernels(
+                True, m64, w8, True, pipelined_dispatch=True, lists_ahead=True, **extra
+            )
+            assert a1.TokenDispatch.kListsAhead and not p1.TokenDispatch.kListsAhead
+            assert a1.TokenDispatch.kPipelinedDispatch
+            assert a1.cache_key != p1.cache_key
+            assert a1.TokenDispatch.cache_key != p1.TokenDispatch.cache_key
+            assert (a2.cache_key, ac.cache_key) == (p2.cache_key, pc.cache_key)
+            assert a1.kShmWords == p1.kShmWords
+            assert a1.TokenDispatch.kShmWords == p1.TokenDispatch.kShmWords
+    # lists_ahead without the pipelined dispatch is not built by Kernels, and
+    # the dispatch refuses it
+    b1, _, _ = adapter.Kernels(True, True, True, True, lists_ahead=True)
+    assert not b1.TokenDispatch.kListsAhead
+    with pytest.raises(AssertionError):
+        type(b1.TokenDispatch)(adapter.Config, True, False, False, True)

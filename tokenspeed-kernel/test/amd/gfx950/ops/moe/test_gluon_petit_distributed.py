@@ -1468,7 +1468,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     combine, its own launch or fused, zeroes a padded replay's filler rows
     instead of TokenSpeed's zeroing launch) and TOKENSPEED_PETIT_STAGE2_SHARE_W2
     (the fused eight-wave tickets take two blocks of one expert and load W2
-    once for both), alone and together, must equal the
+    once for both) and TOKENSPEED_PETIT_PUSH_LISTS_AHEAD (the pipelined
+    dispatch's producers push their lists back to back, the next list's first
+    loads ahead of the current list's drain), alone and together, must equal the
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
@@ -1552,6 +1554,17 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             + (True, True, capacity),
         }
     )
+    # ... and the TOKENSPEED_PETIT_PUSH_LISTS_AHEAD row bound (off above): the
+    # pipelined dispatch's producers push their lists back to back.
+    variants = {name: value + (0,) for name, value in variants.items()}
+    variants.update(
+        {
+            # the served set with it
+            "f12pdli_zero_la": f12pdli + (False, True, 0, capacity),
+            # ... and with TOKENSPEED_PETIT_STAGE2_SHARE_W2
+            "f12pdli_zero_w2_la": f12pdli + (False, True, capacity, capacity),
+        }
+    )
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -1572,6 +1585,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         module.kFinishCombine,
         module.kCombineZeroFiller,
         module.kStage2ShareW2MaxTokens,
+        module.kPushListsAheadMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -1627,6 +1641,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     finish,
                     zero,
                     share,
+                    ahead,
                 ) in variants.items():
                     module.kStage2M64MaxTokens = m64_rows
                     petit._PETIT_DIRECT_ROUTES = direct
@@ -1638,6 +1653,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                     module.kFinishCombine = finish
                     module.kCombineZeroFiller = zero
                     module.kStage2ShareW2MaxTokens = share
+                    module.kPushListsAheadMaxTokens = ahead
                     assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
                     if count:
                         # The variant takes its path at this count.
@@ -1659,6 +1675,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                             bool(share)
                             and bool(fused12)
                             and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
+                        )
+                        assert module.MegaMoEPushListsAhead(solution, count) == (
+                            bool(ahead) and bool(pipelined)
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
@@ -1763,6 +1782,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kFinishCombine,
             module.kCombineZeroFiller,
             module.kStage2ShareW2MaxTokens,
+            module.kPushListsAheadMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
 

@@ -100,7 +100,14 @@ class DirectPushTokenShuffle(DeviceTemplate):
     workspace's top-k id rows, which this mode leaves to the caller's ids.
     """
 
-    def __init__(self, Config, kExternalInputs, kInputBf16=False, kPipelinedDispatch=False):
+    def __init__(
+        self,
+        Config,
+        kExternalInputs,
+        kInputBf16=False,
+        kPipelinedDispatch=False,
+        kListsAhead=False,
+    ):
         # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
         # every case and loads each row whole, one row ahead (its route two
         # ahead), before storing the previous one (PushRowsPipelined); the
@@ -110,8 +117,17 @@ class DirectPushTokenShuffle(DeviceTemplate):
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
+            + (("lists_ahead",) if kListsAhead else ())
         )
         self.kPipelinedDispatch = kPipelinedDispatch
+        # kListsAhead (opt-in, with kPipelinedDispatch;
+        # TOKENSPEED_PETIT_PUSH_LISTS_AHEAD): a producer pushes its lists back
+        # to back (PushListsAhead): the next list's routes load as the current
+        # list's rows start and its first row before the current list's
+        # stores drain, so a list's drain and arrival bits overlap the next
+        # list's first loads instead of preceding them.
+        assert kPipelinedDispatch or not kListsAhead
+        self.kListsAhead = kListsAhead
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
@@ -965,6 +981,16 @@ class DirectPushTokenShuffle(DeviceTemplate):
                         state.shm_.source_count + local_expert, base, valid
                     )
             l.barrier()
+            if self.kListsAhead:
+                self.PushListsAhead(
+                    state,
+                    destination,
+                    destination_producer,
+                    kProducersPerDestination,
+                    tid,
+                    wtid,
+                )
+                return
             for local_expert in range(self.kExpertsPerRank):
                 plan = (
                     lds_load(state.shm_.expert_count + local_expert),
@@ -1348,6 +1374,249 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 state, destination, pool_base + ordinal, route, row, wtid
             )
             route, next_route, row = next_route, later_route, next_row
+
+    @device_method
+    def ListShare(
+        self,
+        state,
+        local_expert,
+        destination_producer,
+        kProducersPerDestination: l.constexpr,
+    ):
+        """PushPayload's split of ``local_expert``'s list (its plan in LDS):
+        ``(active, pool_base, begin, end)`` of this producer's ordinals."""
+        plan = (
+            lds_load(state.shm_.expert_count + local_expert),
+            lds_load(state.shm_.source_count + local_expert),
+        )
+        workers = l.where(plan[0] >= 64, kProducersPerDestination, 1).to(l.uint32)
+        primary = local_expert % kProducersPerDestination
+        active = l.where(
+            workers == 1,
+            destination_producer == primary,
+            destination_producer < workers,
+        )
+        worker = l.where(workers == 1, 0, destination_producer)
+        return (
+            active,
+            plan[1],
+            plan[0] * worker // workers,
+            plan[0] * (worker + 1) // workers,
+        )
+
+    @device_method
+    def NextListWithRows(
+        self,
+        state,
+        start,
+        destination_producer,
+        kProducersPerDestination: l.constexpr,
+    ):
+        """The first local expert from ``start`` whose list gives this
+        producer rows, or kExpertsPerRank when none does."""
+        local_expert = start
+        found = l.full((), False, l.int1)
+        while local_expert < self.kExpertsPerRank and not found:
+            active, _, begin, end = self.ListShare(
+                state, local_expert, destination_producer, kProducersPerDestination
+            )
+            if active and end > begin:
+                found = l.full((), True, l.int1)
+            else:
+                local_expert += 1
+        return local_expert
+
+    @device_method
+    def ListFirstRoutes(
+        self,
+        state,
+        destination,
+        local_expert,
+        destination_producer,
+        kProducersPerDestination: l.constexpr,
+        wtid,
+    ):
+        """This wave's first two routes of ``local_expert``'s list share (none
+        loaded where ``local_expert`` is kExpertsPerRank) and its range:
+        ``(pool_base, begin, end, first, route, next_route, valid)``."""
+        kWaves: l.constexpr = self.kThreads // 64
+        lanes = wtid < 64
+        valid = local_expert < self.kExpertsPerRank
+        listed = l.minimum(local_expert, self.kExpertsPerRank - 1)
+        _, pool_base, begin, end = self.ListShare(
+            state, listed, destination_producer, kProducersPerDestination
+        )
+        first = begin + wave_id()
+        route = self.LoadRouteIndex(
+            state, destination, listed, first, lanes & valid & (first < end)
+        )
+        next_route = self.LoadRouteIndex(
+            state,
+            destination,
+            listed,
+            first + kWaves,
+            lanes & valid & (first + kWaves < end),
+        )
+        return pool_base, begin, end, first, route, next_route, valid
+
+    @device_method
+    def PushListsAhead(
+        self,
+        state,
+        destination,
+        destination_producer,
+        kProducersPerDestination: l.constexpr,
+        tid,
+        wtid,
+    ):
+        """PushPayload's lists with kListsAhead: the lists that give this
+        producer rows, in local-expert order, each pushed as
+        PushRowsPipelined pushes it and finished as CopyPayloadRows finishes
+        it (its stores drained, then its blocks' arrival bits), with the next
+        list's first row and the list after it's first two routes loaded
+        before the current list's rows. vmcnt counts loads and stores in
+        order: those routes were loaded before the previous drain and that row
+        completes under the current list's stores, so a list starts with its
+        first row in registers and pays no load round trip after the previous
+        list's drain. A list that gives this producer no rows is skipped:
+        CopyPayloadRows stored nothing for it and its arrival bits are 0. The
+        same bytes go to the same rows and the same bits to the same blocks.
+        """
+        kWaves: l.constexpr = self.kThreads // 64
+        lanes = wtid < 64
+        local_expert = self.NextListWithRows(
+            state, 0, destination_producer, kProducersPerDestination
+        )
+        pool_base, begin, end, first, route, next_route, valid = self.ListFirstRoutes(
+            state,
+            destination,
+            local_expert,
+            destination_producer,
+            kProducersPerDestination,
+            wtid,
+        )
+        row = self.LoadPayloadRow(state, route, wtid, lanes & valid & (first < end))
+        next_expert = self.NextListWithRows(
+            state,
+            l.minimum(local_expert, self.kExpertsPerRank - 1) + 1,
+            destination_producer,
+            kProducersPerDestination,
+        )
+        (
+            ahead_base,
+            ahead_begin,
+            ahead_end,
+            ahead_first,
+            ahead_route,
+            ahead_next_route,
+            ahead_valid,
+        ) = self.ListFirstRoutes(
+            state,
+            destination,
+            next_expert,
+            destination_producer,
+            kProducersPerDestination,
+            wtid,
+        )
+        while local_expert < self.kExpertsPerRank:
+            # The list after next: its first two routes.
+            later_expert = self.NextListWithRows(
+                state,
+                l.minimum(next_expert, self.kExpertsPerRank - 1) + 1,
+                destination_producer,
+                kProducersPerDestination,
+            )
+            (
+                later_base,
+                later_begin,
+                later_end,
+                later_first,
+                later_list_route,
+                later_list_next_route,
+                later_valid,
+            ) = self.ListFirstRoutes(
+                state,
+                destination,
+                later_expert,
+                destination_producer,
+                kProducersPerDestination,
+                wtid,
+            )
+            # The next list's first row, from routes loaded a list earlier.
+            ahead_row = self.LoadPayloadRow(
+                state,
+                ahead_route,
+                wtid,
+                lanes & ahead_valid & (ahead_first < ahead_end),
+            )
+            # PushRowsPipelined's loop from its preloaded first row.
+            for ordinal in range(first, end, kWaves):
+                later_route = self.LoadRouteIndex(
+                    state,
+                    destination,
+                    local_expert,
+                    ordinal + 2 * kWaves,
+                    lanes & (ordinal + 2 * kWaves < end),
+                )
+                next_row = self.LoadPayloadRow(
+                    state, next_route, wtid, lanes & (ordinal + kWaves < end)
+                )
+                self.StorePayloadRow(
+                    state, destination, pool_base + ordinal, route, row, wtid
+                )
+                route, next_route, row = next_route, later_route, next_row
+            self.FinishList(state, destination, pool_base, begin, end, tid)
+            local_expert, next_expert = next_expert, later_expert
+            pool_base, begin, end, first = ahead_base, ahead_begin, ahead_end, ahead_first
+            route, next_route, row = ahead_route, ahead_next_route, ahead_row
+            ahead_base, ahead_begin, ahead_end, ahead_first = (
+                later_base,
+                later_begin,
+                later_end,
+                later_first,
+            )
+            ahead_route, ahead_next_route, ahead_valid = (
+                later_list_route,
+                later_list_next_route,
+                later_valid,
+            )
+
+    @device_method
+    def FinishList(self, state, destination, pool_base, ordinal_begin, ordinal_end, tid):
+        """CopyPayloadRows' end for a list with rows (PushListsAhead): this
+        wave's stores drained, then the list's blocks' arrival bits, exactly
+        as CopyPayloadRows sends them."""
+        complete_scoped_vmem()
+        l.barrier()
+        if self.Workspace.kTrace:
+            self.Workspace.TraceStamp(state.workspace_, state.current_epoch_, 0, 4, tid)
+        first, end = pool_base + ordinal_begin, pool_base + ordinal_end
+        arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+            state.workspace_, destination
+        )
+        for pool_block in tl.range(
+            first // self.kSortedTokenBlock,
+            (end + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock,
+            loop_unroll_factor=1,
+        ):
+            prevent_loop_unroll()
+            block_first = pool_block * self.kSortedTokenBlock
+            lo = l.where(first > block_first, first - block_first, 0)
+            block_end = block_first + self.kSortedTokenBlock
+            hi = l.where(end < block_end, end - block_first, self.kSortedTokenBlock)
+            high_mask = l.where(hi == 32, 0xFFFFFFFF, (1 << hi) - 1).to(l.uint32)
+            low_mask = l.where(lo == 0, 0, (1 << lo) - 1).to(l.uint32)
+            atomic_or(
+                arrival_masks,
+                pool_block * 4,
+                0,
+                high_mask & ~low_mask,
+                BufferResource.kAtomicScopeSystem,
+                tid == 0,
+            )
+        l.barrier()
+        if self.Workspace.kTrace:
+            self.Workspace.TraceStamp(state.workspace_, state.current_epoch_, 0, 5, tid)
 
     @device_method
     def LoadInputExpert(self, state, route):

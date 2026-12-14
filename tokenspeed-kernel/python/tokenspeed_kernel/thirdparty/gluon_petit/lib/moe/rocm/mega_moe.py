@@ -262,6 +262,29 @@ def _stage2_share_w2_max_tokens() -> int:
 kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
 
 
+def _push_lists_ahead_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_PUSH_LISTS_AHEAD=N`` (read once at import): calls of
+    at most N rows a rank whose dispatch TOKENSPEED_PETIT_PIPELINED_DISPATCH
+    pipelines push each producer's (destination, expert) lists back to back:
+    the next list's first routes load as the current list's rows start and
+    its first row before the current list's stores drain, so a list's drain
+    and arrival bits overlap the next list's first loads instead of
+    preceding them (r5-petit2 section 8 item 4). A list that gives the
+    producer no rows is skipped (it stored nothing and its arrival bits were
+    0). Outputs are bit-identical (the same bytes to the same pool rows, the
+    same arrival bits). Unset or 0 (the default) launches exactly the old
+    kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", "0") or 0)
+    if value < 0:
+        raise ValueError(
+            f"TOKENSPEED_PETIT_PUSH_LISTS_AHEAD must be >= 0; got {value}"
+        )
+    return value
+
+
+kPushListsAheadMaxTokens = _push_lists_ahead_max_tokens()
+
+
 def _petit_trace() -> bool:
     """Per-hop instrumentation: ``TOKENSPEED_PETIT_TRACE=1`` (read once at
     import) stamps ``s_memrealtime`` at fixed sites of stage 1 (and of a fused
@@ -426,7 +449,10 @@ class MegaMoESolutionAdapter:
         finish_combine=False,
         zero_filler=False,
         share_w2=False,
+        lists_ahead=False,
     ):
+        # lists_ahead (TOKENSPEED_PETIT_PUSH_LISTS_AHEAD, with
+        # pipelined_dispatch): the producers push their lists back to back.
         # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
         # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
@@ -460,6 +486,8 @@ class MegaMoESolutionAdapter:
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
+            if lists_ahead:
+                stage1_kw["kListsAhead"] = True
         combine_kw = {}
         if zero_filler and reduce_routes:
             combine_kw["kZeroFiller"] = True
@@ -557,6 +585,14 @@ class MegaMoESolutionAdapter:
         bound = _decode_mode_bound(kPipelinedDispatchMaxTokens, self.Config)
         return 0 < num_tokens <= bound
 
+    def PushListsAhead(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank pushes each producer's
+        lists back to back: ``TOKENSPEED_PETIT_PUSH_LISTS_AHEAD`` set to at
+        least that count and a pipelined dispatch."""
+        return 0 < num_tokens <= kPushListsAheadMaxTokens and self.PipelinedDispatch(
+            num_tokens
+        )
+
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them):
@@ -617,6 +653,9 @@ class MegaMoESolutionAdapter:
             stage2_kw["zero_filler"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
+            # Only a call the switch covers names lists_ahead.
+            if self.PushListsAhead(p.num_tokens):
+                stage2_kw["lists_ahead"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
         if compute_inter:
             stage2_kw["compute_inter"] = compute_inter
@@ -812,6 +851,15 @@ def MegaMoEStage2ShareW2(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.ShareW2(int(num_tokens))
+
+
+def MegaMoEPushListsAhead(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows pushes each producer's
+    lists back to back (TOKENSPEED_PETIT_PUSH_LISTS_AHEAD)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PushListsAhead(int(num_tokens))
 
 
 def MegaMoECombineZeroFiller():

@@ -463,6 +463,9 @@ class MegaMoeConfig:
         # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"
+            # TOKENSPEED_PETIT_PUSH_LISTS_AHEAD: its own stage-1 kernel.
+            if ops.mega_moe_push_lists_ahead(solution_id, num_tokens):
+                tile += "/la"
         # TOKENSPEED_PETIT_LOGICAL_INTER: stage-1 and stage-2 kernels of their
         # own, computing only the logical intermediate columns.
         if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(
