@@ -3472,6 +3472,20 @@ _DSV41_FLASH_DSPARK_PROFILE = _Profile(
     activation="silu_clamped",
     world_sizes=frozenset({4, 8}),
 )
+# The target's 384 experts with 32 redundant experts (replicas of hot experts)
+# at EP8: 416 slots, 52 a rank. Served only under a replicated expert
+# placement, whose router maps each route to one replica's slot.
+_DSV41_FLASH_R32_PROFILE = _Profile(
+    name="dsv41_flash_r32",
+    num_experts=416,
+    top_k=6,
+    model_dim=5120,
+    logical_intermediate=2304,
+    inter_dim=2560,
+    has_bias=False,
+    activation="silu_clamped",
+    world_sizes=frozenset({8}),
+)
 _MUSE_SPARK_PROFILE = _Profile(
     name="muse_spark",
     num_experts=256,
@@ -3488,6 +3502,7 @@ _PROFILES = (
     _KIMI_K3_PROFILE,
     _DSV41_FLASH_PROFILE,
     _DSV41_FLASH_DSPARK_PROFILE,
+    _DSV41_FLASH_R32_PROFILE,
     _MUSE_SPARK_PROFILE,
 )
 # Union over profiles, for checks made before the model is known: kernel

@@ -101,6 +101,10 @@ kStage2M64MaxTokens = _stage2_m64_max_tokens()
 # model and rank count keeps the old kernels unless its variable is set.
 kDecodeModesDefaultRows = 1024
 
+# DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
+# 384 routed experts + 32 replicas.
+DSV41_FLASH_REPLICATED_SLOTS = 416
+
 
 def DecodeModesDefault(num_ranks, hidden_size, inter_dim) -> bool:
     """Whether a Petit configuration of ``num_ranks`` ranks, ``hidden_size``
@@ -421,6 +425,19 @@ def _MegaMoESolutions():
                 2560,
                 (P.kCta56, P.kCta64, P.kCta128, P.kCta192),
             )
+    # DeepSeek V4.1 Flash's target with 32 redundant experts at EP8: 416
+    # slots, 52 a rank (the solution id encodes num_experts // 32 - 1, so 416
+    # is the smallest replicated count it can name). Served only when the
+    # caller passes a replicated expert placement.
+    register(
+        kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
+        8,
+        DSV41_FLASH_REPLICATED_SLOTS,
+        6,
+        5120,
+        2560,
+        (P.kCta56, P.kCta64, P.kCta128, P.kCta192),
+    )
     return frozenset(entries)
 
 
