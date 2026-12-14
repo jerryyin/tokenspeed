@@ -278,8 +278,17 @@ def test_finish_combine_switch(monkeypatch) -> None:
             assert f1.Stage2Epilogue.cache_key != c1.Stage2Epilogue.cache_key
             assert type(f1.Stage2Epilogue) is type(c1.Stage2Epilogue)
             assert f1.Reducer.cache_key == c1.Reducer.cache_key
-            # Its finish counter is the fused combine's grid-sync slot.
-            assert f1.kFusedCombineGridSyncIndex == c1.kFusedCombineGridSyncIndex
+            # Its finish count (stage-two tickets) takes a grid-sync slot of
+            # its own: not =1's grid barrier's, not the combine kernel's.
+            assert f1.kFinishTicketSlot < f1.Config.kGridSyncSlots
+            assert f1.kFinishTicketSlot not in (
+                c1.kFusedCombineGridSyncIndex,
+                cc.kOutputHandoffGridSyncIndex,
+            )
+            # It counts the scheduler's tickets: a pair of W2 tiles in the
+            # eight-wave tile, one tile in the four-wave ones.
+            assert f1.kStage2TicketTiles == (2 if f1.kStage2Wide else 1)
+            assert f1.kStage2Wide == (w8 is True)
             # The stage-2 and combine kernels it returns (not launched) are =1's.
             assert (f2.cache_key, fc.cache_key) == (c2.cache_key, cc.cache_key)
     with pytest.raises(AssertionError):

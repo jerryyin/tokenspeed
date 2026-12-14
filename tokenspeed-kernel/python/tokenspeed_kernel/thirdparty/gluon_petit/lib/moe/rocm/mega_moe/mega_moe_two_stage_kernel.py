@@ -161,6 +161,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
         # The fused combine's grid-sync slot (MegaMoECombineKernel takes 4).
         self.kFusedCombineGridSyncIndex = 3
+        # The finish handoff's (kFinishCombine) count of the rank's finished
+        # stage-two tickets: a grid-sync slot no kernel syncs on (=1's grid
+        # barrier keeps slot 3, MegaMoECombineKernel's handoff slot 4).
+        self.kFinishTicketSlot = 2
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
         # Stage 2 pairing an expert's adjacent 32-row blocks (opt-in): a pair
         # ticket stages both blocks' inputs, one block's after the other's.
@@ -169,6 +173,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # 32-row block by two adjacent W2 tiles, one per four waves.
         self.kFuseStage2 = kFuseStage2
         self.kStage2Wide = kFuseStage2 and Config.kNumWarps == 8
+        # W2 tiles a fused stage-two ticket runs (RunStage2Fused's pair, or one).
+        self.kStage2TicketTiles = 2 if self.kStage2Wide else 1
         if kFuseStage2:
             assert Config.kNumWarps in (4, 8) and not self.kStage2PairBlocks
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
@@ -831,8 +837,13 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         A CTA reaches this loop only after its shard's stage-1 queue ran
         out, so every stage-1 tile a ticket waits for is held by a running
         CTA (the launch's CTAs are all resident, as for the dispatch).
+
+        Returns the number of tickets this CTA ran (CombineFinish counts
+        them; the other combines ignore it), a kShareW2 pair ticket of two
+        blocks counting as two.
         """
         l.barrier()
+        done = l.full((), 0, l.uint32)
         valid = l.full((), True, l.int1)
         while valid:
             logical_id = self.NextDynamicWork(workspace, shm, sm_id, tid, 0, 1)
@@ -894,6 +905,15 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                         wid,
                         wtid,
                     )
+                if self.kFinishCombine:
+                    if self.kShareW2:
+                        # A pair ticket (33-64 rows) finishes two blocks by
+                        # its tile pair: it counts two, so the CTAs' counts
+                        # sum to Stage2Tickets' blocks by tile pairs.
+                        done += (work.work_m > self.kStage2BlockRows).to(l.uint32) + 1
+                    else:
+                        done += 1
+        return done
 
     @device_method
     def ComputeStage1Only(
@@ -1161,24 +1181,40 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 
     @device_method
     def CombineFinish(
-        self, workspace, shm, out, num_tokens, output_row_stride, sm_id, tid, wid, wtid
+        self,
+        workspace,
+        scheduler,
+        shm,
+        out,
+        num_tokens,
+        output_row_stride,
+        done,
+        sm_id,
+        tid,
+        wid,
+        wtid,
     ):
         """The fused combine as vLLM's fused EP MoE kernel ends its launch
         (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``,
         ``kernel.py`` lines 1086-1097 and ``_retire_fin_for``): this CTA's
         stage-2 returns were write-through (sc0 sc1) stores, so it drains
-        them (``s_waitcnt vmcnt(0)``, every wave) and counts itself on the
-        rank's finish counter with one agent-scope atomic, without a release
-        fence and without waiting for the rank's other CTAs. The CTA whose
-        count completes the rank's (every other CTA's returns are then
-        complete) stores the call's epoch into every rank's finish signal.
-        Every CTA waits for all ranks' signals, spinning inside this running
-        launch whose CTAs are all resident, and the reducer then sums each
-        token's returned routes, as CombineFused's does.
+        them (``s_waitcnt vmcnt(0)``, every wave) and adds the ``done``
+        stage-two tickets it ran to the rank's finish count with one
+        agent-scope atomic, without a release fence and without waiting for
+        the rank's other CTAs. The CTA whose add completes the call's
+        tickets (Scheduler.Stage2Tickets; every other ticket's returns are
+        then complete) returns the count to zero and stores the call's epoch
+        into every rank's finish signal; with no ticket at all, CTA 0 does.
+        Every CTA waits for all ranks' signals and the reducer then sums
+        each token's returned routes, as CombineFused's does.
 
-        The finish counter is the fused combine's grid-sync slot, counted as
-        tensor_grid_sync counts it (CTA 0 adds the toggle), so it returns to
-        its state after each call whichever fused combine ran.
+        The finish counts tickets, not CTAs, as vLLM's counts GEMM2 blocks:
+        a CTA that is not resident (its CU held by a kernel of another
+        queue, such as a stream-K GEMM whose own workgroups spin on each
+        other) is not waited for. Counting CTAs, the rank's finish needed
+        all of the launch's CTAs resident at once, the launch's CTAs fill
+        every CU, and the waits of the two kernels then held each other on
+        that rank and the collective on every rank (r6-petit2).
 
         The call's epoch comes from this CTA's own dispatch entry count (the
         value its TokenDispatch.Run took the epoch from), not from the rank's
@@ -1201,21 +1237,35 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             self.Workspace.TraceStore(workspace, dispatch_epoch, 2, 0, trace_entry, tid)
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 2, 1, tid)
         count_offset = (
-            self.Workspace.GridSyncBarrierOffset() + self.kFusedCombineGridSyncIndex * 4
+            self.Workspace.GridSyncBarrierOffset() + self.kFinishTicketSlot * 4
         )
-        first_sm = (sm_id.to(l.uint32) - 1) >> 31
-        delta = 1 + first_sm * (0x80000000 - self.kNumSMs)
+        total = self.Scheduler.Stage2Tickets(scheduler, self.kStage2TicketTiles).to(l.uint32)
+        done = (l.full((), 0, l.uint32) + done).to(l.uint32)
         leader = is_first_thread(tid)
         old = atomic_add(
             workspace.local_,
             count_offset,
             0,
-            delta,
+            done,
             BufferResource.kAtomicScopeAgent,
-            leader,
+            leader & (done > 0),
         ).to(l.uint32)
-        # The count that toggles the top bit is the rank's last.
-        last = (((old + delta) ^ old) >> 31).to(l.uint32)
+        # The add that reaches the call's tickets is the rank's last; with no
+        # ticket in the call, CTA 0 signals.
+        last = ((done > 0) & (old + done == total)) | (
+            (total == 0) & (sm_id.to(l.uint32) == 0)
+        )
+        # The last add returns the count to zero for the next call, whose
+        # adds run in the next launch.
+        atomic_add(
+            workspace.local_,
+            count_offset,
+            0,
+            l.full((), 0, l.uint32) - total,
+            BufferResource.kAtomicScopeAgent,
+            leader & last & (total > 0),
+        )
+        last = last.to(l.uint32)
         lds_store_masked(
             self.WorkId(shm) + l.full(tid.shape, 0, l.uint32, tid.type.layout),
             last,
@@ -1330,7 +1380,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         if self.Workspace.kTrace:
             l.barrier()
             self.Workspace.TraceStamp(workspace, dispatch_epoch, 0, 12, tid)
-        self.ComputeStage2Fused(
+        done = self.ComputeStage2Fused(
             workspace,
             scheduler,
             shm,
@@ -1352,10 +1402,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         if self.kFinishCombine:
             self.CombineFinish(
                 workspace,
+                scheduler,
                 shm,
                 out,
                 num_tokens,
                 output_row_stride,
+                done,
                 sm_id,
                 tid,
                 wid,

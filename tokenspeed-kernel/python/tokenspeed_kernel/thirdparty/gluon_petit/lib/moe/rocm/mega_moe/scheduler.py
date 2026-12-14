@@ -268,6 +268,20 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         return self.GetWork(state, wtid, total_blocks * self.kLinear1Tiles + stage2_id)
 
     @device_method
+    def Stage2Tickets(self, state, kTilesPerTicket: l.constexpr):
+        """The call's stage-two tickets: every 32-row block by each W2 tile
+        (GetStage2Work's, ``kTilesPerTicket`` 1), or by each pair of tiles
+        (GetStage2WideWork's, 2; GetStage2WidePairWork's pair ticket of two
+        blocks counts as two). Wave-uniform; the same in every CTA of a
+        launch once FetchRecvSumPerExpert has cached the counts."""
+        last_tokens, last_base = self.ExpertMetadata(state, self.kNumExpertsPerRank - 1)
+        total_blocks = (
+            last_base
+            + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
+        )
+        return total_blocks * (self.kLinear2Tiles // kTilesPerTicket)
+
+    @device_method
     def GetStage2WideWork(self, state, wtid, stage2_id):
         """Map a stage-two ticket of the eight-wave fused launch to one 32-row
         block and two adjacent W2 column tiles (``tile`` the first, even).
