@@ -24,7 +24,12 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.moe import ExpertDispatch, dispatch_topk_ids
+from tokenspeed_kernel.ops.moe import (
+    ExpertDispatch,
+    dispatch_topk_ids,
+    dispatch_topk_ids_hashed,
+    replica_hash_salt,
+)
 
 
 def _dispatch() -> ExpertDispatch:
@@ -55,3 +60,65 @@ def test_dispatch_tables_are_validated():
         ExpertDispatch(good.replicas, good.num_replicas[:2])
     with pytest.raises(ValueError, match="contiguous"):
         ExpertDispatch(good.replicas.t().contiguous().t(), good.num_replicas)
+
+
+# vLLM's replica choice as served (image deepseek-v41-flash-8a13616,
+# vllm/models/deepseek_v41/amd/akr_eplb.py: hash32 148-153, the salt 178,
+# remap_reference 225-235): route i = token * top_k + k of layer L on source
+# rank R takes column (hash32(i, salt(L, R)) >> 8) % count. These columns
+# were computed with that file's own hash32 for i = 0..11.
+_VLLM_COLUMNS = {
+    (0, 0): (668265263, [0, 0, 1, 2, 2, 0, 2, 1, 2, 2, 1, 2]),
+    (10, 3): (3888319358, [1, 2, 1, 2, 1, 2, 1, 0, 0, 2, 2, 2]),
+    (39, 7): (3954900583, [1, 1, 0, 2, 2, 1, 1, 2, 2, 0, 0, 0]),
+}
+
+
+@pytest.mark.parametrize("layer,rank", sorted(_VLLM_COLUMNS))
+def test_hashed_replica_choice_is_vllms(layer, rank):
+    salt, columns = _VLLM_COLUMNS[(layer, rank)]
+    assert replica_hash_salt(layer, rank) == salt
+    dispatch = _dispatch()
+    # Logical expert 2 everywhere (three replicas: slots 2, 4, 5), 6 rows x 2.
+    ids = torch.full((6, 2), 2, dtype=torch.int32)
+    physical = dispatch_topk_ids_hashed(ids, dispatch, salt)
+    assert physical.dtype == torch.int32
+    assert physical.flatten().tolist() == [(2, 4, 5)[c] for c in columns]
+    # Deterministic, and a function of the route's flat index only.
+    assert torch.equal(physical, dispatch_topk_ids_hashed(ids, dispatch, salt))
+
+
+def test_hashed_replica_choice_keeps_single_replicas_and_clamps_filler_ids():
+    dispatch = _dispatch()
+    ids = torch.tensor([[1, 1], [-1, 3], [7, 1]], dtype=torch.int64)
+    physical = dispatch_topk_ids_hashed(ids, dispatch, replica_hash_salt(4, 2))
+    # Logical 1 has one replica (slot 1); -1 clamps to logical 0 and 3 and 7
+    # to logical 2, so a filler row still reads a real slot.
+    assert physical[0].tolist() == [1, 1] and physical[2, 1].item() == 1
+    assert physical[1, 0].item() in (0, 3)
+    assert physical[1, 1].item() in (2, 4, 5) and physical[2, 0].item() in (2, 4, 5)
+    single = ExpertDispatch(
+        replicas=torch.tensor([[2], [0], [1]], dtype=torch.int32),
+        num_replicas=torch.ones(3, dtype=torch.int32),
+    )
+    perm = torch.tensor([[0, 1], [2, 0]], dtype=torch.int32)
+    assert dispatch_topk_ids_hashed(perm, single, 123).tolist() == [[2, 0], [1, 2]]
+
+
+def test_hashed_replica_choice_spreads_a_hot_experts_routes_evenly():
+    """Every route of a 8,192-row step on one hot expert of each replica count:
+    each replica takes its 1/count share within 5 % of it, on every source rank."""
+    for count in range(2, 9):
+        replicas = torch.full((1, 8), -1, dtype=torch.int32)
+        replicas[0, :count] = torch.arange(count, dtype=torch.int32) * 52
+        dispatch = ExpertDispatch(
+            replicas=replicas, num_replicas=torch.tensor([count], dtype=torch.int32)
+        )
+        ids = torch.zeros((8192, 6), dtype=torch.int32)
+        for rank in range(8):
+            physical = dispatch_topk_ids_hashed(
+                ids, dispatch, replica_hash_salt(9, rank)
+            )
+            share = torch.bincount(physical.flatten().long() // 52, minlength=count)
+            share = share[:count].double() / ids.numel()
+            assert (share - 1 / count).abs().max() < 0.05 / count, (count, rank, share)
