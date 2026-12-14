@@ -988,14 +988,22 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 
         The finish counter is the fused combine's grid-sync slot, counted as
         tensor_grid_sync counts it (CTA 0 adds the toggle), so it returns to
-        its state after each call whichever fused combine ran."""
+        its state after each call whichever fused combine ran.
+
+        The call's epoch comes from this CTA's own dispatch entry count (the
+        value its TokenDispatch.Run took the epoch from), not from the rank's
+        epoch gate: the owner CTA stores the gate after the plan-ready word
+        that releases the other CTAs, so a CTA with no tickets can reach
+        this point before the gate's store is visible and read the previous
+        call's epoch; were that CTA the rank's last, it would publish the
+        previous epoch and its peers would wait for this one forever."""
         if self.Workspace.kTrace:
             trace_entry = TraceNow()
         complete_scoped_vmem()
         l.barrier()
         dispatch_epoch = BufferResource.LoadU32(
             workspace.control_,
-            self.Workspace.DirectPushEpochGateOffset(workspace.rank_id_),
+            self.Workspace.DirectPushEntryCountOffset(workspace.rank_id_, sm_id),
             0,
             BufferResource.kSC0Bit | BufferResource.kSC1Bit,
         )
