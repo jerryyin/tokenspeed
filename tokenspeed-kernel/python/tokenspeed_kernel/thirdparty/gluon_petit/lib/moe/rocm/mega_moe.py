@@ -588,9 +588,13 @@ class MegaMoESolutionAdapter:
     def PushListsAhead(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes each producer's
         lists back to back: ``TOKENSPEED_PETIT_PUSH_LISTS_AHEAD`` set to at
-        least that count and a pipelined dispatch."""
-        return 0 < num_tokens <= kPushListsAheadMaxTokens and self.PipelinedDispatch(
-            num_tokens
+        least that count, a pipelined dispatch, and fewer than 64 experts a
+        rank (a producer's lists are one 64-bit mask)."""
+        C = self.Config
+        return (
+            0 < num_tokens <= kPushListsAheadMaxTokens
+            and self.PipelinedDispatch(num_tokens)
+            and C.kNumExperts // C.kNumRanks < 64
         )
 
     def ComputeInterDim(self, num_tokens, logical_inter_dim):

@@ -7,6 +7,7 @@ from lib.gemm.rocm.intrinsics import (
     _native_call,
     _resource_content,
     amdgcn_ballot,
+    amdgcn_ctz64,
     lds_load,
     lds_load_masked,
     lds_store_masked,
@@ -150,6 +151,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
         self.kNumExperts, self.kNumRanks = Config.kNumExperts, Config.kNumRanks
         self.kExpertsPerRank = self.kNumExperts // self.kNumRanks
         self.kExpertsPerLane = (self.kExpertsPerRank + 63) // 64
+        # kListsAhead keeps a producer's lists as one 64-bit mask.
+        assert self.kExpertsPerRank < 64 or not kListsAhead
         self.kMaxTokens, self.kSortedTokenBlock = Config.kMaxTokensPerRank, 32
         self.kInputTokenBytes = Config.kInputTokenBytes
         self.kRowVecs, self.kWorkShards, self.kProducerBlocks = (
@@ -1405,26 +1408,39 @@ class DirectPushTokenShuffle(DeviceTemplate):
         )
 
     @device_method
-    def NextListWithRows(
+    def ListsWithRows(
         self,
         state,
-        start,
         destination_producer,
         kProducersPerDestination: l.constexpr,
     ):
-        """The first local expert from ``start`` whose list gives this
-        producer rows, or kExpertsPerRank when none does."""
-        local_expert = start
-        found = l.full((), False, l.int1)
-        while local_expert < self.kExpertsPerRank and not found:
-            active, _, begin, end = self.ListShare(
-                state, local_expert, destination_producer, kProducersPerDestination
-            )
-            if active and end > begin:
-                found = l.full((), True, l.int1)
-            else:
-                local_expert += 1
-        return local_expert
+        """The local experts whose list gives this producer rows (ListShare's
+        split, one expert a lane), as a wave-uniform 64-bit mask."""
+        lane = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        local_expert = l.minimum(lane, self.kExpertsPerRank - 1)
+        count = lds_load(state.shm_.expert_count + local_expert)
+        workers = l.where(count >= 64, kProducersPerDestination, 1).to(l.uint32)
+        primary = local_expert % kProducersPerDestination
+        active = l.where(
+            workers == 1,
+            destination_producer == primary,
+            destination_producer < workers,
+        )
+        worker = l.where(workers == 1, 0, destination_producer)
+        rows = count * (worker + 1) // workers - count * worker // workers
+        return first(amdgcn_ballot((lane < self.kExpertsPerRank) & active & (rows > 0)))
+
+    @device_method
+    def NextListIn(self, lists, start):
+        """The first local expert of ``lists`` (ListsWithRows) from ``start``
+        (at most kExpertsPerRank), or kExpertsPerRank when none is."""
+        below = (l.full((), 1, l.uint64) << start.to(l.uint64)) - 1
+        rest = lists & ~below
+        return l.where(rest == 0, self.kExpertsPerRank, amdgcn_ctz64(rest)).to(
+            l.uint32
+        )
 
     @device_method
     def ListFirstRoutes(
@@ -1484,9 +1500,10 @@ class DirectPushTokenShuffle(DeviceTemplate):
         """
         kWaves: l.constexpr = self.kThreads // 64
         lanes = wtid < 64
-        local_expert = self.NextListWithRows(
-            state, 0, destination_producer, kProducersPerDestination
+        lists = self.ListsWithRows(
+            state, destination_producer, kProducersPerDestination
         )
+        local_expert = self.NextListIn(lists, l.full((), 0, l.uint32))
         pool_base, begin, end, first, route, next_route, valid = self.ListFirstRoutes(
             state,
             destination,
@@ -1496,11 +1513,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             wtid,
         )
         row = self.LoadPayloadRow(state, route, wtid, lanes & valid & (first < end))
-        next_expert = self.NextListWithRows(
-            state,
-            l.minimum(local_expert, self.kExpertsPerRank - 1) + 1,
-            destination_producer,
-            kProducersPerDestination,
+        next_expert = self.NextListIn(
+            lists, l.minimum(local_expert, self.kExpertsPerRank - 1) + 1
         )
         (
             ahead_base,
@@ -1520,11 +1534,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
         )
         while local_expert < self.kExpertsPerRank:
             # The list after next: its first two routes.
-            later_expert = self.NextListWithRows(
-                state,
-                l.minimum(next_expert, self.kExpertsPerRank - 1) + 1,
-                destination_producer,
-                kProducersPerDestination,
+            later_expert = self.NextListIn(
+                lists, l.minimum(next_expert, self.kExpertsPerRank - 1) + 1
             )
             (
                 later_base,

@@ -848,6 +848,11 @@ def test_push_lists_ahead_switch(monkeypatch) -> None:
         if ranks == 8:
             assert "/pd/la" in key and ("/w2/" in key) == adapter.Stage1Tile(466)[1]
         monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        # a pipelined dispatch set explicitly: on below 64 experts a rank
+        # only (a producer's lists are one 64-bit mask; EP4 holds 96)
+        monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", 1024)
+        assert adapter.PushListsAhead(466) == (experts // ranks < 64)
+        monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", None)
         monkeypatch.setattr(module, "kPushListsAheadMaxTokens", 0)
         assert {n: config.variant_key(n) for n in counts} == keys
     # The kernels: only the stage-1 kernels' dispatch changes.
