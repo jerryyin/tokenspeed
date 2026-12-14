@@ -202,6 +202,14 @@ tensor ops, graph-capturable. Every id must be a real expert in
 `[0, num_logical)`; the runtime masks zero experts and padded slots around
 the call and counts the mapped ids into its load counters afterwards.
 
+All-to-all EP (Gluon Petit) routes each rank's own rows, so the ranks need not
+agree on a replica: `dispatch_topk_ids_hashed(topk_ids, dispatch, salt)` gives
+each route the replica `(hash32(token * top_k + k, salt) >> 8) % count`,
+vLLM's choice (`akr_eplb.py`), with `replica_hash_salt(layer, source_rank)`.
+It is one Triton launch on a GPU (`_triton/replica_hash.py`; the same
+arithmetic in tensor ops on the host) and clamps a padded replay's filler ids
+into the table.
+
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.

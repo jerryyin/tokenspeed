@@ -61,6 +61,8 @@ __all__ = [
     "dispatch_topk_ids",
     "dispatch_topk_ids_eplb",
     "warmup_dispatch_topk_ids_eplb",
+    "dispatch_topk_ids_hashed",
+    "replica_hash_salt",
     "record_expert_load",
     "validate_record_expert_load_inputs",
     "native_latent_moe_available",
@@ -495,6 +497,74 @@ def warmup_dispatch_topk_ids_eplb(dispatch: EplbDispatch, top_k: int) -> None:
         weights = torch.zeros((rows, top_k), dtype=torch.float32, device=device)
         for count in _EPLB_WARMUP_ROWS:
             dispatch_topk_ids_eplb(ids[:count], weights[:count], dispatch, record_rows)
+
+
+# All-to-all EP (Gluon Petit) routes each rank's own rows, so the replica
+# need not be the same on every rank: each route takes a replica by vLLM's
+# hash of its flat index token * top_k + k, salted by the layer and the
+# source rank (vLLM ``akr_eplb.py`` ``hash32`` and ``_remap_kernel``), which
+# spreads a hot expert's routes uniformly over its replicas whatever rows a
+# rank holds. One launch on a GPU (``_triton/replica_hash.py``); the same
+# arithmetic in tensor ops on the host.
+
+_HASH_MASK = 0xFFFFFFFF
+
+
+def replica_hash_salt(layer: int, rank: int) -> int:
+    """The 32-bit hash salt of one MoE layer on one source rank (vLLM's)."""
+    return (layer * 0x9E3779B1 + rank * 0x85EBCA77 + 0x27D4EB2F) & _HASH_MASK
+
+
+def _dispatch_topk_ids_hashed_tensor_ops(
+    topk_ids: torch.Tensor, dispatch: ExpertDispatch, salt: int
+) -> torch.Tensor:
+    logical = topk_ids.long().clamp(0, dispatch.replicas.shape[0] - 1)
+    if dispatch.max_replicas == 1:
+        column = torch.zeros_like(logical)
+    else:
+        index = torch.arange(logical.numel(), device=logical.device).view(logical.shape)
+        # int64 products wrap; only their low 32 bits are kept.
+        h = (index * 2654435761 + salt) & _HASH_MASK
+        h = h ^ (h >> 15)
+        h = (h * 2246822519) & _HASH_MASK
+        h = h ^ (h >> 13)
+        column = (h >> 8) % dispatch.num_replicas.long()[logical]
+    return dispatch.replicas.long()[logical, column].to(topk_ids.dtype)
+
+
+def dispatch_topk_ids_hashed(
+    topk_ids: torch.Tensor,
+    dispatch: ExpertDispatch,
+    salt: int,
+    *,
+    tensor_ops: bool = False,
+) -> torch.Tensor:
+    """Map logical top-k ids onto replicas by a per-route hash (all-to-all EP).
+
+    Route ``k`` of row ``t`` takes replica ``(hash32(t * top_k + k, salt)
+    >> 8) % count`` of its logical expert, vLLM's choice: uniform over the
+    replicas per route, deterministic, and independent of the other routes.
+    Ids outside ``[0, num_logical)`` (a padded replay's filler rows, which
+    are never dispatched) are clamped into the table first.
+
+    Args:
+        topk_ids: ``[tokens, top_k]`` logical ids, int32 or int64.
+        dispatch: The layer's replica tables.
+        salt: ``replica_hash_salt(layer, source rank)``.
+        tensor_ops: Use the tensor-op form on a GPU too (a reference).
+
+    Returns:
+        ``[tokens, top_k]`` physical ids in ``topk_ids``' dtype.
+    """
+    if topk_ids.device.type == "cpu" or tensor_ops:
+        return _dispatch_topk_ids_hashed_tensor_ops(topk_ids, dispatch, salt)
+    from tokenspeed_kernel.ops.moe._triton.replica_hash import (
+        triton_dispatch_topk_ids_hashed,
+    )
+
+    return triton_dispatch_topk_ids_hashed(
+        topk_ids, dispatch.replicas, dispatch.num_replicas, salt
+    )
 
 
 def validate_record_expert_load_inputs(
