@@ -2083,6 +2083,11 @@ def test_distributed_petit_graph_soak(variant):
     # step's rows), else once a call.
     eager_share = float(os.environ.get("PETIT_SOAK_EAGER", "0") or 0)
     eager_per_step = os.environ.get("PETIT_SOAK_EAGER_PER_STEP", "0") == "1"
+    # PETIT_SOAK_EAGER_SKEW=<cycles> (opt-in, eager steps): before each eager
+    # target call a rank, by its own draws, spins up to that many GPU cycles
+    # on the main stream (it arrives late to the collective) or on the
+    # auxiliary stream beside the call (a CU held while the launch starts).
+    eager_skew = int(os.environ.get("PETIT_SOAK_EAGER_SKEW", "0") or 0)
     eager_rows = tuple(
         int(r)
         for r in os.environ.get(
@@ -2263,12 +2268,16 @@ def test_distributed_petit_graph_soak(variant):
                     eager_inputs[key] = (inputs(profile, rows, 2), ids, weights)
                 return eager_inputs[key]
 
-            def eager_step(target_rows, draft_rows):
+            def eager_step(target_rows, draft_rows, skew=0):
                 main = torch.cuda.current_stream(device)
                 for rows in target_rows:
                     x, ids, weights = eager_input("target", rows)
+                    if skew and rng.random() < 0.3:
+                        torch.cuda._sleep(rng.randrange(skew))
                     side.wait_stream(main)
                     with torch.cuda.stream(side):
+                        if skew and rng.random() < 0.3:
+                            torch.cuda._sleep(rng.randrange(skew))
                         shared = x @ gemm_b
                     out = moe("target", x, ids, weights, rows * ws, max(eager_rows))
                     main.wait_stream(side)
@@ -2323,7 +2332,7 @@ def test_distributed_petit_graph_soak(variant):
                     target_rows = [rng.choice(eager_rows) for _ in range(layers_per_graph)]
                     draft_rows = [rng.choice(eager_draft_rows) for _ in range(3)]
                 state["last"] = ("eager", target_rows[-1], draft_rows)
-                eager_step(target_rows, draft_rows)
+                eager_step(target_rows, draft_rows, eager_skew)
                 replays += 1
                 eager_steps += 1
                 calls += layers_per_graph + 3
