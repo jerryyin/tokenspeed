@@ -22,8 +22,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41 import _inputs
@@ -116,7 +114,7 @@ def _two_level_route(
     if shared:
         if not 0 < rows <= _TWO_LEVEL_PREFILL_MAX_ROWS:
             return False
-        if os.environ.get("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0") != "1" and not (
+        if not indexer_route.prefill_two_level_forced() and not (
             indexer_route.prefill_route_auto()
             and indexer_route.prefill_two_level(kind, rows, keys)
         ):
@@ -124,7 +122,7 @@ def _two_level_route(
     else:
         if not 0 < rows <= _TWO_LEVEL_MAX_ROWS:
             return False
-        if os.environ.get("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0") != "1" and not (
+        if not indexer_route.index_two_level_forced() and not (
             indexer_route.index_route_auto()
             and indexer_route.decode_two_level(
                 kind, rows, keys, tiled_index_logit_rows(keys)
