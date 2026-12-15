@@ -29,21 +29,42 @@ import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
 
+# Every switch of the launch module at its old path (off): the enumerations
+# below are the default path's whatever the environment sets; a test turns
+# on what it checks.
+_SWITCHES_OFF = {
+    "kStage2M64MaxTokens": 0,
+    "kFusedStage2MaxTokens": 0,
+    "kFusedCombine": False,
+    "kFinishCombine": False,
+    "kCombineZeroFiller": False,
+    "kPipelinedDispatchMaxTokens": 0,
+    "kLogicalInterMaxTokens": 0,
+    "kStage2ShareW2MaxTokens": 0,
+    "kPushListsAheadMaxTokens": 0,
+    "kWeightPolicyMaxTokens": 0,
+    "kCombineReducers": 0,
+}
+# The decode modes' row bounds whose unset value (None) is the
+# configuration's default (DecodeModesDefaultRows).
+_DECODE_MODE_BOUNDS = (
+    "kFusedStage2MaxTokens",
+    "kPipelinedDispatchMaxTokens",
+    "kLogicalInterMaxTokens",
+)
+
+
 @pytest.fixture(autouse=True)
-def _stage2_m64_off(monkeypatch):
-    # The enumerations below are the default path's: pin
-    # TOKENSPEED_PETIT_STAGE2_M64 off whatever the environment sets.
-    monkeypatch.setattr(_launch_module(), "kStage2M64MaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kFusedCombine", False)
-    monkeypatch.setattr(_launch_module(), "kFinishCombine", False)
-    monkeypatch.setattr(_launch_module(), "kCombineZeroFiller", False)
-    monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kPushListsAheadMaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kCombineReducers", 0)
+def _switches_off(monkeypatch):
+    module = _launch_module()
+    for name, value in _SWITCHES_OFF.items():
+        monkeypatch.setattr(module, name, value)
+
+
+def _pin_decode_mode_bounds(monkeypatch, module, value):
+    """Set the three decode-mode row bounds to ``value`` (None: unset)."""
+    for name in _DECODE_MODE_BOUNDS:
+        monkeypatch.setattr(module, name, value)
 
 
 def _config(
@@ -589,6 +610,12 @@ def test_decode_mode_switches_read_unset_as_the_default(monkeypatch, bound) -> N
         ),
         "logical": ("TOKENSPEED_PETIT_LOGICAL_INTER", module._logical_inter_max_tokens),
     }[bound]
+    _check_row_bound_reader(monkeypatch, name, read)
+
+
+def _check_row_bound_reader(monkeypatch, name, read):
+    # Unset None; set, its value (empty and 0: the old kernels); negative
+    # refused.
     monkeypatch.delenv(name, raising=False)
     assert read() is None
     for value, rows in (("0", 0), ("", 0), ("1024", 1024), ("466", 466)):
@@ -616,12 +643,7 @@ def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> N
         (8, 4096, 4096),  # Muse Spark
     ):
         assert not module.DecodeModesDefault(ranks, hidden, inter)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     counts = (0, 1, 466, 582, 1024, 1025)
     for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
@@ -630,12 +652,7 @@ def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> N
         solution = config._solution_id_for_tokens(466)
         adapter = module._MegaMoESolution(solution)
         assert module.DecodeModesDefaultRows(adapter.Config) == (1024 if on else 0)
-        for name in (
-            "kFusedStage2MaxTokens",
-            "kPipelinedDispatchMaxTokens",
-            "kLogicalInterMaxTokens",
-        ):
-            monkeypatch.setattr(module, name, 0)
+        _pin_decode_mode_bounds(monkeypatch, module, 0)
         old = {n: config.variant_key(n) for n in counts}
         assert all("/f12" not in k[1] and "/pd" not in k[1] for k in old.values())
         for n in counts:
@@ -644,19 +661,9 @@ def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> N
             tile = module.MegaMoEStage2Tile(solution, n)
             assert tile in ("m32", "m64")
         # an explicit bound applies at any rank count
-        for name in (
-            "kFusedStage2MaxTokens",
-            "kPipelinedDispatchMaxTokens",
-            "kLogicalInterMaxTokens",
-        ):
-            monkeypatch.setattr(module, name, 1024)
+        _pin_decode_mode_bounds(monkeypatch, module, 1024)
         assert config.variant_key(466)[1] == old[466][1] + "/f12/pd/li"
-        for name in (
-            "kFusedStage2MaxTokens",
-            "kPipelinedDispatchMaxTokens",
-            "kLogicalInterMaxTokens",
-        ):
-            monkeypatch.setattr(module, name, None)
+        _pin_decode_mode_bounds(monkeypatch, module, None)
     # the fused combine stays opt-in: the default's fused calls keep the
     # combine's own launch
     monkeypatch.setattr(module, "kFusedCombine", False)
@@ -689,12 +696,7 @@ def test_combine_switches_stay_opt_in_over_the_decode_modes_default(monkeypatch)
     assert module._fused_combine() is False
     monkeypatch.setenv("TOKENSPEED_PETIT_FUSED_COMBINE", "2")
     assert module._fused_combine() is True
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     counts = (0, 1, 466, 582, 1024, 1025)
     for ranks in (8, 4):
         on = ranks == 8
@@ -752,12 +754,7 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
     with pytest.raises(ValueError):
         module._stage2_share_w2_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -838,12 +835,7 @@ def test_push_lists_ahead_switch(monkeypatch) -> None:
     with pytest.raises(ValueError):
         module._push_lists_ahead_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -915,12 +907,7 @@ def test_weight_policy_switch(monkeypatch) -> None:
     with pytest.raises(ValueError):
         module._weight_policy_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -1036,12 +1023,7 @@ def test_combine_reducers_switch(monkeypatch) -> None:
         with pytest.raises(ValueError):
             module._combine_reducers()
     counts = (0, 1, 466, 582, 1024, 1025)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, None)
+    _pin_decode_mode_bounds(monkeypatch, module, None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -1134,13 +1116,6 @@ _OLD_SWITCHES = {
     "kWeightPolicyMaxTokens": 0,
     "kCombineZeroFiller": False,
 }
-_DECODE_MODE_BOUNDS = (
-    "kFusedStage2MaxTokens",
-    "kPipelinedDispatchMaxTokens",
-    "kLogicalInterMaxTokens",
-)
-
-
 def _call_choices(module, adapter, config, n, reduce_routes):
     # Everything Invoke reads to pick a call's kernels (its Kernels keywords,
     # tiles and launches), the caller's zeroing, and the variant key startup
@@ -1175,19 +1150,14 @@ def test_served_switches_read_unset_as_the_default(monkeypatch, name, read) -> N
     # the row bounds' empty value and 0, and the zero filler's every value
     # but 1, being the old kernels.
     read = getattr(_launch_module(), read)
+    if not name.endswith("ZERO_FILLER"):
+        _check_row_bound_reader(monkeypatch, name, read)
+        return
     monkeypatch.delenv(name, raising=False)
     assert read() is None
-    if name.endswith("ZERO_FILLER"):
-        for value, on in (("1", True), ("0", False), ("", False), ("2", False)):
-            monkeypatch.setenv(name, value)
-            assert read() is on
-        return
-    for value, rows in (("0", 0), ("", 0), ("1024", 1024), ("466", 466)):
+    for value, on in (("1", True), ("0", False), ("", False), ("2", False)):
         monkeypatch.setenv(name, value)
-        assert read() == rows
-    monkeypatch.setenv(name, "-1")
-    with pytest.raises(ValueError):
-        read()
+        assert read() is on
 
 
 def test_served_switches_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> None:
