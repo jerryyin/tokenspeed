@@ -122,3 +122,98 @@ def test_hashed_replica_choice_spreads_a_hot_experts_routes_evenly():
             share = torch.bincount(physical.flatten().long() // 52, minlength=count)
             share = share[:count].double() / ids.numel()
             assert (share - 1 / count).abs().max() < 0.05 / count, (count, rank, share)
+
+
+def _route_remaps() -> dict:
+    """A replicated placement's tables and a static map's one-column table."""
+    single = ExpertDispatch(
+        replicas=torch.tensor([[2], [0], [1]], dtype=torch.int32),
+        num_replicas=torch.ones(3, dtype=torch.int32),
+    )
+    return {"replicated": (_dispatch(), replica_hash_salt(39, 7)), "map": (single, 0)}
+
+
+@pytest.mark.parametrize("remap", ["replicated", "map"])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_moe_topk_route_remap_gives_the_hashed_slots_and_the_same_weights(
+    remap, ids_dtype
+):
+    """moe_topk's route_remap: the ids are dispatch_topk_ids_hashed's slots of
+    the plain top-k's ids, bit for bit, and the weights are the plain top-k's.
+    The reference kernel maps after its launch (the fallback of a kernel that
+    does not map in its epilogue)."""
+    from tokenspeed_kernel.ops.moe import moe_topk
+
+    dispatch, salt = _route_remaps()[remap]
+    generator = torch.Generator().manual_seed(20261215)
+    logits = torch.randn((9, 3), generator=generator)
+    bias = torch.randn(3, generator=generator)
+    kwargs = dict(
+        correction_bias=bias,
+        topk_indices_dtype=ids_dtype,
+        override="torch_sqrt_softplus_topk",
+    )
+    weights, ids = moe_topk(logits, 2, "sqrt_softplus", "topk", True, 1.0, **kwargs)
+    remap = (dispatch, salt)
+    mapped_weights, slots = moe_topk(
+        logits, 2, "sqrt_softplus", "topk", True, 1.0, route_remap=remap, **kwargs
+    )
+    assert slots.dtype == ids_dtype
+    assert torch.equal(slots, dispatch_topk_ids_hashed(ids, dispatch, salt))
+    assert torch.equal(mapped_weights, weights)
+    empty_weights, empty = moe_topk(
+        logits[:0], 2, "sqrt_softplus", "topk", True, 1.0, route_remap=remap, **kwargs
+    )
+    assert empty.shape == (0, 2) and empty_weights.shape == (0, 2)
+
+
+def test_moe_topk_route_remap_is_refused_where_it_cannot_apply():
+    from tokenspeed_kernel.ops.moe import moe_topk
+
+    remap = _route_remaps()["replicated"]
+    logits = torch.randn((4, 3))
+    with pytest.raises(ValueError, match="route_remap requires sqrt_softplus"):
+        moe_topk(logits, 2, "softmax", "topk", True, 1.0, route_remap=remap)
+    with pytest.raises(TypeError, match="ExpertDispatch"):
+        moe_topk(
+            logits,
+            2,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            route_remap=(remap[0].replicas, remap[1]),
+            override="torch_sqrt_softplus_topk",
+        )
+    with pytest.raises(ValueError, match="output buffers"):
+        moe_topk(
+            None,
+            2,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            hidden_states=torch.randn((4, 8)),
+            gate_weight=torch.randn((3, 8)),
+            out=(torch.empty(4, 2), torch.empty(4, 2, dtype=torch.int32)),
+            route_remap=remap,
+        )
+
+
+def test_route_remap_kernels_take_the_remap_in_their_launch():
+    """Every kernel moe_topk hands route_remap to is a registered sqrt-softplus
+    top-k whose implementation takes it (the rest map after their launch)."""
+    import inspect
+
+    from tokenspeed_kernel.ops import moe
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    registry = KernelRegistry.get()
+    for name in sorted(moe._ROUTE_REMAP_TOPK_KERNELS):
+        spec = registry.get_by_name(name)
+        if spec is None:  # a platform without it (e.g. the gfx950 Gluon kernels)
+            continue
+        assert spec.family == "moe" and spec.mode in ("topk", "router_topk"), name
+        assert "sqrt_softplus" in spec.traits["score_function"], name
+        impl = registry.get_impl(name)
+        assert "route_remap" in inspect.signature(impl).parameters, name

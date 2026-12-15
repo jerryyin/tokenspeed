@@ -28,6 +28,37 @@ from tokenspeed_kernel._triton import tl, triton
 _BLOCK = 1024
 
 
+@triton.jit
+def hashed_replica_slots(
+    logical,
+    route,
+    replicas_ptr,
+    count_ptr,
+    salt,
+    num_logical,
+    mask,
+    MAX_REPLICAS: tl.constexpr,
+):
+    """Each route's slot: ``logical`` (int64 ids, any value) clamped into the
+    table, then replica ``(hash32(route, salt) >> 8) % count`` of it, where
+    ``route`` (int64) is the flat route index token * top_k + k. Lanes off
+    ``mask`` load nothing. The replica choice of ``dispatch_topk_ids_hashed``,
+    shared by its kernel and the router top-k epilogues that apply it."""
+    # Clamp into the table: a padded replay's filler rows may hold any id.
+    logical = tl.minimum(tl.maximum(logical, 0), num_logical - 1)
+    if MAX_REPLICAS == 1:
+        column = tl.zeros_like(logical)
+    else:
+        count = tl.load(count_ptr + logical, mask=mask, other=1).to(tl.int64)
+        # vLLM's hash32 of the flat route index token * top_k + k.
+        h = (route * 2654435761 + salt) & 0xFFFFFFFF
+        h = h ^ (h >> 15)
+        h = (h * 2246822519) & 0xFFFFFFFF
+        h = h ^ (h >> 13)
+        column = (h >> 8) % count
+    return tl.load(replicas_ptr + logical * MAX_REPLICAS + column, mask=mask, other=0)
+
+
 @triton.jit(do_not_specialize=["n", "salt", "num_logical"])
 def _dispatch_topk_ids_hashed_kernel(
     ids_ptr,
@@ -43,20 +74,8 @@ def _dispatch_topk_ids_hashed_kernel(
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < n
     logical = tl.load(ids_ptr + offs, mask=mask, other=0).to(tl.int64)
-    # Clamp into the table: a padded replay's filler rows may hold any id.
-    logical = tl.minimum(tl.maximum(logical, 0), num_logical - 1)
-    if MAX_REPLICAS == 1:
-        column = tl.zeros_like(logical)
-    else:
-        count = tl.load(count_ptr + logical, mask=mask, other=1).to(tl.int64)
-        # vLLM's hash32 of the flat route index token * top_k + k.
-        h = (offs * 2654435761 + salt) & 0xFFFFFFFF
-        h = h ^ (h >> 15)
-        h = (h * 2246822519) & 0xFFFFFFFF
-        h = h ^ (h >> 13)
-        column = (h >> 8) % count
-    physical = tl.load(
-        replicas_ptr + logical * MAX_REPLICAS + column, mask=mask, other=0
+    physical = hashed_replica_slots(
+        logical, offs, replicas_ptr, count_ptr, salt, num_logical, mask, MAX_REPLICAS
     )
     tl.store(out_ptr + offs, physical.to(out_ptr.dtype.element_ty), mask=mask)
 

@@ -389,6 +389,7 @@ if platform.is_amd:
         need_scores: bool,
         routed_scaling_factor: float,
         weights_dtype: torch.dtype,
+        route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         weights, ids, scores = _topk_impl(
             router_logits,
@@ -399,6 +400,7 @@ if platform.is_amd:
             input_ids,
             need_scores,
             routed_scaling_factor,
+            route_remap=route_remap,
         )
         return weights.to(weights_dtype), ids, scores
 
@@ -442,6 +444,7 @@ if platform.is_amd:
         hash_indices_table: torch.Tensor | None,
         input_ids: torch.Tensor | None,
         routed_scaling_factor: float,
+        route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Split-K GEMV partials; the top-k kernel sums them in order.
         partials = launch_gluon_router_sqrt_softplus_topk_gemv_gfx950(
@@ -456,6 +459,7 @@ if platform.is_amd:
             input_ids,
             False,
             routed_scaling_factor,
+            route_remap=route_remap,
         )
         return weights, ids
 

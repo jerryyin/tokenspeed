@@ -31,6 +31,35 @@ cdna4 = gl.amd.cdna4
 
 
 @gluon.jit
+def _hashed_replica_slots(
+    logical,
+    route,
+    replicas_ptr,
+    count_ptr,
+    salt,
+    num_logical,
+    mask,
+    MAX_REPLICAS: gl.constexpr,
+):
+    """Each route's expert slot, ``dispatch_topk_ids_hashed``'s choice (its
+    Triton form: tokenspeed_kernel's ``hashed_replica_slots``): ``logical``
+    (int64) clamped into the table, then replica ``(hash32(route, salt) >> 8)
+    % count``, ``route`` (int64) the flat index token * top_k + k."""
+    logical = gl.minimum(gl.maximum(logical, 0), num_logical - 1)
+    if MAX_REPLICAS == 1:
+        column = logical * 0
+    else:
+        count = gl.load(count_ptr + logical, mask=mask, other=1).to(gl.int64)
+        # vLLM's hash32 of the flat route index token * top_k + k.
+        h = (route * 2654435761 + salt) & 0xFFFFFFFF
+        h = h ^ (h >> 15)
+        h = (h * 2246822519) & 0xFFFFFFFF
+        h = h ^ (h >> 13)
+        column = (h >> 8) % count
+    return gl.load(replicas_ptr + logical * MAX_REPLICAS + column, mask=mask, other=0)
+
+
+@gluon.jit(do_not_specialize=["remap_salt", "remap_num_logical"])
 def gluon_sqrt_softplus_topk_gfx950(
     router_logits,
     correction_bias,
@@ -61,7 +90,15 @@ def gluon_sqrt_softplus_topk_gfx950(
     NEED_SCORES: gl.constexpr,
     SCALE: gl.constexpr,
     SPLIT: gl.constexpr,
+    remap_replicas=None,
+    remap_count=None,
+    remap_salt=None,
+    remap_num_logical=None,
+    REMAP_REPLICAS: gl.constexpr = 0,
 ):
+    # REMAP_REPLICAS > 0 writes each id as its expert slot
+    # (dispatch_topk_ids_hashed over a [num_logical, REMAP_REPLICAS] table);
+    # without it the remap arguments are None and compile away.
     token = gl.program_id(0)
     expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
     topk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
@@ -149,6 +186,17 @@ def gluon_sqrt_softplus_topk_gfx950(
         selected_weights = selected_weights * SCALE
 
     topk_mask = topk_lane < TOPK
+    if REMAP_REPLICAS > 0:
+        selected_ids = _hashed_replica_slots(
+            selected_ids.to(gl.int64),
+            token.to(gl.int64) * TOPK + topk_lane.to(gl.int64),
+            remap_replicas,
+            remap_count,
+            remap_salt,
+            remap_num_logical,
+            topk_mask,
+            REMAP_REPLICAS,
+        ).to(gl.int32)
     cdna4.buffer_store(
         selected_weights,
         topk_weights,
@@ -179,6 +227,7 @@ def launch_gluon_sqrt_softplus_topk_gfx950(
     input_ids: torch.Tensor | None = None,
     need_scores: bool = True,
     routed_scaling_factor: float = 1.0,
+    route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select DeepSeek V4 experts with one GFX950 Gluon kernel launch.
 
@@ -194,10 +243,15 @@ def launch_gluon_sqrt_softplus_topk_gfx950(
         input_ids: Token ids corresponding to rows of ``router_logits``.
         need_scores: Whether to materialize all FP32 sqrt-softplus scores.
         routed_scaling_factor: Multiplier applied to the final weights.
+        route_remap: Optional ``(replicas, num_replicas, salt)``: the ids are
+            written as ``dispatch_topk_ids_hashed``'s expert slots over these
+            int32 ``[num_logical, X]`` / ``[num_logical]`` tables, in the same
+            launch; the weights are unchanged.
 
     Returns:
-        FP32 weights, INT32 expert ids, and FP32 scores. When ``need_scores`` is
-        false, ``router_logits`` is returned as the ignored third output.
+        FP32 weights, INT32 expert ids (or slots), and FP32 scores. When
+        ``need_scores`` is false, ``router_logits`` is returned as the ignored
+        third output.
     """
     split = router_logits.shape[0] if router_logits.ndim == 3 else 1
     if router_logits.ndim == 3:
@@ -269,6 +323,30 @@ def launch_gluon_sqrt_softplus_topk_gfx950(
         )
         _validate_tensor_device(input_ids, "input_ids", router_logits.device)
 
+    remap = {}
+    if route_remap is not None:
+        replicas, num_replicas, salt = route_remap
+        if (
+            replicas.ndim != 2
+            or replicas.dtype != torch.int32
+            or num_replicas.shape != (replicas.shape[0],)
+            or num_replicas.dtype != torch.int32
+            or not (replicas.is_contiguous() and num_replicas.is_contiguous())
+        ):
+            raise ValueError(
+                "route_remap needs contiguous int32 [num_logical, X] and "
+                "[num_logical] tables"
+            )
+        _validate_tensor_device(replicas, "route_remap", router_logits.device)
+        _validate_tensor_device(num_replicas, "route_remap", router_logits.device)
+        remap = dict(
+            remap_replicas=replicas,
+            remap_count=num_replicas,
+            remap_salt=int(salt),
+            remap_num_logical=replicas.shape[0],
+            REMAP_REPLICAS=replicas.shape[1],
+        )
+
     topk_weights = torch.empty(
         (tokens, top_k), dtype=torch.float32, device=router_logits.device
     )
@@ -318,5 +396,6 @@ def launch_gluon_sqrt_softplus_topk_gfx950(
         SCALE=float(routed_scaling_factor),
         SPLIT=split,
         num_warps=1,
+        **remap,
     )
     return topk_weights, topk_ids, scores

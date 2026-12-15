@@ -24,9 +24,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["remap_salt", "remap_num_logical"])
 def _sqrt_softplus_topk_kernel(
     logits_ptr,
     bias_ptr,
@@ -49,8 +50,17 @@ def _sqrt_softplus_topk_kernel(
     BIAS: tl.constexpr,
     RENORMALIZE: tl.constexpr,
     NEED_SCORES: tl.constexpr,
+    remap_replicas_ptr=None,
+    remap_count_ptr=None,
+    remap_salt=None,
+    remap_num_logical=None,
+    REMAP_REPLICAS: tl.constexpr = 0,
 ):
-    """Write expert ids and sqrt-softplus weights using top-k or hash routing."""
+    """Write expert ids and sqrt-softplus weights using top-k or hash routing.
+
+    REMAP_REPLICAS > 0 writes each id as its expert slot instead
+    (``dispatch_topk_ids_hashed`` over a ``[num_logical, REMAP_REPLICAS]``
+    table); without it the remap arguments are None and compile away."""
     token = tl.program_id(0)
     expert = tl.arange(0, BLOCK_E)
     logits = tl.load(
@@ -100,6 +110,17 @@ def _sqrt_softplus_topk_kernel(
     if RENORMALIZE:
         chosen_weights /= tl.maximum(tl.sum(chosen_weights, 0), 1.1754943508222875e-38)
     chosen_weights *= scale
+    if REMAP_REPLICAS > 0:
+        chosen_ids = hashed_replica_slots(
+            chosen_ids.to(tl.int64),
+            token.to(tl.int64) * TOPK + lanes.to(tl.int64),
+            remap_replicas_ptr,
+            remap_count_ptr,
+            remap_salt,
+            remap_num_logical,
+            lanes < TOPK,
+            REMAP_REPLICAS,
+        ).to(tl.int32)
     tl.store(weights_ptr + token * TOPK + lanes, chosen_weights, mask=lanes < TOPK)
     tl.store(experts_ptr + token * TOPK + lanes, chosen_ids, mask=lanes < TOPK)
 
@@ -114,6 +135,7 @@ def triton_sqrt_softplus_topk(
     need_scores: bool,
     routed_scaling_factor: float,
     weights_dtype: torch.dtype,
+    route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select experts using the sqrt-softplus routing contract.
 
@@ -127,10 +149,14 @@ def triton_sqrt_softplus_topk(
         need_scores: Materialize all sqrt-softplus scores when true.
         routed_scaling_factor: FP32 multiplier applied after normalization.
         weights_dtype: FP32 or BF16 storage, converted only after scaling.
+        route_remap: Optional ``(replicas, num_replicas, salt)``: the ids are
+            written as ``dispatch_topk_ids_hashed``'s expert slots over these
+            int32 ``[num_logical, X]`` / ``[num_logical]`` tables, in this
+            launch; the weights are unchanged.
 
     Returns:
-        Route weights in weights_dtype, INT32 expert ids, and FP32 scores (or the unused
-        input logits when need_scores is false).
+        Route weights in weights_dtype, INT32 expert ids (or slots), and FP32 scores
+        (or the unused input logits when need_scores is false).
     """
     if router_logits.ndim != 2:
         raise ValueError("router_logits must have shape [tokens, experts]")
@@ -175,5 +201,22 @@ def triton_sqrt_softplus_topk(
             RENORMALIZE=renormalize,
             NEED_SCORES=need_scores,
             num_warps=4,
+            **_route_remap_kwargs(route_remap),
         )
     return weights, ids, scores
+
+
+def _route_remap_kwargs(
+    route_remap: tuple[torch.Tensor, torch.Tensor, int] | None,
+) -> dict:
+    """The kernel's remap arguments; none (the plain kernel) without a remap."""
+    if route_remap is None:
+        return {}
+    replicas, num_replicas, salt = route_remap
+    return dict(
+        remap_replicas_ptr=replicas,
+        remap_count_ptr=num_replicas,
+        remap_salt=salt,
+        remap_num_logical=replicas.shape[0],
+        REMAP_REPLICAS=replicas.shape[1],
+    )

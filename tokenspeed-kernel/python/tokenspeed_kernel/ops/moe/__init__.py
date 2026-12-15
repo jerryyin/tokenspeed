@@ -1497,6 +1497,7 @@ def moe_topk(
     num_token_non_padded: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
+    route_remap: tuple[ExpertDispatch, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1547,6 +1548,13 @@ def moe_topk(
             rows ``image_token_mask`` marks (multimodal image tokens).
         image_token_mask: Boolean ``[tokens]`` mask paired with
             ``image_bias``.
+        route_remap: Optional ``(dispatch, salt)`` for sqrt-softplus routing:
+            the returned ids are the expert slots
+            ``dispatch_topk_ids_hashed(ids, dispatch, salt)`` gives, bit for
+            bit (a static placement's map is a one-column table). The top-k
+            kernels of ``_ROUTE_REMAP_TOPK_KERNELS`` write them in their own
+            launch; any other kernel's ids are mapped by
+            ``dispatch_topk_ids_hashed`` after it. The weights are unchanged.
     Returns:
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
@@ -1574,6 +1582,8 @@ def moe_topk(
         router_logits is not None or score_function != "sqrt_softplus"
     ):
         raise ValueError("image_bias requires fused sqrt_softplus routing")
+    if route_remap is not None and score_function != "sqrt_softplus":
+        raise ValueError("route_remap requires sqrt_softplus routing")
     if out is not None:
         if score_function not in ("sigmoid", "sqrt_softplus") or (
             score_function == "sqrt_softplus" and router_logits is not None
@@ -1666,6 +1676,12 @@ def moe_topk(
         raise ValueError(f"unsupported MoE score function: {score_function!r}")
     if logical_to_physical_map is not None:
         raise ValueError("sqrt_softplus routing does not accept an expert-id map")
+    if route_remap is not None:
+        dispatch, _ = route_remap
+        if not isinstance(dispatch, ExpertDispatch):
+            raise TypeError("route_remap must be (ExpertDispatch, salt)")
+        if out is not None:
+            raise ValueError("route_remap does not fill routing output buffers")
     fused = router_logits is None
     if fused:
         router_like = hidden_states
@@ -1737,6 +1753,7 @@ def moe_topk(
             image_bias,
             image_token_mask,
             out,
+            route_remap=route_remap,
         )
     traits = {
         "tokens": int(tokens),
@@ -1813,8 +1830,44 @@ def moe_topk(
                 if topk_weights_dtype in (torch.float32, torch.bfloat16)
                 else torch.float32
             ),
+            **_route_remap_launch(kernel.name, route_remap),
         )
+        topk_ids = _route_remap_after(kernel.name, route_remap, topk_ids)
         return topk_weights.to(topk_weights_dtype), topk_ids.to(topk_indices_dtype)
+
+
+# The sqrt-softplus top-k kernels whose launch takes ``route_remap`` and
+# writes the expert slots itself (the remap in its epilogue: no launch between
+# the top-k and the MoE). Any other kernel's ids are mapped after it.
+_ROUTE_REMAP_TOPK_KERNELS = frozenset(
+    {
+        "triton_sqrt_softplus_topk",
+        "gluon_sqrt_softplus_topk_gfx950",
+        "gluon_router_sqrt_softplus_topk_gfx950",
+    }
+)
+
+
+def _route_remap_launch(
+    kernel_name: str, route_remap: tuple[ExpertDispatch, int] | None
+) -> dict:
+    """The selected kernel's ``route_remap`` keyword: ``(replicas,
+    num_replicas, salt)`` for a kernel that maps in its launch, else none."""
+    if route_remap is None or kernel_name not in _ROUTE_REMAP_TOPK_KERNELS:
+        return {}
+    dispatch, salt = route_remap
+    return {"route_remap": (dispatch.replicas, dispatch.num_replicas, int(salt))}
+
+
+def _route_remap_after(
+    kernel_name: str,
+    route_remap: tuple[ExpertDispatch, int] | None,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """``topk_ids`` as expert slots when the selected kernel did not map them."""
+    if route_remap is None or kernel_name in _ROUTE_REMAP_TOPK_KERNELS:
+        return topk_ids
+    return dispatch_topk_ids_hashed(topk_ids, *route_remap)
 
 
 def _fused_router_topk(
@@ -1835,6 +1888,8 @@ def _fused_router_topk(
     image_bias: torch.Tensor | None,
     image_token_mask: torch.Tensor | None,
     out: tuple[torch.Tensor, torch.Tensor] | None,
+    *,
+    route_remap: tuple[ExpertDispatch, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
@@ -1872,6 +1927,7 @@ def _fused_router_topk(
             prepared_kwargs["image_token_mask"] = image_token_mask
         if out is not None:
             prepared_kwargs["out"] = out
+        prepared_kwargs.update(_route_remap_launch(kernel.name, route_remap))
         topk_weights, topk_ids = kernel(
             hidden_states,
             gate_weight,
@@ -1886,6 +1942,7 @@ def _fused_router_topk(
         if out is not None:
             # The kernel wrote the caller's buffers, in their precision.
             return out
+        topk_ids = _route_remap_after(kernel.name, route_remap, topk_ids)
         return topk_weights.to(topk_weights_dtype), topk_ids.to(topk_indices_dtype)
 
 
