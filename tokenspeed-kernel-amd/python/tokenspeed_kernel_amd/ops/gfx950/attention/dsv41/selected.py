@@ -156,21 +156,27 @@ def selected_waves_plan(heads, swa_width, global_width):
 
 
 @contextlib.contextmanager
+def _override_default(name, value):
+    """Set the module default ``name`` (one of the switch defaults above) to
+    ``value`` inside the block and restore it on exit: the body of every
+    ``use_selected_*`` override."""
+    saved = globals()[name]
+    globals()[name] = value
+    try:
+        yield
+    finally:
+        globals()[name] = saved
+
+
 def use_selected_fp8(enabled):
     """Make launches that pass no ``fp8`` run (or not) the FP8 operand mode
     inside the block; the default is ``TOKENSPEED_DSV41_SELECTED_FP8`` at
     import (on unless set to anything but "1"). It applies only where the
     eight-wave grid kernel runs, which with ``TOKENSPEED_DSV41_SELECTED_WAVES``
     unset is exactly where the FP8 mode is on."""
-    global _fp8_default
-    saved, _fp8_default = _fp8_default, bool(enabled)
-    try:
-        yield
-    finally:
-        _fp8_default = saved
+    return _override_default("_fp8_default", bool(enabled))
 
 
-@contextlib.contextmanager
 def use_selected_fp8_early_loads(enabled):
     """Make FP8-mode launches that pass no ``fp8_early_loads`` issue (or not)
     every load of a row's start before any wait inside the block, over both
@@ -178,43 +184,28 @@ def use_selected_fp8_early_loads(enabled):
     at import ("1" on, "0" off; unset: on over the V4.1 rows, off over E4M3
     rows). It applies only where the FP8 mode runs. ``None`` restores the
     unset variable's rule inside the block."""
-    global _fp8_early_loads_default
-    enabled = None if enabled is None else bool(enabled)
-    saved, _fp8_early_loads_default = _fp8_early_loads_default, enabled
-    try:
-        yield
-    finally:
-        _fp8_early_loads_default = saved
+    return _override_default(
+        "_fp8_early_loads_default", None if enabled is None else bool(enabled)
+    )
 
 
-@contextlib.contextmanager
 def use_selected_fp8_branch_dma(enabled):
     """Make FP8-mode launches that pass no ``fp8_branch_dma`` choose (or
     not) each tile DMA's cache by a branch inside the block; the default is
     ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` at import (on unless set to
     anything but "1"). It applies only where the FP8 mode runs over the V4.1
     rows."""
-    global _fp8_branch_dma_default
-    saved, _fp8_branch_dma_default = _fp8_branch_dma_default, bool(enabled)
-    try:
-        yield
-    finally:
-        _fp8_branch_dma_default = saved
+    return _override_default("_fp8_branch_dma_default", bool(enabled))
 
 
-@contextlib.contextmanager
 def use_selected_waves(enabled):
     """Make launches that pass no ``waves`` take (or not) the eight-wave
     kernel inside the block; the default is ``TOKENSPEED_DSV41_SELECTED_WAVES``
     at import ("1" on, "0" off; unset: wherever the FP8 mode is on). ``None``
     restores the unset variable's rule inside the block."""
-    global _waves_default
-    enabled = None if enabled is None else bool(enabled)
-    saved, _waves_default = _waves_default, enabled
-    try:
-        yield
-    finally:
-        _waves_default = saved
+    return _override_default(
+        "_waves_default", None if enabled is None else bool(enabled)
+    )
 
 
 @gluon.jit
