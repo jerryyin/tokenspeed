@@ -3859,32 +3859,24 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     direct_routes = _direct_routes_on(workspace.config)
     fused_quant = _fused_quant_rows(workspace.config)
     base = workspace.inputs
-    routes = [(base.expert_ids, base.expert_weights)]
-    if direct_routes:
-        # The router's ids and weights are their own small allocations, a
-        # different pointer class from the workspace rows' (Triton on AMD
-        # specializes a tensor argument by its storage's size): compile
-        # Stage1 for them too.
-        ids = base.expert_ids
-        routes.append(
-            (
-                torch.empty(ids.shape, dtype=torch.int32, device=ids.device),
-                torch.empty(ids.shape, dtype=torch.float32, device=ids.device),
-            )
-        )
-    combos = [(base.tokens, base.scales, False, route) for route in routes]
-    if fused_quant:
-        # Stage1 quantizing BF16 rows itself is its own Stage1 kernel, which
-        # takes the router's ids and weights.
-        rows = (base.tokens.shape[0], state.profile.model_dim)
-        token_rows = torch.empty(rows, dtype=torch.bfloat16, device=base.tokens.device)
+    routes = (base.expert_ids, base.expert_weights)
+    combos = [(base.tokens, base.scales, False, routes)]
+    if direct_routes or fused_quant:
+        # The router's ids and weights (TOKENSPEED_PETIT_DIRECT_ROUTES, and
+        # TOKENSPEED_PETIT_FUSED_QUANT's calls, which take them too) are their
+        # own small allocations, a different pointer class from the workspace
+        # rows' (Triton on AMD specializes a tensor argument by its storage's
+        # size): compile Stage1 for them too.
         ids = base.expert_ids
         small = (
             torch.empty(ids.shape, dtype=torch.int32, device=ids.device),
             torch.empty(ids.shape, dtype=torch.float32, device=ids.device),
         )
-        if not direct_routes:
-            combos.append((base.tokens, base.scales, False, small))
+        combos.append((base.tokens, base.scales, False, small))
+    if fused_quant:
+        # Stage1 quantizing BF16 rows itself is its own Stage1 kernel.
+        rows = (base.tokens.shape[0], state.profile.model_dim)
+        token_rows = torch.empty(rows, dtype=torch.bfloat16, device=base.tokens.device)
         combos.append((token_rows, None, True, small))
     with triton_compile_hooks_paused():
         for token_rows, scales, input_bf16, (ids, weights) in combos:
