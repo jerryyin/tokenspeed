@@ -36,6 +36,7 @@ import sys
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import tokenspeed_kernel
@@ -969,6 +970,22 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
         dist.barrier()
 
 
+def _all_ranks(check, device) -> None:
+    """Run ``check`` on every rank and fail every rank when any rank's check
+    fails (its own AssertionError on that rank, a count of the others on the
+    rest), so no rank proceeds to the next collective alone."""
+    error = None
+    try:
+        check()
+    except AssertionError as exc:
+        error = exc
+    flag = torch.tensor([int(error is not None)], device=device)
+    dist.all_reduce(flag)
+    if error is not None:
+        raise error
+    assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+
 def _replicated_slots(experts: int, slots: int, ws: int) -> torch.Tensor:
     """A seeded replicated placement: the logical expert of each of ``slots``
     slots (rank-major). The ``slots - experts`` replicas go to the experts
@@ -1077,18 +1094,6 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     live_rows_pairs = sys.modules["lib.moe.rocm.mega_moe"]._live_rows_pairs
     assert live_rows_pairs[device].tolist() == [1, 1]
 
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
-
     cases = [
         ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
         ("balanced", [256] * ws),
@@ -1096,8 +1101,8 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         ("one_busy", [1024] + [0] * (ws - 1)),
     ]
     if replicated:
-        # The served decode shapes under the recorded decode load (r2-trace5's
-        # mean live and DP-maximum rows a rank).
+        # The served decode shapes under the recorded decode load (a served
+        # decode step's mean live and DP-maximum rows a rank).
         cases += [("served-466", [466] * ws), ("served-582", [582] * ws)]
     for case, counts in cases:
         count = counts[rank]
@@ -1186,7 +1191,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
                         rtol=8e-3,
                     )
 
-            all_ranks(check)
+            _all_ranks(check, device)
             dist.barrier()
         del graph
         torch.cuda.synchronize()
@@ -1271,18 +1276,6 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
         dtype=torch.int32,
         device=device,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     # Live requests per rank for each replay of one case's graph; the padded
     # count is the group's largest batch, so one rank has no filler.
@@ -1417,7 +1410,7 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
                     [all_counts.tolist(), live_counts.tolist()]
                 )
 
-            all_ranks(check)
+            _all_ranks(check, device)
             dist.barrier()
         del graphs, graph
         torch.cuda.synchronize()
@@ -1425,9 +1418,9 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
     assert pair.tolist() == [1, 1]
 
 
-# r2-place-rec's recorded decode load of DeepSeek V4.1 Flash's layer 10 (the
-# AgentX hour's TokenSpeed expert-load records, decode-only steps, summed over
-# the 8 DP ranks) under that hour's plan-2d placement: each physical slot's
+# A recorded decode load of DeepSeek V4.1 Flash's layer 10 (TokenSpeed's
+# expert-load records of an AgentX hour, decode-only steps, summed over the 8
+# DP ranks) under that hour's plan-2d placement: each physical slot's
 # routes, scaled to 1-9999. Slot 81 takes 2.6 % of every route and rank 0's
 # slots almost none, so served decode counts give experts of 0, 1-32, 33-64
 # and several hundred rows on one rank.
@@ -1510,6 +1503,109 @@ def _petit_launch_module():
     return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
 
 
+# Petit's switches as the GPU tests set them, by field: the attribute each
+# switch's variable is read into at import, in the launch module ("launch",
+# lib.moe.rocm.mega_moe) or in TokenSpeed's caller ("caller", gluon.py).
+_PETIT_SWITCHES = {
+    "m64_rows": ("launch", "kStage2M64MaxTokens"),  # STAGE2_M64 row bound
+    "direct": ("caller", "_PETIT_DIRECT_ROUTES"),  # DIRECT_ROUTES
+    "fused": ("caller", "_PETIT_FUSED_QUANT"),  # FUSED_QUANT row bound
+    "fused12": ("launch", "kFusedStage2MaxTokens"),  # FUSED_STAGE2 row bound
+    "combine": ("launch", "kFusedCombine"),  # FUSED_COMBINE (1 or 2)
+    "pipelined": ("launch", "kPipelinedDispatchMaxTokens"),  # PIPELINED_DISPATCH
+    "logical": ("launch", "kLogicalInterMaxTokens"),  # LOGICAL_INTER row bound
+    "finish": ("launch", "kFinishCombine"),  # FUSED_COMBINE=2
+    "zero": ("launch", "kCombineZeroFiller"),  # COMBINE_ZERO_FILLER
+    "share": ("launch", "kStage2ShareW2MaxTokens"),  # STAGE2_SHARE_W2 row bound
+    "ahead": ("launch", "kPushListsAheadMaxTokens"),  # PUSH_LISTS_AHEAD row bound
+    "policy": ("launch", "kWeightPolicyMaxTokens"),  # WEIGHT_POLICY row bound
+    "reducers": ("launch", "kCombineReducers"),  # COMBINE_REDUCERS count
+}
+
+
+def _switch_owners(module) -> dict:
+    return {"launch": module, "caller": petit}
+
+
+def _switches(module, fields=tuple(_PETIT_SWITCHES)) -> dict:
+    """The current values of the named switch fields (all by default)."""
+    owners = _switch_owners(module)
+    return {
+        field: getattr(owners[_PETIT_SWITCHES[field][0]], _PETIT_SWITCHES[field][1])
+        for field in fields
+    }
+
+
+def _set_switches(module, values: dict) -> dict:
+    """Set the switch fields ``values`` names; return their previous values
+    (which ``_set_switches`` restores)."""
+    previous = _switches(module, tuple(values))
+    owners = _switch_owners(module)
+    for field, value in values.items():
+        owner, name = _PETIT_SWITCHES[field]
+        setattr(owners[owner], name, value)
+    return previous
+
+
+def _decode_variants(capacity: int) -> dict:
+    """test_distributed_petit_decode_variants_bit_exact's variants: name ->
+    every field of _PETIT_SWITCHES ("default" every switch off, each other
+    variant its fields on top). Row bounds take ``capacity`` (every call)."""
+    c = capacity
+    off = dict(
+        m64_rows=0,
+        direct=False,
+        fused=0,
+        fused12=0,
+        combine=False,
+        pipelined=0,
+        logical=0,
+        finish=False,
+        zero=False,
+        share=0,
+        ahead=0,
+        policy=0,
+        reducers=0,
+    )
+    # The served decode set f12pdli, and the fused combine with vLLM's
+    # finish handoff (TOKENSPEED_PETIT_FUSED_COMBINE=2).
+    f12pdli = dict(direct=True, fused=c, fused12=c, pipelined=c, logical=c)
+    finish = dict(f12pdli, combine=True, finish=True)
+    on = {
+        "default": {},
+        "stage2_m64": dict(m64_rows=c),
+        "direct_routes": dict(direct=True),
+        "fused_quant": dict(fused=c),
+        "all": dict(m64_rows=c, direct=True, fused=c),
+        "fused_stage2": dict(fused12=c),
+        "fused_combine": dict(fused12=c, combine=True),
+        "fused_all": dict(m64_rows=c, direct=True, fused=c, fused12=c, combine=True),
+        "pipelined_dispatch": dict(pipelined=c),
+        "pipelined_p3": dict(direct=True, fused=c, pipelined=c),
+        "pipelined_fused_p3": dict(direct=True, fused=c, fused12=c, pipelined=c),
+        "logical_inter": dict(logical=c),
+        "logical_stage2_m64": dict(m64_rows=c, logical=c),
+        "logical_fused_combine": dict(fused12=c, combine=True, logical=c),
+        "logical_pipelined_fused_p3": f12pdli,
+        "fused_finish": dict(fused12=c, combine=True, finish=True),
+        "f12pdli_finish": finish,
+        "zero_filler": dict(zero=True),
+        "fused_combine_zero": dict(fused12=c, combine=True, zero=True),
+        "f12pdli_zero": dict(f12pdli, zero=True),
+        "f12pdli_finish_zero": dict(finish, zero=True),
+        "f12pdli_w2": dict(f12pdli, share=c),
+        "f12pdli_zero_w2": dict(f12pdli, zero=True, share=c),
+        "f12pdli_finish_zero_w2": dict(finish, zero=True, share=c),
+        "f12pdli_zero_la": dict(f12pdli, zero=True, ahead=c),
+        "f12pdli_zero_w2_la": dict(f12pdli, zero=True, share=c, ahead=c),
+        "f12pdli_zero_wp": dict(f12pdli, zero=True, policy=c),
+        "f12pdli_zero_w2_wp": dict(f12pdli, zero=True, share=c, policy=c),
+        "f12pdli_finish_zero_w2_wp": dict(finish, zero=True, share=c, policy=c),
+        "f12pdli_finish_zero_w2_r128": dict(finish, zero=True, share=c, reducers=128),
+    }
+    return {name: {**off, **fields} for name, fields in on.items()}
+
+
 def _stage2_tickets(ids: torch.Tensor, profile, ws: int, rank: int) -> dict:
     """This rank's received rows per local expert, gathered from every rank's
     routes, binned as stage 2 sees them: experts with 1-32 rows (one block),
@@ -1574,7 +1670,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     default path bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
-    rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
+    rank, a served decode step's mean live and DP-maximum rows) are drawn from the
     recorded decode load, with dense random weights (every product nonzero)
     and with the sparse weights of the exact reference, which the default and
     the variants must also pass. The inputs include an all-zero row, an
@@ -1603,96 +1699,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         layers[kind] = layer
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
-    # name: (TOKENSPEED_PETIT_STAGE2_M64 row bound, TOKENSPEED_PETIT_DIRECT_ROUTES,
-    # TOKENSPEED_PETIT_FUSED_QUANT row bound, TOKENSPEED_PETIT_FUSED_STAGE2 row bound,
-    # TOKENSPEED_PETIT_FUSED_COMBINE, TOKENSPEED_PETIT_PIPELINED_DISPATCH row bound,
-    # TOKENSPEED_PETIT_LOGICAL_INTER row bound, TOKENSPEED_PETIT_FUSED_COMBINE=2,
-    # TOKENSPEED_PETIT_COMBINE_ZERO_FILLER)
-    f12pdli = (0, True, capacity, capacity, False, capacity, capacity)
-    variants = {
-        "default": (0, False, 0, 0, False, 0, 0, False, False),
-        "stage2_m64": (capacity, False, 0, 0, False, 0, 0, False, False),
-        "direct_routes": (0, True, 0, 0, False, 0, 0, False, False),
-        "fused_quant": (0, False, capacity, 0, False, 0, 0, False, False),
-        "all": (capacity, True, capacity, 0, False, 0, 0, False, False),
-        "fused_stage2": (0, False, 0, capacity, False, 0, 0, False, False),
-        "fused_combine": (0, False, 0, capacity, True, 0, 0, False, False),
-        "fused_all": (capacity, True, capacity, capacity, True, 0, 0, False, False),
-        "pipelined_dispatch": (0, False, 0, 0, False, capacity, 0, False, False),
-        "pipelined_p3": (0, True, capacity, 0, False, capacity, 0, False, False),
-        "pipelined_fused_p3": (0, True, capacity, capacity, False, capacity, 0)
-        + (False, False),
-        "logical_inter": (0, False, 0, 0, False, 0, capacity, False, False),
-        "logical_stage2_m64": (capacity, False, 0, 0, False, 0, capacity)
-        + (False, False),
-        "logical_fused_combine": (0, False, 0, capacity, True, 0, capacity)
-        + (False, False),
-        # The served set f12pdli (r5-trace4).
-        "logical_pipelined_fused_p3": f12pdli + (False, False),
-        "fused_finish": (0, False, 0, capacity, True, 0, 0, True, False),
-        # f12pdli with TOKENSPEED_PETIT_FUSED_COMBINE=2.
-        "f12pdli_finish": f12pdli[:4] + (True,) + f12pdli[5:] + (True, False),
-        "zero_filler": (0, False, 0, 0, False, 0, 0, False, True),
-        "fused_combine_zero": (0, False, 0, capacity, True, 0, 0, False, True),
-        # f12pdli with TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1.
-        "f12pdli_zero": f12pdli + (False, True),
-        # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2.
-        "f12pdli_finish_zero": f12pdli[:4] + (True,) + f12pdli[5:] + (True, True),
-    }
-    # ... and the TOKENSPEED_PETIT_STAGE2_SHARE_W2 row bound (off above): the
-    # fused eight-wave tickets of two blocks of one expert sharing W2.
-    variants = {name: value + (0,) for name, value in variants.items()}
-    variants.update(
-        {
-            "f12pdli_w2": f12pdli + (False, False, capacity),
-            # the served set (f12pdli with COMBINE_ZERO_FILLER=1) with it
-            "f12pdli_zero_w2": f12pdli + (False, True, capacity),
-            # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2
-            "f12pdli_finish_zero_w2": f12pdli[:4]
-            + (True,)
-            + f12pdli[5:]
-            + (True, True, capacity),
-        }
-    )
-    # ... and the TOKENSPEED_PETIT_PUSH_LISTS_AHEAD row bound (off above): the
-    # pipelined dispatch's producers push their lists back to back.
-    variants = {name: value + (0,) for name, value in variants.items()}
-    variants.update(
-        {
-            # the served set with it
-            "f12pdli_zero_la": f12pdli + (False, True, 0, capacity),
-            # ... and with TOKENSPEED_PETIT_STAGE2_SHARE_W2
-            "f12pdli_zero_w2_la": f12pdli + (False, True, capacity, capacity),
-        }
-    )
-    # ... and the TOKENSPEED_PETIT_WEIGHT_POLICY row bound (off above): each
-    # fused ticket's weight-load cache policy from its expert's block count.
-    variants = {name: value + (0,) for name, value in variants.items()}
-    variants.update(
-        {
-            # the served set with it
-            "f12pdli_zero_wp": f12pdli + (False, True, 0, 0, capacity),
-            # ... with TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the served set since r6-w2)
-            "f12pdli_zero_w2_wp": f12pdli + (False, True, capacity, 0, capacity),
-            # ... and with TOKENSPEED_PETIT_FUSED_COMBINE=2
-            "f12pdli_finish_zero_w2_wp": f12pdli[:4]
-            + (True,)
-            + f12pdli[5:]
-            + (True, True, capacity, 0, capacity),
-        }
-    )
-    # ... and the TOKENSPEED_PETIT_COMBINE_REDUCERS count (0 above: every CTA
-    # waits and reduces): the finish handoff reduces with 128 CTAs.
-    variants = {name: value + (0,) for name, value in variants.items()}
-    variants.update(
-        {
-            # f12pdli_finish_zero_w2 with it
-            "f12pdli_finish_zero_w2_r128": f12pdli[:4]
-            + (True,)
-            + f12pdli[5:]
-            + (True, True, capacity, 0, 0, 128),
-        }
-    )
+    variants = _decode_variants(capacity)
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -1702,35 +1709,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             n: v for n, v in variants.items() if n == "default" or n in names
         }
     print(f"[decode-variants] {profile_name} variants {','.join(variants)}")
-    initial = (
-        module.kStage2M64MaxTokens,
-        petit._PETIT_DIRECT_ROUTES,
-        petit._PETIT_FUSED_QUANT,
-        module.kFusedStage2MaxTokens,
-        module.kFusedCombine,
-        module.kPipelinedDispatchMaxTokens,
-        module.kLogicalInterMaxTokens,
-        module.kFinishCombine,
-        module.kCombineZeroFiller,
-        module.kStage2ShareW2MaxTokens,
-        module.kPushListsAheadMaxTokens,
-        module.kWeightPolicyMaxTokens,
-        module.kCombineReducers,
-    )
+    initial = _switches(module)
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         cases = [
@@ -1760,71 +1741,46 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             for kind, layer in layers.items():
                 outputs = {}
                 workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
-                for name, (
-                    m64_rows,
-                    direct,
-                    fused,
-                    fused12,
-                    combine,
-                    pipelined,
-                    logical,
-                    finish,
-                    zero,
-                    share,
-                    ahead,
-                    policy,
-                    reducers,
-                ) in variants.items():
-                    module.kStage2M64MaxTokens = m64_rows
-                    petit._PETIT_DIRECT_ROUTES = direct
-                    petit._PETIT_FUSED_QUANT = fused
-                    module.kFusedStage2MaxTokens = fused12
-                    module.kFusedCombine = combine
-                    module.kPipelinedDispatchMaxTokens = pipelined
-                    module.kLogicalInterMaxTokens = logical
-                    module.kFinishCombine = finish
-                    module.kCombineZeroFiller = zero
-                    module.kStage2ShareW2MaxTokens = share
-                    module.kPushListsAheadMaxTokens = ahead
-                    module.kWeightPolicyMaxTokens = policy
-                    module.kCombineReducers = reducers
-                    assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == zero
+                for name, switches in variants.items():
+                    _set_switches(module, switches)
+                    v = SimpleNamespace(**switches)
+                    assert petit._import_petit_kernel().ops.mega_moe_combine_zero_filler() == v.zero
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
                         assert module.MegaMoEStage2Tile(solution, count) == (
                             (
                                 "fused_finish"
-                                if finish
-                                else "fused_combine" if combine else "fused"
+                                if v.finish
+                                else "fused_combine" if v.combine else "fused"
                             )
-                            if fused12
-                            else "m64" if m64_rows else "m32"
+                            if v.fused12
+                            else "m64" if v.m64_rows else "m32"
                         )
                         assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
-                            pipelined
+                            v.pipelined
                         )
                         # The shared-W2 tickets need the fused eight-wave tile.
                         assert module.MegaMoEStage2ShareW2(solution, count) == (
-                            bool(share)
-                            and bool(fused12)
+                            bool(v.share)
+                            and bool(v.fused12)
                             and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
                         )
                         assert module.MegaMoEPushListsAhead(solution, count) == (
-                            bool(ahead) and bool(pipelined)
+                            bool(v.ahead) and bool(v.pipelined)
                         )
                         assert module.MegaMoEWeightPolicy(solution, count) == (
-                            bool(policy) and bool(fused12)
+                            bool(v.policy) and bool(v.fused12)
                         )
                         assert module._MegaMoESolution(solution).CombineReducers(
                             count
-                        ) == (reducers if finish and fused12 else 0)
+                        ) == (v.reducers if v.finish and v.fused12 else 0)
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the switch computes the 2,304 only.
                         assert workspace.config.logical_inter_dim == 2304
                         assert module.MegaMoEComputeInterDim(
                             solution, count, workspace.config.logical_inter_dim
-                        ) == (2304 if logical else 0)
+                        ) == (2304 if v.logical else 0)
                         direct_inputs = petit._direct_route_inputs(
                             petit._slice_inputs(workspace.inputs, count), ids, weights
                         )
@@ -1908,38 +1864,25 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                                 outputs[name]["eager"], expected, atol=2e-6, rtol=8e-3
                             )
 
-                all_ranks(check)
+                _all_ranks(check, device)
                 dist.barrier()
     finally:
-        (
-            module.kStage2M64MaxTokens,
-            petit._PETIT_DIRECT_ROUTES,
-            petit._PETIT_FUSED_QUANT,
-            module.kFusedStage2MaxTokens,
-            module.kFusedCombine,
-            module.kPipelinedDispatchMaxTokens,
-            module.kLogicalInterMaxTokens,
-            module.kFinishCombine,
-            module.kCombineZeroFiller,
-            module.kStage2ShareW2MaxTokens,
-            module.kPushListsAheadMaxTokens,
-            module.kWeightPolicyMaxTokens,
-            module.kCombineReducers,
-        ) = initial
+        _set_switches(module, initial)
     assert pair.tolist() == [1, 1]
 
 
-# The soak's switch sets: r5-trace's served Petit switches (f12) and those plus
-# TOKENSPEED_PETIT_PIPELINED_DISPATCH (pd), at the served row bound 1024, and pd
-# with the combine fused into the launch (pdc: TOKENSPEED_PETIT_FUSED_COMBINE's,
-# whose environment value 2 gives the finish handoff; switches the soak does not
-# set, such as TOKENSPEED_PETIT_LOGICAL_INTER and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER,
-# keep their environment values). Fields as in decode_variants: (STAGE2_M64,
-# DIRECT_ROUTES, FUSED_QUANT, FUSED_STAGE2, FUSED_COMBINE, PIPELINED_DISPATCH).
+# The soak's switch sets (fields of _PETIT_SWITCHES): the served Petit
+# switches f12 and those plus TOKENSPEED_PETIT_PIPELINED_DISPATCH (pd), at the
+# served row bound 1024, and pd with the combine fused into the launch (pdc:
+# TOKENSPEED_PETIT_FUSED_COMBINE's, whose environment value 2 gives the finish
+# handoff). Switches the soak does not set, such as
+# TOKENSPEED_PETIT_LOGICAL_INTER and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER, keep
+# their environment values.
+_SOAK_F12 = dict(m64_rows=0, direct=True, fused=1024, fused12=1024, combine=False)
 _SOAK_VARIANTS = {
-    "f12": (0, True, 1024, 1024, False, 0),
-    "pd": (0, True, 1024, 1024, False, 1024),
-    "pdc": (0, True, 1024, 1024, True, 1024),
+    "f12": dict(_SOAK_F12, pipelined=0),
+    "pd": dict(_SOAK_F12, pipelined=1024),
+    "pdc": dict(_SOAK_F12, combine=True, pipelined=1024),
 }
 # Padded rows a rank of the soak's captured graphs (6 rows a request): decode
 # graphs on both producer geometries (cta192 below 512 rows, cta56 from 512) and
@@ -2270,22 +2213,7 @@ def test_distributed_petit_graph_soak(variant):
     device = torch.device("cuda", local_rank)
     pids = [None] * ws
     dist.all_gather_object(pids, os.getpid())
-    initial = (
-        module.kStage2M64MaxTokens,
-        petit._PETIT_DIRECT_ROUTES,
-        petit._PETIT_FUSED_QUANT,
-        module.kFusedStage2MaxTokens,
-        module.kFusedCombine,
-        module.kPipelinedDispatchMaxTokens,
-    )
-    (
-        module.kStage2M64MaxTokens,
-        petit._PETIT_DIRECT_ROUTES,
-        petit._PETIT_FUSED_QUANT,
-        module.kFusedStage2MaxTokens,
-        module.kFusedCombine,
-        module.kPipelinedDispatchMaxTokens,
-    ) = _SOAK_VARIANTS[variant]
+    initial = _set_switches(module, _SOAK_VARIANTS[variant])
     pair = petit.gluon_petit_live_requests(device)
     target, draft = _PROFILES[target_name], _PROFILES["dsv41_flash_dspark"]
     routed = {"target": _PROFILES[_LOGICAL_PROFILE.get(target_name, target_name)], "draft": draft}
@@ -2595,11 +2523,4 @@ def test_distributed_petit_graph_soak(variant):
         )
     finally:
         state["armed"] = False
-        (
-            module.kStage2M64MaxTokens,
-            petit._PETIT_DIRECT_ROUTES,
-            petit._PETIT_FUSED_QUANT,
-            module.kFusedStage2MaxTokens,
-            module.kFusedCombine,
-            module.kPipelinedDispatchMaxTokens,
-        ) = initial
+        _set_switches(module, initial)
