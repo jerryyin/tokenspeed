@@ -43,9 +43,11 @@ one-level path of every call). Unset, a switch means what the caller's
 on gfx950 where the routes were measured, at a server's scope) and makes its
 index calls inside ``unset_defaults``; kernel tests and benches keep ``off``.
 
-The forcing switches (TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1,
-TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, TOKENSPEED_DSV41_PREFILL_SCORER=prefill32)
-keep their meaning and take precedence. Pure Python: no GPU needed to ask.
+The forcing switches (TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 and
+TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, read here by ``index_two_level_forced``
+and ``prefill_two_level_forced``; TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
+read by ``indexer_walk32.prefill32_enabled``) keep their meaning and take
+precedence. Pure Python: no GPU needed to ask.
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ import os
 
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
 PREFILL_ROUTE_ENV = "TOKENSPEED_DSV41_PREFILL_ROUTE"
+INDEX_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
+PREFILL_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL"
 SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
 # The two-level path's short rows: a row of at most this many visible keys
 # selects from token logits the walk writes for it (no block stage, no
@@ -115,6 +119,20 @@ def unset_defaults(index: str, prefill: str):
         yield
     finally:
         _UNSET.update(saved)
+
+
+def index_two_level_forced() -> bool:
+    """Whether TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 (read per call; any other
+    value or unset: no) forces decode and verify calls onto the two-level
+    path wherever it can serve them, ahead of ``index_route_auto``."""
+    return os.environ.get(INDEX_TWO_LEVEL_ENV, "0") == "1"
+
+
+def prefill_two_level_forced() -> bool:
+    """Whether TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 (read per call; any other
+    value or unset: no) forces prefill windows onto the two-level path
+    wherever it can serve them, ahead of ``prefill_route_auto``."""
+    return os.environ.get(PREFILL_TWO_LEVEL_ENV, "0") == "1"
 
 
 def index_route_auto() -> bool:
