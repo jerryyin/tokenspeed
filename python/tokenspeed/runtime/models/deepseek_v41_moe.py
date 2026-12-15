@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 
 import torch
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
@@ -160,7 +161,10 @@ class DeepseekV4TopK(TopK):
         routing_correction_bias: torch.Tensor | None = None,
         hash_indices_table: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
+        route_remap: tuple[ExpertDispatch, int] | None = None,
     ) -> TopKOutput:
+        """The routing; with ``route_remap`` the ids are its expert slots
+        (``moe_topk``'s, written by the top-k launch)."""
         correction_bias = (
             self.topk_config.correction_bias
             if routing_correction_bias is None
@@ -179,6 +183,7 @@ class DeepseekV4TopK(TopK):
             hash_indices_table=hash_indices_table,
             input_ids=input_ids,
             topk_weights_dtype=self.weights_dtype,
+            **({} if route_remap is None else {"route_remap": route_remap}),
         )
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
@@ -319,6 +324,53 @@ def petit_replica_dispatch(
     )
 
 
+ROUTER_FUSED_REMAP_ENV = "TOKENSPEED_DSV41_ROUTER_FUSED_REMAP"
+
+
+def router_fused_remap_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` (off unless set to
+    "1"; read when a layer is built) shortens a Gluon Petit layer's path from
+    the router to the launch, as vLLM's ``_remap_kernel`` right after its
+    top-k does (``akr_eplb.py``), one step further:
+
+    - the router's top-k writes the placement's slot ids in its own launch
+      (``moe_topk``'s ``route_remap``: the replica choice of
+      ``petit_replica_dispatch``, or the static map of a permutation as a
+      one-column table), so no clamp, gather or replica-choice launch runs
+      between the top-k and Petit;
+    - the shared expert's branch forks before the router instead of after
+      it, so nothing forks between the top-k and Petit: a HIP graph keeps the
+      routed path on the top-k's queue, with no cross-queue wait before the
+      launch, and the shared expert still overlaps the router and the launch.
+
+    Petit receives the same slot ids and weights bit for bit."""
+    return os.environ.get(ROUTER_FUSED_REMAP_ENV, "0") == "1"
+
+
+def static_route_remap(
+    static_dispatch: ExpertLocationDispatchInfo,
+    replica_dispatch: tuple[ExpertDispatch, int] | None,
+) -> tuple[ExpertDispatch, int]:
+    """``moe_topk``'s ``route_remap`` for a Petit layer's static placement.
+
+    With replicas, the per-route replica choice (``petit_replica_dispatch``).
+    A permutation's static map becomes a one-column table: a view of the
+    placement's map, so an in-place placement update still reaches captured
+    graphs, which ``dispatch_topk_ids_hashed`` reads as ``map[clamp(id)]``,
+    the same slot ``_routable_logical_ids`` and the static gather give.
+    """
+    if replica_dispatch is not None:
+        return replica_dispatch
+    slots = static_dispatch.partial_logical_to_rank_dispatch_physical_map
+    return (
+        ExpertDispatch(
+            slots.unsqueeze(1),
+            torch.ones(slots.shape[0], dtype=torch.int32, device=slots.device),
+        ),
+        0,
+    )
+
+
 def _routable_logical_ids(
     topk_ids: torch.Tensor, dispatch: ExpertLocationDispatchInfo
 ) -> torch.Tensor:
@@ -343,6 +395,11 @@ def _routable_logical_ids(
 class DeepseekV4MoE(nn.Module):
     # Gluon Petit with redundant experts (petit_replica_dispatch), else None.
     replica_dispatch: tuple[ExpertDispatch, int] | None = None
+    # TOKENSPEED_DSV41_ROUTER_FUSED_REMAP on a Gluon Petit layer
+    # (router_fused_remap_enabled), and its placement's route_remap
+    # (static_route_remap; None without a static placement).
+    router_fused_remap: bool = False
+    route_remap: tuple[ExpertDispatch, int] | None = None
 
     def __init__(
         self,
@@ -410,6 +467,12 @@ class DeepseekV4MoE(nn.Module):
                         layer_index=layer_index,
                         ep_rank=mapping.moe.ep_rank,
                     )
+        if self.use_gluon_petit and router_fused_remap_enabled():
+            self.router_fused_remap = True
+            if self.static_dispatch is not None:
+                self.route_remap = static_route_remap(
+                    self.static_dispatch, self.replica_dispatch
+                )
         if self.use_mega_moe:
             if mapping.moe.ep_size <= 1:
                 raise ValueError("DeepSeek V4 MegaMoE requires expert parallelism.")
@@ -616,12 +679,15 @@ class DeepseekV4MoE(nn.Module):
         router_logits, correction_bias, hash_indices_table, routing_input_ids = (
             self._routing_inputs(hidden_states, input_ids)
         )
+        # The placement's slot ids from the top-k itself (route_remap).
+        remap = getattr(self, "route_remap", None)
         return self.topk(
             hidden_states,
             router_logits,
             routing_correction_bias=correction_bias,
             hash_indices_table=hash_indices_table,
             input_ids=routing_input_ids,
+            **({} if remap is None else {"route_remap": remap}),
         )
 
     def _compute_staged_topk_output(
@@ -658,6 +724,9 @@ class DeepseekV4MoE(nn.Module):
         if self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
             routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
+        elif getattr(self, "route_remap", None) is not None:
+            # The router's top-k wrote the slot ids (route_remap).
+            record_expert_load(self.static_dispatch.load, topk_output.topk_ids)
         elif (replica := getattr(self, "replica_dispatch", None)) is not None:
             # One launch: the filler rows' clamp and the per-route replica.
             ids = dispatch_topk_ids_hashed(topk_output.topk_ids, *replica)
@@ -784,8 +853,16 @@ class DeepseekV4MoE(nn.Module):
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
-        with nvtx_range("moe_select_experts"):
-            topk_output = self._compute_topk_output(hidden_states, input_ids)
+        early_fork = self.experts.overlaps_shared_experts
+        # TOKENSPEED_DSV41_ROUTER_FUSED_REMAP: the router runs inside the
+        # fork's scope, issued before the shared expert's branch, so the fork
+        # sits before the router and the top-k's only successor is the routed
+        # path (router_fused_remap_enabled).
+        route_in_fork = early_fork and getattr(self, "router_fused_remap", False)
+        topk_output = None
+        if not route_in_fork:
+            with nvtx_range("moe_select_experts"):
+                topk_output = self._compute_topk_output(hidden_states, input_ids)
         deferred_finalize = (
             hidden_states.dtype == torch.bfloat16
             and self.experts.supports_deferred_cuda_finalize
@@ -798,11 +875,13 @@ class DeepseekV4MoE(nn.Module):
         # branch has no collective, and it reads nothing the kernel writes; the
         # scope joins it once, before the sum. Other kernels fork under capture
         # only, after the routed experts.
-        early_fork = self.experts.overlaps_shared_experts
         with self.stream_fork.scope(
             enable=early_fork or get_is_capture_mode(),
             fork_in_hip_graph=early_fork,
         ) as fork:
+            if route_in_fork:
+                with nvtx_range("moe_select_experts"):
+                    topk_output = self._compute_topk_output(hidden_states, input_ids)
             if early_fork:
                 with fork.branch():
                     shared = self._forward_shared_experts(hidden_states)

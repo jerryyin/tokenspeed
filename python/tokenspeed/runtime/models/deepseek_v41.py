@@ -3361,6 +3361,11 @@ class DeepseekV41MoE(DeepseekV4MoE):
         if gate.bias_vl is not None and image_mask is not None:
             kwargs["image_bias"] = gate.bias_vl
             kwargs["image_token_mask"] = image_mask
+        remap = getattr(self, "route_remap", None)
+        if remap is not None:
+            # The placement's slot ids from the router top-k's own launch
+            # (TOKENSPEED_DSV41_ROUTER_FUSED_REMAP); its warmup compiles them.
+            kwargs["route_remap"] = remap
         return kwargs
 
     def _fused_topk_output(

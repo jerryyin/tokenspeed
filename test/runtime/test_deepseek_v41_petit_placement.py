@@ -28,6 +28,7 @@ slots by ``static_dispatch``, and counted).
 
 from __future__ import annotations
 
+import contextlib
 from test.runtime.moe.test_expert_location_updater import _placement
 from test.runtime.test_deepseek_v41_model import _fake_moe_topk, _router_moe
 from types import SimpleNamespace
@@ -253,3 +254,157 @@ def test_v41_petit_spreads_a_replicated_experts_routes_per_route(monkeypatch, ep
         [0, 2],
         [1, 3],
     ]
+
+
+def _fused_remap(monkeypatch, moe, calls):
+    """Turn TOKENSPEED_DSV41_ROUTER_FUSED_REMAP on for ``moe`` as its build does,
+    with a fake moe_topk that maps as moe_topk's route_remap does
+    (dispatch_topk_ids_hashed) and records each call's route_remap; the routed
+    path must then map nothing itself."""
+    monkeypatch.setenv(v4.ROUTER_FUSED_REMAP_ENV, "1")
+    assert v4.router_fused_remap_enabled()
+    moe.router_fused_remap = True
+    moe.route_remap = v4.static_route_remap(moe.static_dispatch, moe.replica_dispatch)
+    fake = _fake_moe_topk([])
+
+    def moe_topk(*args, route_remap=None, **kwargs):
+        calls.append(route_remap)
+        weights, ids = fake(*args, **kwargs)
+        if route_remap is not None:
+            ids = dispatch_topk_ids_hashed(ids, *route_remap)
+        return weights, ids
+
+    def unused(*args, **kwargs):
+        raise AssertionError("the routed path mapped the ids again")
+
+    monkeypatch.setattr(v41, "moe_topk", moe_topk)
+    monkeypatch.setattr(v4, "moe_topk", moe_topk)
+    monkeypatch.setattr(v4, "dispatch_topk_ids_hashed", unused)
+    monkeypatch.setattr(v4, "topk_ids_logical_to_physical", unused)
+
+
+def test_v41_router_fused_remap_is_opt_in(monkeypatch):
+    """TOKENSPEED_DSV41_ROUTER_FUSED_REMAP is off unless set to "1"."""
+    monkeypatch.delenv(v4.ROUTER_FUSED_REMAP_ENV, raising=False)
+    assert not v4.router_fused_remap_enabled()
+    for value in ("0", "", "true", "2"):
+        monkeypatch.setenv(v4.ROUTER_FUSED_REMAP_ENV, value)
+        assert not v4.router_fused_remap_enabled()
+    monkeypatch.setenv(v4.ROUTER_FUSED_REMAP_ENV, "1")
+    assert v4.router_fused_remap_enabled()
+    assert v4.DeepseekV4MoE.router_fused_remap is False
+    assert v4.DeepseekV4MoE.route_remap is None
+
+
+@pytest.mark.parametrize(
+    "physical_to_logical,ep_rank",
+    [
+        # A permutation (its static map as a one-column table) ...
+        (torch.tensor([[2, 3, 0, 1]]), 0),
+        (torch.tensor([[1, 3, 0, 2]]), 1),
+        # ... and replicas (the per-route replica choice), as in
+        # test_v41_petit_spreads_a_replicated_experts_routes_per_route.
+        (torch.tensor([[0, 1, 0, 2, 1, 3]]), 0),
+        (torch.tensor([[0, 1, 0, 2, 1, 3]]), 2),
+    ],
+)
+@pytest.mark.parametrize("rows", [0, 3, 16])
+def test_v41_router_fused_remap_routes_the_same_slots(
+    monkeypatch, physical_to_logical, ep_rank, rows
+):
+    """Verify the router's own slot ids reach Petit bit for bit as before.
+
+    With TOKENSPEED_DSV41_ROUTER_FUSED_REMAP the top-k writes the slots
+    (moe_topk's route_remap: the layer's replica tables and salt, or the
+    static map as a one-column view of the placement's table) and the routed
+    path maps nothing; Petit receives the slot ids and weights the switch-off
+    path gives, and each slot's routes are counted once.
+    """
+    x = torch.randn(rows, 256, dtype=torch.bfloat16)
+    moe, placed = _petit_moe(
+        monkeypatch, physical_to_logical, ep_rank=ep_rank, layer_index=5
+    )
+    moe.forward_normal(x, None, rows, rows)
+    off_topk = moe.experts.calls[0]["topk_output"]
+    off_load = placed.physical_load[0].clone()
+
+    moe, placed = _petit_moe(
+        monkeypatch, physical_to_logical, ep_rank=ep_rank, layer_index=5
+    )
+    calls = []
+    _fused_remap(monkeypatch, moe, calls)
+    if moe.replica_dispatch is None:
+        dispatch, salt = moe.route_remap
+        slots = moe.static_dispatch.partial_logical_to_rank_dispatch_physical_map
+        assert salt == 0 and dispatch.max_replicas == 1
+        assert dispatch.replicas.data_ptr() == slots.data_ptr()
+    else:
+        assert moe.route_remap is moe.replica_dispatch
+    moe.forward_normal(x, None, rows, rows)
+    assert calls == [moe.route_remap]
+    ((experts_kwargs),) = moe.experts.calls
+    topk = experts_kwargs["topk_output"]
+    assert topk.topk_ids.dtype == off_topk.topk_ids.dtype == torch.int32
+    assert torch.equal(topk.topk_ids, off_topk.topk_ids)
+    assert torch.equal(topk.topk_weights, off_topk.topk_weights)
+    assert experts_kwargs["routing_prepared"] is None
+    assert torch.equal(placed.physical_load[0], off_load)
+
+
+class _ForkLog:
+    """A StreamFork stand-in that logs its scope's entry and its branches."""
+
+    def __init__(self, log):
+        self.log = log
+
+    @contextlib.contextmanager
+    def scope(self, *, enable, overlap=True, fork_in_hip_graph=False):
+        self.log.append("fork")
+        yield self
+
+    @contextlib.contextmanager
+    def branch(self):
+        self.log.append("branch")
+        yield
+
+
+@pytest.mark.parametrize("fused_remap", [False, True])
+def test_v41_router_fused_remap_routes_before_the_shared_branch(
+    monkeypatch, fused_remap
+):
+    """Verify where the router is issued against Petit's shared-expert fork.
+
+    Off, the router's top-k precedes the fork, so a HIP graph's top-k has two
+    successors, the shared expert's branch (issued first) and the routed
+    path, and the routed path starts on another queue behind a cross-queue
+    wait. On, the fork precedes the router and the router precedes the
+    branch: the top-k's only successor is the routed path.
+    """
+    log = []
+    moe, _ = _petit_moe(monkeypatch, torch.tensor([[0, 1, 0, 2, 1, 3]]))
+    if fused_remap:
+        _fused_remap(monkeypatch, moe, [])
+    moe.experts.overlaps_shared_experts = True
+    moe.stream_fork = _ForkLog(log)
+    compute_topk = moe._compute_topk_output
+
+    def logged_topk(*args, **kwargs):
+        log.append("topk")
+        return compute_topk(*args, **kwargs)
+
+    def shared(hidden_states, ctx=None, comm_manager=None):
+        log.append("shared")
+        return None
+
+    forward_routed = moe._forward_routed_experts
+
+    def routed(*args, **kwargs):
+        log.append("routed")
+        return forward_routed(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_compute_topk_output", logged_topk)
+    monkeypatch.setattr(moe, "_forward_shared_experts", shared)
+    monkeypatch.setattr(moe, "_forward_routed_experts", routed)
+    moe.forward_normal(torch.randn(4, 256, dtype=torch.bfloat16), None, 4, 4)
+    first = ["fork", "topk"] if fused_remap else ["topk", "fork"]
+    assert log == first + ["branch", "shared", "routed"]

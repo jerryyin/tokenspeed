@@ -190,6 +190,34 @@ def test_petit_issues_the_shared_expert_on_aux_before_petit(monkeypatch, capture
 
 
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_petit_fused_remap_routes_on_main_before_the_shared_branch(
+    monkeypatch, captured
+):
+    """TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1: the router is issued on main
+    inside the fork's scope, before the shared expert's branch on aux, so
+    Petit follows the top-k on main with nothing forked between them; the sum
+    is unchanged."""
+    monkeypatch.setenv(deepseek_v41_moe.ROUTER_FUSED_REMAP_ENV, "1")
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
+    # No placement: nothing to map, the router only moves.
+    assert moe.router_fused_remap and moe.route_remap is None
+    compute_topk = moe._compute_topk_output
+
+    def topk(*args, **kwargs):
+        trace.log("topk")
+        return compute_topk(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_compute_topk_output", topk)
+    main, hidden_states, out = _run(moe, monkeypatch, captured)
+    assert trace.order() == ["topk", "shared", "routed"]
+    assert trace.stream_of("topk") == main
+    assert trace.stream_of("shared") == aux
+    assert trace.stream_of("routed") == main
+    torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
 def test_other_backends_fork_after_the_routed_experts_under_cuda_capture(
     monkeypatch, captured
 ):
