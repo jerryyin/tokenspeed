@@ -2178,7 +2178,11 @@ def test_selected_e4m3_dispatch(monkeypatch, rows, heads, with_global, kwargs, e
         selected, "_e4m3_portable", lambda *a: portable.append(a) or a[9]
     )
     args, rope = _host_e4m3_args(rows, heads, with_global, True)
-    selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, **kwargs)
+    # The unset early-loads rule (off over E4M3 rows) whatever the
+    # environment sets; test_selected_e4m3_early_loads_follow_their_switch
+    # covers the switch.
+    with selected.use_selected_fp8_early_loads(None):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(*args, **rope, **kwargs)
     if expected is None:
         assert not launches and len(portable) == 1
         return
