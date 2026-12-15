@@ -1001,6 +1001,26 @@ def _replicated_slots(experts: int, slots: int, ws: int) -> torch.Tensor:
     return logical[order].to(torch.int32)
 
 
+def _route_logits(ids: torch.Tensor, experts: int) -> torch.Tensor:
+    """FP32 router logits whose sqrt-softplus top-k (no bias) is ``ids`` in
+    their order: each route's expert above every other, in descending rank."""
+    rows, top_k = ids.shape
+    logits = torch.full((rows, experts), -8.0, device=ids.device)
+    rank = torch.arange(top_k, device=ids.device, dtype=torch.float32)
+    logits.scatter_(1, ids.long(), (8.0 - rank).expand(rows, -1).contiguous())
+    return logits
+
+
+def _route_topk(logits: torch.Tensor, top_k: int, route_remap=None):
+    """The router's top-k of ``logits`` as DeepseekV4TopK calls moe_topk
+    (renormalized, FP32 weights), with ``route_remap`` mapping its ids to
+    Petit's slots in the same launch."""
+    from tokenspeed_kernel.ops.moe import moe_topk
+
+    extra = {} if route_remap is None else {"route_remap": route_remap}
+    return moe_topk(logits, top_k, "sqrt_softplus", "topk", True, 1.0, **extra)
+
+
 def _replica_tables(slot_experts: torch.Tensor, experts: int, device):
     """``ExpertDispatch`` of a placement (each logical expert's slots)."""
     from tokenspeed_kernel.ops.moe import ExpertDispatch
@@ -1037,6 +1057,14 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     concentrated on one rank's logical experts that the permutation spreads)
     and passes the reference on the logical ids.
 
+    With TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 (``_ROUTER``) the placed layer's
+    routes come from the router's top-k (router logits whose top-k is the
+    drawn routes) writing the slots in its own launch (moe_topk's
+    ``route_remap``: the replica tables and salt, or the permutation's map as
+    a one-column table), captured into the graph with Petit; those slots
+    must equal the separate mapping's and the weights the plain top-k's, bit
+    for bit, and both layers take those weights.
+
     ``dsv41_flash_r32``: DeepSeek V4.1 Flash's 384 experts placed on 416
     slots with 32 replicas of its hottest experts (``--ep-num-redundant-experts
     32``). Replicas hold identical weights and each route takes one replica
@@ -1046,7 +1074,11 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     layer bit for bit too; the served decode shapes (466 and 582 rows a rank
     under the recorded decode load) are among its cases.
     """
-    from tokenspeed_kernel.ops.moe import dispatch_topk_ids_hashed, replica_hash_salt
+    from tokenspeed_kernel.ops.moe import (
+        ExpertDispatch,
+        dispatch_topk_ids_hashed,
+        replica_hash_salt,
+    )
 
     placed_profile = _PROFILES[profile_name]
     profile = _PROFILES[_LOGICAL_PROFILE.get(profile_name, profile_name)]
@@ -1078,6 +1110,20 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         slot_of = torch.empty_like(perm)
         slot_of[perm.long()] = torch.arange(profile.experts, dtype=torch.int32)
         slot_of = slot_of.to(device)
+    route_remap = None
+    if _ROUTER.fused_remap:
+        # The layer's route_remap (deepseek_v41_moe.static_route_remap).
+        route_remap = (
+            (tables, salt)
+            if replicated
+            else (
+                ExpertDispatch(
+                    slot_of.unsqueeze(1),
+                    torch.ones(profile.experts, dtype=torch.int32, device=device),
+                ),
+                0,
+            )
+        )
     layers, plans = {}, {}
     for name, slot_experts, layer_profile in (
         ("trivial", None, profile),
@@ -1109,6 +1155,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
         ids, weights = _routing(count, rank, profile, ws, device)
         slots = torch.empty_like(ids)
+        logits = torch.empty((count, profile.experts), device=device)
 
         def refresh(step):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
@@ -1125,6 +1172,13 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
                 new_ids = (new_ids % local_experts) + (step % ws) * local_experts
             ids.copy_(new_ids)
             weights.copy_(new_weights)
+            if route_remap is not None:
+                # The router's top-k of logits selecting these routes; both
+                # layers take its weights.
+                logits.copy_(_route_logits(ids, profile.experts))
+                plain_weights, plain_ids = _route_topk(logits, profile.top_k)
+                assert torch.equal(plain_ids, ids)
+                weights.copy_(plain_weights)
             if replicated:
                 # The served launch, checked against its tensor-op form.
                 chosen = dispatch_topk_ids_hashed(ids, tables, salt)
@@ -1135,14 +1189,21 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
                 slots.copy_(chosen)
             else:
                 slots.copy_(slot_of[ids.long()])
+            if route_remap is not None:
+                # The fused launch's slots and weights equal the mapping's.
+                fused_weights, fused_slots = _route_topk(
+                    logits, profile.top_k, route_remap
+                )
+                assert torch.equal(fused_slots, slots)
+                assert torch.equal(fused_weights, weights)
 
-        def run(name, topk_ids):
+        def run(name, topk_ids, topk_weights=None):
             return kernel_moe_apply(
                 plans[name],
                 x,
                 layers[name],
                 x.new_empty((count, 0)),
-                topk_weights=weights,
+                topk_weights=weights if topk_weights is None else topk_weights,
                 topk_ids=topk_ids,
                 num_tokens_global=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
@@ -1158,13 +1219,22 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         refresh(0)
         torch.cuda.synchronize()
         dist.barrier()
+        def run_placed():
+            if route_remap is None:
+                return run("placed", slots)
+            # The router's top-k writing the slots, then Petit.
+            fused_weights, fused_slots = _route_topk(
+                logits, profile.top_k, route_remap
+            )
+            return run("placed", fused_slots, fused_weights)
+
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = run("placed", slots)
+            captured = run_placed()
         for step in (0, 1, 2):
             refresh(step)
             trivial = run("trivial", ids).clone()
-            placed = run("placed", slots).clone()
+            placed = run_placed().clone()
             graph.replay()
             replayed = captured.clone()
             torch.cuda.synchronize()
@@ -1520,11 +1590,21 @@ _PETIT_SWITCHES = {
     "ahead": ("launch", "kPushListsAheadMaxTokens"),  # PUSH_LISTS_AHEAD row bound
     "policy": ("launch", "kWeightPolicyMaxTokens"),  # WEIGHT_POLICY row bound
     "reducers": ("launch", "kCombineReducers"),  # COMBINE_REDUCERS count
+    # Not Petit's: TokenSpeed's router (TOKENSPEED_DSV41_ROUTER_FUSED_REMAP).
+    "fused_remap": ("router", "fused_remap"),
 }
+# TOKENSPEED_DSV41_ROUTER_FUSED_REMAP, read from the environment as
+# DeepseekV4MoE reads it when a layer is built: the tests that route through
+# the router's top-k (the permuted placement test, the soak) then take Petit's
+# slot ids from the top-k's own launch (moe_topk's route_remap) and put Petit
+# on the top-k's stream with the shared expert's work forked beside it.
+_ROUTER = SimpleNamespace(
+    fused_remap=os.environ.get("TOKENSPEED_DSV41_ROUTER_FUSED_REMAP", "0") == "1"
+)
 
 
 def _switch_owners(module) -> dict:
-    return {"launch": module, "caller": petit}
+    return {"launch": module, "caller": petit, "router": _ROUTER}
 
 
 def _switches(module, fields=tuple(_PETIT_SWITCHES)) -> dict:
@@ -1566,6 +1646,8 @@ def _decode_variants(capacity: int) -> dict:
         ahead=0,
         policy=0,
         reducers=0,
+        # The router's (these variants' routes are precomputed: no effect).
+        fused_remap=False,
     )
     # The served decode set f12pdli, and the fused combine with vLLM's
     # finish handoff (TOKENSPEED_PETIT_FUSED_COMBINE=2).
@@ -2133,6 +2215,14 @@ def test_distributed_petit_graph_soak(variant):
     call of the replay must equal its first call bit for bit. A rank without a
     finished replay for PETIT_SOAK_STALL seconds (default 180) dumps a peer's
     stacks, queues and pending AQL packets to PETIT_SOAK_DUMP_DIR and exits 3.
+
+    With TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 (``_ROUTER``) each target call of a
+    captured graph is served as that switch serves it: the shared expert's
+    branch forks before the router, the router's top-k (router logits whose
+    top-k is the drawn routes) writes Petit's slots in its own launch on the
+    capturing stream (the replicated target's tables and salt; without a
+    placement no remap), and Petit follows it there while the GEMM runs on the
+    forked stream.
     """
     import random
     import threading
@@ -2218,6 +2308,7 @@ def test_distributed_petit_graph_soak(variant):
     target, draft = _PROFILES[target_name], _PROFILES["dsv41_flash_dspark"]
     routed = {"target": _PROFILES[_LOGICAL_PROFILE.get(target_name, target_name)], "draft": draft}
     to_slots = {"draft": lambda ids: ids}
+    route_remap = None  # the target's, under _ROUTER.fused_remap
     slot_experts = None
     if routed["target"] is target:
         to_slots["target"] = lambda ids: ids
@@ -2228,6 +2319,8 @@ def test_distributed_petit_graph_soak(variant):
         tables = _replica_tables(slot_experts, routed["target"].experts, device)
         salt = replica_hash_salt(3, rank)
         to_slots["target"] = lambda ids: dispatch_topk_ids_hashed(ids, tables, salt)
+        if _ROUTER.fused_remap:
+            route_remap = (tables, salt)
         if rank == 0:
             print(f"[soak] {variant} target {target_name}: {target.experts} slots, "
                   f"replicas {torch.bincount(slot_experts.long()).tolist()}", flush=True)
@@ -2307,6 +2400,17 @@ def test_distributed_petit_graph_soak(variant):
                 has_hot = (ids == hot).any(dim=1)
                 ids[:, -1] = torch.where(has_hot, ids[:, -1], torch.full_like(ids[:, -1], hot))
             draws.append((ids.contiguous(), weights))
+            if name == "target" and _ROUTER.fused_remap:
+                # The router's logits for the draw (its slots and weights are
+                # the fused top-k's, in the graph).
+                return [
+                    (
+                        to_slots[name](i).contiguous(),
+                        w,
+                        _route_logits(i, profile.experts),
+                    )
+                    for i, w in draws
+                ]
             return [(to_slots[name](i).contiguous(), w) for i, w in draws]
 
         graphs = []
@@ -2325,14 +2429,38 @@ def test_distributed_petit_graph_soak(variant):
                 "bank": bank("target", padded_rows),
                 "dbank": bank("draft", draft_rows),
             }
-            g["ids"], g["weights"] = (t.clone() for t in g["bank"][0])
+            g["ids"], g["weights"] = (t.clone() for t in g["bank"][0][:2])
             g["dids"], g["dweights"] = (t.clone() for t in g["dbank"][0])
+            if _ROUTER.fused_remap:
+                g["logits"] = g["bank"][0][2].clone()
             rows_max = max(padded_sizes)
 
             def body(g=g, rows_max=rows_max, n_target=n_target, n_draft=n_draft):
                 outs, sink = [], None
                 main = torch.cuda.current_stream(device)
                 for _ in range(n_target):
+                    if fork and _ROUTER.fused_remap:
+                        # The fork before the router; the top-k writing the
+                        # slots and Petit on the capturing stream.
+                        side.wait_stream(main)
+                        weights, ids = _route_topk(
+                            g["logits"], target.top_k, route_remap
+                        )
+                        with torch.cuda.stream(side):
+                            shared = g["x"] @ gemm_b
+                        outs.append(
+                            moe(
+                                "target",
+                                g["x"],
+                                ids,
+                                weights,
+                                g["rows"] * ws,
+                                rows_max,
+                            )
+                        )
+                        main.wait_stream(side)
+                        sink = shared if sink is None else sink + shared
+                        continue
                     if not fork:
                         outs.append(
                             moe("target", g["x"], g["ids"], g["weights"], g["rows"] * ws, rows_max)
@@ -2480,6 +2608,8 @@ def test_distributed_petit_graph_soak(variant):
             choice = rng.randrange(len(g["bank"]))
             g["ids"].copy_(g["bank"][choice][0])
             g["weights"].copy_(g["bank"][choice][1])
+            if _ROUTER.fused_remap:
+                g["logits"].copy_(g["bank"][choice][2])
             g["dids"].copy_(g["dbank"][choice][0])
             g["dweights"].copy_(g["dbank"][choice][1])
             pair[0].fill_(live)
