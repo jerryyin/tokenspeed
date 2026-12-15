@@ -42,7 +42,19 @@ objectives, as vLLM's static DeepSeek V4.1 plan does (``akr_eplb_plan --mode
 ``--synthetic-lognormal SIGMA`` plans a lognormal per-expert load instead, to
 size a placement's effect before any load is recorded. ``--evaluate PLAN.pt``
 weighs a given placement (an ``--out`` file, e.g. one planned from another
-load) on the load instead of deriving one. ``--compare-records DIR`` sets a
+load) on the load instead of deriving one; ``--evaluate PLAN.npz`` weighs a
+vLLM ``amd_kernels.expert_perm`` plan (``phys2log`` per backbone layer, slots
+``8 * S`` with replicas, each expert's load split evenly over its replicas as
+vLLM's per-route hash does on average). ``--json`` rows carry each rank's
+routes (``rank_loads_before``/``_after``) and its hottest slot's routes
+(``rank_hottest_before``/``_after``), the per-rank terms of a stage-two cost.
+
+``--hot-weight W`` (a permutation planned with ``--objectives 2d`` or
+``decode``) refines the derived placement for a stage-two cost in which a
+rank's hottest expert costs ``W`` times its routes on top of the rank's
+routes (``refine_hot_expert``): Gluon Petit's decode stage two ends later on
+the rank holding a layer's hottest expert than its routes alone say.
+``--compare-records DIR`` sets a
 second record set beside the first: per layer whether both name the same
 busiest rank under the placements they were counted with, and the correlation
 of their rank loads (how well one load stands for the other).
@@ -68,7 +80,6 @@ import torch
 
 from tokenspeed.runtime.moe.eplb_algorithms import EplbAlgorithm
 from tokenspeed.runtime.moe.placement_maps import compute_placement_maps
-
 
 # --objectives, as vLLM's akr_eplb_plan names its modes.
 OBJECTIVES = ("all", "2d", "decode")
@@ -99,8 +110,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--evaluate",
         type=Path,
         metavar="PLAN.pt",
-        help="Weigh this physical_to_logical_map (an --out file) on the load "
-        "instead of deriving one with --algorithm.",
+        help="Weigh this physical_to_logical_map (an --out file, or a vLLM "
+        "expert_perm .npz with phys2log and layer_ids) on the load instead of "
+        "deriving one with --algorithm.",
     )
     parser.add_argument(
         "--compare-records",
@@ -141,6 +153,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--init-expert-location.",
     )
     parser.add_argument(
+        "--hot-weight",
+        type=float,
+        default=0.0,
+        metavar="W",
+        help="Refine the derived permutation by pairwise exchanges for the "
+        "decode cost routes + W x the rank's hottest expert's routes "
+        "(refine_hot_expert; --objectives 2d or decode, no replicas); 0 "
+        "leaves the algorithm's placement.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the per-layer rows and the summary as one JSON object.",
@@ -174,6 +196,10 @@ class LayerBalance:
     busiest_before: int = 0
     busiest_after: int = 0
     routes: int = 0
+    rank_loads_before: tuple[float, ...] = ()
+    rank_loads_after: tuple[float, ...] = ()
+    rank_hottest_before: tuple[float, ...] = ()
+    rank_hottest_after: tuple[float, ...] = ()
 
 
 def rank_loads(
@@ -186,6 +212,163 @@ def rank_loads(
     )
     per_slot = (logical / replicas.clamp_min(1)).gather(1, physical_to_logical.long())
     return per_slot.view(logical.shape[0], ep_size, -1).sum(-1)
+
+
+def rank_hottest(
+    logical_count: torch.Tensor, physical_to_logical: torch.Tensor, ep_size: int
+) -> torch.Tensor:
+    """``[layers, ep_size]`` routes of each rank's hottest slot.
+
+    A slot's routes are its expert's split evenly over the expert's slots.
+    """
+    logical = logical_count.double()
+    replicas = torch.zeros_like(logical).scatter_add_(
+        1, physical_to_logical.long(), torch.ones_like(physical_to_logical).double()
+    )
+    per_slot = (logical / replicas.clamp_min(1)).gather(1, physical_to_logical.long())
+    return per_slot.view(logical.shape[0], ep_size, -1).max(-1).values
+
+
+def vllm_plan_map(path: Path, layers: int, experts: int) -> torch.Tensor:
+    """A vLLM ``amd_kernels.expert_perm`` plan (``phys2log [L, world * S]``,
+    ``layer_ids [L]``) as a ``[layers, world * S]`` physical_to_logical_map of
+    the backbone layers, in layer order (MoE layer ``i`` is the plan's
+    ``layer_ids`` entry ``i``, sorted)."""
+    import numpy as np
+
+    with np.load(path, allow_pickle=False) as plan:
+        phys2log = np.asarray(plan["phys2log"])
+        layer_ids = np.asarray(plan["layer_ids"])
+    if (
+        phys2log.ndim != 2
+        or len(layer_ids) != phys2log.shape[0]
+        or phys2log.shape[0] != layers
+    ):
+        raise SystemExit(
+            f"{path}: a phys2log of {phys2log.shape} for {len(layer_ids)} layers "
+            f"does not fit {layers} MoE layers"
+        )
+    if phys2log.min() < 0 or phys2log.max() >= experts:
+        raise SystemExit(f"{path}: logical ids outside 0..{experts - 1}")
+    order = np.argsort(layer_ids, kind="stable")
+    return torch.from_numpy(phys2log[order].astype(np.int64))
+
+
+def _hot_score(costs: torch.Tensor) -> tuple[float, float]:
+    """The objective ``refine_hot_expert`` lowers, from ``[K, R]`` rank costs:
+    the worst kind's busiest rank cost over its mean rank cost, then the sum
+    of that ratio over the kinds."""
+    ratios = costs.max(-1).values / costs.mean(-1)
+    return float(ratios.max()), float(ratios.sum())
+
+
+def refine_hot_expert(
+    planned: torch.Tensor,
+    physical_to_logical: torch.Tensor,
+    ep_size: int,
+    hot_weight: float,
+    max_exchanges: int = 400,
+) -> torch.Tensor:
+    """Per layer, exchange experts between ranks while it lowers ``_hot_score``.
+
+    The cost of a rank under the first objective (decode-only steps) is its
+    share of the routes plus ``hot_weight`` x the share of its hottest expert;
+    under the other objectives its share of their routes alone. Each exchange
+    is the best swap (lowest score, then lowest sum of ratios; ties: lower
+    rank, slot) of an expert on the worst objective's busiest rank with an
+    expert on another rank that leaves every other objective's busiest rank
+    over its mean rank no higher than under the given placement (the
+    prefill-carrying steps keep their balance), so the result is
+    deterministic for equal inputs and never scores worse than the given
+    placement.
+
+    Args:
+        planned: ``[K, layers, logical]`` (or ``[layers, logical]``) loads.
+        physical_to_logical: ``[layers, logical]`` permutation to refine.
+        ep_size: Ranks; each holds a contiguous run of slots.
+        hot_weight: ``W`` above.
+        max_exchanges: Exchanges at most per layer.
+
+    Returns:
+        The refined ``[layers, logical]`` permutation, each rank's slots in
+        ascending logical id.
+    """
+    from tokenspeed.runtime.moe.eplb_algorithms.vector_lpt import (
+        normalised_objectives,
+    )
+
+    load = planned if planned.ndim == 3 else planned.unsqueeze(0)
+    layers, slots = physical_to_logical.shape
+    if slots != load.shape[-1]:
+        raise SystemExit("--hot-weight refines a permutation (no redundant experts)")
+    per_rank = slots // ep_size
+    weight = torch.zeros(load.shape[0], dtype=torch.float64)
+    weight[0] = hot_weight
+    rows = []
+    for layer in range(layers):
+        share = torch.tensor(normalised_objectives(load[:, layer]), dtype=torch.float64)
+        held = physical_to_logical[layer].view(ep_size, per_rank).clone()
+
+        def costs_of(held):
+            sums = share[:, held].sum(-1)  # [K, R]
+            hot = share[0, held].max(-1).values  # [R]
+            return sums + weight[:, None] * hot[None, :], sums, hot
+
+        costs, sums, hot = costs_of(held)
+        best = _hot_score(costs)
+        # the other objectives' ratios may not rise above the given placement's
+        cap = (costs.max(-1).values / costs.mean(-1))[1:] + 1e-12
+        for _ in range(max_exchanges):
+            ratios = costs.max(-1).values / costs.mean(-1)
+            kind = int(torch.argmax(ratios))
+            busiest = int(torch.argmax(costs[kind]))
+            eb = held[busiest]
+            top_b = share[0, eb].topk(2).values
+            excl_b = torch.where(
+                share[0, eb] >= top_b[0], top_b[1], top_b[0]
+            )  # its hottest without slot i
+            found = None
+            for other in range(ep_size):
+                if other == busiest:
+                    continue
+                fo = held[other]
+                top_o = share[0, fo].topk(2).values
+                excl_o = torch.where(share[0, fo] >= top_o[0], top_o[1], top_o[0])
+                delta = share[:, fo][:, None, :] - share[:, eb][:, :, None]  # [K, i, j]
+                hot_b = torch.maximum(excl_b[:, None], share[0, fo][None, :])
+                hot_o = torch.maximum(excl_o[None, :], share[0, eb][:, None])
+                cost_b = (
+                    sums[:, busiest, None, None] + delta + weight[:, None, None] * hot_b
+                )
+                cost_o = (
+                    sums[:, other, None, None] - delta + weight[:, None, None] * hot_o
+                )
+                keep = [r for r in range(ep_size) if r not in (busiest, other)]
+                rest = costs[:, keep]
+                top = torch.maximum(cost_b, cost_o)
+                if keep:
+                    top = torch.maximum(rest.max(-1).values[:, None, None], top)
+                mean = (rest.sum(-1)[:, None, None] + cost_b + cost_o) / ep_size
+                ratio = top / mean
+                score, total = ratio.max(0).values, ratio.sum(0)
+                if ratio.shape[0] > 1:
+                    over = (ratio[1:] > cap[:, None, None]).any(0)
+                    score = torch.where(
+                        over, torch.full_like(score, float("inf")), score
+                    )
+                flat = int(torch.argmin(score * 1e6 + total))
+                i, j = divmod(flat, per_rank)
+                cand = (float(score[i, j]), float(total[i, j]))
+                if cand < best and (found is None or cand < found[0]):
+                    found = (cand, i, other, j)
+            if found is None:
+                break
+            best, i, other, j = found
+            e, f = int(held[busiest, i]), int(held[other, j])
+            held[busiest, i], held[other, j] = f, e
+            costs, sums, hot = costs_of(held)
+        rows.append(held.sort(-1).values.reshape(-1))
+    return torch.stack(rows).to(torch.int64)
 
 
 def permutation_bound(logical_count: torch.Tensor, ep_size: int) -> torch.Tensor:
@@ -212,6 +395,10 @@ def balance(
 
     before_ratio, before_rank = busiest_over_mean(before)
     after_ratio, after_rank = busiest_over_mean(after)
+    loads_before = rank_loads(logical_count, before, ep_size).tolist()
+    loads_after = rank_loads(logical_count, after, ep_size).tolist()
+    hot_before = rank_hottest(logical_count, before, ep_size).tolist()
+    hot_after = rank_hottest(logical_count, after, ep_size).tolist()
 
     permutes = after.shape[1] == logical_count.shape[1]
     bound = (
@@ -224,9 +411,20 @@ def balance(
     routes = logical_count.sum(-1).tolist()
     return [
         LayerBalance(
-            layer, float(b), float(a), float(lb), float(h), int(rb), int(ra), int(n)
+            layer,
+            float(b),
+            float(a),
+            float(lb),
+            float(h),
+            int(rb),
+            int(ra),
+            int(n),
+            tuple(lob),
+            tuple(loa),
+            tuple(hb),
+            tuple(ha),
         )
-        for layer, (b, a, lb, h, rb, ra, n) in enumerate(
+        for layer, (b, a, lb, h, rb, ra, n, lob, loa, hb, ha) in enumerate(
             zip(
                 before_ratio.tolist(),
                 after_ratio.tolist(),
@@ -235,6 +433,10 @@ def balance(
                 before_rank.tolist(),
                 after_rank.tolist(),
                 routes,
+                loads_before,
+                loads_after,
+                hot_before,
+                hot_after,
             )
         )
     ]
@@ -401,8 +603,13 @@ def run(args: argparse.Namespace) -> int:
         before = torch.arange(args.experts).repeat(args.layers, 1)
     num_physical = logical_count.shape[-1] + args.redundant_experts
     start = time.perf_counter()
-    if args.evaluate is not None:
+    if args.evaluate is not None and args.evaluate.suffix == ".npz":
+        after = vllm_plan_map(
+            args.evaluate, logical_count.shape[0], logical_count.shape[-1]
+        )
+    elif args.evaluate is not None:
         after = torch.load(args.evaluate, weights_only=True)["physical_to_logical_map"]
+    if args.evaluate is not None:
         if after.shape[0] != logical_count.shape[0] or after.shape[1] % ep_size:
             raise SystemExit(
                 f"{args.evaluate}: a [{after.shape[0]}, {after.shape[1]}] map does not fit "
@@ -417,11 +624,21 @@ def run(args: argparse.Namespace) -> int:
             num_nodes=1,
             algorithm=EplbAlgorithm[args.algorithm],
         )
+    if args.hot_weight:
+        if args.evaluate is not None or args.objectives == "all":
+            raise SystemExit(
+                "--hot-weight refines a derived placement planned with "
+                "--objectives 2d or decode"
+            )
+        after = refine_hot_expert(
+            planned, after.to(torch.int64), ep_size, args.hot_weight
+        )
     seconds = time.perf_counter() - start
     rows = balance(logical_count, before, after, ep_size)
     summary = summarize(rows) | {
         "plan_seconds": seconds,
         "objectives": args.objectives,
+        "hot_weight": args.hot_weight,
     }
     per_kind = objective_balance(merged, before, after, ep_size)
     agreeing = None

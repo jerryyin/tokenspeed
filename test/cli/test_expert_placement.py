@@ -365,3 +365,114 @@ def test_two_objectives_need_records_split_by_step_kind(tmp_path, capsys):
                 "2d",
             ]
         )
+
+
+def test_rows_carry_rank_loads_and_a_vllm_plan_is_weighed(tmp_path, capsys):
+    # 1 layer, 4 experts over EP2: decode routes 6, 2, 1, 1; prefill 1, 1, 4, 4.
+    decode = [torch.tensor([[3, 1, 1, 0]]), torch.tensor([[3, 1, 0, 1]])]
+    prefill = [torch.tensor([[1, 0, 2, 2]]), torch.tensor([[0, 1, 2, 2]])]
+    (tmp_path / "records").mkdir()
+    _write_split_records(tmp_path / "records", decode, prefill)
+    # vLLM's amd_kernels.expert_perm format: S = 3 slots a rank, experts 0
+    # and 2 replicated once (one replica on each rank).
+    plan = tmp_path / "plan.npz"
+    np = pytest.importorskip("numpy")
+    np.savez(plan, phys2log=np.array([[0, 1, 2, 0, 3, 2]]), layer_ids=np.array([0]))
+    report = json.loads(
+        _run(
+            capsys,
+            "--records",
+            str(tmp_path / "records"),
+            "--evaluate",
+            str(plan),
+            "--json",
+        )
+    )
+    (row,) = report["step_kinds"]["decode"]["rows"]
+    # Trivial: ranks {0, 1} and {2, 3}; the plan splits experts 0 and 2 evenly.
+    assert row["rank_loads_before"] == [8.0, 2.0]
+    assert row["rank_hottest_before"] == [6.0, 1.0]
+    assert row["rank_loads_after"] == [5.5, 4.5]
+    assert row["rank_hottest_after"] == [3.0, 3.0]
+    assert row["after"] == pytest.approx(5.5 / 5.0)
+    # A plan of other layers than the records' is refused.
+    np.savez(plan, phys2log=np.array([[0, 1, 2, 3]] * 2), layer_ids=np.array([0, 1]))
+    with pytest.raises(SystemExit, match="does not fit 1 MoE layers"):
+        expert_placement.main(
+            ["--records", str(tmp_path / "records"), "--evaluate", str(plan)]
+        )
+
+
+def _hot_cost_ratio(row, weight):
+    costs = [
+        load + weight * hot
+        for load, hot in zip(row["rank_loads_after"], row["rank_hottest_after"])
+    ]
+    return max(costs) / (sum(costs) / len(costs))
+
+
+def test_hot_weight_refines_the_rank_holding_the_hottest_expert(tmp_path, capsys):
+    # 1 layer, 8 experts over EP2, decode routes 30, 14, 12, 10, 10, 10, 8, 6;
+    # prefill spread evenly. Vector LPT gives the hot expert's rank 30, 10,
+    # 10, 6 (56 routes): costing the hot expert again its routes (W = 1), the
+    # refinement moves an 8 there for a 10 (54 routes, cost 84 against 60).
+    decode = [
+        torch.tensor([[15, 7, 6, 5, 5, 5, 4, 3]]),
+        torch.tensor([[15, 7, 6, 5, 5, 5, 4, 3]]),
+    ]
+    prefill = [torch.full((1, 8), 3), torch.full((1, 8), 3)]
+    (tmp_path / "records").mkdir()
+    _write_split_records(tmp_path / "records", decode, prefill)
+    common = ["--records", str(tmp_path / "records"), "--algorithm", "vector_lpt"]
+    base = json.loads(_run(capsys, *common, "--objectives", "2d", "--json"))
+    refined = json.loads(
+        _run(
+            capsys,
+            *common,
+            "--objectives",
+            "2d",
+            "--hot-weight",
+            "1.0",
+            "--json",
+            "--out",
+            str(tmp_path / "plan.pt"),
+        )
+    )
+    (base_row,) = base["step_kinds"]["decode"]["rows"]
+    (row,) = refined["step_kinds"]["decode"]["rows"]
+    assert refined["summary"]["hot_weight"] == 1.0
+    assert _hot_cost_ratio(row, 1.0) < _hot_cost_ratio(base_row, 1.0)
+    # the hot expert's rank holds less of the other routes than routes alone give
+    assert _hot_cost_ratio(base_row, 1.0) == pytest.approx(86 / 72)
+    assert _hot_cost_ratio(row, 1.0) == pytest.approx(84 / 72)
+    # the prefill-carrying steps' balance is never given up for it
+    (base_prefill,) = base["step_kinds"]["prefill"]["rows"]
+    (prefill_row,) = refined["step_kinds"]["prefill"]["rows"]
+    assert prefill_row["after"] <= base_prefill["after"] + 1e-12
+    hot_rank = row["rank_hottest_after"].index(30.0)
+    assert row["rank_loads_after"][hot_rank] == 54.0
+    pinned = torch.load(tmp_path / "plan.pt", weights_only=True)[
+        "physical_to_logical_map"
+    ]
+    assert sorted(pinned[0].tolist()) == list(range(8))
+    # deterministic: the same records give the same plan
+    _run(
+        capsys,
+        *common,
+        "--objectives",
+        "2d",
+        "--hot-weight",
+        "1.0",
+        "--out",
+        str(tmp_path / "again.pt"),
+    )
+    again = torch.load(tmp_path / "again.pt", weights_only=True)[
+        "physical_to_logical_map"
+    ]
+    assert torch.equal(pinned, again)
+    for extra in (["--objectives", "all"], ["--evaluate", str(tmp_path / "plan.pt")]):
+        argv = ["--records", str(tmp_path / "records"), "--hot-weight", "1.0", *extra]
+        if "--evaluate" not in extra:
+            argv += ["--algorithm", "vector_lpt"]
+        with pytest.raises(SystemExit, match="--objectives 2d or decode"):
+            expert_placement.main(argv)
