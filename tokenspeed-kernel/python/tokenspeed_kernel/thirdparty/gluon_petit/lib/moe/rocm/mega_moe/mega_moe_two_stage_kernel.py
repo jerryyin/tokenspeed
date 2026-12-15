@@ -1330,7 +1330,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         other) is not waited for. Counting CTAs, the rank's finish needed
         all of the launch's CTAs resident at once, the launch's CTAs fill
         every CU, and the waits of the two kernels then held each other on
-        that rank and the collective on every rank (r6-petit2).
+        that rank and the collective on every rank.
 
         The call's epoch comes from this CTA's own dispatch entry count (the
         value its TokenDispatch.Run took the epoch from), not from the rank's

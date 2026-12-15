@@ -74,6 +74,20 @@ class MegaMoEParams:
     logical_inter_dim: int = 0
 
 
+def _rows_switch(name: str) -> int | None:
+    """A row-bound switch read once at import: None when ``name`` is unset,
+    else its value (empty: 0); a negative value is refused. A decode mode's
+    switch resolves None to its configuration's default
+    (``_decode_mode_bound``); an opt-in one reads it as 0."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = int(raw or 0)
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0; got {value}")
+    return value
+
+
 def _stage2_m64_max_tokens() -> int:
     """``TOKENSPEED_PETIT_STAGE2_M64=N`` (read once at import): calls of at
     most N rows a rank launch stage 2 pairing each expert's adjacent 32-row
@@ -81,30 +95,25 @@ def _stage2_m64_max_tokens() -> int:
     rows of an expert instead of once per 32. Stage 1 and the combine keep
     their configs; the outputs are bit-identical. Unset or 0 (the default)
     launches exactly the old kernels on every call."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_M64", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_STAGE2_M64 must be >= 0; got {value}")
-    return value
+    return _rows_switch("TOKENSPEED_PETIT_STAGE2_M64") or 0
 
 
 kStage2M64MaxTokens = _stage2_m64_max_tokens()
 
 
 # Petit's decode modes (TOKENSPEED_PETIT_FUSED_STAGE2,
-# TOKENSPEED_PETIT_PIPELINED_DISPATCH and TOKENSPEED_PETIT_LOGICAL_INTER here;
-# TOKENSPEED_PETIT_DIRECT_ROUTES and
-# TOKENSPEED_PETIT_FUSED_QUANT in the TokenSpeed caller) are on together by
-# default for calls of up to this many rows a rank where they were benched
-# and served: DeepSeek V4.1 Flash's experts (5,120 hidden, the intermediate
-# padded to 2,560; the target's 384 experts top 6 and its DSpark draft's 128
-# top 3) at 8 ranks. Each is bit-exact against the old kernels. Every other
-# model and rank count keeps the old kernels unless its variable is set.
-# TOKENSPEED_PETIT_STAGE2_SHARE_W2 and TOKENSPEED_PETIT_WEIGHT_POLICY (row
-# bounds of the fused stage two) take the same default, and
-# TOKENSPEED_PETIT_COMBINE_ZERO_FILLER is on by default for the same
-# configurations (``CombineZeroFillerOn``): served together with the decode
-# modes for an hour without a hang, each bit-exact, the two row bounds
-# benched lower; 0 restores each old path.
+# TOKENSPEED_PETIT_PIPELINED_DISPATCH, TOKENSPEED_PETIT_LOGICAL_INTER,
+# TOKENSPEED_PETIT_STAGE2_SHARE_W2 and TOKENSPEED_PETIT_WEIGHT_POLICY here;
+# TOKENSPEED_PETIT_DIRECT_ROUTES and TOKENSPEED_PETIT_FUSED_QUANT in the
+# TokenSpeed caller) are on together by default for calls of up to this many
+# rows a rank of the configurations ``DecodeModesDefault`` names: DeepSeek
+# V4.1 Flash's experts (5,120 hidden, the intermediate padded to 2,560; the
+# target's 384 experts top 6, its 416 slots with 32 replicas and its DSpark
+# draft's 128 top 3) at 8 ranks. TOKENSPEED_PETIT_COMBINE_ZERO_FILLER is on
+# by default for the same configurations at every row count
+# (``CombineZeroFillerOn``). Each is bit-exact against the old kernels, and
+# a set variable decides alone (0 restores its old path). Every other model
+# and rank count keeps the old kernels unless its variable is set.
 kDecodeModesDefaultRows = 1024
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -127,18 +136,6 @@ def DecodeModesDefaultRows(config) -> int:
     return 0
 
 
-def _decode_mode_rows(name: str) -> int | None:
-    """A decode-mode row bound read once at import: None when ``name`` is
-    unset (the configuration's default), else its value (empty: 0)."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return None
-    value = int(raw or 0)
-    if value < 0:
-        raise ValueError(f"{name} must be >= 0; got {value}")
-    return value
-
-
 def _decode_mode_bound(value, config) -> int:
     """A decode-mode switch's row bound for ``config``: its value, or unset
     (None) the configuration's default."""
@@ -156,7 +153,7 @@ def _fused_stage2_max_tokens() -> int | None:
     bit-identical; it takes precedence over TOKENSPEED_PETIT_STAGE2_M64.
     Unset, the decode modes' default (``DecodeModesDefaultRows``); 0 launches
     exactly the old kernels."""
-    return _decode_mode_rows("TOKENSPEED_PETIT_FUSED_STAGE2")
+    return _rows_switch("TOKENSPEED_PETIT_FUSED_STAGE2")
 
 
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
@@ -263,7 +260,7 @@ def _pipelined_dispatch_max_tokens() -> int | None:
     bit-identical (the same bytes to the same pool rows' sets, the same
     arrival bits). Unset, the decode modes' default
     (``DecodeModesDefaultRows``); 0 launches exactly the old kernels."""
-    return _decode_mode_rows("TOKENSPEED_PETIT_PIPELINED_DISPATCH")
+    return _rows_switch("TOKENSPEED_PETIT_PIPELINED_DISPATCH")
 
 
 kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
@@ -282,7 +279,7 @@ def _logical_inter_max_tokens() -> int | None:
     It applies to whichever stage-1, stage-2 or fused launch the call makes.
     Unset, the decode modes' default (``DecodeModesDefaultRows``); 0 launches
     exactly the old kernels."""
-    return _decode_mode_rows("TOKENSPEED_PETIT_LOGICAL_INTER")
+    return _rows_switch("TOKENSPEED_PETIT_LOGICAL_INTER")
 
 
 kLogicalInterMaxTokens = _logical_inter_max_tokens()
@@ -299,7 +296,7 @@ def _stage2_share_w2_max_tokens() -> int | None:
     expert's last single block runs the one-block ticket. Outputs are
     bit-identical. Unset, the decode modes' default
     (``DecodeModesDefaultRows``); 0 launches exactly the old kernels."""
-    return _decode_mode_rows("TOKENSPEED_PETIT_STAGE2_SHARE_W2")
+    return _rows_switch("TOKENSPEED_PETIT_STAGE2_SHARE_W2")
 
 
 kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
@@ -312,17 +309,11 @@ def _push_lists_ahead_max_tokens() -> int:
     the next list's first routes load as the current list's rows start and
     its first row before the current list's stores drain, so a list's drain
     and arrival bits overlap the next list's first loads instead of
-    preceding them (r5-petit2 section 8 item 4). A list that gives the
-    producer no rows is skipped (it stored nothing and its arrival bits were
-    0). Outputs are bit-identical (the same bytes to the same pool rows, the
-    same arrival bits). Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", "0") or 0)
-    if value < 0:
-        raise ValueError(
-            f"TOKENSPEED_PETIT_PUSH_LISTS_AHEAD must be >= 0; got {value}"
-        )
-    return value
+    preceding them. A list that gives the producer no rows is skipped (it
+    stored nothing and its arrival bits were 0). Outputs are bit-identical
+    (the same bytes to the same pool rows, the same arrival bits). Unset or
+    0 (the default) launches exactly the old kernels."""
+    return _rows_switch("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD") or 0
 
 
 kPushListsAheadMaxTokens = _push_lists_ahead_max_tokens()
@@ -343,7 +334,7 @@ def _weight_policy_max_tokens() -> int | None:
     bit-identical (only the loads' cache bits differ). Unset, the decode
     modes' default (``DecodeModesDefaultRows``); 0 launches exactly the old
     kernels."""
-    return _decode_mode_rows("TOKENSPEED_PETIT_WEIGHT_POLICY")
+    return _rows_switch("TOKENSPEED_PETIT_WEIGHT_POLICY")
 
 
 kWeightPolicyMaxTokens = _weight_policy_max_tokens()
@@ -674,11 +665,10 @@ class MegaMoESolutionAdapter:
         return kCombineReducers if self.FinishCombine(num_tokens) else 0
 
     def CombineZeroFiller(self, num_tokens, reduce_routes):
-        """Whether a call's combine zeroes a padded replay's filler rows
-        (``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1``, or unset the decode
-        modes' configurations, ``CombineZeroFillerOn``): every call that sums
-        its tokens' routes, fused or not, at any row count (eager calls run
-        at (1, 1), where there are none)."""
+        """Whether a call's combine zeroes a padded replay's filler rows:
+        every call that sums its tokens' routes, fused or not, where
+        ``CombineZeroFillerOn`` holds for this configuration (whatever the
+        row count)."""
         C = self.Config
         on = CombineZeroFillerOn(
             kCombineZeroFiller, C.kNumRanks, C.kHiddenSize, C.kInterDim
@@ -902,6 +892,15 @@ def _MegaMoESolution(solution_id):
     return MegaMoESolutionAdapter(solution)
 
 
+def _RegisteredSolution(solution_id):
+    """The adapter of a registered solution, for the queries below; raises
+    ValueError for any other solution id."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter
+
+
 def MegaMoECompute(params, solution_id, compile_only):
     """Launch MegaMoE, or with ``compile_only`` compile its kernels only."""
     adapter = _MegaMoESolution(int(solution_id))
@@ -936,9 +935,7 @@ def MegaMoETracePingRun(solution_id, workspace, rank, phase, seq_base, stream=No
 
 def MegaMoEStage1Tile(solution_id, num_tokens):
     """Name the stage-1 tile one rank launches for ``num_tokens`` rows."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     m64, w8 = adapter.Stage1Tile(int(num_tokens))
     return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
 
@@ -950,9 +947,7 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     TOKENSPEED_PETIT_FUSED_COMBINE=1), ``fused_finish`` (the combine too, with
     vLLM's finish handoff, TOKENSPEED_PETIT_FUSED_COMBINE=2), ``m64`` (an expert's adjacent 32-row
     blocks paired, TOKENSPEED_PETIT_STAGE2_M64) or ``m32``."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     if adapter.FinishCombine(int(num_tokens)):
         return "fused_finish"
     if adapter.FusedCombine(int(num_tokens)):
@@ -966,9 +961,7 @@ def MegaMoEStage2ShareW2(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows shares W2 across two
     blocks of an expert in its fused stage two
     (TOKENSPEED_PETIT_STAGE2_SHARE_W2)."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.ShareW2(int(num_tokens))
 
 
@@ -976,18 +969,14 @@ def MegaMoEWeightPolicy(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows picks each ticket's
     weight-load cache policy from its expert's block count
     (TOKENSPEED_PETIT_WEIGHT_POLICY)."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.WeightPolicy(int(num_tokens))
 
 
 def MegaMoEPushListsAhead(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows pushes each producer's
     lists back to back (TOKENSPEED_PETIT_PUSH_LISTS_AHEAD)."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.PushListsAhead(int(num_tokens))
 
 
@@ -1007,9 +996,7 @@ def MegaMoECombineZeroFiller(num_ranks=None, hidden_size=None, inter_dim=None):
 def MegaMoEPipelinedDispatch(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows pushes its dispatch rows
     pipelined (TOKENSPEED_PETIT_PIPELINED_DISPATCH)."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.PipelinedDispatch(int(num_tokens))
 
 
@@ -1017,16 +1004,12 @@ def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
     """The intermediate columns one rank's call of ``num_tokens`` rows
     computes with weights of logical width ``logical_inter_dim``
     (TOKENSPEED_PETIT_LOGICAL_INTER), or 0 when it computes all of them."""
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.ComputeInterDim(int(num_tokens), int(logical_inter_dim))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):
-    adapter = _MegaMoESolution(int(solution_id))
-    if adapter is None:
-        raise ValueError("unsupported MegaMoE solution_id")
+    adapter = _RegisteredSolution(solution_id)
     return adapter.GetWorkspaceInfo(rank)
 
 
