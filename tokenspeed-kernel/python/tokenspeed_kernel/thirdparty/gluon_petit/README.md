@@ -14,8 +14,11 @@ use `tokenspeed-triton` and no separate Triton package is installed.
 
 The retained runtime supports the registered GFX950 MegaMoE configurations,
 including GPT-OSS 120B (EP8, 128 experts, top-4, 2880x3072, biased OpenAI
-SwiGLU), DeepSeek V4 (EP8, 384 experts, top-6, 7168x3072, bias-free SiLU), and
-Muse Spark (EP8, 256 experts, top-8, 4096x4096, bias-free SiLU).
+SwiGLU), DeepSeek V4 (EP8, 384 experts, top-6, 7168x3072, bias-free SiLU),
+Muse Spark (EP8, 256 experts, top-8, 4096x4096, bias-free SiLU), and DeepSeek
+V4.1 Flash (EP4 and EP8, 384 experts top-6 and its DSpark draft's 128 top-3,
+5120x2560 with the intermediate zero-padded from 2,304, SiLU clamped at 10;
+at EP8 also 416 slots: the 384 experts with 32 replicas).
 The HIP VMM binding is compiled on first use through
 `torch.utils.cpp_extension`, so a ROCm development environment is required.
 
@@ -30,7 +33,13 @@ when selecting a kernel plan.
 Select the backend with both `--moe-backend gluon_petit` and
 `--all2all-backend gluon_petit`. It requires one GFX950 node, EP8/TP1 (EP4/TP1
 is also accepted for the DeepSeek V4.1 Flash and DSpark geometries), BF16 model
-activations, serialized MXFP4 expert weights, and trivial expert placement. Its
+activations, serialized MXFP4 expert weights, and trivial expert placement
+unless the model maps each route to its slot before the call: DeepSeek V4.1
+serves a static permutation of its routed experts (`--init-expert-location`,
+its draft's `--init-draft-expert-location`) and, at EP8, 32 redundant
+experts (`--ep-num-redundant-experts 32`, each route taking a replica by
+vLLM's per-route hash, `dispatch_topk_ids_hashed`); online EPLB is not
+supported. Its
 workspace is sized for the most tokens one rank sends per call (the
 `persistent_max_num_tokens_per_gpu` plan field), up to the largest capacity the
 workspace layout allows for the profile and EP size (see Workspace addressing).
@@ -47,6 +56,27 @@ at about 50K tokens of context, EP4 decodes faster than TP4 at batch 32 and
 above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
+
+## Kernel switches
+
+The launch module (`lib/moe/rocm/mega_moe.py`) reads its `TOKENSPEED_PETIT_*`
+switches once at import, each documented by its reader there; TokenSpeed's
+caller (`tokenspeed_kernel.ops.moe.gluon`) reads
+`TOKENSPEED_PETIT_DIRECT_ROUTES` and `TOKENSPEED_PETIT_FUSED_QUANT`. Every
+switch is bit-exact against the path it replaces. For the configurations
+`DecodeModesDefault` names (DeepSeek V4.1 Flash's experts at EP8) the decode
+modes are on by default: the fused stage two, the pipelined dispatch, the
+logical intermediate width, the shared W2 tickets (at the eight-wave stage-1
+tile), the weight-load policy and stage one's own quantization of the BF16
+rows for calls of up to 1,024 rows a rank, and, at every row count, the
+router's ids read directly (finalized calls) and the combine's zeroing of a
+padded replay's filler rows. A set variable decides alone
+and `0` restores the old path. `TOKENSPEED_PETIT_FUSED_COMBINE` (`1`, or `2`
+with vLLM's finish handoff), `TOKENSPEED_PETIT_COMBINE_REDUCERS`,
+`TOKENSPEED_PETIT_PUSH_LISTS_AHEAD`, `TOKENSPEED_PETIT_STAGE2_M64` and
+`TOKENSPEED_PETIT_TRACE` (per-hop timestamps) are opt-in. Startup's warm-up
+(`MegaMoeConfig.compile_variants`) compiles the kernels the switches select;
+`MegaMoeConfig.variant_key` names each switch that splits a count class.
 
 ## Workspace addressing
 

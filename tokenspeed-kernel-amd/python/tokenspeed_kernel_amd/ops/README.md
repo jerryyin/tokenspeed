@@ -2485,9 +2485,10 @@ superset of the best blocks, rescores their rows with the walk's arithmetic and
 selects the top rows exactly. Consumer layers score their candidate blocks
 with cand32 and select with the row selector above. Prefill windows can use
 the prefill32 scorer and the two-level selection too. Forcing switches:
-`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),
-`TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
-`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; routes by shape:
+`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify) and
+`TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows), both read in
+`indexer_route.py`, and `TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`
+(`indexer_walk32.py`); routes by shape:
 `TOKENSPEED_DSV41_INDEX_ROUTE=auto` and `TOKENSPEED_DSV41_PREFILL_ROUTE=auto`
 (`indexer_route.py`; `off` or `0` is the one-level path). Unset, a route is
 `off` unless the caller's `unset_defaults` says otherwise: a DeepSeek V4.1
