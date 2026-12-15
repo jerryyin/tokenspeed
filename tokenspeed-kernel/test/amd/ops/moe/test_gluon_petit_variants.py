@@ -1103,8 +1103,8 @@ def test_combine_reducers_switch(monkeypatch) -> None:
 
 
 # TOKENSPEED_PETIT_STAGE2_SHARE_W2, TOKENSPEED_PETIT_WEIGHT_POLICY and
-# TOKENSPEED_PETIT_COMBINE_ZERO_FILLER as they were served together with the
-# decode modes for a hang-free hour (each named explicitly).
+# TOKENSPEED_PETIT_COMBINE_ZERO_FILLER named explicitly at the values their
+# default takes for the decode modes' configurations.
 _SERVED_SWITCHES = {
     "kStage2ShareW2MaxTokens": 1024,
     "kWeightPolicyMaxTokens": 1024,

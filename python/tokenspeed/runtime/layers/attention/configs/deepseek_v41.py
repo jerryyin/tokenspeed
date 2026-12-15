@@ -52,13 +52,12 @@ V41_KV_E4M3_ENV = "TOKENSPEED_DSV41_KV_E4M3"
 
 
 def v41_kv_e4m3_default_layout(server_args) -> bool:
-    """Whether the server's layout is the one E4M3 KV rows were served and
-    measured at, so an unset TOKENSPEED_DSV41_KV_E4M3 means them on gfx950:
-    one node's eight ranks as attention DP 8 (attention TP 1, no KV or query
-    context parallelism) with MoE EP 8 (MoE TP 1), one pipeline stage,
-    aggregated serving. Their pool holds 37.8 % fewer tokens in the same
-    bytes; an hour of AgentX at that layout saw no cost of it (prefix-cache
-    hit share unchanged, no retraction). Other layouts keep the V4.1 rows."""
+    """Whether the server's layout is the one E4M3 KV rows are the default
+    at, so an unset TOKENSPEED_DSV41_KV_E4M3 means them on gfx950: one node's
+    eight ranks as attention DP 8 (attention TP 1, no KV or query context
+    parallelism) with MoE EP 8 (MoE TP 1), one pipeline stage, aggregated
+    serving. Their pool holds 37.8 % fewer tokens in the same bytes. Other
+    layouts keep the V4.1 rows."""
     mapping = server_args.mapping
     attn, moe = mapping.attn, mapping.moe
     return (
