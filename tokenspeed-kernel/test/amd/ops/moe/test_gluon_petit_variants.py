@@ -23,6 +23,8 @@
 Imports only the vendored ``petit_kernel`` package (no device needed).
 """
 
+from types import SimpleNamespace
+
 import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
@@ -664,17 +666,18 @@ def test_decode_modes_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> N
 
 
 def test_combine_switches_stay_opt_in_over_the_decode_modes_default(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_FUSED_COMBINE=2 and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1
-    # stay opt-in where the decode modes are on by default (DSv4.1 Flash at 8
-    # ranks, every decode-mode variable unset): unset, a call of 1..1,024 rows
-    # takes f12pdli with the combine's own launch and TokenSpeed's zeroing;
-    # each switch read from the environment acts on top of the default.
+    # TOKENSPEED_PETIT_FUSED_COMBINE=2 stays opt-in where the decode modes are
+    # on by default (DSv4.1 Flash at 8 ranks, every decode-mode variable
+    # unset): unset, a call of 1..1,024 rows takes f12pdli with the
+    # combine's own launch; read from the environment it acts on top of the
+    # default. TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 (pinned off here; its
+    # default is test_served_switches_on_by_default_for_dsv41_flash_at_8_ranks's)
+    # acts on top of the default too.
     module = _launch_module()
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
     for name, read, on in (
         ("TOKENSPEED_PETIT_FUSED_COMBINE", module._finish_combine, "2"),
-        ("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER", module._combine_zero_filler, "1"),
     ):
         monkeypatch.delenv(name, raising=False)
         assert read() is False
@@ -740,7 +743,8 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
     monkeypatch.delenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", raising=False)
-    assert module._stage2_share_w2_max_tokens() == 0
+    # unset: the decode modes' default (None)
+    assert module._stage2_share_w2_max_tokens() is None
     for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
         monkeypatch.setenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", value)
         assert module._stage2_share_w2_max_tokens() == rows
@@ -902,7 +906,8 @@ def test_weight_policy_switch(monkeypatch) -> None:
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
     monkeypatch.delenv("TOKENSPEED_PETIT_WEIGHT_POLICY", raising=False)
-    assert module._weight_policy_max_tokens() == 0
+    # unset: the decode modes' default (None)
+    assert module._weight_policy_max_tokens() is None
     for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
         monkeypatch.setenv("TOKENSPEED_PETIT_WEIGHT_POLICY", value)
         assert module._weight_policy_max_tokens() == rows
@@ -1113,3 +1118,170 @@ def test_combine_reducers_switch(monkeypatch) -> None:
             module.MegaMoETwoStageCommComputeKernel(
                 adapter.Config, True, kCombineReducers=reducers, **kw
             )
+
+
+# TOKENSPEED_PETIT_STAGE2_SHARE_W2, TOKENSPEED_PETIT_WEIGHT_POLICY and
+# TOKENSPEED_PETIT_COMBINE_ZERO_FILLER as they were served together with the
+# decode modes for a hang-free hour (each named explicitly).
+_SERVED_SWITCHES = {
+    "kStage2ShareW2MaxTokens": 1024,
+    "kWeightPolicyMaxTokens": 1024,
+    "kCombineZeroFiller": True,
+}
+# Their old paths (=0), the kernels before they were on by default.
+_OLD_SWITCHES = {
+    "kStage2ShareW2MaxTokens": 0,
+    "kWeightPolicyMaxTokens": 0,
+    "kCombineZeroFiller": False,
+}
+_DECODE_MODE_BOUNDS = (
+    "kFusedStage2MaxTokens",
+    "kPipelinedDispatchMaxTokens",
+    "kLogicalInterMaxTokens",
+)
+
+
+def _call_choices(module, adapter, config, n, reduce_routes):
+    # Everything Invoke reads to pick a call's kernels (its Kernels keywords,
+    # tiles and launches), the caller's zeroing, and the variant key startup
+    # compiles by.
+    return (
+        adapter.Stage1Tile(n),
+        adapter.Stage2M64(n),
+        adapter.FusedStage2(n),
+        adapter.ShareW2(n),
+        adapter.WeightPolicy(n),
+        adapter.FusedCombine(n),
+        adapter.FinishCombine(n),
+        adapter.CombineReducers(n),
+        adapter.CombineZeroFiller(n, reduce_routes),
+        adapter.PipelinedDispatch(n),
+        adapter.PushListsAhead(n),
+        adapter.ComputeInterDim(n, 2304),
+        config.variant_key(n, reduce_routes=reduce_routes),
+    )
+
+
+@pytest.mark.parametrize(
+    "name,read",
+    [
+        ("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "_stage2_share_w2_max_tokens"),
+        ("TOKENSPEED_PETIT_WEIGHT_POLICY", "_weight_policy_max_tokens"),
+        ("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER", "_combine_zero_filler"),
+    ],
+)
+def test_served_switches_read_unset_as_the_default(monkeypatch, name, read) -> None:
+    # Unset, each reads None (the configuration's default); set, its value:
+    # the row bounds' empty value and 0, and the zero filler's every value
+    # but 1, being the old kernels.
+    read = getattr(_launch_module(), read)
+    monkeypatch.delenv(name, raising=False)
+    assert read() is None
+    if name.endswith("ZERO_FILLER"):
+        for value, on in (("1", True), ("0", False), ("", False), ("2", False)):
+            monkeypatch.setenv(name, value)
+            assert read() is on
+        return
+    for value, rows in (("0", 0), ("", 0), ("1024", 1024), ("466", 466)):
+        monkeypatch.setenv(name, value)
+        assert read() == rows
+    monkeypatch.setenv(name, "-1")
+    with pytest.raises(ValueError):
+        read()
+
+
+def test_served_switches_on_by_default_for_dsv41_flash_at_8_ranks(monkeypatch) -> None:
+    # Unset, TOKENSPEED_PETIT_STAGE2_SHARE_W2 and TOKENSPEED_PETIT_WEIGHT_POLICY
+    # take the decode modes' default bound (1,024 rows a rank of DeepSeek V4.1
+    # Flash's experts at 8 ranks: the target's 384 experts, its 416 slots with
+    # 32 replicas and the DSpark draft's 128) and TOKENSPEED_PETIT_COMBINE_ZERO_FILLER
+    # the decode modes' configurations, so every call there picks exactly the
+    # kernels, tiles and zeroing of the three named as they were served
+    # (STAGE2_SHARE_W2=1024 WEIGHT_POLICY=1024 COMBINE_ZERO_FILLER=1) and
+    # startup compiles the same variants. 0 restores each old path alone; 4
+    # ranks and other models keep the old kernels.
+    module = _launch_module()
+    from tokenspeed_kernel.ops.moe import gluon
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    def pin(values):
+        for name, value in values.items():
+            monkeypatch.setattr(module, name, value)
+
+    unset = dict.fromkeys(_SERVED_SWITCHES)
+    pin(dict.fromkeys(_DECODE_MODE_BOUNDS))
+    assert module.CombineZeroFillerOn(None, 8, 5120, 2560)
+    for ranks, hidden, inter in (
+        (4, 5120, 2560),  # DSv4.1 Flash at EP4
+        (8, 7168, 3072),  # DeepSeek V4
+        (8, 2880, 3072),  # gpt-oss-120b
+    ):
+        assert not module.CombineZeroFillerOn(None, ranks, hidden, inter)
+        assert module.CombineZeroFillerOn(True, ranks, hidden, inter)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
+        on = ranks == 8
+        config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
+        solution = config._solution_id_for_tokens(466)
+        adapter = module._MegaMoESolution(solution)
+        caller = SimpleNamespace(world_size=ranks, model_dim=5120, inter_dim=2560)
+        counts = range(config.max_tokens_per_rank + 1)
+        choices = {}
+        for label, values in (
+            ("unset", unset),
+            ("served", _SERVED_SWITCHES),
+            ("old", _OLD_SWITCHES),
+        ):
+            pin(values)
+            choices[label] = {
+                (n, r): _call_choices(module, adapter, config, n, r)
+                for n in counts
+                for r in (True, False)
+            }
+            choices[label, "counts"] = (
+                config.variant_token_counts(),
+                config.variant_token_counts(reduce_routes=False),
+            )
+            choices[label, "caller"] = (
+                gluon._combine_zero_filler_on(caller),
+                ops.mega_moe_combine_zero_filler(ranks, 5120, 2560),
+            )
+        # unset at 8 ranks: what the served set picks, at every row count
+        # and for reduced and route calls; elsewhere what the old paths pick
+        same = "served" if on else "old"
+        assert choices["unset"] == choices[same], (ranks, experts)
+        assert choices["unset", "counts"] == choices[same, "counts"]
+        assert choices["unset", "caller"] == ((True, True) if on else (False, False))
+        assert choices["served", "caller"] == (True, True)
+        assert choices["old", "caller"] == (False, False)
+        if on:
+            # the served kernels: f12 with /w2 at the eight-wave tile and /wp
+            for n in (1, 255, 256, 466, 582, 1024, 1025):
+                key = choices["unset"][n, True][-1][1]
+                old = choices["old"][n, True][-1][1]
+                fused = 0 < n <= 1024
+                w2 = "/w2" if fused and adapter.Stage1Tile(n)[1] else ""
+                wp = "/wp" if fused else ""
+                assert key == old.replace("/f12", "/f12" + w2 + wp), (n, key, old)
+                assert ("/f12/" in old) == fused
+            assert choices["old"] != choices["served"]
+        # 0 restores each old path alone, the other two keeping the default
+        for name in _SERVED_SWITCHES:
+            pin(unset)
+            monkeypatch.setattr(module, name, _OLD_SWITCHES[name])
+            for n in (0, 1, 466, 582, 1024, 1025):
+                got = _call_choices(module, adapter, config, n, True)
+                for index, field in (
+                    (3, "kStage2ShareW2MaxTokens"),
+                    (4, "kWeightPolicyMaxTokens"),
+                    (8, "kCombineZeroFiller"),
+                ):
+                    source = "old" if field == name else ("served" if on else "old")
+                    assert got[index] == choices[source][n, True][index], (name, n)
+        pin(unset)
+    # unset, the module's flag needs the configuration it is asked about
+    with pytest.raises(ValueError):
+        ops.mega_moe_combine_zero_filler()
+    pin(_SERVED_SWITCHES)
+    assert ops.mega_moe_combine_zero_filler() is True
+    pin(_OLD_SWITCHES)
+    assert ops.mega_moe_combine_zero_filler() is False

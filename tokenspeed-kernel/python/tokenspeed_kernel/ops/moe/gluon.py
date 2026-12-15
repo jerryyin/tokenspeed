@@ -3940,6 +3940,17 @@ def _direct_routes_on(config) -> bool:
     return _PETIT_DIRECT_ROUTES
 
 
+def _combine_zero_filler_on(config) -> bool:
+    """Whether the Combine of a workspace's ``config`` zeroes a padded
+    replay's filler rows itself (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER: its
+    value, or unset the decode modes' configurations), the same predicate
+    the launch module's adapter applies to the call, so exactly one of them
+    zeroes."""
+    return _import_petit_kernel().ops.mega_moe_combine_zero_filler(
+        config.world_size, config.model_dim, config.inter_dim
+    )
+
+
 def _direct_route_inputs(
     inputs: Any, topk_ids: torch.Tensor, topk_weights: torch.Tensor
 ) -> Any | None:
@@ -4211,9 +4222,10 @@ def gluon_petit_mxfp4_megamoe_apply(
         output = x.new_empty((num_tokens, profile.model_dim))
         # Before the launches: a trace then books the zeroing to the routed
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
-        # With TOKENSPEED_PETIT_COMBINE_ZERO_FILLER the Combine (separate or
-        # fused) zeroes the filler rows itself, in its own grid.
-        if not _import_petit_kernel().ops.mega_moe_combine_zero_filler():
+        # With TOKENSPEED_PETIT_COMBINE_ZERO_FILLER (unset, on where the decode
+        # modes are by default) the Combine (separate or fused) zeroes the
+        # filler rows itself, in its own grid.
+        if not _combine_zero_filler_on(workspace.config):
             _zero_filler_rows(output, num_tokens)
     direct = None
     direct_routes = _direct_routes_on(workspace.config)

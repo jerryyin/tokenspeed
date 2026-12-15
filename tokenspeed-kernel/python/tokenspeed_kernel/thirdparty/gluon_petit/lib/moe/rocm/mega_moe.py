@@ -99,6 +99,12 @@ kStage2M64MaxTokens = _stage2_m64_max_tokens()
 # padded to 2,560; the target's 384 experts top 6 and its DSpark draft's 128
 # top 3) at 8 ranks. Each is bit-exact against the old kernels. Every other
 # model and rank count keeps the old kernels unless its variable is set.
+# TOKENSPEED_PETIT_STAGE2_SHARE_W2 and TOKENSPEED_PETIT_WEIGHT_POLICY (row
+# bounds of the fused stage two) take the same default, and
+# TOKENSPEED_PETIT_COMBINE_ZERO_FILLER is on by default for the same
+# configurations (``CombineZeroFillerOn``): served together with the decode
+# modes for an hour without a hang, each bit-exact, the two row bounds
+# benched lower; 0 restores each old path.
 kDecodeModesDefaultRows = 1024
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -189,7 +195,7 @@ def _finish_combine() -> bool:
 kFinishCombine = _finish_combine()
 
 
-def _combine_zero_filler() -> bool:
+def _combine_zero_filler() -> bool | None:
     """``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1`` (read once at import): the
     combine that sums each token's routes (``MegaMoECombine``, or the fused
     combine of TOKENSPEED_PETIT_FUSED_COMBINE) also stores zeros into the
@@ -197,12 +203,26 @@ def _combine_zero_filler() -> bool:
     of a padded graph replay, in its own grid before it waits for the peers,
     so TokenSpeed no longer launches ``_zero_padded_moe_rows_kernel`` before
     each finalized Petit call (``MegaMoECombineZeroFiller``). The live rows
-    and the zeros are bit-identical to that kernel's. Off (the default)
-    launches exactly the old kernels."""
-    return os.environ.get("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER", "0") == "1"
+    and the zeros are bit-identical to that kernel's. Any other value
+    (``0``) launches exactly the old kernels; unset (None), the decode
+    modes' configurations take it (``CombineZeroFillerOn``)."""
+    value = os.environ.get("TOKENSPEED_PETIT_COMBINE_ZERO_FILLER")
+    return None if value is None else value == "1"
 
 
 kCombineZeroFiller = _combine_zero_filler()
+
+
+def CombineZeroFillerOn(value, num_ranks, hidden_size, inter_dim) -> bool:
+    """TOKENSPEED_PETIT_COMBINE_ZERO_FILLER for a configuration of
+    ``num_ranks`` ranks, ``hidden_size`` and padded ``inter_dim``: its value,
+    or unset (None) whether the configuration takes the decode modes by
+    default (``DecodeModesDefault``). It is not bounded by rows: it changes
+    no variant key, and a call without a padded replay's filler rows (an
+    eager call, at (1, 1)) zeroes none."""
+    if value is None:
+        return DecodeModesDefault(num_ranks, hidden_size, inter_dim)
+    return bool(value)
 
 
 def _combine_reducers() -> int:
@@ -268,7 +288,7 @@ def _logical_inter_max_tokens() -> int | None:
 kLogicalInterMaxTokens = _logical_inter_max_tokens()
 
 
-def _stage2_share_w2_max_tokens() -> int:
+def _stage2_share_w2_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_STAGE2_SHARE_W2=N`` (read once at import): calls of
     at most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
     into an eight-wave stage-1 launch take two adjacent 32-row blocks of one
@@ -277,14 +297,9 @@ def _stage2_share_w2_max_tokens() -> int:
     streamed once per 64 of its rows instead of once per 32, as vLLM's fused
     EP kernel's 64- and 128-row GEMM2 blocks stream them once per block. An
     expert's last single block runs the one-block ticket. Outputs are
-    bit-identical. Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "0") or 0)
-    if value < 0:
-        raise ValueError(
-            f"TOKENSPEED_PETIT_STAGE2_SHARE_W2 must be >= 0; got {value}"
-        )
-    return value
+    bit-identical. Unset, the decode modes' default
+    (``DecodeModesDefaultRows``); 0 launches exactly the old kernels."""
+    return _decode_mode_rows("TOKENSPEED_PETIT_STAGE2_SHARE_W2")
 
 
 kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
@@ -313,7 +328,7 @@ def _push_lists_ahead_max_tokens() -> int:
 kPushListsAheadMaxTokens = _push_lists_ahead_max_tokens()
 
 
-def _weight_policy_max_tokens() -> int:
+def _weight_policy_max_tokens() -> int | None:
     """``TOKENSPEED_PETIT_WEIGHT_POLICY=N`` (read once at import): calls of at
     most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
     into the stage-1 launch pick each ticket's weight-load cache policy
@@ -325,12 +340,10 @@ def _weight_policy_max_tokens() -> int:
     pairs, else 32), loads its W13 or W2 tiles through the cache, so the
     concurrent blocks of a hot expert share them in L2; a lone block streams
     them non-temporally, so it does not evict them. Outputs are
-    bit-identical (only the loads' cache bits differ). Unset or 0 (the
-    default) launches exactly the old kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_WEIGHT_POLICY", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_WEIGHT_POLICY must be >= 0; got {value}")
-    return value
+    bit-identical (only the loads' cache bits differ). Unset, the decode
+    modes' default (``DecodeModesDefaultRows``); 0 launches exactly the old
+    kernels."""
+    return _decode_mode_rows("TOKENSPEED_PETIT_WEIGHT_POLICY")
 
 
 kWeightPolicyMaxTokens = _weight_policy_max_tokens()
@@ -626,11 +639,12 @@ class MegaMoESolutionAdapter:
     def ShareW2(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank shares W2 across two
         blocks of an expert in its fused stage two:
-        ``TOKENSPEED_PETIT_STAGE2_SHARE_W2`` set to at least that count, a
-        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses, and an eight-wave
-        stage-1 tile (the fused tickets of two W2 tiles)."""
+        ``TOKENSPEED_PETIT_STAGE2_SHARE_W2`` set to at least that count (unset,
+        the decode modes' default), a stage two TOKENSPEED_PETIT_FUSED_STAGE2
+        fuses, and an eight-wave stage-1 tile (the fused tickets of two W2
+        tiles)."""
         return (
-            0 < num_tokens <= kStage2ShareW2MaxTokens
+            0 < num_tokens <= _decode_mode_bound(kStage2ShareW2MaxTokens, self.Config)
             and self.FusedStage2(num_tokens)
             and self.Stage1Tile(num_tokens)[1]
         )
@@ -638,11 +652,11 @@ class MegaMoESolutionAdapter:
     def WeightPolicy(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank picks each ticket's
         weight-load cache policy from its expert's block count:
-        ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count and a
-        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses."""
-        return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(
-            num_tokens
-        )
+        ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count (unset,
+        the decode modes' default) and a stage two
+        TOKENSPEED_PETIT_FUSED_STAGE2 fuses."""
+        bound = _decode_mode_bound(kWeightPolicyMaxTokens, self.Config)
+        return 0 < num_tokens <= bound and self.FusedStage2(num_tokens)
 
     def FusedCombine(self, num_tokens):
         """Whether such a call runs the combine in that launch too
@@ -661,10 +675,15 @@ class MegaMoESolutionAdapter:
 
     def CombineZeroFiller(self, num_tokens, reduce_routes):
         """Whether a call's combine zeroes a padded replay's filler rows
-        (``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1``): every call that sums
+        (``TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1``, or unset the decode
+        modes' configurations, ``CombineZeroFillerOn``): every call that sums
         its tokens' routes, fused or not, at any row count (eager calls run
         at (1, 1), where there are none)."""
-        return kCombineZeroFiller and bool(reduce_routes)
+        C = self.Config
+        on = CombineZeroFillerOn(
+            kCombineZeroFiller, C.kNumRanks, C.kHiddenSize, C.kInterDim
+        )
+        return on and bool(reduce_routes)
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
@@ -972,11 +991,17 @@ def MegaMoEPushListsAhead(solution_id, num_tokens):
     return adapter.PushListsAhead(int(num_tokens))
 
 
-def MegaMoECombineZeroFiller():
-    """Whether the combine of every finalized (reduced) call zeroes a padded
-    replay's filler rows itself (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER), so the
-    caller need not."""
-    return bool(kCombineZeroFiller)
+def MegaMoECombineZeroFiller(num_ranks=None, hidden_size=None, inter_dim=None):
+    """Whether the combine of every finalized (reduced) call of a
+    configuration of ``num_ranks`` ranks, ``hidden_size`` and padded
+    ``inter_dim`` zeroes a padded replay's filler rows itself
+    (TOKENSPEED_PETIT_COMBINE_ZERO_FILLER, or unset ``CombineZeroFillerOn``'s
+    default), so the caller need not. A set value needs no configuration."""
+    if kCombineZeroFiller is None and None in (num_ranks, hidden_size, inter_dim):
+        raise ValueError(
+            "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER is unset: name the configuration"
+        )
+    return CombineZeroFillerOn(kCombineZeroFiller, num_ranks, hidden_size, inter_dim)
 
 
 def MegaMoEPipelinedDispatch(solution_id, num_tokens):
