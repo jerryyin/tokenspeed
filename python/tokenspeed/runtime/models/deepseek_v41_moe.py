@@ -343,7 +343,31 @@ def router_fused_remap_enabled() -> bool:
       routed path on the top-k's queue, with no cross-queue wait before the
       launch, and the shared expert still overlaps the router and the launch.
 
-    Petit receives the same slot ids and weights bit for bit."""
+    Petit receives the same slot ids and weights bit for bit.
+
+    Measured on DeepSeek V4.1 Flash at DP8 attention with EP8 Petit on eight
+    MI355X (AgentX at concurrency 1,024, a traced 40-minute start of all 8
+    ranks, the fused combine ``TOKENSPEED_PETIT_FUSED_COMBINE=2``, 32 hashed
+    replicas and min-load routing), against the same settings without this
+    switch:
+
+    - the gap from the top-k's end to the Petit launch is 0.00 us (23.91 us
+      without); the router, the top-k and Petit ran on one hardware queue in
+      8,069 of 8,069 launches;
+    - the decode-only step is 39.95 ms (40.69 ms without), and the shared
+      expert's exposed time 1.717 ms a decode-only rank-step (2.397 ms);
+    - the fused launch's arrival wait on uneven decode rows does not fall
+      (1.024 against 1.083 ms a decode-only rank-step), and decode MoE plus
+      peer wait at equal rows rises to +1.878 ms per 1k output tokens above
+      vLLM's traced reference (+1.148 ms without): it shortens the step and
+      does not close the MoE exchange's wait for the other GPUs;
+    - GSM8K agrees with the baseline (1,172 and 1,164 of 1,319).
+
+    It stays off by default: no full serving hour has run it, and a trace
+    decomposition that books kernels by position needs the shared expert
+    issued before the router booked as the shared expert's (the toolkit's
+    parts rules from ``jerryyin/scripts``
+    7d8ae2bc28674e990869e20f4b4585cdcfdb276d on)."""
     return os.environ.get(ROUTER_FUSED_REMAP_ENV, "0") == "1"
 
 

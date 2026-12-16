@@ -78,6 +78,16 @@ with vLLM's finish handoff), `TOKENSPEED_PETIT_COMBINE_REDUCERS`,
 (`MegaMoeConfig.compile_variants`) compiles the kernels the switches select;
 `MegaMoeConfig.variant_key` names each switch that splits a count class.
 
+One model switch changes what precedes the launch and is opt-in:
+`TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1` (read by `router_fused_remap_enabled`
+in `deepseek_v41_moe.py`, whose docstring gives its measurement) makes the
+router's top-k write the slot ids itself and forks the shared expert before
+the router, so the routed path keeps the top-k's queue. In a traced DP8/EP8
+start it removed the top-k-to-launch gap (0.00 against 23.91 us) and
+shortened the decode-only step (39.95 against 40.69 ms), but did not reduce
+the launch's arrival wait on uneven decode rows (1.024 against 1.083 ms a
+rank-step); it stays off by default.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive
