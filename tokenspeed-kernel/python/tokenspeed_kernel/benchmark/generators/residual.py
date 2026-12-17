@@ -38,7 +38,7 @@ from tokenspeed_kernel.benchmark.harness import (
 )
 from tokenspeed_kernel.benchmark.validation import OutputValidationSpec
 from tokenspeed_kernel.platform import PlatformInfo
-from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, load_builtin_kernels
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -49,6 +49,7 @@ __all__ = [
     "prepare_mhc_mixes",
     "prepare_mhc_post",
     "prepare_mhc_pre",
+    "prepare_mhc_seam",
     "prepare_post_norm_residual_pre_norm",
 ]
 
@@ -227,7 +228,11 @@ def _mhc_common(request: BenchmarkRequest, mode: str) -> tuple[str, int, int, in
     if request.registration is not None or request.solution is not None:
         raise _invalid(f"{mode} cases use normal kernel selection")
     parameters = request.parameters
-    if parameters.get("validation") is not None and mode not in {"mhc_pre", "mhc_post"}:
+    if parameters.get("validation") is not None and mode not in {
+        "mhc_pre",
+        "mhc_post",
+        "mhc_seam",
+    }:
         raise _invalid("mHC benchmark correctness validation is not implemented")
     model_profile = parameters["model_profile"]
     profiles = _IMPLEMENTED_MHC_MODEL_PROFILES
@@ -690,6 +695,387 @@ def prepare_mhc_post(
             output_count=1,
             input_count=4,
         ),
+    )
+
+
+_MHC_SEAM_CONSUMERS = ("attention", "ffn", "layer")
+# DeepSeek V4.1's q LoRA rank: the attention's q rows the decode pass
+# normalizes and quantizes (rmsnorm_quantize_fp8_group32) between its seams.
+_DSV41_Q_LORA_RANK = 1280
+
+
+def mhc_seam_launches(consumer: str, repeats: int) -> int:
+    """Kernel launches of one ``mhc_seam`` invocation on gfx950.
+
+    A seam is ``mhc_post``, ``mhc_mixes`` (its project and reduce kernels) and
+    ``mhc_apply_pre``: 4 launches. ``layer`` is a decode layer's small kernels
+    in served order: the attention seam, the q RMSNorm + FP8 quantize, the FFN
+    seam and a BF16 add, 10 launches.
+    """
+    if consumer not in _MHC_SEAM_CONSUMERS:
+        raise ValueError(f"consumer must be one of {', '.join(_MHC_SEAM_CONSUMERS)}")
+    return repeats * (10 if consumer == "layer" else 4)
+
+
+def mhc_seam_min_bytes(
+    tokens: int, hc_mult: int, hidden_size: int, quantize: bool
+) -> dict[str, int]:
+    """HBM bytes of one seam, fused (inputs read and outputs written once) and
+    as the 4-kernel sequence moves them.
+
+    Fused: read the streams and the sublayer output, write the new streams and
+    the BF16 layer input (+ E4M3 codes and one UE8M0 byte per 32 columns).
+    Unfused: ``mhc_post`` reads streams + output and writes the new streams,
+    ``mhc_mixes`` reads them again, ``mhc_apply_pre`` reads them again and
+    writes the layer input (+ codes and scales). Weights ([24, 4H] FP32) and
+    the coefficients (FP32 [T, 24]) are added to both.
+    """
+    streams = tokens * hc_mult * hidden_size * 2
+    row = tokens * hidden_size * 2
+    quant = tokens * hidden_size + tokens * hidden_size // 32 if quantize else 0
+    weight = (2 * hc_mult + hc_mult * hc_mult) * hc_mult * hidden_size * 4
+    coeff = tokens * (2 * hc_mult + hc_mult * hc_mult) * 4 * 2
+    fused = streams + row + streams + row + quant + weight + coeff
+    unfused = (
+        (streams + row + streams) + streams + (streams + row + quant) + weight + coeff
+    )
+    return {"fused_bytes": fused, "unfused_bytes": unfused}
+
+
+def prepare_mhc_seam(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare DeepSeek V4.1's mHC seam as TokenSpeed's decode pass runs it.
+
+    One seam at a sublayer boundary: ``mhc_post`` (the previous sublayer's
+    output into the four streams), ``mhc_mixes`` of the new streams (this
+    sublayer's pre/post/comb, project + reduce kernels), then
+    ``mhc_apply_pre`` with the carried pre and the fused RMSNorm: for the
+    ``attention`` consumer also the group-32 E4M3 codes and UE8M0 scales
+    (``mhc_apply_pre_quantize_fp8``), for ``ffn`` the BF16 input only. The
+    ``layer`` consumer times a decode layer's small kernels in served order
+    (attention seam, q RMSNorm + FP8 quantize of ``[T, 1280]``, FFN seam,
+    BF16 add of ``[T, H]``); ``repeats`` chains that many seams (or layers),
+    each consuming the last one's streams and output, so one invocation holds
+    ``mhc_seam_launches`` launches (a decode pass's launch count). Validation
+    (one seam) checks every output against the torch references.
+    """
+
+    model_profile, tokens, hc_mult, hidden_size = _mhc_common(request, "mhc_seam")
+    parameters = request.parameters
+    if hc_mult != 4:
+        raise _invalid("mhc_seam requires hc_mult 4")
+    consumer = parameters["consumer"]
+    if consumer not in _MHC_SEAM_CONSUMERS:
+        raise _invalid(
+            f"mhc_seam consumer must be one of {', '.join(_MHC_SEAM_CONSUMERS)}"
+        )
+    repeats = _positive(parameters, "repeats")
+    sinkhorn_iters = _positive(parameters, "sinkhorn_iters")
+    epsilons = {}
+    for name in ("rms_eps", "hc_eps"):
+        value = parameters[name]
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise _invalid(f"mHC {name} must be finite and positive")
+        epsilons[name] = float(value)
+    rms_eps, hc_eps = epsilons["rms_eps"], epsilons["hc_eps"]
+    validation_config = _mhc_validation_config(parameters.get("validation"))
+    if validation_config is not None and (consumer == "layer" or repeats != 1):
+        raise _invalid("mhc_seam validates one attention or ffn seam (repeats 1)")
+    mix_width = 2 * hc_mult + hc_mult * hc_mult
+
+    from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
+    from tokenspeed_kernel.numerics.torch.residual import (
+        torch_mhc_apply_pre,
+        torch_mhc_mixes,
+        torch_mhc_post,
+    )
+    from tokenspeed_kernel.ops import residual as residual_ops
+    from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
+
+    load_builtin_kernels()
+    int32_ok = tokens * hc_mult * hidden_size < 2**31
+    try:
+        names = [
+            select_kernel(
+                "residual",
+                "mhc_post",
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    residual=dense_tensor_format(torch.bfloat16),
+                    post=dense_tensor_format(torch.float32),
+                    comb=dense_tensor_format(torch.float32),
+                ),
+                platform=platform,
+                traits={
+                    "num_tokens": tokens,
+                    "buffer_offsets_fit_int32": int32_ok,
+                    "hc_mult": hc_mult,
+                    "hidden_size": hidden_size,
+                },
+                override=None,
+                solution=None,
+            ).name,
+            select_kernel(
+                "residual",
+                "mhc_mixes",
+                format_signature(residual=dense_tensor_format(torch.bfloat16)),
+                platform=platform,
+                traits={
+                    "buffer_offsets_fit_int32": int32_ok,
+                    "hidden_size": hidden_size,
+                },
+                override=None,
+                solution=None,
+            ).name,
+        ]
+        pre_signature = format_signature(
+            residual=dense_tensor_format(torch.bfloat16),
+            pre=dense_tensor_format(torch.float32),
+        )
+        if consumer in ("attention", "layer"):
+            names.append(
+                select_kernel(
+                    "residual",
+                    "mhc_apply_pre_fp8_group32",
+                    pre_signature,
+                    platform=platform,
+                    traits={"buffer_offsets_fit_int32": int32_ok, "hc_mult": hc_mult},
+                    override=None,
+                    solution=None,
+                ).name
+            )
+        if consumer in ("ffn", "layer"):
+            names.append(
+                select_kernel(
+                    "residual",
+                    "mhc_apply_pre",
+                    pre_signature,
+                    platform=platform,
+                    traits={
+                        "buffer_offsets_fit_int32": int32_ok,
+                        "fused_norm": True,
+                        "hc_mult": hc_mult,
+                    },
+                    override=None,
+                    solution=None,
+                ).name
+            )
+    except NoKernelFoundError as error:
+        raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
+
+    def generate_inputs(seed: int) -> tuple[torch.Tensor, ...]:
+        hidden_states, residual, norm_weight, qr = _random_tensors(
+            seed,
+            (tokens, hidden_size),
+            (tokens, hc_mult, hidden_size),
+            (hidden_size,),
+            (tokens, _DSV41_Q_LORA_RANK + 512),
+        )
+        generator = torch.Generator(device="cuda").manual_seed(seed + 1)
+        post = 2.0 * torch.rand(
+            (tokens, hc_mult, 1),
+            device="cuda",
+            dtype=torch.float32,
+            generator=generator,
+        )
+        comb = torch.rand(
+            (tokens, hc_mult, hc_mult),
+            device="cuda",
+            dtype=torch.float32,
+            generator=generator,
+        )
+        comb = comb / comb.sum(-1, keepdim=True)
+        carried_pre = torch.rand(
+            (tokens, hc_mult), device="cuda", dtype=torch.float32, generator=generator
+        )
+        weight = torch.randn(
+            (mix_width, hc_mult * hidden_size),
+            device="cuda",
+            dtype=torch.float32,
+            generator=generator,
+        ).mul_(0.01)
+        scale = torch.tensor([0.7, 1.1, 0.5], device="cuda", dtype=torch.float32)
+        base = torch.randn(
+            mix_width, device="cuda", dtype=torch.float32, generator=generator
+        ).mul_(0.01)
+        return (
+            hidden_states,
+            residual,
+            post,
+            comb,
+            carried_pre,
+            weight,
+            scale,
+            base,
+            norm_weight,
+            qr,
+        )
+
+    def seam(values, quantize: bool) -> tuple[torch.Tensor, ...]:
+        (
+            hidden_states,
+            residual,
+            post,
+            comb,
+            carried_pre,
+            weight,
+            scale,
+            base,
+            norm_weight,
+        ) = values[:9]
+        new_residual = residual_ops.mhc_post(
+            hidden_states, residual, post, comb, override=None, solution=None
+        )
+        pre, next_post, next_comb = residual_ops.mhc_mixes(
+            new_residual, weight, scale, base, rms_eps, hc_eps, sinkhorn_iters
+        )
+        if quantize:
+            x, codes, scales = residual_ops.mhc_apply_pre_quantize_fp8(
+                new_residual, carried_pre, norm_weight, rms_eps
+            )
+            return new_residual, pre, next_post, next_comb, x, codes, scales
+        x = residual_ops.mhc_apply_pre(
+            new_residual, carried_pre, norm_weight=norm_weight, norm_eps=rms_eps
+        )
+        return new_residual, pre, next_post, next_comb, x
+
+    def invoke_inputs(values) -> object:
+        values = list(values)
+        out = None
+        for _ in range(repeats):
+            if consumer == "layer":
+                parts = (("attention", True), ("ffn", False))
+            else:
+                parts = ((consumer, consumer == "attention"),)
+            for part, quantize in parts:
+                out = seam(values, quantize)
+                # The next seam reads these streams, its coefficients and output.
+                values[1], values[4] = out[0], out[1]
+                values[2], values[3] = out[2].unsqueeze(-1), out[3]
+                values[0] = out[4]
+                if consumer == "layer" and part == "attention":
+                    qr = values[9]
+                    rmsnorm_quantize_fp8_group32(
+                        qr[:, :_DSV41_Q_LORA_RANK],
+                        norm_weight_q,
+                        rms_eps,
+                        scale_layout="canonical",
+                        return_normalized=False,
+                        override=None,
+                        solution=None,
+                    )
+            if consumer == "layer":
+                values[0] = values[0] + addend
+        return out
+
+    def reference(values) -> tuple[torch.Tensor, ...]:
+        (
+            hidden_states,
+            residual,
+            post,
+            comb,
+            carried_pre,
+            weight,
+            scale,
+            base,
+            norm_weight,
+        ) = values[:9]
+        new_residual = torch_mhc_post(hidden_states, residual, post, comb)
+        pre, next_post, next_comb = torch_mhc_mixes(
+            new_residual, weight, scale, base, rms_eps, hc_eps, sinkhorn_iters
+        )
+        x = torch_mhc_apply_pre(
+            new_residual, carried_pre, norm_weight=norm_weight, norm_eps=rms_eps
+        )
+        out = (new_residual, pre, next_post, next_comb, x)
+        if consumer == "attention":
+            # The E4M3 codes and scales are checked through their dequantized
+            # values against the reference layer input.
+            out = out + (x.float(),)
+        return out
+
+    def candidate(values) -> tuple[torch.Tensor, ...]:
+        out = seam(values, consumer == "attention")
+        if consumer == "attention":
+            new_residual, pre, next_post, next_comb, x, codes, scales = out
+            return (
+                new_residual,
+                pre,
+                next_post.reshape(tokens, hc_mult),
+                next_comb,
+                x,
+                dequantize_fp8_groups(codes.reshape(tokens, hidden_size), scales, 32),
+            )
+        new_residual, pre, next_post, next_comb, x = out
+        return new_residual, pre, next_post.reshape(tokens, hc_mult), next_comb, x
+
+    inputs = generate_inputs(request.seed)
+    (norm_weight_q,) = _random_tensors(request.seed + 2, (_DSV41_Q_LORA_RANK,))
+    (addend,) = _random_tensors(request.seed + 3, (tokens, hidden_size))
+    if consumer == "layer":
+        names += ["gluon_rmsnorm_fp8_group32_ue8m0 (q)", "bf16 add"]
+    composite = KernelSpec(
+        name="+".join(names),
+        family="residual",
+        mode="mhc_seam",
+        solution="gluon",
+    )
+    normalized_parameters = {
+        "model_profile": model_profile,
+        "tokens": tokens,
+        "hc_mult": hc_mult,
+        "hidden_size": hidden_size,
+        "consumer": consumer,
+        "repeats": repeats,
+        "sinkhorn_iters": sinkhorn_iters,
+        "rms_eps": rms_eps,
+        "hc_eps": hc_eps,
+        "dtype": "bfloat16",
+        "kernels": names,
+        "launches": mhc_seam_launches(consumer, repeats),
+        **mhc_seam_min_bytes(tokens, hc_mult, hidden_size, consumer != "ffn"),
+    }
+    validation = None
+    if validation_config is not None:
+        normalized_parameters["validation"] = validation_config
+        count = 6 if consumer == "attention" else 5
+        config = dict(validation_config)
+
+        def prepare_run(run_index: int) -> ValidationInvocation:
+            values = generate_inputs(request.seed + run_index)
+            snapshots = tuple(t.clone() for t in values)
+            return ValidationInvocation(
+                candidate=lambda: candidate(values),
+                reference=lambda: reference(snapshots),
+            )
+
+        specs = [
+            OutputValidationSpec(
+                "close", {"atol": config["atol"], "rtol": config["rtol"]}
+            )
+            for _ in range(count)
+        ]
+        if consumer == "attention":
+            # E4M3 keeps 3 mantissa bits: half an ulp is 2^-4 relative.
+            specs[-1] = OutputValidationSpec(
+                "close", {"atol": config["atol"], "rtol": 0.0625 + config["rtol"]}
+            )
+        validation = PreparedValidation(
+            output_specs=tuple(specs), runs=config["runs"], prepare_run=prepare_run
+        )
+
+    return PreparedBenchmark(
+        registration=composite,
+        invocation=PreparedInvocation(invoke=lambda: invoke_inputs(inputs)),
+        parameters=normalized_parameters,
+        validation=validation,
     )
 
 

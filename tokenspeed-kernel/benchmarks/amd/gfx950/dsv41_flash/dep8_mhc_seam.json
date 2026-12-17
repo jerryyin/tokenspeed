@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "dsv41_flash_tp4",
+    "hc_mult": 4,
+    "hidden_size": 5120,
+    "dtype": "bfloat16",
+    "sinkhorn_iters": 20,
+    "rms_eps": 1e-20,
+    "hc_eps": 1e-06
+  },
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/attention",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 600, 22408],
+          "consumer": "attention",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7501
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/ffn",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 600, 22408],
+          "consumer": "ffn",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7502
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/layer-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 504],
+          "consumer": "layer",
+          "repeats": 200
+        },
+        "cold_cache": false,
+        "timing_mode": "graph_replay",
+        "seed": 7503
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      },
+      "measurement_blocks": 20
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/layer-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 504],
+          "consumer": "layer",
+          "repeats": 200
+        },
+        "cold_cache": false,
+        "timing_mode": "eager",
+        "seed": 7503
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      },
+      "measurement_blocks": 20
+    }
+  ]
+}
