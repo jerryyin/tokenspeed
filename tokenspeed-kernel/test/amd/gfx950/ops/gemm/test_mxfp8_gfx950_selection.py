@@ -69,3 +69,102 @@ def test_native_override_applies_inside_its_rows_only(monkeypatch):
     assert mm._native_launch_config(512, 5120, 8192).block_m == 256
     assert mm._native_launch_config(769, 5120, 8192).block_m == 256
     assert mm._native_launch_config(600, 5120, 2304).block_m == 256
+
+
+# DeepSeek V4.1 Flash DEP8 projections (N, K): the kernel and config the
+# selection gives at the served decode rows. "decode" is the decode kernel's
+# config tuple; a large-tile entry is (block_m, block_n, splits).
+_DSV41_DEP8 = {
+    "wq_a_wkv": (1792, 5120),
+    "wq_b": (32768, 1280),
+    "wo_b": (5120, 8192),
+    "idx_wq_b": (4096, 1280),
+    "shared_gate_up": (4608, 5120),
+    "shared_down": (5120, 2304),
+    "dspark_context_wkv": (1536, 5120),
+    "engram_wkv": (25600, 6144),
+    "dspark_main_proj": (5120, 15360),
+}
+_IDX_DECODE_768 = (128, 128, 128, 2, 2, 3, 1, 8)
+_DOWN_DECODE_512 = (128, 64, 128, 2, 1, 3, 1, 8)
+
+
+def _expected(name: str, m: int):
+    """The pinned selection: ("decode", config), ("large", tile and splits),
+    or None for the policy before the DEP8 configs (unchanged rows)."""
+    if m <= 256 or m > 1024:
+        return None
+    small = (128, 256)
+    table = {
+        "wq_a_wkv": [(513, 768, small + (5,)), (769, 1024, small + (4,))],
+        "wq_b": [(513, 768, small + (1,))],
+        "wo_b": [
+            (257, 384, small + (4,)),
+            (385, 512, small + (3,)),
+            (513, 768, small + (2,)),
+            (769, 1024, small + (1,)),
+        ],
+        "shared_gate_up": [
+            (257, 384, small + (4,)),
+            (385, 512, small + (3,)),
+            (513, 896, small + (2,)),
+            (897, 1024, small + (1,)),
+        ],
+        "shared_down": [(513, 1024, small + (1,))],
+        "dspark_context_wkv": [(513, 1024, small + (5,))],
+        "engram_wkv": [(513, 640, small + (1,))],
+        "dspark_main_proj": [(257, 384, small + (4,)), (385, 512, small + (3,))],
+    }.get(name, [])
+    if name == "idx_wq_b" and m > 512:
+        return "decode", _IDX_DECODE_768
+    if name == "shared_down" and m <= 512:
+        return "decode", _DOWN_DECODE_512
+    for first, last, config in table:
+        if first <= m <= last:
+            return "large", config
+    return None
+
+
+def _selection(m: int, n: int, k: int):
+    # The registry's rule (ops/gemm/gluon.py _is_mxfp8_decode_problem): the
+    # decode kernel where it covers the problem, except 2**26-element weights
+    # from 64 rows.
+    if decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k) and not (
+        m >= 64 and n * k >= 1 << 26
+    ):
+        return "decode", decode._choose_config(m, n, k, False)
+    return "large", tuple(mm._native_launch_config(m, n, k))
+
+
+def test_dsv41_dep8_selection_is_pinned_at_the_served_rows():
+    for name, (n, k) in _DSV41_DEP8.items():
+        for m in range(1, 1100):
+            expected = _expected(name, m)
+            actual = _selection(m, n, k)
+            if expected is not None:
+                assert actual == expected, (name, m)
+                continue
+            # Unchanged rows: 256x256 tiles with the cost model's splits, or
+            # the decode kernel's configs that existed before (TP4 sweeps and
+            # the 512 buckets of wq_a_wkv, idx_wq_b and context_wkv).
+            if actual[0] == "large":
+                assert actual[1] == (256, 256, mm._mxfp8_num_splits(m, n, k))
+            else:
+                assert m <= 256 or (n, k) in (
+                    (1792, 5120),
+                    (4096, 1280),
+                    (1536, 5120),
+                )
+                assert m <= 512
+
+
+def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
+    for (n, k), ranges in mm._NATIVE_TUNED_CONFIGS.items():
+        for first, last, config in ranges:
+            assert 257 <= first <= last <= 1024
+            assert config.block_n == 256 and config.block_m in (128, 256)
+    assert set(decode._DECODE_CONFIGS[(5120, 2304)]) == {512}
+    assert decode._choose_config(200, 5120, 2304, False) == decode._heuristic_config(
+        200, 5120, 2304, 256
+    )
+    assert decode._DECODE_CONFIGS[(4096, 1280)][512] == (128, 64, 256, 4, 1, 3, 1, 8)
