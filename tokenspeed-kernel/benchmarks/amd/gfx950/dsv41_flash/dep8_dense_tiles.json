@@ -1,0 +1,5905 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9101
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9102
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9103
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x128s3",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              3
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9104
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9105
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t256x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9106
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9107
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x64s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9108
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9109
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t64x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9110
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9111
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9112
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9113
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9114
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9115
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9116
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9117
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9118
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t256x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9119
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9120
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9121
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t64x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9122
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9123
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9124
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9125
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9126
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9127
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9128
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9129
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9130
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9131
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9132
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9133
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t256x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9134
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9135
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9136
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9137
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9138
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9139
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9140
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9141
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9142
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9143
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9144
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9145
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9146
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9147
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x128s3",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              3
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9148
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9149
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t256x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9150
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9151
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x64s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9152
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9153
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t64x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9154
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9155
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9156
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9157
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9158
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9159
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9160
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9161
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x128s3",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              3
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9162
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9163
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t256x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9164
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9165
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9166
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_dense_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t64x128s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            257,
+            272,
+            288,
+            304,
+            320,
+            336,
+            352,
+            368,
+            384,
+            400,
+            416,
+            432,
+            448,
+            464,
+            480,
+            496,
+            512,
+            513,
+            528,
+            544,
+            560,
+            576,
+            592,
+            608,
+            624,
+            640,
+            656,
+            672,
+            688,
+            704,
+            720,
+            736,
+            752,
+            768,
+            769,
+            784,
+            800,
+            816,
+            832,
+            848,
+            864,
+            880,
+            896,
+            912,
+            928,
+            944,
+            960,
+            976,
+            992,
+            1008,
+            1024
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              2
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9167
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    }
+  ]
+}

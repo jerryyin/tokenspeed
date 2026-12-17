@@ -1234,6 +1234,8 @@ def test_mxfp8_mm_rejects_invalid_decode_configs_from(mi350_platform, value, mat
         ({"M": 1025, "decode_config": [128, 64, 128, 2, 1, 3, 1, 8]}, "1,024"),
         ({"M": 600, "large_tile_config": [128, 256]}, "3 positive integers"),
         ({"M": 600, "large_tile_config": [64, 256, 1]}, "128 or 256"),
+        ({"M": 600, "large_tile_config": [256, 64, 1]}, "64 and 128"),
+        ({"M": 600, "large_tile_config": [32, 128, 1]}, "128 or 256"),
         ({"M": 256, "large_tile_config": [128, 256, 1]}, "above 256"),
         (
             {
@@ -1286,6 +1288,22 @@ def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platfo
         assert mxfp8_mm._native_launch_config(385, *shape).block_m == 256
     assert decode._DECODE_CONFIGS[shape] == served_decode
     assert mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape) == served_native
+
+
+@pytest.mark.parametrize(
+    "tile", [[128, 128, 1], [256, 128, 2], [128, 64, 1], [64, 64, 1], [64, 128, 1]]
+)
+def test_mxfp8_large_tile_config_takes_the_smaller_ue8m0_tiles(mi350_platform, tile):
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
+
+    forced = gemm_generator._parse_mxfp8_forced_config(
+        {"large_tile_config": tile}, 600, [1, 32]
+    )
+    assert forced == ("large_tile_config", tuple(tile))
+    assert mxfp8_mm.supports_native_tile(*tile[:2])
+    shape = (5120, 8192)
+    with gemm_generator._mxfp8_config_alias(*shape, 600, forced):
+        assert tuple(mxfp8_mm._native_launch_config(600, *shape)) == tuple(tile)
 
 
 def test_mxfp8_forced_config_does_not_reuse_or_leave_a_cached_selection(

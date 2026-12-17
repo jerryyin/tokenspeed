@@ -166,6 +166,55 @@ def test_gfx950_dsv41_prefill_indexer_suite_sweeps_one_request_chunk():
         assert case.id.endswith(f"-c{chunk}-s{context - chunk}")
 
 
+def test_gfx950_dsv41_dense_tiles_suite_sweeps_the_decode_rows():
+    """The DEP8 dense, shared-expert, DSpark and Engram GEMMs at rows
+    257-1,024 on a 16-row grid (with 513 and 769), the served selection beside
+    each forced UE8M0 large-tile candidate (large_tile_config), cold cache and
+    validated."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-dense-tiles.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-dense-tiles"
+    rows = sorted({257, 513, 769} | set(range(272, 1025, 16)))
+    shapes = {
+        "wq_a_wkv": (1792, 5120, 10),
+        "wq_b": (32768, 1280, 2),
+        "wo_b": (5120, 8192, 8),
+        "idx_wq_b": (4096, 1280, 5),
+        "shared_gate_up": (4608, 5120, 7),
+        "shared_down": (5120, 2304, 6),
+        "dspark_context_wkv": (1536, 5120, 10),
+        "engram_wkv": (25600, 6144, 2),
+        "dspark_main_proj": (5120, 15360, 8),
+    }
+    assert len(suite.cases) == len(rows) * sum(1 + c for _, _, c in shapes.values())
+    for name, (n, k, candidates) in shapes.items():
+        requests = [
+            case.request
+            for case in suite.cases
+            if case.id.startswith(f"dsv41_flash.dep8_dense_tiles.gemm.mm/{name}-")
+        ]
+        assert len(requests) == len(rows) * (1 + candidates)
+        served = [r for r in requests if "large_tile_config" not in r.parameters]
+        assert sorted(r.parameters["M"] for r in served) == rows
+        tiles = {
+            tuple(r.parameters["large_tile_config"])
+            for r in requests
+            if "large_tile_config" in r.parameters
+        }
+        assert len(tiles) == candidates
+        for request in requests:
+            assert (request.parameters["N"], request.parameters["K"]) == (n, k)
+            assert request.parameters["block_size"] == [1, 32]
+            assert request.parameters["validation"] == {"runs": 1}
+            assert request.cold_cache is True
+
+
 def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     """The DEP8 decode rows (6 x 64, 75, 84, 100), the Mix pass's 22,408
     prompt tokens, and a 2,000-launch layer sequence in graph replay and eager."""
