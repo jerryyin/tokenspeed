@@ -54,7 +54,7 @@ file lists while a block runs (serving runs its warmup decode steps there,
 before graph capture) and keeps the picks in the process; it writes no file.
 
 Generate or extend the running stack's section with
-``python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning`` (see ``--help``) on the
+``python -m tokenspeed_kernel.ops.gemm._hipblaslt`` (see ``--help``) on the
 software stack that serves, then check each new row on every GPU model of the
 architecture before committing it.
 
@@ -784,9 +784,10 @@ def parse_tunableop_log(lines: Iterable[str]) -> list[dict[str, object]]:
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
+        prog="python -m tokenspeed_kernel.ops.gemm._hipblaslt",
         description="Tune BLAS solutions (hipBLASLt and rocBLAS, via TunableOp) "
         "for dense projections "
-        "(writes or extends the file load_hipblaslt_tuned_solutions reads)."
+        "(writes or extends the file load_hipblaslt_tuned_solutions reads).",
     )
     parser.add_argument(
         "--shapes",
@@ -878,4 +879,12 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_main())
+    # Under ``python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning`` the
+    # package imported this module before runpy runs it again as ``__main__``
+    # (runpy warns); run the imported copy, whose state (the replayed
+    # solutions, the replay-change callbacks) the GEMM dispatch reads.
+    # ``python -m tokenspeed_kernel.ops.gemm._hipblaslt`` has one copy only.
+    import sys
+
+    _imported = sys.modules.get(__spec__.name) if __spec__ is not None else None
+    raise SystemExit((_imported or sys.modules[__name__])._main())

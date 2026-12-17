@@ -318,7 +318,7 @@ the serving type, for each weight shape `N x K` and each row count to cover
 (captured verify or decode token counts):
 
 ```bash
-python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning --dtype bfloat16 \
+python -m tokenspeed_kernel.ops.gemm._hipblaslt --dtype bfloat16 \
     --shapes 14336x5120,5120x6144,16480x5120,34816x5120,5120x17408 \
     --rows 64,128,192,256,384,512
 ```

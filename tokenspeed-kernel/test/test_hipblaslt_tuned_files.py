@@ -26,6 +26,8 @@ import contextlib
 import glob
 import json
 import os
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -426,6 +428,35 @@ def test_read_log_cli_prints_one_json_line_per_gemm(tmp_path, capsys):
         "Gemm_Hipblaslt_12",
         "Default",
     ]
+
+
+@pytest.mark.parametrize(
+    "module, warns",
+    [
+        ("tokenspeed_kernel.ops.gemm._hipblaslt", False),
+        ("tokenspeed_kernel.ops.gemm._hipblaslt.tuning", True),
+    ],
+)
+def test_tool_runs_as_a_module(tmp_path, module, warns):
+    """The package's entry module runs the tool without runpy's warning that
+    tokenspeed_kernel.ops.gemm imported tuning first; the module path still
+    runs it, on the imported copy."""
+    path = tmp_path / "tunableop.log"
+    path.write_text(_VERBOSE_LOG)
+    run = subprocess.run(
+        [sys.executable, "-m", module, "--read-log", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+    )
+    assert [
+        json.loads(line)["fastest"]["name"] for line in run.stdout.splitlines()
+    ] == [
+        "Gemm_Hipblaslt_12",
+        "Default",
+    ]
+    assert ("found in sys.modules" in run.stderr) is warns
 
 
 def test_grouped_projection_runs_as_the_served_bmm():
