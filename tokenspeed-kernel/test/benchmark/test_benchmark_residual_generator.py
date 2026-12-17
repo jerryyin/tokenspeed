@@ -320,3 +320,77 @@ def test_post_norm_residual_pre_norm_returns_the_selected_entrys_outputs(
     assert prepared.registration.mode == "post_norm_residual_pre_norm"
     assert tuple(None if r is None else r.dtype for r in results) == outputs
     assert all(r is None or r.shape == (3, 256) for r in results)
+
+
+def test_mhc_seam_launch_and_byte_arithmetic() -> None:
+    assert residual_generator.mhc_seam_launches("attention", 1) == 4
+    assert residual_generator.mhc_seam_launches("ffn", 3) == 12
+    assert residual_generator.mhc_seam_launches("layer", 200) == 2000
+    sizes = residual_generator.mhc_seam_min_bytes(450, 4, 5120, True)
+    streams, row = 450 * 4 * 5120 * 2, 450 * 5120 * 2
+    quant = 450 * 5120 + 450 * 160
+    fixed = 24 * 20480 * 4 + 450 * 24 * 4 * 2
+    assert sizes == {
+        "fused_bytes": 2 * streams + 2 * row + quant + fixed,
+        "unfused_bytes": 4 * streams + 2 * row + quant + fixed,
+    }
+    assert residual_generator.mhc_seam_min_bytes(450, 4, 5120, False)[
+        "fused_bytes"
+    ] == (2 * streams + 2 * row + fixed)
+
+
+def test_mhc_seam_generator_selects_the_served_kernels_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[str, dict[str, object]]] = []
+
+    def capture_selection(family, mode, _signature, **kwargs):
+        captured.append((mode, kwargs["traits"]))
+        if mode == "mhc_apply_pre":
+            raise RuntimeError("selection captured")
+        return type("Kernel", (), {"name": f"k_{mode}"})()
+
+    monkeypatch.setattr(residual_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(residual_generator, "select_kernel", capture_selection)
+
+    with pytest.raises(RuntimeError, match="selection captured"):
+        residual_generator.prepare_mhc_seam(
+            _request("mhc_seam", consumer="layer", repeats=2), None
+        )
+
+    assert captured == [
+        (
+            "mhc_post",
+            {
+                "num_tokens": 192,
+                "buffer_offsets_fit_int32": True,
+                "hc_mult": 4,
+                "hidden_size": 5120,
+            },
+        ),
+        ("mhc_mixes", {"buffer_offsets_fit_int32": True, "hidden_size": 5120}),
+        ("mhc_apply_pre_fp8_group32", {"buffer_offsets_fit_int32": True, "hc_mult": 4}),
+        (
+            "mhc_apply_pre",
+            {"buffer_offsets_fit_int32": True, "fused_norm": True, "hc_mult": 4},
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"consumer": "router", "repeats": 1}, "consumer"),
+        ({"consumer": "ffn", "repeats": 0}, "repeats"),
+        (
+            {"consumer": "layer", "repeats": 1, "validation": {"runs": 1}},
+            "validates one",
+        ),
+        ({"consumer": "ffn", "repeats": 1, "hc_mult": 8}, "hc_mult 4"),
+    ],
+)
+def test_mhc_seam_generator_rejects_invalid_cases(
+    overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(BenchmarkCaseError, match=message):
+        residual_generator.prepare_mhc_seam(_request("mhc_seam", **overrides), None)

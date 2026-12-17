@@ -164,6 +164,41 @@ def test_gfx950_dsv41_prefill_indexer_suite_sweeps_one_request_chunk():
         assert case.id.endswith(f"-c{chunk}-s{context - chunk}")
 
 
+def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
+    """The DEP8 decode rows (6 x 64, 75, 84, 100), the Mix pass's 22,408
+    prompt tokens, and a 2,000-launch layer sequence in graph replay and eager."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-mhc-seam.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-mhc-seam"
+    by_id = {case.id: case.request for case in suite.cases}
+    assert len(by_id) == 14
+    for consumer in ("attention", "ffn"):
+        rows = sorted(
+            request.parameters["tokens"]
+            for case_id, request in by_id.items()
+            if case_id.startswith(f"dsv41_flash.dep8.mhc_seam/{consumer}_")
+        )
+        assert rows == [384, 450, 504, 600, 22408]
+    for mode in ("graph", "eager"):
+        requests = [
+            request
+            for case_id, request in by_id.items()
+            if case_id.startswith(f"dsv41_flash.dep8.mhc_seam/layer-{mode}_")
+        ]
+        assert sorted(r.parameters["tokens"] for r in requests) == [450, 504]
+        assert all(r.parameters["repeats"] == 200 for r in requests)
+        assert all(r.cold_cache is False for r in requests)
+        assert {r.timing_mode for r in requests} == {
+            "eager" if mode == "eager" else "graph_replay"
+        }
+
+
 def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
     """The route grids: decode 1-160 requests x 6 rows at 1k-1M-token contexts (at most 2**24 tokens a
     rank) at the served table capacities, each point on the one-level and the two-level registration
@@ -198,7 +233,11 @@ def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
     assert len(prefill.cases) == 511
     for case in prefill.cases:
         p = case.request.parameters
-        rows, context, ratio = p["q_len_per_req"], int(p["context_lengths"]), p["compress_ratio"]
+        rows, context, ratio = (
+            p["q_len_per_req"],
+            int(p["context_lengths"]),
+            p["compress_ratio"],
+        )
         assert p["batch"] == 1 and p["shared_table"] is True and 1 <= rows <= 8192
         assert p["query_chunk_size"] == min(8192, rows)
         assert p["table_pages"] == -(-(context // ratio) // 64)
