@@ -1161,7 +1161,8 @@ def _launch(
 # Tile configuration: (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
 # NUM_BUFFERS, SPLIT_K, NUM_XCDS). A call uses the config of the smallest M
 # bucket covering its M, so M stays a runtime argument within a bucket.
-DECODE_M_BUCKETS = (16, 32, 64, 128, 256, 512)
+# Buckets above 256 rows serve only the shapes that list them.
+DECODE_M_BUCKETS = (16, 32, 64, 128, 256, 512, 768, 1024)
 MAX_M = DECODE_M_BUCKETS[-1]
 _Config = tuple[int, int, int, int, int, int, int, int]
 
@@ -1373,10 +1374,18 @@ def gluon_mm_mxfp8_decode_num_counters_gfx950(
 
 
 def supports_gluon_mm_mxfp8_decode_gfx950(m: int, n: int, k: int) -> bool:
-    """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem."""
+    """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem.
+
+    Up to 256 rows every shape; above, only an ``(n, k)`` with a tuned config
+    for the bucket covering ``m``.
+    """
     return (
         1 <= m <= MAX_M
-        and (m <= 256 or MAX_M in _DECODE_CONFIGS.get((n, k), {}))
+        and (
+            m <= 256
+            or next(bound for bound in DECODE_M_BUCKETS if m <= bound)
+            in _DECODE_CONFIGS.get((n, k), {})
+        )
         and n >= 16
         and k >= 128
         and k % MXFP8_SCALE_GROUP == 0
@@ -1413,8 +1422,8 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
 
     Args:
         A: E4M3 activation ``[M, K]`` with unit inner stride and
-            ``1 <= M <= 256``; ``257 <= M <= 512`` only for ``(N, K)`` pairs
-            with a 512-row config (see
+            ``1 <= M <= 256``; ``257 <= M <= 1024`` only for ``(N, K)`` pairs
+            with a config for the bucket covering ``M`` (see
             ``supports_gluon_mm_mxfp8_decode_gfx950``). Native UE8M0
             additionally requires 16-byte-aligned rows.
         B: E4M3 weight ``[N, K]`` with the same value-stride contract;

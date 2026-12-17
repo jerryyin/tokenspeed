@@ -2418,6 +2418,30 @@ def _mxfp8_num_splits(m: int, n: int, k: int) -> int:
     return _num_splits_for_tile(m, n, k, MXFP8_BLOCK_M, MXFP8_BLOCK_N)
 
 
+class _NativeLaunchConfig(NamedTuple):
+    """UE8M0 large-tile launch: tile rows, tile columns and K splits."""
+
+    block_m: int
+    block_n: int
+    splits: int
+
+
+# Measured overrides of the UE8M0 large-tile policy (256x256 tiles, split-K
+# from the cost model), keyed by (N, K) with inclusive row ranges. Row counts
+# outside every range keep the derived policy. Tiles are 256 or 128 in each
+# dimension (the value copies and the 32x32x64 scaled MFMA on eight waves).
+_NATIVE_TUNED_CONFIGS: dict[
+    tuple[int, int], tuple[tuple[int, int, _NativeLaunchConfig], ...]
+] = {}
+
+
+def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
+    for first_m, last_m, config in _NATIVE_TUNED_CONFIGS.get((n, k), ()):
+        if first_m <= m <= last_m:
+            return config
+    return _NativeLaunchConfig(MXFP8_BLOCK_M, MXFP8_BLOCK_N, _mxfp8_num_splits(m, n, k))
+
+
 def _validate_scale(name: str, scale: torch.Tensor, rows: int, k: int) -> None:
     expected = (rows, k // MXFP8_SCALE_GROUP)
     if scale.dtype != torch.uint8 or tuple(scale.shape) != expected:
@@ -2737,9 +2761,11 @@ def launch_gluon_mm_mxfp8_gfx950(
                 "unit inner stride"
             )
 
-    config = _fp32_launch_config(m, n, k) if fp32_scales else None
-    block_m = config.block_m if fp32_scales else MXFP8_BLOCK_M
-    block_n = config.block_n if fp32_scales else MXFP8_BLOCK_N
+    config = (
+        _fp32_launch_config(m, n, k) if fp32_scales else _native_launch_config(m, n, k)
+    )
+    block_m = config.block_m
+    block_n = config.block_n
     grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
     even_k = k % MXFP8_K_UNROLL == 0
     shuffled_b_scales = False
@@ -2762,11 +2788,7 @@ def launch_gluon_mm_mxfp8_gfx950(
             scale_mode = MXFP8_SCALES_PRELOAD
         else:
             scale_mode = MXFP8_SCALES_DIRECT
-    splits = (
-        config.splits
-        if fp32_scales
-        else _num_splits_for_tile(m, n, k, block_m, block_n)
-    )
+    splits = config.splits
     if splits > 1:
         # Per-stream partials (``_scratch``): one buffer that grows to the
         # largest launch, in the region that survives a memory release.
