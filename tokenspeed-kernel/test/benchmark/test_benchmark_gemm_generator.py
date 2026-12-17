@@ -1127,3 +1127,117 @@ def test_prepared_router_gemv_runs_through_harness():
     assert result.status is BenchmarkStatus.SUCCESS, result.to_dict()
     spec = KernelRegistry.get().get_by_name(result.registration_name)
     assert (spec.family, spec.mode) == ("gemm", "prepared_fp32_router_gemv")
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        ([8192], "two positive integers"),
+        ([8192, 0], "two positive integers"),
+        ("8192,1280", "two positive integers"),
+        ([256, 512], "another weight shape"),
+    ],
+)
+def test_mxfp8_mm_rejects_invalid_decode_configs_from(mi350_platform, value, match):
+    request = BenchmarkRequest(
+        family="gemm",
+        mode="mm",
+        parameters=_mxfp8_parameters(decode_configs_from=value),
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
+
+
+def _dsv4_linear_fp32_request(registration=None, **updates):
+    parameters = {"M": 450, "N": 384, "K": 5120, "dtype": "bfloat16"}
+    parameters.update(updates)
+    return BenchmarkRequest(
+        family="gemm",
+        mode="dsv4_linear_fp32",
+        parameters=parameters,
+        solution=None,
+        registration=registration,
+        cold_cache=True,
+        seed=42,
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_args", "match"),
+    [
+        ({"registration": "gluon_dsv4_linear_fp32_gfx950"}, "solution instead"),
+        ({"extra": 1}, "Unknown"),
+        ({"dtype": "float32"}, "dtype"),
+        ({"gluon_config": "largest"}, "gluon_config must be one of"),
+        ({"M": 0}, "positive integer"),
+    ],
+)
+def test_dsv4_linear_fp32_rejects_invalid_parameters(request_args, match):
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_dsv4_linear_fp32(
+            _dsv4_linear_fp32_request(**request_args), None
+        )
+
+
+def test_dep8_dense_suite_times_the_dsv41_dep8_projections():
+    """The DEP8 dense suite's MXFP8 cases are DeepSeek V4.1's per-GPU dense
+    projections (whole weights: DEP8 replicates them; Engram's wkv on its two
+    layers), each tuned-config
+    alias names that projection's TP4 sibling, and its router cases are the
+    384 x 5120 gate (cold caches, and a warm-cache series as the gate's
+    activation arrives from the kernel before it)."""
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+
+    root = Path(__file__).resolve().parents[2] / "benchmarks/amd"
+    suite = load_suite(root / "gfx950-dsv41-dep8-dense.json")
+    shapes = {
+        "wq_a_wkv": (1792, 5120),
+        "wq_b": (32768, 1280),
+        "wo_b": (5120, 8192),
+        "idx_wq_b": (4096, 1280),
+        "shared_gate_up": (4608, 5120),
+        "shared_down": (5120, 2304),
+        "dspark_main_proj": (5120, 15360),
+        "dspark_context_wkv": (1536, 5120),
+        "engram_wkv": (25600, 6144),
+    }
+    tp4 = {
+        "wq_b": [8192, 1280],
+        "wo_b": [5120, 2048],
+        "shared_gate_up": [1152, 5120],
+        "shared_down": [5120, 576],
+    }
+    modes = set()
+    for case in suite.cases:
+        parameters = case.request.parameters
+        name = case.id.split("/", 1)[1].split("-m", 1)[0]
+        modes.add(case.request.mode)
+        if case.request.mode == "dsv4_linear_fp32":
+            assert name == "router"
+            # the served gate with warm caches (-warm) is the only cold_cache=False case
+            assert case.request.cold_cache == (not case.id.endswith("-warm"))
+            assert (parameters["N"], parameters["K"]) == (384, 5120)
+            assert parameters.get("gluon_config", "served") == "served" or (
+                parameters["M"] <= 512
+            )
+            continue
+        assert (parameters["N"], parameters["K"]) == shapes[name]
+        assert case.id.endswith(
+            f"-m{parameters['M']}-n{parameters['N']}-k{parameters['K']}-mxfp8"
+            + (
+                "-decode-cfg-n{}-k{}".format(*parameters["decode_configs_from"])
+                if "decode_configs_from" in parameters
+                else ""
+            )
+        )
+        if "decode_configs_from" in parameters:
+            assert parameters["decode_configs_from"] == tp4[name]
+            assert parameters["M"] <= 512
+        assert case.request.registration is None
+    assert modes == {"mm", "dsv4_linear_fp32"}
