@@ -442,6 +442,80 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
 
 
 @pytest.mark.parametrize(
+    "updates",
+    [{"out_dtype": "bfloat16"}, {"out_dtype": "float16"}],
+)
+def test_dense_mm_rejects_unsupported_output_dtype(mi350_platform, updates):
+    with pytest.raises(BenchmarkCaseError, match="out_dtype") as raised:
+        gemm_generator.prepare_mm(
+            _gemm_mm_request(_dense_mm_parameters(**updates)), mi350_platform
+        )
+    assert raised.value.status is BenchmarkStatus.INVALID_CASE
+
+
+def test_dense_mm_times_fp32_output_of_bf16_inputs(
+    mi350_platform,
+    fresh_registry,
+    monkeypatch,
+):
+    _ = fresh_registry
+    signature = format_signature(
+        a=dense_tensor_format(torch.bfloat16),
+        b=dense_tensor_format(torch.bfloat16),
+    )
+    spec = KernelSpec(
+        name="unit_fp32_out_mm",
+        family="gemm",
+        mode="mm",
+        solution="torch",
+        format_signatures=frozenset({signature}),
+        traits={"out_dtype": frozenset({torch.float32})},
+    )
+    calls: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def kernel(**kwargs):
+        calls.append((kwargs["out_dtype"], kwargs["out"].dtype))
+        kwargs["out"].copy_(kwargs["A"].float() @ kwargs["B"].float().T)
+        return kwargs["out"]
+
+    KernelRegistry.get().register(spec, kernel)
+    input_traits = []
+
+    class InputGenerator:
+        def generate(self, *, M, N, K):
+            return {
+                "A": torch.ones((M, K), dtype=torch.bfloat16),
+                "B": torch.ones((N, K), dtype=torch.bfloat16),
+                "A_scales": None,
+                "B_scales": None,
+                "out_dtype": next(iter(input_traits[-1]["out_dtype"])),
+                "alpha": None,
+                "block_size": None,
+            }
+
+    def get_input_generator(*_args, traits, **_kwargs):
+        input_traits.append(traits)
+        return InputGenerator()
+
+    monkeypatch.setattr(gemm_generator, "get_input_generator", get_input_generator)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    result = KernelBenchmarkHarness(
+        FakeTimer(), platform_provider=lambda: mi350_platform
+    ).run(
+        _gemm_mm_request(
+            _dense_mm_parameters(M=4, N=3, K=8, out_dtype="float32"),
+            registration="unit_fp32_out_mm",
+        ),
+        measurement_blocks=3,
+    )
+
+    assert result.status is BenchmarkStatus.SUCCESS, result.to_dict()
+    assert result.parameters["out_dtype"] == "float32"
+    assert input_traits[-1]["out_dtype"] == frozenset({torch.float32})
+    assert set(calls) == {(torch.float32, torch.float32)}
+
+
+@pytest.mark.parametrize(
     "parameters, match",
     [
         (
