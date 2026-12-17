@@ -405,6 +405,23 @@ def test_quantized_output_is_the_group32_quantize_of_the_bf16_output(m):
 
 
 @requires_gpu
+@pytest.mark.parametrize("quantize", [False, True])
+@pytest.mark.parametrize("m", [6, 24, 48, 96, 192, 384, 450, 504, 600, 1024])
+def test_lds_scales_are_bitwise_the_register_scales(monkeypatch, m, quantize):
+    # Each decode bucket's tile: the decode kernel's scales staged through
+    # LDS give the register path's bytes (same MFMAs, same scale bytes).
+    x, xs, w, ws = checkpoint_operands(m, "cuda")
+    staged = _run(x, xs, w, ws, quantize)
+    monkeypatch.setattr(decode, "_lds_scales", lambda *args: False)
+    direct = _run(x, xs, w, ws, quantize)
+    if quantize:
+        assert torch.equal(staged[0].view(torch.uint8), direct[0].view(torch.uint8))
+        assert torch.equal(staged[1], direct[1])
+    else:
+        assert torch.equal(staged.view(torch.int16), direct.view(torch.int16))
+
+
+@requires_gpu
 @pytest.mark.parametrize("m", [6, 384, 450, 600])
 def test_registered_projections_replay_in_a_graph(switch, m):
     switch("1")
