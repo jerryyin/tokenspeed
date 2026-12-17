@@ -1214,6 +1214,36 @@ def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platfo
     assert mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape) == served_native
 
 
+def test_mxfp8_forced_config_does_not_reuse_or_leave_a_cached_selection(
+    mi350_platform, monkeypatch
+):
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    registry = KernelRegistry.get()
+    cleared = []
+    monkeypatch.setattr(registry, "clear_cache", lambda: cleared.append(True))
+
+    def fake_select(request, platform, signature, traits, shape):
+        assert len(cleared) == 1  # cleared before the forced selection
+        raise BenchmarkCaseError(BenchmarkStatus.INVALID_CASE, "stop here")
+
+    monkeypatch.setattr(gemm_generator, "_select_registration", fake_select)
+    request = BenchmarkRequest(
+        family="gemm",
+        mode="mm",
+        parameters=_mxfp8_parameters(
+            M=600, N=5120, K=8192, large_tile_config=[128, 256, 1]
+        ),
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+    with pytest.raises(BenchmarkCaseError, match="stop here"):
+        gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
+    assert len(cleared) == 2  # and again when the forced tables are removed
+
+
 def _dsv4_linear_fp32_request(registration=None, **updates):
     parameters = {"M": 450, "N": 384, "K": 5120, "dtype": "bfloat16"}
     parameters.update(updates)
