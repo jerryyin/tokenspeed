@@ -1152,6 +1152,68 @@ def test_mxfp8_mm_rejects_invalid_decode_configs_from(mi350_platform, value, mat
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
 
 
+@pytest.mark.parametrize(
+    ("updates", "match"),
+    [
+        ({"decode_config": [128, 64, 128, 2, 1, 3, 1]}, "8 positive integers"),
+        ({"decode_config": [128, 64, 128, 2, 1, 3, 1, True]}, "8 positive"),
+        ({"M": 1025, "decode_config": [128, 64, 128, 2, 1, 3, 1, 8]}, "1,024"),
+        ({"M": 600, "large_tile_config": [128, 256]}, "3 positive integers"),
+        ({"M": 600, "large_tile_config": [64, 256, 1]}, "128 or 256"),
+        ({"M": 256, "large_tile_config": [128, 256, 1]}, "above 256"),
+        (
+            {
+                "M": 600,
+                "large_tile_config": [128, 256, 1],
+                "decode_config": [128, 64, 128, 2, 1, 3, 1, 8],
+            },
+            "mutually exclusive",
+        ),
+        (
+            {"M": 600, "large_tile_config": [128, 256, 1], "block_size": [128, 128]},
+            "block_size",
+        ),
+    ],
+)
+def test_mxfp8_mm_rejects_invalid_forced_configs(mi350_platform, updates, match):
+    request = BenchmarkRequest(
+        family="gemm",
+        mode="mm",
+        parameters=_mxfp8_parameters(**updates),
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
+
+
+def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platform):
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
+
+    shape = (1792, 5120)
+    served_decode = dict(decode._DECODE_CONFIGS[shape])
+    served_native = mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape)
+    config = (128, 64, 128, 2, 1, 3, 1, 8)
+    with gemm_generator._mxfp8_config_alias(*shape, 600, ("decode_config", config)):
+        assert decode._DECODE_CONFIGS[shape][768] == config
+        assert decode._DECODE_CONFIGS[shape][512] == served_decode[512]
+        assert decode.supports_gluon_mm_mxfp8_decode_gfx950(600, *shape)
+        assert decode._choose_config(600, *shape, False) == config
+    assert decode._DECODE_CONFIGS[shape] == served_decode
+    with gemm_generator._mxfp8_config_alias(
+        *shape, 384, ("large_tile_config", (128, 256, 2))
+    ):
+        assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(384, *shape)
+        assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, *shape)
+        assert mxfp8_mm._native_launch_config(384, *shape) == (128, 256, 2)
+        assert mxfp8_mm._native_launch_config(385, *shape).block_m == 256
+    assert decode._DECODE_CONFIGS[shape] == served_decode
+    assert mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape) == served_native
+
+
 def _dsv4_linear_fp32_request(registration=None, **updates):
     parameters = {"M": 450, "N": 384, "K": 5120, "dtype": "bfloat16"}
     parameters.update(updates)

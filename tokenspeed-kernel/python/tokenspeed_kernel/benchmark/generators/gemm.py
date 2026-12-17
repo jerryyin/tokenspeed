@@ -599,6 +599,125 @@ def _mxfp8_decode_configs_alias(
             table[(N, K)] = saved
 
 
+def _parse_int_list(value: object, name: str, length: int) -> tuple[int, ...]:
+    if (
+        not isinstance(value, list)
+        or len(value) != length
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in value
+        )
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"{name} must be a list of {length} positive integers",
+        )
+    return tuple(value)
+
+
+def _parse_mxfp8_forced_config(
+    parameters: dict[str, object], M: int, block_size: object
+) -> tuple[str, tuple[int, ...]] | None:
+    """``decode_config`` or ``large_tile_config``: a config the case forces.
+
+    ``decode_config`` is a gfx950 MXFP8 decode-kernel tuple (BLOCK_M,
+    BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS, SPLIT_K, NUM_XCDS) run
+    at the bucket covering M; ``large_tile_config`` is a UE8M0 large-tile
+    ``[block_m, block_n, splits]`` run at M (each tile 128 or 256). A sweep
+    times candidates through the served selection and launch without
+    changing served code; see ``_mxfp8_config_alias``.
+    """
+    present = [
+        name
+        for name in ("decode_config", "large_tile_config", "decode_configs_from")
+        if parameters.get(name) is not None
+    ]
+    if len(present) > 1:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"{' and '.join(present)} are mutually exclusive",
+        )
+    if not present or present[0] == "decode_configs_from":
+        return None
+    name = present[0]
+    if block_size != list(_MXFP8_BLOCK_SIZE):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"{name} applies to block_size=[1, 32] only",
+        )
+    if name == "decode_config":
+        config = _parse_int_list(parameters[name], name, 8)
+        if M > 1024:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "decode_config covers at most 1,024 rows",
+            )
+        return name, config
+    config = _parse_int_list(parameters[name], name, 3)
+    if config[0] not in (128, 256) or config[1] not in (128, 256):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "large_tile_config tiles must be 128 or 256 in each dimension",
+        )
+    if M <= 256:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "large_tile_config needs M above 256 (the decode kernel's rows)",
+        )
+    return name, config
+
+
+# The registration each forced config must select.
+_MXFP8_FORCED_REGISTRATION = {
+    "decode_config": "gluon_mm_mxfp8_decode_gfx950",
+    "large_tile_config": "gluon_mm_mxfp8_gfx950",
+}
+
+
+@contextlib.contextmanager
+def _mxfp8_config_alias(
+    N: int, K: int, M: int, forced: tuple[str, tuple[int, ...]] | None
+) -> Iterator[None]:
+    """Install a forced gfx950 MXFP8 config for ``(N, K)`` at ``M`` while the
+    block runs, then restore the served tables.
+
+    ``decode_config`` replaces the decode kernel's config of the bucket
+    covering M (so the selection takes the decode kernel there);
+    ``large_tile_config`` installs a one-row UE8M0 large-tile override at M
+    and removes the shape's decode configs above 256 rows (so the selection
+    takes the large-tile kernel there). Benchmark only.
+    """
+    if forced is None:
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
+
+    name, config = forced
+    missing = object()
+    decode_table = decode._DECODE_CONFIGS
+    native_table = mxfp8_mm._NATIVE_TUNED_CONFIGS
+    saved_decode = decode_table.get((N, K), missing)
+    saved_native = native_table.get((N, K), missing)
+    served = {} if saved_decode is missing else dict(saved_decode)
+    if name == "decode_config":
+        bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
+        decode_table[(N, K)] = {**served, bucket: config}
+    else:
+        decode_table[(N, K)] = {b: c for b, c in served.items() if b <= 256}
+        native_table[(N, K)] = ((M, M, mxfp8_mm._NativeLaunchConfig(*config)),)
+    try:
+        yield
+    finally:
+        for table, saved in (
+            (decode_table, saved_decode),
+            (native_table, saved_native),
+        ):
+            if saved is missing:
+                table.pop((N, K), None)
+            else:
+                table[(N, K)] = saved
+
+
 def prepare_mxfp8_mm(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -614,6 +733,8 @@ def prepare_mxfp8_mm(
         "out_dtype",
         "validation",
         "decode_configs_from",
+        "decode_config",
+        "large_tile_config",
     }
     unknown = sorted(set(request.parameters) - allowed)
     if unknown:
@@ -670,7 +791,15 @@ def prepare_mxfp8_mm(
     )
     if configs_from is not None:
         normalized_parameters["decode_configs_from"] = list(configs_from)
-    alias = functools.partial(_mxfp8_decode_configs_alias, N, K, configs_from)
+    forced = _parse_mxfp8_forced_config(request.parameters, M, block_size)
+    if forced is not None:
+        normalized_parameters[forced[0]] = list(forced[1])
+
+    @contextlib.contextmanager
+    def alias() -> Iterator[None]:
+        with _mxfp8_decode_configs_alias(N, K, configs_from):
+            with _mxfp8_config_alias(N, K, M, forced):
+                yield
 
     shape = {"M": M, "N": N, "K": K}
     traits = _mxfp8_mm_traits(M, N, K, out_dtype)
@@ -682,6 +811,12 @@ def prepare_mxfp8_mm(
             signature,
             traits,
             shape,
+        )
+    if forced is not None and spec.name != _MXFP8_FORCED_REGISTRATION[forced[0]]:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"{forced[0]} needs {_MXFP8_FORCED_REGISTRATION[forced[0]]!r}, "
+            f"but the selection took {spec.name!r} at M={M}, N={N}, K={K}",
         )
 
     def generate_inputs(seed: int) -> dict[str, Any]:
