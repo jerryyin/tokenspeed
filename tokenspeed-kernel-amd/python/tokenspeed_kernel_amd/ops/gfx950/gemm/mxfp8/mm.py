@@ -2508,17 +2508,27 @@ _NATIVE_TUNED_CONFIGS: dict[
         (513, 768, _NativeLaunchConfig(128, 256, 2)),
         (769, 1024, _NativeLaunchConfig(128, 256, 1)),
     ),
+    # Indexer wq_b. Up to 512 rows the decode kernel serves it.
+    (4096, 1280): ((513, 1024, _NativeLaunchConfig(128, 64, 1)),),
     # Shared expert gate_up (the DSpark draft's too).
     (4608, 5120): (
         (257, 384, _NativeLaunchConfig(128, 256, 4)),
         (385, 512, _NativeLaunchConfig(128, 256, 3)),
-        (513, 896, _NativeLaunchConfig(128, 256, 2)),
+        (513, 768, _NativeLaunchConfig(128, 256, 2)),
+        (769, 896, _NativeLaunchConfig(128, 128, 1)),
         (897, 1024, _NativeLaunchConfig(128, 256, 1)),
     ),
     # Shared expert down. Up to 512 rows the decode kernel serves it.
-    (5120, 2304): ((513, 1024, _NativeLaunchConfig(128, 256, 1)),),
+    (5120, 2304): (
+        (513, 640, _NativeLaunchConfig(128, 64, 1)),
+        (641, 768, _NativeLaunchConfig(128, 128, 1)),
+        (769, 1024, _NativeLaunchConfig(128, 256, 1)),
+    ),
     # DSpark context_wkv. Up to 512 rows the decode kernel serves it.
-    (1536, 5120): ((513, 1024, _NativeLaunchConfig(128, 256, 5)),),
+    (1536, 5120): (
+        (513, 640, _NativeLaunchConfig(128, 64, 2)),
+        (641, 1024, _NativeLaunchConfig(128, 256, 5)),
+    ),
     # Engram wkv: from 641 rows the 256x256 grid is as fast.
     (25600, 6144): ((513, 640, _NativeLaunchConfig(128, 256, 1)),),
     # DSpark main_proj.

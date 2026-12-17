@@ -110,7 +110,6 @@ _DSV41_DEP8 = {
     "engram_wkv": (25600, 6144),
     "dspark_main_proj": (5120, 15360),
 }
-_IDX_DECODE_768 = (128, 128, 128, 2, 2, 3, 1, 8)
 _DOWN_DECODE_512 = (128, 64, 128, 2, 1, 3, 1, 8)
 
 
@@ -129,19 +128,23 @@ def _expected(name: str, m: int):
             (513, 768, small + (2,)),
             (769, 1024, small + (1,)),
         ],
+        "idx_wq_b": [(513, 1024, (128, 64, 1))],
         "shared_gate_up": [
             (257, 384, small + (4,)),
             (385, 512, small + (3,)),
-            (513, 896, small + (2,)),
+            (513, 768, small + (2,)),
+            (769, 896, (128, 128, 1)),
             (897, 1024, small + (1,)),
         ],
-        "shared_down": [(513, 1024, small + (1,))],
-        "dspark_context_wkv": [(513, 1024, small + (5,))],
+        "shared_down": [
+            (513, 640, (128, 64, 1)),
+            (641, 768, (128, 128, 1)),
+            (769, 1024, small + (1,)),
+        ],
+        "dspark_context_wkv": [(513, 640, (128, 64, 2)), (641, 1024, small + (5,))],
         "engram_wkv": [(513, 640, small + (1,))],
         "dspark_main_proj": [(257, 384, small + (4,)), (385, 512, small + (3,))],
     }.get(name, [])
-    if name == "idx_wq_b" and m > 512:
-        return "decode", _IDX_DECODE_768
     if name == "shared_down" and m <= 512:
         return "decode", _DOWN_DECODE_512
     for first, last, config in table:
@@ -187,8 +190,9 @@ def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
     for (n, k), ranges in mm._NATIVE_TUNED_CONFIGS.items():
         for first, last, config in ranges:
             assert 257 <= first <= last <= 1024
-            assert config.block_n == 256 and config.block_m in (128, 256)
+            assert mm.supports_native_tile(config.block_m, config.block_n)
     assert set(decode._DECODE_CONFIGS[(5120, 2304)]) == {512}
+    assert max(decode._DECODE_CONFIGS[(4096, 1280)]) == 512
     assert decode._choose_config(200, 5120, 2304, False) == decode._heuristic_config(
         200, 5120, 2304, 256
     )
