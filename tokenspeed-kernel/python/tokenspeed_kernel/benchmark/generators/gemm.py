@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -63,6 +65,7 @@ __all__ = [
     "prepare_mv",
     "prepare_dense_bmm",
     "prepare_dense_mm",
+    "prepare_dsv4_linear_fp32",
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
     "prepare_linear_attnres_partials",
@@ -530,6 +533,72 @@ def _mxfp8_mm_traits(
     }
 
 
+def _parse_decode_configs_from(
+    value: object, N: int, K: int, block_size: object
+) -> tuple[int, int] | None:
+    """``decode_configs_from``: an ``[N0, K0]`` weight shape whose tuned
+    gfx950 MXFP8 decode configs the case runs ``[N, K]`` with (a benchmark-only
+    alias, see ``_mxfp8_decode_configs_alias``), or None for the served ones."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not all(isinstance(v, int) and v > 0 for v in value)
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "decode_configs_from must be [N, K], two positive integers",
+        )
+    if tuple(value) == (N, K):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "decode_configs_from must name another weight shape than [N, K]",
+        )
+    if block_size != list(_MXFP8_BLOCK_SIZE):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "decode_configs_from applies to block_size=[1, 32] only",
+        )
+    return value[0], value[1]
+
+
+@contextlib.contextmanager
+def _mxfp8_decode_configs_alias(
+    N: int, K: int, source: tuple[int, int] | None
+) -> Iterator[None]:
+    """Install the gfx950 MXFP8 decode GEMM's tuned configs of ``source`` for
+    ``(N, K)`` while the block runs, then restore the served table.
+
+    Benchmark only: it answers whether an existing tuned config (for example
+    the TP4 sibling of a DEP8 projection, which has a 512-row bucket) beats
+    the kernel the served selection picks, without changing served code.
+    Selection (the registrations' problem filters) and the launch both read
+    the table, so both run inside the block.
+    """
+    if source is None:
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+
+    table = decode._DECODE_CONFIGS
+    if source not in table:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"decode_configs_from {list(source)} has no tuned decode configs",
+        )
+    missing = object()
+    saved = table.get((N, K), missing)
+    table[(N, K)] = table[source]
+    try:
+        yield
+    finally:
+        if saved is missing:
+            del table[(N, K)]
+        else:
+            table[(N, K)] = saved
+
+
 def prepare_mxfp8_mm(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -544,6 +613,7 @@ def prepare_mxfp8_mm(
         "block_size",
         "out_dtype",
         "validation",
+        "decode_configs_from",
     }
     unknown = sorted(set(request.parameters) - allowed)
     if unknown:
@@ -595,17 +665,24 @@ def prepare_mxfp8_mm(
     }
     if validation_config is not None:
         normalized_parameters["validation"] = validation_config
+    configs_from = _parse_decode_configs_from(
+        request.parameters.get("decode_configs_from"), N, K, block_size
+    )
+    if configs_from is not None:
+        normalized_parameters["decode_configs_from"] = list(configs_from)
+    alias = functools.partial(_mxfp8_decode_configs_alias, N, K, configs_from)
 
     shape = {"M": M, "N": N, "K": K}
     traits = _mxfp8_mm_traits(M, N, K, out_dtype)
     load_builtin_kernels()
-    spec, selected = _select_registration(
-        request,
-        platform,
-        signature,
-        traits,
-        shape,
-    )
+    with alias():
+        spec, selected = _select_registration(
+            request,
+            platform,
+            signature,
+            traits,
+            shape,
+        )
 
     def generate_inputs(seed: int) -> dict[str, Any]:
         generator = get_input_generator(
@@ -646,9 +723,12 @@ def prepare_mxfp8_mm(
             actual_traits = _mxfp8_mm_traits(M, N, K, out_dtype)
             actual_traits["a_inner_stride_one"] = A.stride(-1) == 1
             actual_traits["b_inner_stride_one"] = B.stride(-1) == 1
-            if not spec_matches_shape_traits(
-                kernel_spec, actual_traits
-            ) or not spec_matches_traits(kernel_spec, actual_traits):
+            # The registrations' problem filters read the aliased table too.
+            with alias():
+                matches = spec_matches_shape_traits(
+                    kernel_spec, actual_traits
+                ) and spec_matches_traits(kernel_spec, actual_traits)
+            if not matches:
                 raise BenchmarkCaseError(
                     BenchmarkStatus.INVALID_CASE,
                     "Generated tensor layouts do not satisfy registration "
@@ -659,7 +739,10 @@ def prepare_mxfp8_mm(
         call_kwargs["out"] = out
 
         def invoke() -> torch.Tensor:
-            result = kernel(**call_kwargs)
+            # The launch reads its tile config when called (eagerly and at
+            # capture), so an aliased config is installed around the call.
+            with alias():
+                result = kernel(**call_kwargs)
             if result is not out:
                 raise RuntimeError(
                     f"Registration {kernel_spec.name!r} did not return the "
@@ -1103,6 +1186,190 @@ def prepare_prepared_fp32_router_gemv(
             "weight_layout": "KN",
             "out_layout": "MN",
         },
+    )
+
+
+_DSV4_LINEAR_FP32_GLUON_CONFIGS = ("served", "nearest", "derived")
+
+
+def _parse_gluon_config(value: object) -> str:
+    if value is None:
+        return "served"
+    if value not in _DSV4_LINEAR_FP32_GLUON_CONFIGS:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gluon_config must be one of: "
+            + ", ".join(_DSV4_LINEAR_FP32_GLUON_CONFIGS),
+        )
+    return value
+
+
+@contextlib.contextmanager
+def _a16w16_decode_bucket_forced(M: int, N: int, K: int, gluon_config: str):
+    """Serve ``M`` rows of ``[N, K]`` with the gfx950 BF16 decode GEMM while
+    the block runs, then restore the served config table.
+
+    Benchmark only, for row counts no measured bucket covers (where the
+    served dispatch falls back to ``torch.mm``): ``"nearest"`` runs the
+    largest measured bucket's config, ``"derived"`` the config
+    ``_derived_decode_config`` computes for the covering bucket. ``"served"``
+    leaves the table alone.
+    """
+    if gluon_config == "served":
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import mm as fp16_mm
+
+    buckets = fp16_mm.DECODE_M_BUCKETS
+    bucket = next((bound for bound in buckets if M <= bound), None)
+    measured = fp16_mm._DECODE_CONFIGS.get((N, K))
+    if bucket is None or not measured:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"the BF16 decode GEMM has no bucket for {M} rows of [{N}, {K}] "
+            f"(buckets up to {buckets[-1]}, measured {sorted(measured or {})})",
+        )
+    if gluon_config == "nearest":
+        config = measured[max(measured)]
+    else:
+        config = fp16_mm._derived_decode_config(
+            bucket, N, K, fp16_mm.num_cus(torch.cuda.current_device())
+        )
+    saved = measured.get(bucket)
+    measured[bucket] = config
+    try:
+        yield
+    finally:
+        if saved is None:
+            del measured[bucket]
+        else:
+            measured[bucket] = saved
+
+
+def prepare_dsv4_linear_fp32(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare the DeepSeek V4 FP32-output projection (the MoE router gate).
+
+    Times ``ops.gemm.dsv4_linear_fp32(x, weight)`` as the model calls it:
+    BF16 ``x [M, K]`` and weight ``[N, K]``, FP32 ``[M, N]`` out, through the
+    registry, so a registration that falls back inside (gfx950's Gluon decode
+    GEMM outside its measured row buckets runs ``torch.mm`` on hipBLASLt) is
+    timed as served. ``gluon_config`` ``"nearest"`` or ``"derived"`` instead
+    forces the Gluon decode GEMM at ``M`` with the largest measured bucket's
+    config or the derived one (``_a16w16_decode_bucket_forced``).
+    """
+    if request.registration is not None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.dsv4_linear_fp32 times the served dispatch; "
+            "use solution instead of registration",
+        )
+    _reject_unknown_parameters(
+        request, {"M", "N", "K", "dtype", "gluon_config", "validation"}
+    )
+    M = _positive_int(request.parameters.get("M"), "M")
+    N = _positive_int(request.parameters.get("N"), "N")
+    K = _positive_int(request.parameters.get("K"), "K")
+    dtype = _parse_dtype(request.parameters.get("dtype"))
+    gluon_config = _parse_gluon_config(request.parameters.get("gluon_config"))
+    validation_config = _parse_validation(
+        request.parameters.get("validation"), dtype=torch.float32, K=K
+    )
+
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    load_builtin_kernels()
+    x, weight = _random_tensors(request.seed, dtype, (M, K), (N, K))
+    weight.mul_(0.02)
+    forced = functools.partial(_a16w16_decode_bucket_forced, M, N, K, gluon_config)
+    traits = {
+        "n": N,
+        "bf16_gemm_aligned": N % 32 == 0 and K % 64 == 0,
+        "k": K,
+        "has_tokens": True,
+        "hidden_inner_stride_one": True,
+        "hidden_rank": 2,
+        "weight_contiguous": True,
+        "ll_bf16_supported": gemm_ops.ll_bf16_router_supported(x, weight, M),
+    }
+    try:
+        # The operation's own selection, repeated to name the timed registration.
+        selected = select_kernel(
+            "gemm",
+            "dsv4_linear_fp32",
+            dense_format_signature(("hidden_states", "weight"), (dtype, dtype)),
+            platform=platform,
+            traits=traits,
+            solution=request.solution,
+        )
+    except NoKernelFoundError:
+        selected = None
+    registry = KernelRegistry.get()
+    spec = None if selected is None else registry.get_by_name(selected.name)
+    if spec is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            "no registration serves gemm.dsv4_linear_fp32 here (torch.mm fallback)",
+        )
+
+    with forced():
+        pass  # refuses a forced config no decode bucket covers, before timing
+
+    def invoke() -> torch.Tensor:
+        with forced():
+            return gemm_ops.dsv4_linear_fp32(x, weight, solution=request.solution)
+
+    normalized = {
+        "M": M,
+        "N": N,
+        "K": K,
+        "dtype": "bfloat16",
+        "out_dtype": "float32",
+        "gluon_config": gluon_config,
+        "x_layout": "MK",
+        "weight_layout": "NK",
+        "out_layout": "MN",
+    }
+    validation = None
+    if validation_config is not None:
+        normalized["validation"] = validation_config
+
+        def prepare_validation_run(run_index: int) -> ValidationInvocation:
+            vx, vw = _random_tensors(
+                request.seed + run_index + 1, dtype, (M, K), (N, K)
+            )
+            vw.mul_(0.02)
+
+            def candidate() -> tuple[torch.Tensor]:
+                with forced():
+                    out = gemm_ops.dsv4_linear_fp32(vx, vw, solution=request.solution)
+                    return (out,)
+
+            return ValidationInvocation(
+                candidate=candidate,
+                reference=lambda: (vx.float() @ vw.float().t(),),
+            )
+
+        validation = PreparedValidation(
+            output_specs=(
+                OutputValidationSpec(
+                    "close",
+                    {
+                        "atol": validation_config["atol"],
+                        "rtol": validation_config["rtol"],
+                    },
+                ),
+            ),
+            runs=validation_config["runs"],
+            prepare_run=prepare_validation_run,
+        )
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters=normalized,
+        validation=validation,
     )
 
 
