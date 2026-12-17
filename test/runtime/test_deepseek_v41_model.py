@@ -3533,7 +3533,9 @@ def test_sharded_state_load_restores_fp8_wo_a(monkeypatch, tmp_path):
         device_config=SimpleNamespace(device="cuda"),
     )
     attn = model.model.layers[0].attn
-    assert attn.wo_a_fp8 and attn.wo_b_fp8
+    # gfx950 (TOKENSPEED_DSV41_WO_A_FP8) has no fp8_projection kernel: wo_b
+    # reads wo_a's canonical codes through its own MXFP8 method instead.
+    assert attn.wo_a_fp8 and (attn.wo_b_fp8 or attn.wo_b_reads_wo_a_codes)
     _assert_fp8_wo_a_matches_checkpoint(attn, a_codes, a_scales, b_codes, b_scales)
     with pytest.raises(ValueError, match="BF16 wo_a"):
         DeepseekV41ForCausalLM._load_wo_a(
@@ -3821,9 +3823,13 @@ def test_cuda_40_layer_real_flatkv_and_moe(monkeypatch, tmp_path, execution_mode
         config.o_lora_rank,
         config.num_attention_heads * config.head_dim // config.o_groups,
     )
+    # gfx950 (TOKENSPEED_DSV41_WO_A_FP8) has no fp8_projection kernel: wo_b
+    # reads wo_a's canonical codes through its own MXFP8 method instead.
+    wo_b_own = fp8_wo_a and current_platform().is_cdna4
     for layer in model.layers:
         assert layer.attn.wo_a_fp8 is fp8_wo_a
-        assert layer.attn.wo_b_fp8 is (True if fp8_wo_a else None)
+        assert layer.attn.wo_b_fp8 is (None if not fp8_wo_a else not wo_b_own)
+        assert layer.attn.wo_b_reads_wo_a_codes is wo_b_own
         assert layer.attn.wo_a.weight.dtype == (
             torch.float8_e4m3fn if fp8_wo_a else torch.bfloat16
         )
@@ -3924,6 +3930,11 @@ def _dequantize_packed(codes, scales):
 def _assert_fp8_wo_a_matches_checkpoint(attn, a_codes, a_scales, b_codes, b_scales):
     """The loaded FP8 wo_a and wo_b compute the checkpoint's dequantized
     projections of their FP8-rounded inputs."""
+    if attn.wo_b_reads_wo_a_codes:
+        _assert_canonical_fp8_wo_a_matches_checkpoint(
+            attn, a_codes, a_scales, b_codes, b_scales
+        )
+        return
     groups, rank = attn.n_local_groups, attn.o_lora_rank
     torch.manual_seed(5)
     out = torch.randn(9, attn.n_local_heads, 512, device="cuda").bfloat16()
@@ -3943,6 +3954,48 @@ def _assert_fp8_wo_a_matches_checkpoint(attn, a_codes, a_scales, b_codes, b_scal
     )
     actual = fp8_projection(z, z_scales, attn.wo_b.weight, attn.wo_b_scales, None)
     expected = _dequantize_packed(z, z_scales).double() @ (
+        _dequantize_checkpoint(b_codes, b_scales).double().T
+    )
+    torch.testing.assert_close(actual.double(), expected, rtol=2**-8, atol=1e-3)
+
+
+def _assert_canonical_fp8_wo_a_matches_checkpoint(
+    attn, a_codes, a_scales, b_codes, b_scales
+):
+    """gfx950's form (TOKENSPEED_DSV41_WO_A_FP8): CDNA attention rows arrive
+    rotated back and are quantized in canonical group-32 rows; wo_a's epilogue
+    hands wo_b canonical codes and bytes, which wo_b reads through its own
+    MXFP8 method."""
+    from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    groups, rank = attn.n_local_groups, attn.o_lora_rank
+    torch.manual_seed(5)
+    out = torch.randn(9, attn.n_local_heads, 512, device="cuda").bfloat16()
+    codes, scales = quantize_fp8(
+        out.flatten(1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    x, x_scales = codes.view(9, groups, -1), scales.view(9, groups, -1)
+    wo_a = attn.wo_a.weight.view(groups, rank, -1)
+    actual = grouped_fp8_projection(x, x_scales, wo_a, attn.wo_a_scales, None)
+    expected = torch.einsum(
+        "tgk,grk->tgr",
+        dequantize_fp8_groups(x, x_scales, 32).double(),
+        _dequantize_checkpoint(a_codes, a_scales).view(groups, rank, -1).double(),
+    )
+    torch.testing.assert_close(actual.double(), expected, rtol=2**-8, atol=1e-3)
+    z, z_scales = grouped_fp8_projection_quantize_fp8(
+        x, x_scales, wo_a, attn.wo_a_scales
+    )
+    assert z_scales.dtype == torch.uint8 and z_scales.is_contiguous()
+    actual, _ = attn.wo_b(z, scale=z_scales)
+    expected = dequantize_fp8_groups(z, z_scales, 32).double() @ (
         _dequantize_checkpoint(b_codes, b_scales).double().T
     )
     torch.testing.assert_close(actual.double(), expected, rtol=2**-8, atol=1e-3)

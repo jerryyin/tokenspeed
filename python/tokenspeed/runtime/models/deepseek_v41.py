@@ -1688,6 +1688,11 @@ class DeepseekV41Attention(nn.Module):
         # with wo_b_scales derived from its loaded scales; False keeps wo_b's
         # own method.
         self.wo_b_fp8: bool | None = None
+        # True when wo_b_fp8 is False but wo_a's FP8 epilogue writes the
+        # canonical group-32 E4M3 codes and uint8 UE8M0 bytes wo_b's own MXFP8
+        # method reads (gfx950 under TOKENSPEED_DSV41_WO_A_FP8: no
+        # fp8_projection kernel there).
+        self.wo_b_reads_wo_a_codes = False
         self.register_buffer("wo_b_scales", None, persistent=False)
         self.register_buffer("fused_q_weight", None, persistent=False)
         self.register_buffer("fused_q_scales", None, persistent=False)
@@ -1871,6 +1876,21 @@ class DeepseekV41Attention(nn.Module):
         if self.wo_b_fp8 is None:
             self.wo_b_fp8 = prepared is not None
             self.wo_b_scales = prepared
+            self.wo_b_reads_wo_a_codes = (
+                not self.wo_b_fp8
+                and self.wo_a_scales.dtype == torch.uint8
+                and isinstance(self.wo_b.quant_method, _ReferenceFp8LinearMethod)
+                and self.wo_b.weight.dtype == torch.float8_e4m3fn
+                and self.wo_b.weight_scale_inv.dtype == torch.uint8
+            )
+            if self.wo_b_reads_wo_a_codes:
+                self._wo_a_grouped_fp8_plan = plan_fp8_projection(
+                    mode="grouped_fp8_projection_fp8",
+                    output_dim=self.o_lora_rank,
+                    input_dim=self.wo_a.weight.shape[1],
+                    device=self.wo_a.weight.device,
+                    scale_dtype=self.wo_a_scales.dtype,
+                )
         else:
             self.wo_b_scales.copy_(prepared)
         if self.wo_b_fp8:
@@ -2623,10 +2643,31 @@ class DeepseekV41Attention(nn.Module):
                 self.mapping.attn.head_tp_group,
             )
         method = self.wo_b.quant_method
-        if self.wo_a_fp8:
+        if self.wo_a_fp8 and self._out_rope_cache(out) is not None:
+            # CDNA attention rotated its output back already
+            # (TOKENSPEED_DSV41_WO_A_FP8 on gfx950): cast every 32 channels to
+            # FP8, as the reference rounds o before wo_a, in quantize_fp8's
+            # canonical token-group rows, which the gfx950 kernel reads.
+            tokens = out.shape[0]
+            codes, scales = quantize_fp8(
+                out.reshape(tokens, -1),
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="ue8m0",
+                enable_pdl=False,
+                override=None,
+                solution=None,
+            )
+            out = self._project_fp8(
+                codes.view(tokens, self.n_local_groups, -1),
+                scales.view(tokens, self.n_local_groups, -1),
+                weight,
+                self.wo_a_scales,
+                target,
+            )
+        elif self.wo_a_fp8:
             # One kernel undoes RoPE and casts every 32 channels to FP8, as the
-            # reference rounds o before wo_a. Only CDNA attention rotates back
-            # itself, and no grouped FP8 kernel serves CDNA.
+            # reference rounds o before wo_a.
             codes, scales = self.rotary_emb.inverse_quantize_grouped(
                 out, positions, self.n_local_groups
             )
@@ -3234,6 +3275,14 @@ class DeepseekV41Attention(nn.Module):
                 target,
                 plan=self._wo_b_fp8_plan,
             )
+        if self.wo_b_reads_wo_a_codes:
+            # wo_a writes wo_b's canonical group-32 input; wo_b's own method
+            # reads it as a pre-quantized activation.
+            codes, scales = grouped_fp8_projection_quantize_fp8(
+                codes, scales, weight, weight_scales, plan=self._wo_a_grouped_fp8_plan
+            )
+            out, _ = self.wo_b(codes, scale=scales, out=target)
+            return out
         out = grouped_fp8_projection(
             codes, scales, weight, weight_scales, None, plan=self._wo_a_grouped_plan
         )
