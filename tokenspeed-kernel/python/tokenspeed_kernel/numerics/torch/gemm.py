@@ -37,6 +37,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from torch.torch_version import TorchVersion
 
 fp8_dtype = torch.float8_e4m3fn
 _FP8_BLOCK_SCALE = ScaleFormat(
@@ -566,12 +567,30 @@ def torch_grouped_bf16_projection(
     """Preserve the original batched projection and its BF16 rounding."""
     if out is None:
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
-    if current_platform().is_amd:
+    if current_platform().is_amd and _BMM_GROUP_STRIDED_OUT_BROKEN:
         # PyTorch 2.14.0+rocm7.2 bmm writes wrong rows into this
         # group-strided out at 2-8 rows of 8 groups (V4.1 wo_a under
         # attention DP); a contiguous result is correct.
         return grouped_bf16_bmm_copy(x, weight, out)
     return grouped_bf16_bmm_direct(x, weight, out)
+
+
+def _bmm_group_strided_out_broken(version: str) -> bool:
+    """Whether ROCm bmm into the group-strided out needs the contiguous copy.
+
+    PyTorch 2.14.0+rocm7.2 wrote wrong rows there (above). On MI355X
+    (gfx950), torch 2.15.0+rocm10.2.0 with hipBLASLt 100500 writes it
+    bitwise equal to the contiguous result at wo_a's shape (8 groups, K 4,096
+    -> N 1,024, BF16) at every M 1-128 and 384, 450, 504, 600, 1,024, 22,408,
+    31,083, 3 seeds, eager and in graph replay
+    (test_bmm_into_group_strided_out_* in
+    tokenspeed-kernel/test/ops/gemm/test_grouped_bf16_projection.py). Builds
+    below 2.15, pre-releases of 2.15 included, keep the copy.
+    """
+    return TorchVersion(version) < (2, 15)
+
+
+_BMM_GROUP_STRIDED_OUT_BROKEN = _bmm_group_strided_out_broken(torch.__version__)
 
 
 def grouped_bf16_bmm_copy(
@@ -580,7 +599,8 @@ def grouped_bf16_bmm_copy(
     """``torch.bmm`` into a contiguous ``[groups, tokens, N]`` result, then a copy.
 
     ``x`` is ``[tokens, groups, K]``, ``weight`` ``[groups, N, K]`` and ``out``
-    ``[tokens, groups, N]``; the AMD form of ``torch_grouped_bf16_projection``.
+    ``[tokens, groups, N]``; the form of ``torch_grouped_bf16_projection`` on
+    AMD below torch 2.15.
     """
     # Token-major rows flatten as a view; out= rejects inputs that need grad.
     with torch.no_grad():

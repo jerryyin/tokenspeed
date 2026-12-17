@@ -24,9 +24,12 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.gemm import grouped_bf16_projection
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"
+)
 
 
+@requires_cuda
 @pytest.mark.parametrize("groups", [1, 2, 8])
 @pytest.mark.parametrize("tokens", [1, 3, 256])
 def test_torch_projection_matches_einsum_bitwise_in_token_major_rows(groups, tokens):
@@ -118,6 +121,7 @@ def _row_mismatches(x, weight, copied, direct):
     }
 
 
+@requires_cuda
 @pytest.mark.parametrize("tokens", _WO_A_ROWS)
 def test_bmm_into_group_strided_out_matches_contiguous_result_bitwise(tokens):
     """The copy-free form writes the AMD copy form's bytes at wo_a's shape.
@@ -145,6 +149,7 @@ def test_bmm_into_group_strided_out_matches_contiguous_result_bitwise(tokens):
     )
 
 
+@requires_cuda
 @pytest.mark.parametrize("tokens", _WO_A_GRAPH_ROWS)
 def test_bmm_into_group_strided_out_in_graph_replay(tokens):
     """As above, with both forms captured in one graph and replayed, as the
@@ -179,3 +184,69 @@ def test_bmm_into_group_strided_out_in_graph_replay(tokens):
             f"torch {torch.__version__}: graph replay of bmm into the "
             f"group-strided out differs at {tokens} rows, seed {seed}: {mismatch}"
         )
+
+
+@pytest.mark.parametrize(
+    ("version", "broken"),
+    [
+        ("2.15.0+rocm10.2.0", False),  # TokenSpeed's serving stack, verified above
+        ("2.15.1+rocm10.2.0", False),
+        ("2.16.0", False),
+        ("2.14.0+rocm7.2", True),  # the build that wrote wrong rows
+        ("2.14.1+rocm7.2.1", True),
+        ("2.15.0a0+git1234567", True),  # a 2.15 pre-release keeps the copy
+    ],
+)
+def test_copy_gate_reads_the_installed_torch_version(version, broken):
+    from tokenspeed_kernel.numerics.torch import gemm
+
+    assert gemm._bmm_group_strided_out_broken(version) is broken
+    assert gemm._BMM_GROUP_STRIDED_OUT_BROKEN is gemm._bmm_group_strided_out_broken(
+        torch.__version__
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_amd", "broken", "form"),
+    [
+        (True, True, "copy"),
+        (True, False, "direct"),
+        (False, True, "direct"),
+        (False, False, "direct"),
+    ],
+)
+def test_registration_drops_the_copy_unless_amd_torch_needs_it(
+    monkeypatch, is_amd, broken, form
+):
+    """The registration's choice of body, on CPU tensors: the copy only on AMD
+    with a torch whose bmm into the group-strided out is broken; both bodies
+    give the einsum's values."""
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.numerics.torch import gemm
+
+    calls = []
+    for name in ("copy", "direct"):
+        body = getattr(gemm, f"grouped_bf16_bmm_{name}")
+        monkeypatch.setattr(
+            gemm,
+            f"grouped_bf16_bmm_{name}",
+            lambda x, weight, out, name=name, body=body: (
+                calls.append(name) or body(x, weight, out)
+            ),
+        )
+    monkeypatch.setattr(
+        gemm, "current_platform", lambda: SimpleNamespace(is_amd=is_amd)
+    )
+    monkeypatch.setattr(gemm, "_BMM_GROUP_STRIDED_OUT_BROKEN", broken)
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(5, 2, 16, generator=generator).to(torch.bfloat16)
+    weight = torch.randn(2, 8, 16, generator=generator).to(torch.bfloat16)
+
+    out = gemm.torch_grouped_bf16_projection(x, weight, None)
+
+    assert calls == [form]
+    assert out.shape == (5, 2, 8) and out.is_contiguous()
+    torch.testing.assert_close(
+        out, torch.einsum("tgd,grd->tgr", x.float(), weight.float()).bfloat16()
+    )
