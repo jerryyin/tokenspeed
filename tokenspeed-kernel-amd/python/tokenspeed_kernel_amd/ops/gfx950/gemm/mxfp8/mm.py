@@ -518,6 +518,22 @@ def gluon_mm_mxfp8_gfx950(
     FP32_SNAKE: gl.constexpr = FP32_WARP_PIPELINE
     FP32_STAGE_FENCE: gl.constexpr = FP32_SCALES and BLOCK_M == 128 and BLOCK_N == 128
     WAVES: gl.constexpr = WARPS_M * WARPS_N
+    # Eight waves copy halves of 128 or 256 rows (columns) and four waves
+    # halves of 64 or 128: each wave's value copy fills one 1 KiB LDS run.
+    gl.static_assert(
+        (WAVES == 8 and BLOCK_M >= 128 and BLOCK_N >= 128)
+        or (WAVES == 4 and BLOCK_M <= 128 and BLOCK_N <= 128),
+        "tiles of 128 or 256 run on eight waves, tiles with a 64 side on four",
+    )
+    # UE8M0 tiles whose quadrants hold the 32x32 MFMA once per wave keep it;
+    # smaller quadrants (a 128-column or 64-row/column tile) take the 16x16x128
+    # MFMA, whose B-scale fragment holds the two N halves of the combined
+    # scale tile in registers, as _load_scale_pair's split needs.
+    MFMA_32: gl.constexpr = (
+        not FP32_SCALES
+        and BLOCK_M // 2 >= 32 * WARPS_M
+        and BLOCK_N // 2 >= 32 * WARPS_N
+    )
     SCALE_GROUP: gl.constexpr = 32
     ASYNC_SCALES: gl.constexpr = SCALE_MODE == MXFP8_SCALES_ASYNC
     PRELOAD_SCALES: gl.constexpr = SCALE_MODE == MXFP8_SCALES_PRELOAD
@@ -553,33 +569,38 @@ def gluon_mm_mxfp8_gfx950(
     # Every active value-loading lane transfers 16 aligned bytes. Promoting one
     # register basis to a warp basis expands the tutorial's four-wave layout to
     # eight waves without changing the physical transaction geometry.
+    # On four waves a 128-row (128-column) tile keeps the eight-wave half
+    # layout with its third warp bit (row 8, column 4) as a register bit; a
+    # 64-row (64-column) tile takes the FP32-scale four-wave layout.
     gload_a: gl.constexpr = gl.DistributedLinearLayout(
         reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8]]
-        + ([[16, 0]] if BLOCK_M == 256 else []),
+        + ([[16, 0]] if BLOCK_M == 256 else [])
+        + ([[8, 0]] if BLOCK_M == 128 and WAVES == 4 else []),
         lane_bases=[
             [0, 16],
             [0, 32],
             [0, 64],
             [1, 0],
-            [8, 0] if SMALL_PIPELINE else [32, 0],
+            [8, 0] if BLOCK_M == 64 else [32, 0],
             [64, 0] if BLOCK_M == 256 else [16, 0],
         ],
-        warp_bases=[[2, 0], [4, 0]] + ([] if SMALL_PIPELINE else [[8, 0]]),
+        warp_bases=[[2, 0], [4, 0]] + ([] if WAVES == 4 else [[8, 0]]),
         block_bases=[],
         shape=[BLOCK_M // 2, BLOCK_K],
     )
     gload_b: gl.constexpr = gl.DistributedLinearLayout(
         reg_bases=[[1, 0], [2, 0], [4, 0], [8, 0]]
-        + ([[0, 8]] if BLOCK_N == 256 else []),
+        + ([[0, 8]] if BLOCK_N == 256 else [])
+        + ([[0, 4]] if BLOCK_N == 128 and WAVES == 4 else []),
         lane_bases=[
             [16, 0],
             [32, 0],
             [64, 0],
             [0, 16],
-            [0, 4] if SMALL_PIPELINE else [0, 32],
+            [0, 4] if BLOCK_N == 64 else [0, 32],
             [0, 64] if BLOCK_N == 256 else [0, 8],
         ],
-        warp_bases=[[0, 1], [0, 2]] + ([] if SMALL_PIPELINE else [[0, 4]]),
+        warp_bases=[[0, 1], [0, 2]] + ([] if WAVES == 4 else [[0, 4]]),
         block_bases=[],
         shape=[BLOCK_K, BLOCK_N // 2],
     )
@@ -609,15 +630,16 @@ def gluon_mm_mxfp8_gfx950(
             [0, 32],
             [0, 64],
             [1, 0],
-            [8, 0] if SMALL_PIPELINE else [32, 0],
+            [8, 0] if BLOCK_M == 64 else [32, 0],
         ]
         + ([[64, 0]] if BLOCK_M == 256 else [[16, 0]])
         + [
             [2, 0],
             [4, 0],
         ]
-        + ([] if SMALL_PIPELINE else [[8, 0]])
-        + ([[16, 0]] if BLOCK_M == 256 else []),
+        + ([] if WAVES == 4 else [[8, 0]])
+        + ([[16, 0]] if BLOCK_M == 256 else [])
+        + ([[8, 0]] if BLOCK_M == 128 and WAVES == 4 else []),
         [],
         [BLOCK_M // 2, BLOCK_K],
     )
@@ -632,15 +654,16 @@ def gluon_mm_mxfp8_gfx950(
             [32, 0],
             [64, 0],
             [0, 16],
-            [0, 4] if SMALL_PIPELINE else [0, 32],
+            [0, 4] if BLOCK_N == 64 else [0, 32],
         ]
         + ([[0, 64]] if BLOCK_N == 256 else [[0, 8]])
         + [
             [0, 1],
             [0, 2],
         ]
-        + ([] if SMALL_PIPELINE else [[0, 4]])
-        + ([[0, 8]] if BLOCK_N == 256 else []),
+        + ([] if WAVES == 4 else [[0, 4]])
+        + ([[0, 8]] if BLOCK_N == 256 else [])
+        + ([[0, 4]] if BLOCK_N == 128 and WAVES == 4 else []),
         [],
         [BLOCK_K, BLOCK_N // 2],
     )
@@ -648,7 +671,7 @@ def gluon_mm_mxfp8_gfx950(
 
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
-        instr_shape=[16, 16, 128] if FP32_SCALES else [32, 32, 64],
+        instr_shape=[32, 32, 64] if MFMA_32 else [16, 16, 128],
         transposed=True,
         warps_per_cta=[WARPS_M, WARPS_N],
     )
@@ -931,8 +954,12 @@ def gluon_mm_mxfp8_gfx950(
         # Scale rows that are not dword aligned cannot use async copies; for a
         # short K walk, stage all of its scales once so the hot loop still
         # reads them from LDS and issues no register loads.
-        preload_a: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [2, 4], [1, 0])
-        preload_b: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [4, 2], [1, 0])
+        preload_a: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [64, 1], [2, WAVES // 2], [1, 0]
+        )
+        preload_b: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [64, 1], [WAVES // 2, 2], [1, 0]
+        )
         k_groups = K // SCALE_GROUP
         as_rows = a_scales_ptr + m_start * stride_asm
         bs_rows = b_scales_ptr + n_start * stride_bsn
@@ -2426,13 +2453,34 @@ class _NativeLaunchConfig(NamedTuple):
     splits: int
 
 
+# UE8M0 tile sides (rows and columns each): 256 or 128 on eight waves, or
+# 128 and 64 with at least one 64 side on four waves. 256x256 and 128x256 run
+# the 32x32x64 scaled MFMA; a 128-column or 64-side tile runs the 16x16x128
+# one, because with the 32x32 MFMA on four N waves its B-scale pair load
+# (_load_scale_pair) would leave one element per thread on the axis it splits
+# ("SplitOp requires at least 2 elements per thread"). No served shape takes
+# the smaller tiles until an entry below names one.
+NATIVE_TILE_SIDES = (64, 128, 256)
+
+
+def _native_waves(block_m: int, block_n: int) -> int:
+    """Waves of a UE8M0 large-tile launch: four when a side is 64, else eight."""
+    return 4 if min(block_m, block_n) == 64 else MXFP8_NUM_WARPS
+
+
+def supports_native_tile(block_m: int, block_n: int) -> bool:
+    """Whether the UE8M0 large-tile kernel compiles a block_m x block_n tile."""
+    return (
+        block_m in NATIVE_TILE_SIDES
+        and block_n in NATIVE_TILE_SIDES
+        and (min(block_m, block_n) >= 128 or max(block_m, block_n) <= 128)
+    )
+
+
 # Measured overrides of the UE8M0 large-tile policy (256x256 tiles, split-K
 # from the cost model), keyed by (N, K) with inclusive row ranges. Row counts
-# outside every range keep the derived policy. A tile is 256 or 128 rows by
-# 256 columns: with 128 columns the B-scale pair load (_load_scale_pair)
-# leaves one element per thread on the axis it splits, which Gluon's split
-# rejects ("SplitOp requires at least 2 elements per thread"), so no UE8M0
-# kernel compiles for it.
+# outside every range keep the derived policy. A tile is any
+# supports_native_tile one; the entries below use 128x256.
 #
 # DeepSeek V4.1 Flash at DEP8 (dense projections whole on every GPU), decode
 # rows 257-1,024 (the served pass pads them to 6 x the DP-padded request
@@ -2484,6 +2532,11 @@ _NATIVE_TUNED_CONFIGS: dict[
 def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
     for first_m, last_m, config in _NATIVE_TUNED_CONFIGS.get((n, k), ()):
         if first_m <= m <= last_m:
+            if not supports_native_tile(config.block_m, config.block_n):
+                raise ValueError(
+                    f"gfx950 MXFP8 UE8M0 tile {config.block_m}x{config.block_n} "
+                    f"for (N, K) = ({n}, {k}) is not supported"
+                )
             return config
     return _NativeLaunchConfig(MXFP8_BLOCK_M, MXFP8_BLOCK_N, _mxfp8_num_splits(m, n, k))
 
@@ -2819,11 +2872,18 @@ def launch_gluon_mm_mxfp8_gfx950(
         scale_mode = MXFP8_SCALES_DIRECT
     else:
         # Native dword scale copies need aligned rows and whole scale words.
-        async_scales = even_k and all(
-            scale.stride(1) == 1
-            and scale.stride(0) % 4 == 0
-            and scale.data_ptr() % 4 == 0
-            for scale in (A_scales, B_scales)
+        # A 64-row tile's A-scale K tile (32 rows x 4 bytes) is smaller than one
+        # wave's direct-to-LDS copy (64 lanes x 4 bytes), which the lowering
+        # refuses, so those tiles stage no scales asynchronously.
+        async_scales = (
+            even_k
+            and block_m >= 128
+            and all(
+                scale.stride(1) == 1
+                and scale.stride(0) % 4 == 0
+                and scale.data_ptr() % 4 == 0
+                for scale in (A_scales, B_scales)
+            )
         )
         if async_scales:
             scale_mode = MXFP8_SCALES_ASYNC
@@ -2859,7 +2919,7 @@ def launch_gluon_mm_mxfp8_gfx950(
         scale_mode,
         even_k,
         fp32_scales,
-        config.waves if fp32_scales else MXFP8_NUM_WARPS,
+        config.waves if fp32_scales else _native_waves(block_m, block_n),
         (
             _fp32_pipeline_waves_per_eu(m, n, k, config)
             if fp32_scales
@@ -2916,9 +2976,8 @@ def _launch_pipeline_fp32_or_native(
     channel_scales: bool,
     shuffled_b_scales: bool,
 ):
-    warps_m, warps_n = (
-        (2, 2) if fp32_scales and block_m == 64 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
-    )
+    # Four-wave launches: FP32-scale 64x64 tiles and UE8M0 tiles with a 64 side.
+    warps_m, warps_n = (2, 2) if waves == 4 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
     gluon_mm_mxfp8_gfx950[(grid_mn * splits,)](
         A,
         B,

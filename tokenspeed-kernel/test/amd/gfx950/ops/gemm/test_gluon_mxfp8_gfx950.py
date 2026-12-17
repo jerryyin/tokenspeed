@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     prepare_shuffled_mxfp8_weight_scales,
 )
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     _mxfp8_launch_metadata,
     _mxfp8_num_splits,
@@ -158,6 +159,49 @@ def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
     )
     expected = torch_mm_fp8_blockscale(
         a, b, a_scales, changed, actual.dtype, block_size=[1, 32]
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+# The UE8M0 tiles below 256x256 / 128x256 (mm.supports_native_tile), each
+# installed for one row count as a _NATIVE_TUNED_CONFIGS entry would.
+SMALLER_TILES = [(128, 128), (256, 128), (128, 64), (64, 64), (64, 128)]
+SMALLER_TILE_SHAPES = [
+    # DeepSeek V4.1 DEP8 decode rows on a ragged N, unsplit and split-K.
+    (600, 1152, 5120, 1),
+    (641, 1296, 5120, 2),
+    # Ragged M and N tiles, short K.
+    (1531, 1296, 1280, 1),
+    # Fewer rows than one tile, K tail of 800: shifted K walk, preloaded scales.
+    (37, 208, 800, 1),
+]
+
+
+@pytest.mark.parametrize("block_m,block_n", SMALLER_TILES)
+@pytest.mark.parametrize("m,n,k,splits", SMALLER_TILE_SHAPES)
+def test_mxfp8_gemm_smaller_tiles_match_dequantized_reference(
+    monkeypatch, block_m: int, block_n: int, m: int, n: int, k: int, splits: int
+) -> None:
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(block_m, block_n, splits)),),
+    )
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        torch.bfloat16,
+        alpha=None,
+        block_size=[1, 32],
+        out=None,
+    )
+    expected = torch_mm_fp8_blockscale(
+        a, b, a_scales, b_scales, actual.dtype, block_size=[1, 32]
     )
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

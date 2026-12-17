@@ -1,0 +1,131 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Compile the gfx950 UE8M0 MXFP8 large-tile GEMM's tiles without a GPU.
+
+Each tile is installed for one row count as a _NATIVE_TUNED_CONFIGS entry and
+the launcher runs with its kernel launch replaced by ``warmup`` (compile only)
+on CPU tensors the device check sees as device tensors. The smaller tiles are
+the GPU test's (test_gluon_mxfp8_gfx950.py), at its shapes.
+"""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+import torch
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+
+
+class _DeviceTensor(torch.Tensor):
+    """A CPU tensor the launcher's device check accepts (nothing is launched)."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+def _value(constant):
+    return getattr(constant, "value", constant)
+
+
+def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
+    kernel = mm.gluon_mm_mxfp8_gfx950
+    compiled = {}
+
+    class _Warmup:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["kernel"] = kernel.warmup(*args, grid=grid, **kwargs)
+                compiled["kwargs"] = kwargs
+
+            return launch
+
+    class _NoReduce:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(mm, "gluon_mm_mxfp8_gfx950", _Warmup())
+    monkeypatch.setattr(mm, "gluon_mm_mxfp8_reduce_gfx950", _NoReduce())
+    monkeypatch.setattr(
+        mm,
+        "growing_stream_scratch",
+        lambda key, numel, dtype, device: torch.empty((numel,), dtype=dtype),
+    )
+    monkeypatch.setitem(
+        mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mm._NativeLaunchConfig(block_m, block_n, splits)),),
+    )
+
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
+
+    mm.launch_gluon_mm_mxfp8_gfx950(
+        tensor((m, k), torch.float8_e4m3fn),
+        tensor((n, k), torch.float8_e4m3fn),
+        tensor((m, k // 32), torch.uint8),
+        tensor((n, k // 32), torch.uint8),
+        torch.bfloat16,
+        alpha=None,
+        block_size=[1, 32],
+        out=None,
+    )
+    return compiled["kernel"], compiled["kwargs"]
+
+
+SMALLER_TILES = [(128, 128), (256, 128), (128, 64), (64, 64), (64, 128)]
+SMALLER_TILE_SHAPES = [
+    (600, 1152, 5120, 1),
+    (641, 1296, 5120, 2),
+    (1531, 1296, 1280, 1),
+    (37, 208, 800, 1),
+]
+
+
+@pytest.mark.parametrize("block_m,block_n", SMALLER_TILES)
+@pytest.mark.parametrize("m,n,k,splits", SMALLER_TILE_SHAPES)
+def test_smaller_ue8m0_tiles_compile(monkeypatch, block_m, block_n, m, n, k, splits):
+    compiled, kwargs = _compile(monkeypatch, m, n, k, block_m, block_n, splits)
+    amdgcn = compiled.asm["amdgcn"]
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" not in amdgcn
+    waves = 4 if min(block_m, block_n) == 64 else 8
+    assert kwargs["num_warps"] == waves
+    assert (kwargs["WARPS_M"], kwargs["WARPS_N"]) == ((2, 2) if waves == 4 else (2, 4))
+    # 64-row tiles never stage scales with async copies.
+    if block_m == 64:
+        assert _value(kwargs["SCALE_MODE"]) != _value(mm.MXFP8_SCALES_ASYNC)
+
+
+@pytest.mark.parametrize("block_m", [256, 128])
+def test_256_column_tiles_keep_the_32x32_mfma(monkeypatch, block_m):
+    compiled, kwargs = _compile(monkeypatch, 600, 5120, 8192, block_m, 256, 2)
+    amdgcn = compiled.asm["amdgcn"]
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in amdgcn
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" not in amdgcn
+    assert kwargs["num_warps"] == 8
+    assert _value(kwargs["SCALE_MODE"]) == _value(mm.MXFP8_SCALES_ASYNC)
