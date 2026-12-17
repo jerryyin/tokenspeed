@@ -14,6 +14,7 @@
   "cases": [],
   "case_files": [
     "gfx950/dsv41_flash/dep8_wo_a.json",
-    "gfx950/dsv41_flash/dep8_wo_a_quantize.json"
+    "gfx950/dsv41_flash/dep8_wo_a_quantize.json",
+    "gfx950/dsv41_flash/dep8_wo_a_fp8.json"
   ]
 }

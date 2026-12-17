@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterator
@@ -68,6 +69,7 @@ __all__ = [
     "prepare_dsv4_linear_fp32",
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
+    "prepare_grouped_fp8_projection",
     "prepare_linear_attnres_partials",
     "prepare_mm",
     "prepare_mxfp4_linear",
@@ -1682,6 +1684,187 @@ def prepare_grouped_bf16_projection(
             "quantize_output": quantize_output,
         },
     )
+
+
+def _bool_parameter(request: BenchmarkRequest, name: str) -> bool:
+    value = request.parameters.get(name, False)
+    if not isinstance(value, bool):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"gemm.{request.mode} {name} must be a boolean",
+        )
+    return value
+
+
+def prepare_grouped_fp8_projection(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare DeepSeek V4.1's grouped E4M3 wo_a, ``grouped_fp8_projection``.
+
+    ``x[M, groups, K]`` holds the E4M3 codes and canonical uint8 UE8M0 bytes
+    ``[M, groups, K / 32]`` that ``quantize_fp8`` (group 32, UE8M0) writes for
+    a seeded standard-normal BF16 ``[M, groups * K]``; ``weight[groups, N, K]``
+    is that of a seeded BF16 weight cast to E4M3 with 32 x 32 checkpoint
+    bytes 118..123 expanded to one a row and 32 K, prepared by
+    ``prepare_grouped_fp8_projection`` (the model's load). As in the model, no
+    ``out`` is passed. The registrations take uint8 scales (gfx950 under
+    ``TOKENSPEED_DSV41_WO_A_FP8=1``); without one the case is not applicable.
+
+    - ``quantize_output``: time ``grouped_fp8_projection_quantize_fp8`` (the
+      E4M3 codes and bytes wo_b reads) instead of the BF16 projection.
+    - ``quantize_input``: quantize the BF16 rows inside the timed call first,
+      as the model's CDNA path does (wo_a's input quantize plus the GEMM).
+    - ``decode_config``: force the gfx950 grouped decode-kernel tile (the
+      decode kernel's eight ints) of the bucket covering M (at most 1,024
+      rows), for sweeps; the served table is restored after each call.
+    """
+
+    _reject_unknown_parameters(
+        request,
+        {
+            "groups",
+            "M",
+            "N",
+            "K",
+            "quantize_output",
+            "quantize_input",
+            "decode_config",
+        },
+    )
+    groups = _positive_int(request.parameters.get("groups"), "groups")
+    M = _positive_int(request.parameters.get("M"), "M")
+    N = _positive_int(request.parameters.get("N"), "N")
+    K = _positive_int(request.parameters.get("K"), "K")
+    if K % 32:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_fp8_projection K must hold whole 32-wide scale groups",
+        )
+    quantize_output = _bool_parameter(request, "quantize_output")
+    quantize_input = _bool_parameter(request, "quantize_input")
+    forced = None
+    if request.parameters.get("decode_config") is not None:
+        forced = _parse_int_list(
+            request.parameters["decode_config"], "decode_config", 8
+        )
+        if M > 1024:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "decode_config covers at most 1,024 rows",
+            )
+    shape = {"groups": groups, "M": M, "N": N, "K": K}
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops import quantization as quantization_ops
+
+    def quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        codes, scales = quantization_ops.quantize_fp8(
+            rows,
+            granularity="token_group",
+            group_size=32,
+            scale_encoding="ue8m0",
+            enable_pdl=False,
+            override=None,
+            solution=None,
+        )
+        return codes.view(M, groups, K), scales.view(M, groups, K // 32)
+
+    rows, weight_values = _random_tensors(
+        request.seed, torch.bfloat16, (M, groups * K), (groups * N, K)
+    )
+    x, x_scales = quantize(rows)
+    weight = weight_values.to(_MXFP8_DTYPE)
+    generator = torch.Generator(device=weight.device).manual_seed(request.seed)
+    blocks = torch.randint(
+        118,
+        124,
+        ((groups * N + 31) // 32, K // 32),
+        generator=generator,
+        dtype=torch.uint8,
+        device=weight.device,
+    )
+    weight_scales = blocks.repeat_interleave(32, dim=0)[: groups * N].contiguous()
+    signature = format_signature(
+        x=dense_tensor_format(_MXFP8_DTYPE),
+        weight=dense_tensor_format(_MXFP8_DTYPE),
+    )
+    # Mirror the operation's selection traits (_fp8_projection_kernel).
+    traits = {
+        "aligned": N % 64 == 0 and K % 128 == 0,
+        "is_cuda": x.is_cuda,
+        "is_npu": False,
+        "scale_dtype": torch.uint8,
+    }
+    mode = "grouped_fp8_projection_fp8" if quantize_output else request.mode
+    load_builtin_kernels()
+    spec, _ = _select_registration(
+        dataclasses.replace(request, mode=mode), platform, signature, traits, shape
+    )
+    prepared = gemm_ops.prepare_grouped_fp8_projection(weight, weight_scales, groups)
+    if prepared is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            "no registered grouped FP8 projection prepares these weights",
+        )
+    grouped_weight = weight.view(groups, N, K)
+
+    def project() -> object:
+        a, a_scales = quantize(rows) if quantize_input else (x, x_scales)
+        if quantize_output:
+            return gemm_ops.grouped_fp8_projection_quantize_fp8(
+                a, a_scales, grouped_weight, prepared
+            )
+        return gemm_ops.grouped_fp8_projection(
+            a, a_scales, grouped_weight, prepared, None
+        )
+
+    def invoke() -> object:
+        # The launch reads its tile when called (eagerly and at capture).
+        with _grouped_mxfp8_config_alias(groups, N, K, M, forced):
+            return project()
+
+    return _prepared_timing(
+        spec,
+        invoke,
+        {
+            **shape,
+            "dtype": "float8_e4m3fn",
+            "x_layout": "MGK",
+            "weight_layout": "GNK",
+            "out_layout": "MGN",
+            "scale_dtype": "uint8",
+            "quantize_output": quantize_output,
+            "quantize_input": quantize_input,
+            **({"decode_config": list(forced)} if forced is not None else {}),
+        },
+    )
+
+
+@contextlib.contextmanager
+def _grouped_mxfp8_config_alias(
+    groups: int, N: int, K: int, M: int, forced: tuple[int, ...] | None
+) -> Iterator[None]:
+    """Install a forced gfx950 grouped decode tile for ``(groups, N, K)`` at
+    the bucket covering ``M`` while the block runs, then restore the table.
+    Benchmark only."""
+    if forced is None:
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
+
+    table = grouped._GROUPED_DECODE_CONFIGS
+    key = (groups, N, K)
+    missing = object()
+    saved = table.get(key, missing)
+    bucket = grouped._bucket(M)
+    table[key] = {**({} if saved is missing else saved), bucket: forced}
+    try:
+        yield
+    finally:
+        if saved is missing:
+            table.pop(key, None)
+        else:
+            table[key] = saved
 
 
 _GROUPED_PROJECTION_FORMS = ("registered", "copy", "direct")

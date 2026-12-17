@@ -211,6 +211,7 @@ def _load_builtin_generators() -> None:
         prepare_dense_bmm,
         prepare_dsv4_linear_fp32,
         prepare_grouped_bf16_projection,
+        prepare_grouped_fp8_projection,
         prepare_linear_attnres_partials,
         prepare_mm,
         prepare_mv,
@@ -384,6 +385,9 @@ def _load_builtin_generators() -> None:
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "grouped_bf16_projection"), prepare_grouped_bf16_projection
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("gemm", "grouped_fp8_projection"), prepare_grouped_fp8_projection
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "dsv4_linear_fp32"), prepare_dsv4_linear_fp32
