@@ -111,6 +111,7 @@ _DSV41_DEP8 = {
     "dspark_main_proj": (5120, 15360),
 }
 _DOWN_DECODE_512 = (128, 64, 128, 2, 1, 3, 1, 8)
+_CONTEXT_DECODE_512 = (128, 64, 256, 2, 1, 3, 2, 8)
 
 
 def _expected(name: str, m: int):
@@ -147,6 +148,8 @@ def _expected(name: str, m: int):
     }.get(name, [])
     if name == "shared_down" and m <= 512:
         return "decode", _DOWN_DECODE_512
+    if name == "dspark_context_wkv" and m <= 512:
+        return "decode", _CONTEXT_DECODE_512
     for first, last, config in table:
         if first <= m <= last:
             return "large", config

@@ -1435,7 +1435,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         64: (32, 32, 256, 1, 2, 3, 5, 8),
         128: (64, 32, 256, 2, 1, 3, 5, 8),
         256: (32, 64, 128, 1, 1, 4, 2, 8),
-        512: (32, 64, 128, 1, 1, 3, 2, 8),
+        # DSV41_DEP8_DECODE_BUCKETS (DSpark context_wkv at DEP8).
+        512: (128, 64, 256, 2, 1, 3, 2, 8),
     },
     (25600, 6144): {
         16: (16, 64, 256, 1, 2, 2, 1, 8),
@@ -1450,7 +1451,11 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 }
 
 # DSV41_DEP8_DECODE_BUCKETS: the 512 bucket of the shared expert down
-# (5120, 2304), for DeepSeek V4.1 Flash at DEP8, whose decode pass pads its
+# (5120, 2304) and of the DSpark context_wkv (1536, 5120: a 128x64x256 tile
+# on two waves, split 2, with its scales staged through LDS; the decode-tile
+# sweep, gfx950-dsv41-dep8-decode-tiles.json, found it faster than the
+# 32x64x128 one-wave tile at every row of the bucket in two leases), for
+# DeepSeek V4.1 Flash at DEP8, whose decode pass pads its
 # rows to 257-1,024 (mostly 513-768). Swept with the UE8M0 large-tile
 # alternatives on MI355X under HIP graph replay after the benchmark's 256 MiB
 # cache clear; it is faster than the large-tile kernel (and its smaller tiles,
