@@ -644,7 +644,8 @@ def _parse_mxfp8_forced_config(
     ``decode_config`` is a gfx950 MXFP8 decode-kernel tuple (BLOCK_M,
     BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS, SPLIT_K, NUM_XCDS) run
     at the bucket covering M; ``large_tile_config`` is a UE8M0 large-tile
-    ``[block_m, block_n, splits]`` run at M (each tile 128 or 256). A sweep
+    ``[block_m, block_n, splits]`` run at M (each side 128 or 256, or 64 and
+    128 with a 64 side: the tiles ``mm.supports_native_tile`` accepts). A sweep
     times candidates through the served selection and launch without
     changing served code; see ``_mxfp8_config_alias``.
     """
@@ -675,10 +676,17 @@ def _parse_mxfp8_forced_config(
             )
         return name, config
     config = _parse_int_list(parameters[name], name, 3)
-    if config[0] not in (128, 256) or config[1] not in (128, 256):
+    # mm.supports_native_tile's rule, checked here without the AMD package.
+    sides = (64, 128, 256)
+    if (
+        config[0] not in sides
+        or config[1] not in sides
+        or (min(config[:2]) == 64 and max(config[:2]) == 256)
+    ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
-            "large_tile_config tiles must be 128 or 256 in each dimension",
+            "large_tile_config tiles must be 128 or 256 in each dimension, "
+            "or 64 and 128 with a 64 side",
         )
     if M <= 256:
         raise BenchmarkCaseError(
