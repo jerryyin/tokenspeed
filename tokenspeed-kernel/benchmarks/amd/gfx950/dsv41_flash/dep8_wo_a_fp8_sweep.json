@@ -312,6 +312,123 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 1.0
       }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fp8-decode-g8-n1024-k4096-quant-sweep-128x128x128-w2x4-b4",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": [
+            384,
+            450,
+            504,
+            600
+          ],
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false,
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 7439
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fp8-decode-g8-n1024-k4096-quant-sweep-128x128x128-w2x4-b3",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": [
+            384,
+            450,
+            504,
+            600
+          ],
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false,
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 7440
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fp8-decode-g8-n1024-k4096-quant-sweep-128x256x128-w2x4-b3",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": [
+            384,
+            450,
+            504,
+            600
+          ],
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false,
+          "decode_config": [
+            [
+              128,
+              256,
+              128,
+              2,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 7441
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
     }
   ]
 }

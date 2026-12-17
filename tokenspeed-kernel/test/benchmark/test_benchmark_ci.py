@@ -215,6 +215,71 @@ def test_gfx950_dsv41_dense_tiles_suite_sweeps_the_decode_rows():
             assert request.cold_cache is True
 
 
+def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
+    """The DEP8 dense GEMMs' served selection at the decode kernel's rows
+    (1-256 by bucket, then 257-1,024 on the dense-tile grid) and, at 257-1,024,
+    forced decode-kernel candidates (decode_config) for the shapes the decode
+    kernel may serve there; the decode kernel's TP4 shapes' served selection
+    at 1-512 rows; cold cache and validated."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-decode-tiles.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-decode-tiles"
+    high = sorted({257, 513, 769} | set(range(272, 1025, 16)))
+    low = [1, 6, 12, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
+    shapes = {
+        "wq_a_wkv": (1792, 5120, 13),
+        "wq_b": (32768, 1280, 10),
+        "wo_b": (5120, 8192, 13),
+        "idx_wq_b": (4096, 1280, 13),
+        "shared_gate_up": (4608, 5120, 13),
+        "shared_down": (5120, 2304, 13),
+        "dspark_context_wkv": (1536, 5120, 13),
+        "engram_wkv": (25600, 6144, 0),
+        "dspark_main_proj": (5120, 15360, 0),
+    }
+    tp4 = [(8192, 1280), (5120, 2048), (1152, 5120), (5120, 576)]
+    tp4_rows = low + [288, 320, 384, 448, 512]
+    assert len(suite.cases) == sum(
+        len(low) + len(high) * (1 + c) for _, _, c in shapes.values()
+    ) + len(tp4) * len(tp4_rows)
+    served_tp4 = [
+        case.request
+        for case in suite.cases
+        if case.id.startswith("dsv41_flash.dep8_decode_tiles.gemm.mm/tp4-")
+    ]
+    for n, k in tp4:
+        rows = [
+            r.parameters["M"]
+            for r in served_tp4
+            if (r.parameters["N"], r.parameters["K"]) == (n, k)
+        ]
+        assert sorted(rows) == tp4_rows
+    assert all("decode_config" not in r.parameters for r in served_tp4)
+    for name, (n, k, candidates) in shapes.items():
+        requests = [
+            case.request
+            for case in suite.cases
+            if case.id.startswith(f"dsv41_flash.dep8_decode_tiles.gemm.mm/{name}-")
+        ]
+        served = [r for r in requests if "decode_config" not in r.parameters]
+        assert sorted(r.parameters["M"] for r in served) == low + high
+        forced = [r for r in requests if "decode_config" in r.parameters]
+        assert len(forced) == len(high) * candidates
+        assert {r.parameters["M"] for r in forced} <= set(high)
+        assert len({tuple(r.parameters["decode_config"]) for r in forced}) == candidates
+        for request in requests:
+            assert (request.parameters["N"], request.parameters["K"]) == (n, k)
+            assert request.parameters["block_size"] == [1, 32]
+            assert request.parameters["validation"] == {"runs": 1}
+            assert request.cold_cache is True
+
+
 def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     """The DEP8 decode rows (6 x 64, 75, 84, 100), the Mix pass's 22,408
     prompt tokens, and a 2,000-launch layer sequence in graph replay and eager."""
@@ -726,8 +791,9 @@ def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
 
 
 def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
-    """The FP8 grouped wo_a's tile sweep: eight decode-kernel tiles forced at
-    the decode rows, quantized output, each a distinct tile that fits LDS."""
+    """The FP8 grouped wo_a's tile sweep: eleven decode-kernel tiles (three on
+    eight waves) forced at the decode rows, quantized output, each a distinct
+    tile that fits LDS."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -738,7 +804,7 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-sweep"
     assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
     tiles = {tuple(c.request.parameters["decode_config"]) for c in suite.cases}
-    assert len(tiles) == 8 and len(suite.cases) == 8 * 4
+    assert len(tiles) == 11 and len(suite.cases) == 11 * 4
     for tile in tiles:
         block_m, block_n, block_k, *_, buffers, split_k, _ = tile
         assert 1024 % block_n == 0 and block_n % 32 == 0 and split_k == 1
