@@ -2428,11 +2428,57 @@ class _NativeLaunchConfig(NamedTuple):
 
 # Measured overrides of the UE8M0 large-tile policy (256x256 tiles, split-K
 # from the cost model), keyed by (N, K) with inclusive row ranges. Row counts
-# outside every range keep the derived policy. Tiles are 256 or 128 in each
-# dimension (the value copies and the 32x32x64 scaled MFMA on eight waves).
+# outside every range keep the derived policy. A tile is 256 or 128 rows by
+# 256 columns: with 128 columns the B-scale pair load (_load_scale_pair)
+# leaves one element per thread on the axis it splits, which Gluon's split
+# rejects ("SplitOp requires at least 2 elements per thread"), so no UE8M0
+# kernel compiles for it.
+#
+# DeepSeek V4.1 Flash at DEP8 (dense projections whole on every GPU), decode
+# rows 257-1,024 (the served pass pads them to 6 x the DP-padded request
+# count, mostly 513-768). 128-row tiles with K split so a wave stays at most
+# 256 workgroups replace 256x256 tiles, whose 40-60 tiles either underfill
+# the 256 CUs or split K 3-4 ways. Swept on MI355X under HIP graph replay
+# after the benchmark's 256 MiB cache clear (gfx950-dsv41-dep8-dense suite,
+# decode_config / large_tile_config sweep cases); each range is faster than
+# the derived policy at every row measured in it.
 _NATIVE_TUNED_CONFIGS: dict[
     tuple[int, int], tuple[tuple[int, int, _NativeLaunchConfig], ...]
-] = {}
+] = {
+    # wq_a_wkv (fused q_a and kv). Up to 512 rows the decode kernel serves it.
+    (1792, 5120): (
+        (513, 768, _NativeLaunchConfig(128, 256, 5)),
+        (769, 1024, _NativeLaunchConfig(128, 256, 4)),
+    ),
+    # wq_b: 128-row tiles split the 1.5-wave 256x256 grid above 512 rows;
+    # from 769 rows the 256x256 grid is faster again.
+    (32768, 1280): ((513, 768, _NativeLaunchConfig(128, 256, 1)),),
+    # wo_b.
+    (5120, 8192): (
+        (257, 384, _NativeLaunchConfig(128, 256, 4)),
+        (385, 512, _NativeLaunchConfig(128, 256, 3)),
+        (513, 768, _NativeLaunchConfig(128, 256, 2)),
+        (769, 1024, _NativeLaunchConfig(128, 256, 1)),
+    ),
+    # Shared expert gate_up (the DSpark draft's too).
+    (4608, 5120): (
+        (257, 384, _NativeLaunchConfig(128, 256, 4)),
+        (385, 512, _NativeLaunchConfig(128, 256, 3)),
+        (513, 896, _NativeLaunchConfig(128, 256, 2)),
+        (897, 1024, _NativeLaunchConfig(128, 256, 1)),
+    ),
+    # Shared expert down. Up to 512 rows the decode kernel serves it.
+    (5120, 2304): ((513, 1024, _NativeLaunchConfig(128, 256, 1)),),
+    # DSpark context_wkv. Up to 512 rows the decode kernel serves it.
+    (1536, 5120): ((513, 1024, _NativeLaunchConfig(128, 256, 5)),),
+    # Engram wkv: from 641 rows the 256x256 grid is as fast.
+    (25600, 6144): ((513, 640, _NativeLaunchConfig(128, 256, 1)),),
+    # DSpark main_proj.
+    (5120, 15360): (
+        (257, 384, _NativeLaunchConfig(128, 256, 4)),
+        (385, 512, _NativeLaunchConfig(128, 256, 3)),
+    ),
+}
 
 
 def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:

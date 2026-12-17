@@ -1221,6 +1221,14 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         128: (64, 32, 256, 2, 1, 4, 1, 8),
         256: (64, 64, 256, 2, 2, 4, 1, 8),
         512: (128, 64, 256, 4, 1, 3, 1, 8),
+        # DEP8 indexer wq_b (DSV41_DEP8_DECODE_BUCKETS, below).
+        768: (128, 128, 128, 2, 2, 3, 1, 8),
+        1024: (128, 128, 128, 2, 2, 3, 1, 8),
+    },
+    # DEP8 shared expert down (DSV41_DEP8_DECODE_BUCKETS, below): only the
+    # 512 bucket; up to 256 rows the heuristic configs as before.
+    (5120, 2304): {
+        512: (128, 64, 128, 2, 1, 3, 1, 8),
     },
     (1536, 5120): {
         16: (16, 32, 256, 1, 1, 6, 4, 8),
@@ -1241,6 +1249,14 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         64: (64, 128, 256, 1, 2, 3, 5, 8),
     },
 }
+
+# DSV41_DEP8_DECODE_BUCKETS: the 768 and 1,024 buckets of the indexer wq_b
+# (4096, 1280) and the 512 bucket of the shared expert down (5120, 2304), for
+# DeepSeek V4.1 Flash at DEP8, whose decode pass pads its rows to 257-1,024
+# (mostly 513-768). Swept with the UE8M0 large-tile alternatives on MI355X
+# under HIP graph replay after the benchmark's 256 MiB cache clear; each is
+# faster than the large-tile kernel (and its 128-row tiles,
+# mm._NATIVE_TUNED_CONFIGS) at every row measured in its bucket.
 
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay

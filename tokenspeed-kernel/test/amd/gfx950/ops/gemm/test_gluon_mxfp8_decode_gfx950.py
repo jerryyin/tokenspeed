@@ -139,10 +139,13 @@ def test_preshuffled_matches_dequantized_reference(m: int) -> None:
     )
 
 
-def test_rows_past_256_need_a_512_bucket() -> None:
+def test_rows_past_256_need_their_bucket() -> None:
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
-    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 1152, 5120)
+    # The DEP8 indexer wq_b lists the 768 and 1,024 buckets.
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(1024, 4096, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(1025, 4096, 1280)
     # (1000, 800) has no tuned configs, so no 512 bucket.
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 1000, 800)
     assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 1000, 800)
