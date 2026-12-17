@@ -797,9 +797,19 @@ def prepare_mxfp8_mm(
 
     @contextlib.contextmanager
     def alias() -> Iterator[None]:
-        with _mxfp8_decode_configs_alias(N, K, configs_from):
-            with _mxfp8_config_alias(N, K, M, forced):
-                yield
+        if configs_from is None and forced is None:
+            yield
+            return
+        # The registry caches a selection per shape and traits; a case run
+        # with other tables must neither reuse nor leave one behind.
+        registry = KernelRegistry.get()
+        registry.clear_cache()
+        try:
+            with _mxfp8_decode_configs_alias(N, K, configs_from):
+                with _mxfp8_config_alias(N, K, M, forced):
+                    yield
+        finally:
+            registry.clear_cache()
 
     shape = {"M": M, "N": N, "K": K}
     traits = _mxfp8_mm_traits(M, N, K, out_dtype)
