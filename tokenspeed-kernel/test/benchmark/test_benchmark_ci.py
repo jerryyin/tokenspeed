@@ -700,6 +700,51 @@ def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
         ("direct", True),
     }
     assert {c.request.parameters["K"] for c in quantizes} == {8192, 32768}
+    # The FP8 grouped wo_a (TOKENSPEED_DSV41_WO_A_FP8=1): BF16 out, the
+    # quantized output wo_b reads, and with wo_a's input quantize, at the
+    # decode rows in graph replay and the Mix rows eagerly.
+    fp8 = [c for c in suite.cases if c.request.mode == "grouped_fp8_projection"]
+    assert len(fp8) == 3 * 4 + 3 * 2
+    for case in fp8:
+        parameters = case.request.parameters
+        assert (parameters["groups"], parameters["N"], parameters["K"]) == (
+            8,
+            1024,
+            4096,
+        )
+        decode = parameters["M"] in (384, 450, 504, 600)
+        assert decode != (case.request.timing_mode == "eager")
+        assert "decode_config" not in parameters
+    forms = {
+        (
+            c.request.parameters["quantize_output"],
+            c.request.parameters["quantize_input"],
+        )
+        for c in fp8
+    }
+    assert forms == {(False, False), (True, False), (True, True)}
+
+
+def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
+    """The FP8 grouped wo_a's tile sweep: eight decode-kernel tiles forced at
+    the decode rows, quantized output, each a distinct tile that fits LDS."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-wo-a-fp8-sweep.json"
+    )
+    suite = load_suite(suite_path)
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-sweep"
+    assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
+    tiles = {tuple(c.request.parameters["decode_config"]) for c in suite.cases}
+    assert len(tiles) == 8 and len(suite.cases) == 8 * 4
+    for tile in tiles:
+        block_m, block_n, block_k, *_, buffers, split_k, _ = tile
+        assert 1024 % block_n == 0 and block_n % 32 == 0 and split_k == 1
+        assert buffers * (block_m + block_n) * block_k * 1040 // 1024 <= 160 * 1024
+    assert {c.request.parameters["M"] for c in suite.cases} == {384, 450, 504, 600}
+    assert all(c.request.parameters["quantize_output"] for c in suite.cases)
 
 
 def test_benchmark_exception_is_result_data_and_later_cases_run(tmp_path):

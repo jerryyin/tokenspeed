@@ -1141,6 +1141,147 @@ def test_grouped_bf16_projection_quantizes_output_as_wo_b_input(
     assert prepared.parameters["quantize_output"] is True
 
 
+def _grouped_fp8_request(**updates) -> BenchmarkRequest:
+    parameters = {"groups": 2, "M": 3, "N": 64, "K": 128}
+    parameters.update(updates)
+    return BenchmarkRequest(
+        family="gemm",
+        mode="grouped_fp8_projection",
+        parameters=parameters,
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+
+
+@pytest.mark.parametrize(
+    ("updates", "match"),
+    [
+        ({"extra": 1}, "Unknown"),
+        ({"groups": 0}, "groups"),
+        ({"K": 100}, "K must hold"),
+        ({"quantize_output": 1}, "quantize_output"),
+        ({"quantize_input": "yes"}, "quantize_input"),
+        ({"decode_config": [1, 2, 3]}, "decode_config"),
+        ({"M": 1025, "decode_config": [128] * 3 + [1, 4, 4, 1, 8]}, "1,024"),
+    ],
+)
+def test_grouped_fp8_projection_rejects_invalid_parameters(updates, match):
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_grouped_fp8_projection(
+            _grouped_fp8_request(**updates), None
+        )
+
+
+def _grouped_fp8_stubs(monkeypatch):
+    """CPU stand-ins: seeded tensors, the quantizer, the selection, the
+    weight preparation and both projection operations, all recorded."""
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops import quantization as quantization_ops
+
+    calls = []
+    monkeypatch.setattr(gemm_generator, "_random_tensors", _seeded_cpu_tensors)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+
+    def select(request, _platform, signature, traits, shape):
+        calls.append(("select", request.mode, traits["scale_dtype"], shape))
+        return _grouped_projection_spec(), None
+
+    def quantize(rows, **kwargs):
+        calls.append(("quantize", rows.shape, kwargs["group_size"]))
+        return (
+            rows.to(torch.float8_e4m3fn),
+            torch.full((rows.shape[0], rows.shape[1] // 32), 127, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(gemm_generator, "_select_registration", select)
+    monkeypatch.setattr(quantization_ops, "quantize_fp8", quantize)
+    monkeypatch.setattr(
+        gemm_ops,
+        "prepare_grouped_fp8_projection",
+        lambda weight, scales, groups: calls.append(
+            ("prepare", weight.dtype, scales.shape, groups)
+        )
+        or scales.clone(),
+    )
+    monkeypatch.setattr(
+        gemm_ops,
+        "grouped_fp8_projection",
+        lambda x, xs, w, ws, out: calls.append(("bf16", x.shape, xs.shape, w.shape)),
+    )
+    monkeypatch.setattr(
+        gemm_ops,
+        "grouped_fp8_projection_quantize_fp8",
+        lambda x, xs, w, ws: calls.append(("fp8", x.shape, xs.shape, w.shape)),
+    )
+    return calls
+
+
+@pytest.mark.parametrize("quantize_output", [False, True])
+@pytest.mark.parametrize("quantize_input", [False, True])
+def test_grouped_fp8_projection_times_the_operation_the_model_calls(
+    mi350_platform, monkeypatch, quantize_output, quantize_input
+):
+    calls = _grouped_fp8_stubs(monkeypatch)
+    prepared = gemm_generator.prepare_grouped_fp8_projection(
+        _grouped_fp8_request(
+            quantize_output=quantize_output, quantize_input=quantize_input
+        ),
+        mi350_platform,
+    )
+    shape = {"groups": 2, "M": 3, "N": 64, "K": 128}
+    mode = "grouped_fp8_projection_fp8" if quantize_output else "grouped_fp8_projection"
+    assert calls[:3] == [
+        ("quantize", (3, 256), 32),
+        ("select", mode, torch.uint8, shape),
+        ("prepare", torch.float8_e4m3fn, (128, 4), 2),
+    ]
+    del calls[:]
+    prepared.invocation.invoke()
+    projection = (
+        "fp8" if quantize_output else "bf16",
+        (3, 2, 128),
+        (3, 2, 4),
+        (2, 64, 128),
+    )
+    expected = [("quantize", (3, 256), 32)] if quantize_input else []
+    assert calls == expected + [projection]
+    assert prepared.parameters["quantize_output"] is quantize_output
+    assert prepared.parameters["quantize_input"] is quantize_input
+    assert prepared.parameters["scale_dtype"] == "uint8"
+
+
+def test_grouped_fp8_projection_forces_a_decode_tile_per_call(
+    mi350_platform, monkeypatch
+):
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
+
+    calls = _grouped_fp8_stubs(monkeypatch)
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    seen = []
+    monkeypatch.setattr(
+        gemm_ops,
+        "grouped_fp8_projection_quantize_fp8",
+        lambda *args: seen.append(grouped.grouped_decode_config(450, 8, 1024, 4096)),
+    )
+    tile = [64, 128, 256, 1, 4, 3, 1, 8]
+    served = grouped.grouped_decode_config(450, 8, 1024, 4096)
+    prepared = gemm_generator.prepare_grouped_fp8_projection(
+        _grouped_fp8_request(
+            groups=8, M=450, N=1024, K=4096, quantize_output=True, decode_config=tile
+        ),
+        mi350_platform,
+    )
+    assert grouped.grouped_decode_config(450, 8, 1024, 4096) == served
+    prepared.invocation.invoke()
+    assert seen == [tuple(tile)]
+    assert grouped.grouped_decode_config(450, 8, 1024, 4096) == served
+    assert prepared.parameters["decode_config"] == tile
+    assert calls
+
+
 def _router_request(**updates) -> BenchmarkRequest:
     return BenchmarkRequest(
         family="gemm",
