@@ -371,6 +371,28 @@ def router_fused_remap_enabled() -> bool:
     return os.environ.get(ROUTER_FUSED_REMAP_ENV, "0") == "1"
 
 
+SHARED_EXPERT_SERIAL_ENV = "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL"
+
+
+def shared_expert_serial_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1`` (off unless set to
+    "1"; read when a layer is built) runs a Gluon Petit layer's shared expert
+    on the main stream after the routed experts, in every forward, eager and
+    captured, as vLLM's DeepSeek V4.1 ROCm model runs it (its MXFP8 gate_up,
+    ``_silu_and_mul_mxfp8_kernel`` and down after the fused MoE, on one
+    stream).
+
+    By default Petit forks the shared expert onto the auxiliary stream before
+    the routed experts (``overlaps_shared_experts``), so its GEMMs overlap
+    Petit's EP wait, but its split-K reduce can queue behind the persistent
+    combine (round 1 of the dep8 token-time campaign: 337.9 us beside it
+    against 8.2 us alone). This switch tests the serial order; the sum is the
+    same (routed + shared, the same kernels on the same inputs). With
+    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the router stays on main before
+    Petit and nothing forks. Other MoE backends are unchanged."""
+    return os.environ.get(SHARED_EXPERT_SERIAL_ENV, "0") == "1"
+
+
 def static_route_remap(
     static_dispatch: ExpertLocationDispatchInfo,
     replica_dispatch: tuple[ExpertDispatch, int] | None,
@@ -424,6 +446,10 @@ class DeepseekV4MoE(nn.Module):
     # (static_route_remap; None without a static placement).
     router_fused_remap: bool = False
     route_remap: tuple[ExpertDispatch, int] | None = None
+    # TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL on a Gluon Petit layer
+    # (shared_expert_serial_enabled): the shared expert runs on main after
+    # the routed experts instead of forking before them.
+    shared_expert_serial: bool = False
 
     def __init__(
         self,
@@ -491,6 +517,8 @@ class DeepseekV4MoE(nn.Module):
                         layer_index=layer_index,
                         ep_rank=mapping.moe.ep_rank,
                     )
+        if self.use_gluon_petit and shared_expert_serial_enabled():
+            self.shared_expert_serial = True
         if self.use_gluon_petit and router_fused_remap_enabled():
             self.router_fused_remap = True
             if self.static_dispatch is not None:
@@ -877,7 +905,10 @@ class DeepseekV4MoE(nn.Module):
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
-        early_fork = self.experts.overlaps_shared_experts
+        # TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL: no fork at all; the shared
+        # expert follows the routed experts on this stream.
+        serial = getattr(self, "shared_expert_serial", False)
+        early_fork = self.experts.overlaps_shared_experts and not serial
         # TOKENSPEED_DSV41_ROUTER_FUSED_REMAP: the router runs inside the
         # fork's scope, issued before the shared expert's branch, so the fork
         # sits before the router and the top-k's only successor is the routed
@@ -900,7 +931,7 @@ class DeepseekV4MoE(nn.Module):
         # scope joins it once, before the sum. Other kernels fork under capture
         # only, after the routed experts.
         with self.stream_fork.scope(
-            enable=early_fork or get_is_capture_mode(),
+            enable=not serial and (early_fork or get_is_capture_mode()),
             fork_in_hip_graph=early_fork,
         ) as fork:
             if route_in_fork:

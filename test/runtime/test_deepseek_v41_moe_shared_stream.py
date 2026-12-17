@@ -22,7 +22,8 @@
 
 Under Gluon Petit the shared expert is issued on the auxiliary stream before
 Petit in every forward, eager and captured (HIP graphs included), and main
-joins it before the routed + shared sum. Other backends fork only under
+joins it before the routed + shared sum; with
+TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 it runs on main after Petit. Other backends fork only under
 capture, after the routed experts, and a HIP capture keeps that branch on the
 capturing stream.
 
@@ -214,6 +215,35 @@ def test_petit_fused_remap_routes_on_main_before_the_shared_branch(
     assert trace.stream_of("topk") == main
     assert trace.stream_of("shared") == aux
     assert trace.stream_of("routed") == main
+    torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+@pytest.mark.parametrize("fused_remap", [False, True], ids=["router", "fused"])
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_petit_shared_expert_serial_runs_on_main_after_petit(
+    monkeypatch, captured, fused_remap
+):
+    """TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1: Petit, then the shared expert,
+    both on main, eager and in a replayed graph, with and without the fused
+    remap; the sum equals the forked order's."""
+    monkeypatch.setenv(deepseek_v41_moe.SHARED_EXPERT_SERIAL_ENV, "1")
+    if fused_remap:
+        monkeypatch.setenv(deepseek_v41_moe.ROUTER_FUSED_REMAP_ENV, "1")
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
+    assert moe.shared_expert_serial and moe.router_fused_remap == fused_remap
+    compute_topk = moe._compute_topk_output
+
+    def topk(*args, **kwargs):
+        trace.log("topk")
+        return compute_topk(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_compute_topk_output", topk)
+    main, hidden_states, out = _run(moe, monkeypatch, captured)
+    assert trace.order() == ["topk", "routed", "shared"]
+    assert trace.stream_of("topk") == main
+    assert trace.stream_of("routed") == main
+    assert trace.stream_of("shared") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
 
 

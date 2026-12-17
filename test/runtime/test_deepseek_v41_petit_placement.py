@@ -35,7 +35,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from tokenspeed_kernel.ops.moe import dispatch_topk_ids_hashed, replica_hash_salt
 
 from tokenspeed.runtime.layers.moe.topk import ExpertLocationDispatchInfo
@@ -296,6 +295,18 @@ def test_v41_router_fused_remap_is_opt_in(monkeypatch):
     assert v4.DeepseekV4MoE.route_remap is None
 
 
+def test_v41_shared_expert_serial_is_opt_in(monkeypatch):
+    """TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL is off unless set to "1"."""
+    monkeypatch.delenv(v4.SHARED_EXPERT_SERIAL_ENV, raising=False)
+    assert not v4.shared_expert_serial_enabled()
+    for value in ("0", "", "true", "2"):
+        monkeypatch.setenv(v4.SHARED_EXPERT_SERIAL_ENV, value)
+        assert not v4.shared_expert_serial_enabled()
+    monkeypatch.setenv(v4.SHARED_EXPERT_SERIAL_ENV, "1")
+    assert v4.shared_expert_serial_enabled()
+    assert v4.DeepseekV4MoE.shared_expert_serial is False
+
+
 @pytest.mark.parametrize(
     "physical_to_logical,ep_rank",
     [
@@ -408,3 +419,62 @@ def test_v41_router_fused_remap_routes_before_the_shared_branch(
     moe.forward_normal(torch.randn(4, 256, dtype=torch.bfloat16), None, 4, 4)
     first = ["fork", "topk"] if fused_remap else ["topk", "fork"]
     assert log == first + ["branch", "shared", "routed"]
+
+
+class _ScopeLog(_ForkLog):
+    """A _ForkLog that also logs whether the scope forks."""
+
+    @contextlib.contextmanager
+    def scope(self, *, enable, overlap=True, fork_in_hip_graph=False):
+        self.log.append(("fork", enable, fork_in_hip_graph))
+        yield self
+
+
+@pytest.mark.parametrize("fused_remap", [False, True])
+@pytest.mark.parametrize("captured", [False, True])
+def test_v41_shared_expert_serial_runs_after_the_routed_experts_unforked(
+    monkeypatch, fused_remap, captured
+):
+    """TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 on a Petit layer: the router,
+    Petit and then the shared expert, with the scope's fork disabled (eager
+    and under capture), with and without the fused remap; the sum equals the
+    default forked order's."""
+    outputs = {}
+    for serial in (False, True):
+        log = []
+        moe, _ = _petit_moe(monkeypatch, torch.tensor([[0, 1, 0, 2, 1, 3]]))
+        if fused_remap:
+            _fused_remap(monkeypatch, moe, [])
+        moe.experts.overlaps_shared_experts = True
+        moe.shared_expert_serial = serial
+        moe.stream_fork = _ScopeLog(log)
+        monkeypatch.setattr(v4, "get_is_capture_mode", lambda: captured)
+        compute_topk = moe._compute_topk_output
+
+        def logged_topk(*args, **kwargs):
+            log.append("topk")
+            return compute_topk(*args, **kwargs)
+
+        def shared(hidden_states, ctx=None, comm_manager=None):
+            log.append("shared")
+            return hidden_states * 3
+
+        forward_routed = moe._forward_routed_experts
+
+        def routed(*args, **kwargs):
+            log.append("routed")
+            return forward_routed(*args, **kwargs)
+
+        monkeypatch.setattr(moe, "_compute_topk_output", logged_topk)
+        monkeypatch.setattr(moe, "_forward_shared_experts", shared)
+        monkeypatch.setattr(moe, "_forward_routed_experts", routed)
+        torch.manual_seed(0)
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        outputs[serial] = moe.forward_normal(x, None, 4, 4)
+        if serial:
+            assert log == ["topk", ("fork", False, False), "routed", "branch", "shared"]
+        else:
+            forked = [("fork", True, True)]
+            first = forked + ["topk"] if fused_remap else ["topk"] + forked
+            assert log == first + ["branch", "shared", "routed"]
+    torch.testing.assert_close(outputs[True], outputs[False], rtol=0, atol=0)
