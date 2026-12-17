@@ -320,6 +320,50 @@ def test_cold_cache_resets_and_clears_before_each_timed_replay() -> None:
     assert capture_reset < capture_start
 
 
+@pytest.mark.parametrize("cold_cache", [False, True])
+def test_eager_times_calls_between_events_without_a_graph(cold_cache) -> None:
+    backend = _FakeBackend([2.0, 4.0, 3.0])
+    config = GraphBenchmarkConfig(
+        eager_warmup_iterations=2,
+        replay_warmup_iterations=1,
+    )
+
+    def reset() -> None:
+        backend.log.append("reset")
+
+    def invoke() -> None:
+        assert not torch.is_grad_enabled()
+        backend.log.append("invoke")
+
+    measurement = GraphTimer(config, backend=backend).measure(
+        PreparedInvocation(invoke, reset=reset),
+        cold_cache=cold_cache,
+        measurement_blocks=3,
+        eager=True,
+    )
+
+    assert measurement.samples_us == (2000.0, 4000.0, 3000.0)
+    assert measurement.median_us == 3000.0
+    assert measurement.capture_time_ms == 0.0
+    assert measurement.first_replay_time_ms == 0.0
+    assert not _positions(backend.log, "new_graph:")
+    assert not _positions(backend.log, "capture_enter:")
+    assert not _positions(backend.log, "replay:")
+    # Eager warmup, the replay warmup run eagerly, then one call a sample.
+    assert backend.log.count("invoke") == 2 + 1 + 3
+    timed = [
+        index
+        for index in _positions(backend.log, "invoke")
+        if backend.log[index - 1].startswith("record:")
+    ]
+    assert len(timed) == 3
+    for index in timed:
+        assert backend.log[index + 1].startswith("record:")
+        before = backend.log[index - 2]
+        assert before == ("clear_cache:cache:0" if cold_cache else "reset")
+    assert backend._event_count == (2 if cold_cache else 6)
+
+
 def test_cold_cache_reuses_its_buffer_across_measurements() -> None:
     backend = _FakeBackend([1.0, 2.0])
     config = GraphBenchmarkConfig(

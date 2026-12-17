@@ -525,6 +525,60 @@ def test_suite_defaults_to_cold_cache_and_can_disable_it(tmp_path):
     assert hot_suite.cases[0].definition["cold_cache"] is False
 
 
+def test_suite_defaults_to_graph_replay_and_can_time_eagerly(tmp_path):
+    default_suite = load_suite(_write_suite(tmp_path, _suite_payload()))
+    assert default_suite.cases[0].request.timing_mode == "graph_replay"
+    # Graph-replay definitions keep their identity across revisions.
+    assert "timing_mode" not in default_suite.cases[0].definition
+
+    payload = _suite_payload()
+    payload["cases"][0]["definition"]["timing_mode"] = "eager"
+    eager_suite = load_suite(_write_suite(tmp_path, payload))
+    assert eager_suite.cases[0].request.timing_mode == "eager"
+    assert eager_suite.cases[0].definition["timing_mode"] == "eager"
+
+    payload["cases"][0]["definition"]["timing_mode"] = "graph"
+    with pytest.raises(SuiteConfigError, match="timing_mode"):
+        load_suite(_write_suite(tmp_path, payload))
+
+
+def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
+    """wo_a at DEP8: 8 groups of K 4,096 -> N 1,024 at the decode rows (6 a request
+    at 64-100 requests) in graph replay and the Mix rows in graph replay and
+    eagerly, in every form, with the wo_b input quantize, and the quantizes alone."""
+    suite_path = (
+        Path(__file__).parents[2] / "benchmarks" / "amd" / "gfx950-dsv41-dep8-wo-a.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a"
+    projections = [
+        c for c in suite.cases if c.request.mode == "grouped_bf16_projection"
+    ]
+    quantizes = [c for c in suite.cases if c.request.mode == "fp8_with_scale"]
+    assert len(projections) == 5 * 4 + 2 * 5 * 2
+    assert len(quantizes) == 2 * (4 + 2 + 2)
+    for case in projections:
+        parameters = case.request.parameters
+        shape = (parameters["groups"], parameters["N"], parameters["K"])
+        assert shape == (8, 1024, 4096)
+        assert parameters["x_token_stride"] == 8 * 4096
+        decode = parameters["M"] in (384, 450, 504, 600)
+        assert decode or parameters["M"] in (22408, 31083)
+        assert not (decode and case.request.timing_mode == "eager")
+    assert {
+        (c.request.parameters["form"], c.request.parameters["quantize_output"])
+        for c in projections
+    } == {
+        ("registered", False),
+        ("copy", False),
+        ("direct", False),
+        ("registered", True),
+        ("direct", True),
+    }
+    assert {c.request.parameters["K"] for c in quantizes} == {8192, 32768}
+
+
 def test_benchmark_exception_is_result_data_and_later_cases_run(tmp_path):
     cases = [
         {

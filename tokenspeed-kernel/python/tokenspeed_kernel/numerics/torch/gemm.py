@@ -566,19 +566,37 @@ def torch_grouped_bf16_projection(
     """Preserve the original batched projection and its BF16 rounding."""
     if out is None:
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
+    if current_platform().is_amd:
+        # PyTorch 2.14.0+rocm7.2 bmm writes wrong rows into this
+        # group-strided out at 2-8 rows of 8 groups (V4.1 wo_a under
+        # attention DP); a contiguous result is correct.
+        return grouped_bf16_bmm_copy(x, weight, out)
+    return grouped_bf16_bmm_direct(x, weight, out)
+
+
+def grouped_bf16_bmm_copy(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``torch.bmm`` into a contiguous ``[groups, tokens, N]`` result, then a copy.
+
+    ``x`` is ``[tokens, groups, K]``, ``weight`` ``[groups, N, K]`` and ``out``
+    ``[tokens, groups, N]``; the AMD form of ``torch_grouped_bf16_projection``.
+    """
     # Token-major rows flatten as a view; out= rejects inputs that need grad.
     with torch.no_grad():
-        if current_platform().is_amd:
-            # PyTorch 2.14.0+rocm7.2 bmm writes wrong rows into this
-            # group-strided out at 2-8 rows of 8 groups (V4.1 wo_a under
-            # attention DP); a contiguous result is correct.
-            out.copy_(
-                torch.bmm(x.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1)
-            )
-        else:
-            torch.bmm(
-                x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1)
-            )
+        out.copy_(torch.bmm(x.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1))
+    return out
+
+
+def grouped_bf16_bmm_direct(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``torch.bmm`` written straight into the group-strided ``out.transpose(0, 1)``.
+
+    Same operands as ``grouped_bf16_bmm_copy``, without the copy.
+    """
+    with torch.no_grad():
+        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1))
     return out
 
 
