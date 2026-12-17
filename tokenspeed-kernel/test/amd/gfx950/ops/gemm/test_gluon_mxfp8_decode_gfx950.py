@@ -454,3 +454,48 @@ def test_grouped_weight_prepare_keeps_only_exact_fp8_weights() -> None:
     perturbed = weight.clone()
     perturbed[1, 7, 11] = 0.3
     assert prepare_grouped_mxfp8_projection(perturbed) is None
+
+
+# Every tuned UE8M0 config at a row count inside its bucket (the bucket's
+# three quarters, which leaves a ragged last M tile in most).
+_TUNED_CASES = [
+    (bucket * 3 // 4, n, k)
+    for (n, k), buckets in decode._DECODE_CONFIGS.items()
+    for bucket in buckets
+]
+
+
+@pytest.mark.parametrize("m,n,k", _TUNED_CASES)
+def test_lds_scales_match_register_scales(m: int, n: int, k: int, monkeypatch) -> None:
+    # Staging the UE8M0 scales through LDS changes where the scale bytes come
+    # from, not the MFMA sequence: the output is bitwise the register path's
+    # (itself checked against the reference above; long split-K walks such as
+    # 384 x 1536 x 5120 differ from it by FP32 order beyond _ATOL).
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    config = decode._choose_config(m, n, k, False)
+    assert decode._lds_scales(config, k, a_scales, b_scales, 0) == (k % config[2] == 0)
+    staged = _run(a, b, a_scales, b_scales)
+    monkeypatch.setattr(decode, "_lds_scales", lambda *args: False)
+    direct = _run(a, b, a_scales, b_scales)
+    assert torch.equal(staged.view(torch.int16), direct.view(torch.int16))
+
+
+def test_unaligned_scale_rows_keep_register_scales() -> None:
+    # A scale row stride that is not a whole number of dwords cannot take the
+    # dword direct-to-LDS copy; the launch keeps the register loads.
+    torch.manual_seed(0)
+    m, n, k = 96, 8192, 1280
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    config = decode._choose_config(m, n, k, False)
+    backing = torch.full((m, k // 32 + 1), 127, dtype=torch.uint8, device="cuda")
+    backing[:, : k // 32] = a_scales
+    odd = backing[:, : k // 32]
+    assert decode._lds_scales(config, k, a_scales, b_scales, 0)
+    assert not decode._lds_scales(config, k, odd, b_scales, 0)
+    torch.testing.assert_close(
+        _run(a, b, odd, b_scales).float(),
+        _reference(a, b, a_scales, b_scales),
+        atol=_ATOL,
+        rtol=_RTOL,
+    )

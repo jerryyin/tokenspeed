@@ -144,6 +144,19 @@ def _scale_shared_layout(rows, groups):
     return gl.SharedLinearLayout(offset_bases=bases)
 
 
+@gluon.constexpr_function
+def _scale_copy_layout(rows, groups, num_warps):
+    """Direct-to-LDS copy layout of one ``[rows, groups]`` UE8M0 scale tile.
+
+    Direct-to-LDS loads on gfx950 move at least 32 bits a lane, so each lane
+    owns four adjacent group bytes of one row (one dword); the lanes then
+    cover the row's dwords and the rows. Lanes and waves past the tile are
+    replicated and predicated off by the lowering.
+    """
+    dwords = groups // 4
+    return gl.BlockedLayout([1, 4], [64 // dwords, dwords], [num_warps, 1], [1, 0])
+
+
 @gluon.jit
 def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
     # Hardware dispatches program i to XCD i % NUM_XCDS; give each XCD a
@@ -168,6 +181,8 @@ def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
 def _issue_stage(
     smem_a,
     smem_b,
+    smem_as,
+    smem_bs,
     a_ptr,
     b_ptr,
     a_scales_ptr,
@@ -176,6 +191,8 @@ def _issue_stage(
     b_offsets,
     as_offsets,
     bs_offsets,
+    as_copy,
+    bs_copy,
     a_k_offs,
     b_k_offs,
     a_row_mask,
@@ -188,12 +205,14 @@ def _issue_stage(
     GROUPS_PER_TILE: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
+    LDS_A: gl.constexpr,
+    LDS_B: gl.constexpr,
     stride_ask,
     stride_bsk,
     b_reg_offsets,
     B_PRESHUFFLED: gl.constexpr,
 ):
-    """Start loading one K tile: scales into registers, values into LDS.
+    """Start loading one K tile: scales into registers or LDS, values into LDS.
 
     With ``B_PRESHUFFLED`` the weight values load straight into registers in the
     MFMA operand layout (no LDS); only the activation tile goes through LDS.
@@ -203,6 +222,12 @@ def _issue_stage(
     and one column-scale vector for B per 128-value group, laid out like the
     accumulator's rows and columns. Scales go first: loads retire in issue
     order, so the wait for this tile's values also covers its scales.
+
+    With ``LDS_A`` (``LDS_B``) the operand's UE8M0 tile is instead copied
+    into the stage's LDS scale buffer by dword direct-to-LDS loads at
+    ``as_copy`` (``bs_copy``), committed with its values (one VMEM
+    instruction a wave in place of a byte load per scale register), and
+    ``_mma_tile`` reads it back; its returned scale is a placeholder 0.
     """
     # Advance the scalar base pointers rather than the per-lane offsets, so a
     # runtime K loop adds nothing per lane and keeps no extra offset vectors.
@@ -242,8 +267,17 @@ def _issue_stage(
             other=127,
         )
     else:
-        a_s = cdna4.buffer_load(a_scales_ptr + kg, as_offsets)
-        b_s = cdna4.buffer_load(b_scales_ptr + kg, bs_offsets)
+        # An LDS-staged operand returns a placeholder: _mma_tile reads LDS.
+        a_s = 0
+        b_s = 0
+        if LDS_A:
+            async_copy.buffer_load_to_shared(smem_as, a_scales_ptr, as_copy + kg)
+        else:
+            a_s = cdna4.buffer_load(a_scales_ptr + kg, as_offsets)
+        if LDS_B:
+            async_copy.buffer_load_to_shared(smem_bs, b_scales_ptr, bs_copy + kg)
+        else:
+            b_s = cdna4.buffer_load(b_scales_ptr + kg, bs_offsets)
     b_v = a_s
     if B_PRESHUFFLED:
         # Preshuffled: K advances in 1 KiB blocks of 64 K.
@@ -306,11 +340,25 @@ def _mma_tile(
     smem_bs,
     scale_a: gl.constexpr,
     scale_b: gl.constexpr,
+    buf_ls_a,
+    buf_ls_b,
+    LDS_A: gl.constexpr,
+    LDS_B: gl.constexpr,
 ):
-    """Accumulate one K tile with the arithmetic of its scale contract."""
+    """Accumulate one K tile with the arithmetic of its scale contract.
+
+    ``LDS_A`` (``LDS_B``) reads the operand's UE8M0 scales from its LDS stage
+    ``buf_ls_a`` (``buf_ls_b``) in the scaled MFMA's scale layout; otherwise
+    ``a_s`` (``b_s``) holds them in registers (or, with ``B_PRESHUFFLED``,
+    the split's scale tiles ``smem_as`` / ``smem_bs`` do).
+    """
     if B_PRESHUFFLED:
         a_s = smem_as.index(t).load(scale_a)
         b_s = smem_bs.index(t).load(scale_b)
+    if LDS_A:
+        a_s = buf_ls_a.load(scale_a)
+    if LDS_B:
+        b_s = buf_ls_b.load(scale_b)
     if FP32_SCALES:
         for g in gl.static_range(GROUPS_PER_TILE):
             a = buf_a.slice(g * 128, 128, dim=1).load(dot_a)
@@ -387,6 +435,12 @@ def _steady_step(
     smem_bs,
     scale_a: gl.constexpr,
     scale_b: gl.constexpr,
+    smem_ls_a,
+    smem_ls_b,
+    as_copy,
+    bs_copy,
+    LDS_A: gl.constexpr,
+    LDS_B: gl.constexpr,
 ):
     """One steady-state K step: wait for stage t, issue stage t + NUM_BUFFERS - 1, accumulate stage t."""
     # Every iteration issues one stage, so NUM_BUFFERS - 2 stay in flight.
@@ -396,6 +450,8 @@ def _steady_step(
     next_scales = _issue_stage(
         smem_a.index(issue % NUM_BUFFERS),
         smem_b.index(issue % NUM_BUFFERS),
+        smem_ls_a.index(issue % NUM_BUFFERS),
+        smem_ls_b.index(issue % NUM_BUFFERS),
         a_ptr,
         b_ptr,
         a_scales_ptr,
@@ -404,6 +460,8 @@ def _steady_step(
         b_offsets,
         as_offsets,
         bs_offsets,
+        as_copy,
+        bs_copy,
         a_k_offs,
         b_k_offs,
         a_row_mask,
@@ -416,6 +474,8 @@ def _steady_step(
         GROUPS_PER_TILE,
         FP32_SCALES,
         ALIGNED_VALUES,
+        LDS_A,
+        LDS_B,
         stride_ask,
         stride_bsk,
         b_reg_offsets,
@@ -441,6 +501,10 @@ def _steady_step(
         smem_bs,
         scale_a,
         scale_b,
+        smem_ls_a.index(t % NUM_BUFFERS),
+        smem_ls_b.index(t % NUM_BUFFERS),
+        LDS_A,
+        LDS_B,
     )
     scales = scales[1:] + (next_scales,)
     return scales, acc
@@ -491,6 +555,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     stride_ag,
     stride_asg,
     QUANT: gl.constexpr,
+    LDS_SCALES: gl.constexpr = False,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -520,8 +585,23 @@ def gluon_mm_mxfp8_decode_gfx950(
 
     With ``QUANT`` the epilogue rounds C to BF16 and stores its group-32 E4M3
     codes ``[M, N]`` and UE8M0 exponents ``[M, N / 32]`` instead of C.
+
+    ``LDS_SCALES`` stages each K tile's UE8M0 scales through a
+    ``NUM_BUFFERS``-deep LDS ring beside its values (dword direct-to-LDS
+    copies in the stage's commit group) instead of per-lane byte loads into
+    registers, so the in-flight stages hold no scale registers and the VMEM
+    queue carries one scale copy an operand a stage instead of one load per
+    scale register. A direct-to-LDS copy must fill whole waves' contiguous
+    runs, so a tile whose A or B scale tile has fewer than 64 dwords (fewer
+    than 64 rows at BLOCK_K 128, 32 at 256), or that runs on one wave, keeps
+    its register loads (the per-operand split serves only that rule). It needs
+    native UE8M0 scales, no K tail and dword-aligned scale rows (and group
+    stride); the launcher checks. It acts on the weight read through LDS
+    only: ``B_PRESHUFFLED`` keeps its split-wide scale prologue, and the
+    ``SWIGLU`` epilogue's interleaved weight rows keep the register loads.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
+    gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
     gl.static_assert(BLOCK_K % 128 == 0)
     NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
     K_TILES: gl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
@@ -578,6 +658,39 @@ def gluon_mm_mxfp8_decode_gfx950(
         smem_b = gl.allocate_shared_memory(
             b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_K, BLOCK_N], shared_b
         )
+    SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
+    # One dword a lane: each operand's scale tile must cover a whole wave
+    # (64 dwords), and both stage or neither, on two waves or more: staging
+    # one operand alone (or on one wave) keeps the byte loads in the loop and
+    # adds the LDS round trip, measured slower on MI355X.
+    LDS_STAGE: gl.constexpr = (
+        LDS_SCALES
+        and not B_PRESHUFFLED
+        and not SWIGLU
+        and NUM_WARPS >= 2
+        and BLOCK_M * SCALE_GROUPS >= 4 * 64
+        and BLOCK_N * SCALE_GROUPS >= 4 * 64
+    )
+    LDS_A: gl.constexpr = LDS_STAGE
+    LDS_B: gl.constexpr = LDS_STAGE
+    shared_scale: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    if LDS_A:
+        smem_ls_a = gl.allocate_shared_memory(
+            a_scales_ptr.dtype.element_ty,
+            [NUM_BUFFERS, BLOCK_M, SCALE_GROUPS],
+            shared_scale,
+        )
+    else:
+        # Unused: the register path never touches it.
+        smem_ls_a = smem_a
+    if LDS_B:
+        smem_ls_b = gl.allocate_shared_memory(
+            b_scales_ptr.dtype.element_ty,
+            [NUM_BUFFERS, BLOCK_N, SCALE_GROUPS],
+            shared_scale,
+        )
+    else:
+        smem_ls_b = smem_a
     # The weight loads straight into registers in the MFMA operand layout from
     # its preshuffled copy (preshuffle_mxfp8_decode_weight): 1 KiB blocks of
     # 16 rows x 64 K, a lane's 16 K values contiguous, the 64 lanes of one
@@ -666,6 +779,38 @@ def gluon_mm_mxfp8_decode_gfx950(
         )
         as_offsets = sa_rows[:, None] * stride_asm + as_cols
         bs_offsets = sb_rows[:, None] * stride_bsn + bs_cols
+    # Copy offsets of the LDS-staged scale tiles (unused placeholders
+    # otherwise): rows clamp to the last valid row as the register path's do,
+    # and each lane's dword starts at a multiple of four groups (the launcher
+    # checks the row and group strides and the bases).
+    as_copy = 0
+    bs_copy = 0
+    if LDS_A:
+        gload_as: gl.constexpr = _scale_copy_layout(BLOCK_M, SCALE_GROUPS, NUM_WARPS)
+        ca_rows = gl.minimum(
+            pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, gload_as)),
+            M - 1,
+        )
+        ca_cols = k_begin // SCALE_GROUP + gl.arange(
+            0, SCALE_GROUPS, gl.SliceLayout(0, gload_as)
+        )
+        as_copy = gl.multiple_of(
+            gl.multiple_of(ca_rows * stride_asm, 4)[:, None] + ca_cols[None, :],
+            [1, 4],
+        )
+    if LDS_B:
+        gload_bs: gl.constexpr = _scale_copy_layout(BLOCK_N, SCALE_GROUPS, NUM_WARPS)
+        cb_rows = gl.minimum(
+            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, gload_bs)),
+            N - 1,
+        )
+        cb_cols = k_begin // SCALE_GROUP + gl.arange(
+            0, SCALE_GROUPS, gl.SliceLayout(0, gload_bs)
+        )
+        bs_copy = gl.multiple_of(
+            gl.multiple_of(cb_rows * stride_bsn, 4)[:, None] + cb_cols[None, :],
+            [1, 4],
+        )
 
     if FP32_SCALES:
         scale_a: gl.constexpr = mfma
@@ -719,6 +864,8 @@ def gluon_mm_mxfp8_decode_gfx950(
             _issue_stage(
                 smem_a.index(t),
                 smem_b.index(t),
+                smem_ls_a.index(t),
+                smem_ls_b.index(t),
                 a_ptr,
                 b_ptr,
                 a_scales_ptr,
@@ -727,6 +874,8 @@ def gluon_mm_mxfp8_decode_gfx950(
                 b_offsets,
                 as_offsets,
                 bs_offsets,
+                as_copy,
+                bs_copy,
                 a_k_offs,
                 b_k_offs,
                 a_row_mask,
@@ -739,6 +888,8 @@ def gluon_mm_mxfp8_decode_gfx950(
                 GROUPS_PER_TILE,
                 FP32_SCALES,
                 ALIGNED_VALUES,
+                LDS_A,
+                LDS_B,
                 stride_ask,
                 stride_bsk,
                 b_reg_offsets,
@@ -801,6 +952,12 @@ def gluon_mm_mxfp8_decode_gfx950(
                     smem_bs,
                     scale_a,
                     scale_b,
+                    smem_ls_a,
+                    smem_ls_b,
+                    as_copy,
+                    bs_copy,
+                    LDS_A,
+                    LDS_B,
                 )
         for j in gl.static_range(STEADY % UNROLL):
             scales, acc = _steady_step(
@@ -843,6 +1000,12 @@ def gluon_mm_mxfp8_decode_gfx950(
                 smem_bs,
                 scale_a,
                 scale_b,
+                smem_ls_a,
+                smem_ls_b,
+                as_copy,
+                bs_copy,
+                LDS_A,
+                LDS_B,
             )
     else:
         for t in range(STEADY):
@@ -886,6 +1049,12 @@ def gluon_mm_mxfp8_decode_gfx950(
                 smem_bs,
                 scale_a,
                 scale_b,
+                smem_ls_a,
+                smem_ls_b,
+                as_copy,
+                bs_copy,
+                LDS_A,
+                LDS_B,
             )
     for e in gl.static_range(NUM_BUFFERS - 1):
         t = TILES_PER_SPLIT - (NUM_BUFFERS - 1) + e
@@ -911,6 +1080,10 @@ def gluon_mm_mxfp8_decode_gfx950(
             smem_bs,
             scale_a,
             scale_b,
+            smem_ls_a.index(t % NUM_BUFFERS),
+            smem_ls_b.index(t % NUM_BUFFERS),
+            LDS_A,
+            LDS_B,
         )
 
     offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
@@ -1064,6 +1237,25 @@ def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
+    """Whether a launch stages its UE8M0 scales through LDS (``LDS_SCALES``).
+
+    Native UE8M0 scales whose K walk has no tail and whose scale rows, group
+    stride and bases are dword-aligned (the direct-to-LDS copy moves one
+    dword a lane); the FP32 block-scale contract keeps its register loads.
+    """
+    block_k = config[2]
+    return (
+        A_scales.dtype == torch.uint8
+        and K % block_k == 0
+        and all(
+            scale.stride(0) % 4 == 0 and scale.data_ptr() % 4 == 0
+            for scale in (A_scales, B_scales)
+        )
+        and stride_asg % 4 == 0
+    )
+
+
 def _launch(
     A,
     B,
@@ -1102,6 +1294,15 @@ def _launch(
     # already list the warps they run; this covers heuristic ones.
     if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
+    stride_asg = K // MXFP8_SCALE_GROUP if group_n else 0
+    # The LDS-staged scales act where B goes through LDS in row order: the
+    # preshuffled weight keeps its scale prologue and SwiGLU its register
+    # scale loads (the kernel's LDS_STAGE).
+    lds_scales = (
+        B_preshuffled is None
+        and swiglu is None
+        and _lds_scales(config, K, A_scales, B_scales, stride_asg)
+    )
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
         A,
         B if B_preshuffled is None else B_preshuffled,
@@ -1150,8 +1351,9 @@ def _launch(
         ),
         GROUP_N=group_n,
         stride_ag=A.stride(1) if group_n else 0,
-        stride_asg=K // MXFP8_SCALE_GROUP if group_n else 0,
+        stride_asg=stride_asg,
         QUANT=quant is not None,
+        LDS_SCALES=lds_scales,
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
     )
