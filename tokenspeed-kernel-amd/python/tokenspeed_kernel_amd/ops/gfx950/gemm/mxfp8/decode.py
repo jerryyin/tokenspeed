@@ -282,6 +282,65 @@ def _mma_tile(
     return acc
 
 
+@gluon.constexpr_function
+def _group32_store_layout(block_m, block_n, num_warps):
+    """Each lane owns eight adjacent columns of a row; four lanes share one
+    32-column group (the BF16 grouped decode GEMM's coalesced store layout)."""
+    lanes_n = min(block_n // 8, 64)
+    return gl.BlockedLayout([1, 8], [64 // lanes_n, lanes_n], [num_warps, 1], [1, 0])
+
+
+@gluon.jit
+def _store_group32_e4m3(
+    acc,
+    codes_ptr,
+    scales_ptr,
+    row0,
+    col0,
+    M,
+    N,
+    stride_cm,
+    stride_sm,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Store an FP32 tile as group-32 E4M3 codes of its BF16 rounding.
+
+    The rule is gluon_quantize_fp8_group32_ue8m0_gfx950's (and the BF16
+    grouped decode GEMM's ``QUANT_OUT``): the UE8M0 byte rounds
+    ``max(amax, 1e-4) / 448`` up to a power of two by its FP32 bits, and each
+    value is multiplied by the exact reciprocal of that power, so the codes
+    and bytes equal that quantizer's on the BF16 output.
+    """
+    layout: gl.constexpr = _group32_store_layout(BLOCK_M, BLOCK_N, NUM_WARPS)
+    values = gl.convert_layout(acc.to(gl.bfloat16).to(gl.float32), layout=layout)
+    groups = gl.reshape(values, [BLOCK_M, BLOCK_N // 32, 32])
+    amax = gl.maximum(gl.max(gl.abs(groups), 2), 1.0e-4)
+    bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+    codes = gl.reshape(
+        (groups * gl.expand_dims(inverse, 2)).to(gl.float8e4nv), [BLOCK_M, BLOCK_N]
+    )
+    codes = gl.convert_layout(codes, layout=layout)
+    rows = row0 + gl.arange(0, BLOCK_M, gl.SliceLayout(1, layout))
+    cols = col0 + gl.arange(0, BLOCK_N, gl.SliceLayout(0, layout))
+    gl.store(
+        codes_ptr + rows[:, None] * stride_cm + cols[None, :],
+        codes,
+        mask=(rows[:, None] < M) & (cols[None, :] < N),
+    )
+    scale_layout: gl.constexpr = gl.SliceLayout(2, groups.type.layout)
+    srows = row0 + gl.arange(0, BLOCK_M, gl.SliceLayout(1, scale_layout))
+    sgroups = col0 // 32 + gl.arange(0, BLOCK_N // 32, gl.SliceLayout(0, scale_layout))
+    gl.store(
+        scales_ptr + srows[:, None] * stride_sm + sgroups[None, :],
+        exponent.to(gl.uint8),
+        mask=(srows[:, None] < M) & (sgroups[None, :] < N // 32),
+    )
+
+
 # M follows the batch; without do_not_specialize its value-1 and
 # divisible-by-16 classes would each compile another binary.
 @gluon.jit(launch_metadata=_mxfp8_decode_launch_metadata, do_not_specialize=("M",))
@@ -313,6 +372,12 @@ def gluon_mm_mxfp8_decode_gfx950(
     NUM_XCDS: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
+    GROUP_N: gl.constexpr = 0,
+    stride_ag=0,
+    stride_asg=0,
+    QUANT_OUT: gl.constexpr = False,
+    out_scales_ptr=None,
+    stride_osm=0,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -328,8 +393,21 @@ def gluon_mm_mxfp8_decode_gfx950(
     tile's arrival counter; the last arriving split sums all partials in split
     order (deterministic), writes C, and resets the counter for the next
     launch.
+
+    ``GROUP_N > 0`` makes the launch a grouped GEMM (DeepSeek V4.1's wo_a):
+    the ``N`` output columns are ``N / GROUP_N`` groups of ``GROUP_N``, B and
+    C stay one ``[N, K]`` weight and one ``[M, N]`` output, and the columns of
+    group ``g`` read A and its scales ``g * stride_ag`` / ``g * stride_asg``
+    elements past the given bases (A ``[M, groups, K]`` token-major). Every
+    N tile lies in one group (``GROUP_N % BLOCK_N == 0``, the launcher checks).
+
+    ``QUANT_OUT`` stores C as group-32 E4M3 codes of the BF16-rounded result
+    and their UE8M0 bytes at ``out_scales_ptr + row * stride_osm + col // 32``
+    (``_store_group32_e4m3``), the activation an MXFP8 GEMM reads next.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
+    gl.static_assert(GROUP_N == 0 or GROUP_N % BLOCK_N == 0)
+    gl.static_assert(not QUANT_OUT or (BLOCK_N % 32 == 0 and not FP32_SCALES))
     gl.static_assert(BLOCK_K % 128 == 0)
     NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
     K_TILES: gl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
@@ -348,6 +426,10 @@ def gluon_mm_mxfp8_decode_gfx950(
     split = pid // num_tiles
     pid_m = tile % num_pid_m
     pid_n = tile // num_pid_m
+    if GROUP_N > 0:
+        group = pid_n // (GROUP_N // BLOCK_N)
+        a_ptr += group * stride_ag
+        a_scales_ptr += group * stride_asg
     k_begin = split * (TILES_PER_SPLIT * BLOCK_K)
 
     GROUPS_PER_TILE: gl.constexpr = BLOCK_K // (128 if FP32_SCALES else SCALE_GROUP)
@@ -570,6 +652,22 @@ def gluon_mm_mxfp8_decode_gfx950(
                 cache=".cv",
             )
         gl.store(counter_ptr + tile, 0)
+    if QUANT_OUT:
+        _store_group32_e4m3(
+            acc,
+            c_ptr,
+            out_scales_ptr,
+            pid_m * BLOCK_M,
+            pid_n * BLOCK_N,
+            M,
+            N,
+            stride_cm,
+            stride_osm,
+            BLOCK_M,
+            BLOCK_N,
+            NUM_WARPS,
+        )
+        return
     c_offsets = cm[:, None] * stride_cm + cn[None, :]
     c_mask = (cm[:, None] < M) & (cn[None, :] < N)
     cdna4.buffer_store(
@@ -589,7 +687,23 @@ def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
     )
 
 
-def _launch(A, B, A_scales, B_scales, C, config, counters):
+def _launch(
+    A,
+    B,
+    A_scales,
+    B_scales,
+    C,
+    config,
+    counters,
+    *,
+    group_n=0,
+    stride_ag=0,
+    stride_asg=0,
+    out_scales=None,
+):
+    """Launch the decode kernel; ``group_n`` > 0 runs the grouped form (A's
+    group stride ``stride_ag``, its scales' ``stride_asg``) and ``out_scales``
+    the quantizing epilogue into E4M3 ``C`` (see the kernel's docstring)."""
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
     M, K = A.shape
     N = B.shape[0]
@@ -638,6 +752,24 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
             value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
         ),
         num_warps=warps_m * warps_n,
+        **(
+            {
+                "GROUP_N": group_n,
+                "stride_ag": stride_ag,
+                "stride_asg": stride_asg,
+            }
+            if group_n
+            else {}
+        ),
+        **(
+            {
+                "QUANT_OUT": True,
+                "out_scales_ptr": out_scales,
+                "stride_osm": out_scales.stride(0),
+            }
+            if out_scales is not None
+            else {}
+        ),
         **extern_compile_options(),
     )
     return C

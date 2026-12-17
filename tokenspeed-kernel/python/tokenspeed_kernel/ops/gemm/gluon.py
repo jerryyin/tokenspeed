@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel.ops.activation.triton import silu_and_mul
 from tokenspeed_kernel.ops.gemm import (
@@ -1537,6 +1539,99 @@ else:
     def gluon_mxfp4_swiglu_linear_gfx950(*args, **kwargs):
         raise ImportError(
             "gluon_mxfp4_swiglu_linear_gfx950 requires tokenspeed-kernel-amd"
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# DeepSeek V4.1 grouped FP8 projection (wo_a): Gluon (AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+DSV41_WO_A_FP8_ENV = "TOKENSPEED_DSV41_WO_A_FP8"
+
+
+def dsv41_wo_a_fp8_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_WO_A_FP8=1`` (off unless set to "1"; read at
+    the first selection): the gfx950 grouped FP8 projection is offered, so
+    ``has_grouped_fp8_projection`` holds there and DeepSeek V4.1 keeps wo_a's
+    checkpoint E4M3 codes and runs it in one grouped MXFP8 launch whose
+    epilogue writes wo_b's group-32 input (amd_kernels'
+    ``mxfp8_grouped_g8_n1024_k4096`` does the same for vLLM). Off, wo_a stays
+    the dequantized BF16 bmm; the switch stays off until a GPU run proves the
+    kernel."""
+    return os.environ.get(DSV41_WO_A_FP8_ENV, "0") == "1"
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.grouped import (
+        launch_gluon_grouped_mm_mxfp8_gfx950 as _grouped_mxfp8_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.grouped import (
+        prepare_gluon_grouped_mm_mxfp8_scales as _grouped_mxfp8_scales,
+    )
+
+    _GROUPED_FP8_OPERANDS = frozenset(
+        {
+            format_signature(
+                x=dense_tensor_format(_FP8_DTYPE),
+                weight=dense_tensor_format(_FP8_DTYPE),
+            )
+        }
+    )
+    # Canonical row-major uint8 UE8M0 activation scales ([tokens, groups,
+    # K/32], quantize_fp8's token-group layout); None when a caller asks
+    # before any activation exists (has_grouped_fp8_projection, prepare).
+    _GROUPED_FP8_TRAITS = {
+        "aligned": frozenset({True}),
+        "is_cuda": frozenset({True}),
+        "scale_dtype": frozenset({None, torch.uint8}),
+    }
+
+    @register_kernel(
+        "gemm",
+        "grouped_fp8_projection",
+        name="gluon_grouped_fp8_projection_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=_GROUPED_FP8_OPERANDS,
+        traits=_GROUPED_FP8_TRAITS,
+        priority=Priority.SPECIALIZED,
+        weight_preprocessor=_grouped_mxfp8_scales,
+        availability=dsv41_wo_a_fp8_enabled,
+    )
+    def gluon_grouped_fp8_projection_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """One-launch grouped MXFP8 GEMM, BF16 out; see ``grouped_fp8_projection``."""
+        return _grouped_mxfp8_impl(x, x_scales, weight, weight_scales, out)
+
+    @register_kernel(
+        "gemm",
+        "grouped_fp8_projection_fp8",
+        name="gluon_grouped_fp8_projection_fp8_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=_GROUPED_FP8_OPERANDS,
+        traits=_GROUPED_FP8_TRAITS,
+        priority=Priority.SPECIALIZED,
+        weight_preprocessor=_grouped_mxfp8_scales,
+        availability=dsv41_wo_a_fp8_enabled,
+    )
+    def gluon_grouped_fp8_projection_fp8_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        out: torch.Tensor,
+        out_scales: torch.Tensor,
+    ) -> torch.Tensor:
+        """The grouped MXFP8 GEMM with its group-32 E4M3 epilogue (canonical
+        uint8 scales); see ``grouped_fp8_projection_quantize_fp8``."""
+        return _grouped_mxfp8_impl(
+            x, x_scales, weight, weight_scales, out, out_scales=out_scales
         )
 
 

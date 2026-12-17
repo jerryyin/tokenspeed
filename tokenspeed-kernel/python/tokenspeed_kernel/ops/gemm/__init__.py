@@ -1881,7 +1881,10 @@ def grouped_fp8_projection(
             as ``rope_quantize_fp8_grouped`` returns them.
         x_scales: Packed UE8M0 activation scales. SM100 uses four exponents
             per int32 in TMA-aligned MN-major order. Ascend 950 uses two per
-            int16 with shape ``[tokens, groups, input_dim // 64]``.
+            int16 with shape ``[tokens, groups, input_dim // 64]``. gfx950
+            (``TOKENSPEED_DSV41_WO_A_FP8=1``) takes canonical uint8 bytes
+            ``[tokens, groups, input_dim // 32]`` with a unit inner stride, as
+            ``quantize_fp8``'s token-group rows write them.
         weight: E4M3 ``[groups, output_dim, input_dim]`` codes, the weight
             given to ``prepare_grouped_fp8_projection`` viewed per group.
         weight_scales: Scales from ``prepare_grouped_fp8_projection``.
@@ -1937,7 +1940,10 @@ def grouped_fp8_projection_quantize_fp8(
         E4M3 codes ``[tokens, groups * output_dim]`` of the BF16-rounded
         projection and native packed UE8M0 scales for ``fp8_projection``.
         SM100 packs four exponents per int32 with tokens padded to four.
-        Ascend 950 packs two per int16 with unit token stride.
+        Ascend 950 packs two per int16 with unit token stride. Canonical uint8
+        input scales (gfx950) give canonical row-major uint8 scales
+        ``[tokens, groups * output_dim / 32]``, which an MXFP8 linear (wo_b's
+        own method) reads as a pre-quantized activation.
     """
     _check_grouped_fp8_operands(x, weight)
     tokens, groups, output_dim = x.shape[0], weight.shape[0], weight.shape[1]
@@ -1952,6 +1958,11 @@ def grouped_fp8_projection_quantize_fp8(
             (1, tokens),
             device=x.device,
             dtype=torch.int16,
+        )
+    elif x_scales.dtype == torch.uint8:
+        # gfx950: one canonical byte per 32 output columns, row-major.
+        scales = torch.empty(
+            (tokens, groups * output_dim // 32), dtype=torch.uint8, device=x.device
         )
     else:
         scales = _packed_fp8_scales(tokens, groups * output_dim // 128, x.device)
@@ -2103,6 +2114,28 @@ def warmup_fp8_projections(
                 )
                 fp8_projection(z, z_sf, weight, weight_scales, None)
         torch.accelerator.synchronize(device)
+        return
+    if grouped_weight_scales.dtype == torch.uint8:
+        # gfx950: token-major codes and canonical uint8 scales, as
+        # quantize_fp8's token-group rows give them. The grouped kernel
+        # compiles one binary per tile configuration (an M bucket up to 1,024
+        # rows, the large-tile kernel above): warm both output forms there.
+        buckets = (16, 32, 64, 128, 256, 512, 768, 1024)
+        counts = sorted({min(count, max_tokens) for count in buckets}, reverse=True)
+        if max_tokens > 1024:
+            counts.insert(0, max_tokens)
+        for tokens in counts:
+            x = torch.zeros(
+                (tokens, groups, input_dim), dtype=_fp8_dtype, device=device
+            )
+            sf = torch.zeros(
+                (tokens, groups, input_dim // 32), dtype=torch.uint8, device=device
+            )
+            grouped_fp8_projection(x, sf, grouped_weight, grouped_weight_scales, None)
+            grouped_fp8_projection_quantize_fp8(
+                x, sf, grouped_weight, grouped_weight_scales
+            )
+        torch.cuda.synchronize(device)
         return
     # One buffer per operand at the largest count; each launch views it with
     # the strides the serving producers use for that count.

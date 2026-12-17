@@ -438,6 +438,21 @@ bytes. Main and index Q can share one GEMM when both consume the same
 normalized query rows. The combined operand stores the two canonical
 checkpoint weights and scales in adjacent rows.
 
+On gfx950, `TOKENSPEED_DSV41_WO_A_FP8=1` (off by default until a GPU run
+proves it) registers `gluon_grouped_fp8_projection_gfx950` and its `_fp8`
+twin (`tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/grouped.py`): one launch
+over all groups, the stacked `[groups * N, K]` weight read as one GEMM whose N
+tiles offset the token-major `[tokens, groups, K]` activation by their group.
+Up to 1,024 rows it is the MXFP8 decode GEMM, whose epilogue can write the
+group-32 E4M3 codes and canonical UE8M0 bytes of the BF16-rounded result
+(`quantize_fp8`'s rule); above, the 256 x 256 large-tile GEMM with BF16
+output and the group-32 quantizer after it. Activation and output scales are
+canonical row-major uint8 (`[tokens, groups, K / 32]` in,
+`[tokens, groups * N / 32]` out) and the weight scales the canonical
+`[groups * N, K / 32]` bytes, copied once by `prepare_grouped_fp8_projection`.
+No `fp8_projection` kernel is registered there: DeepSeek V4.1's wo_b reads
+the codes and bytes through its own MXFP8 linear.
+
 On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.

@@ -480,6 +480,13 @@ def gluon_mm_mxfp8_gfx950(
     # Per-token x per-channel FP8: FP32 a_scales [M] and b_scales [N] apply to
     # the FP32 accumulator in the epilogue; the K loop runs unscaled MFMAs.
     CHANNEL_SCALES: gl.constexpr,
+    # Grouped GEMM (DeepSeek V4.1's wo_a): N is groups of GROUP_N columns and
+    # the columns of group g read A and its scales g * stride_ag / stride_asg
+    # elements past the bases; 0 is the plain GEMM. Every N tile lies in one
+    # group (the launcher checks GROUP_N % BLOCK_N == 0 and N % GROUP_N == 0).
+    GROUP_N: gl.constexpr = 0,
+    stride_ag=0,
+    stride_asg=0,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
@@ -746,6 +753,11 @@ def gluon_mm_mxfp8_gfx950(
         n_start = gl.minimum(pid_n * BLOCK_N, N - BLOCK_N)
     m_rem = M - m_start
     n_rem = N - n_start
+    if GROUP_N > 0:
+        gl.static_assert(GROUP_N % BLOCK_N == 0 and not FP32_SCALES)
+        group = n_start // GROUP_N
+        a_ptr += group * stride_ag
+        a_scales_ptr += group * stride_asg
     # Each split walks a contiguous run of K-tile pairs.
     k_pairs = gl.cdiv(K, 2 * BLOCK_K)
     pair_lo = split * k_pairs // SPLITS
@@ -2713,6 +2725,9 @@ def _launch_pipeline_fp32_or_native(
     waves_per_eu,
     *,
     channel_scales: bool,
+    group_n: int = 0,
+    stride_ag: int = 0,
+    stride_asg: int = 0,
 ):
     # Four-wave launches: FP32-scale 64x64 tiles and UE8M0 tiles with a 64 side.
     warps_m, warps_n = (2, 2) if waves == 4 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2764,6 +2779,11 @@ def _launch_pipeline_fp32_or_native(
             _fp32_weight_scale_table_groups(n, k, block_n) if fp32_scales else 0
         ),
         CHANNEL_SCALES=channel_scales,
+        **(
+            {"GROUP_N": group_n, "stride_ag": stride_ag, "stride_asg": stride_asg}
+            if group_n
+            else {}
+        ),
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
