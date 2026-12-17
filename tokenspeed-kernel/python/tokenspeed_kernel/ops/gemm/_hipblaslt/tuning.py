@@ -57,6 +57,19 @@ Generate or extend the running stack's section with
 ``python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning`` (see ``--help``) on the
 software stack that serves, then check each new row on every GPU model of the
 architecture before committing it.
+
+Besides 2-D ``torch.mm(x, w.t())``, the tool takes the two other GEMM forms the
+models send to the BLAS libraries: ``--groups G`` tunes a grouped projection's
+``torch.bmm(x.transpose(0, 1), w.transpose(1, 2))`` over ``x[m, G, k]`` and
+``w[G, n, k]``, as ``torch_grouped_bf16_projection`` runs it (a strided-batched
+GEMM), and ``--out-dtype float32`` tunes ``torch.mm(x, w.t(),
+out_dtype=torch.float32)``, as FP32-output projections run it. A GEMM form that
+TunableOp does not route through its tuner records no result; the tool says so
+per GEMM (``tuned: false``) instead of writing a row. ``--check FILE`` loads a
+tuned file as serving does and compares each GEMM's tuned output with its
+default output and an FP32 reference; ``--read-log LOG`` turns a
+``PYTORCH_TUNABLEOP_VERBOSE=3`` log into the default solution's and the
+fastest solution's times per GEMM, as TunableOp measured them.
 """
 
 from __future__ import annotations
@@ -64,9 +77,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import glob
+import json
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from typing import Callable, Iterable, Iterator, Sequence
@@ -82,6 +97,8 @@ __all__ = [
     "load_hipblaslt_tuned_solutions",
     "on_hipblaslt_replay_change",
     "replays_hipblaslt_tuned_solution",
+    "check_hipblaslt_solutions",
+    "parse_tunableop_log",
     "tune_hipblaslt_solutions",
 ]
 
@@ -410,6 +427,51 @@ def hipblaslt_online_tuning(cold_bytes: int = 512 * 2**20) -> Iterator[None]:
         )
 
 
+def _gemm_operands(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    groups: int | None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Token-major grouped activations, [m, groups, k], as a model's
+    # [tokens, heads, head_dim] attention output reshaped to its groups.
+    x_shape = (m, k) if groups is None else (m, groups, k)
+    w_shape = (n, k) if groups is None else (groups, n, k)
+    kwargs = {"device": "cuda", "dtype": dtype, "generator": generator}
+    return torch.randn(x_shape, **kwargs), torch.randn(w_shape, **kwargs)
+
+
+def _run_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype | None
+) -> torch.Tensor:
+    if weight.ndim == 3:
+        # As torch_grouped_bf16_projection runs it, so the TunableOp key
+        # (layout, leading dimensions) is the served one.
+        return torch.bmm(x.transpose(0, 1), weight.transpose(1, 2))
+    if out_dtype is not None and out_dtype != x.dtype:
+        return torch.mm(x, weight.t(), out_dtype=out_dtype)
+    return torch.mm(x, weight.t())
+
+
+def _gemm_label(
+    m: int, n: int, k: int, groups: int | None, dtype: torch.dtype, out_dtype
+) -> dict[str, object]:
+    return {
+        "m": m,
+        "n": n,
+        "k": k,
+        "groups": groups,
+        "dtype": str(dtype).removeprefix("torch."),
+        "out_dtype": str(out_dtype or dtype).removeprefix("torch."),
+    }
+
+
+def _result_keys() -> set[tuple[str, str]]:
+    return {(op, params) for op, params, *_ in torch.cuda.tunable.get_results()}
+
+
 def tune_hipblaslt_solutions(
     *,
     shapes: list[tuple[int, int]],
@@ -417,6 +479,9 @@ def tune_hipblaslt_solutions(
     dtype: torch.dtype,
     path: str | None = None,
     cold_bytes: int,
+    groups: int | None = None,
+    out_dtype: torch.dtype | None = None,
+    report: Callable[[dict[str, object]], None] | None = None,
 ) -> int:
     """Measure the fastest BLAS solution for ``x @ weight.T`` and save them.
 
@@ -425,7 +490,8 @@ def tune_hipblaslt_solutions(
     reads its weight from HBM, as a decode step does.
 
     Args:
-        shapes: ``(n, k)`` weight shapes, as in ``nn.Linear.weight``.
+        shapes: ``(n, k)`` weight shapes, as in ``nn.Linear.weight`` (per
+            group with ``groups``).
         rows: Activation row counts ``m`` to tune, such as the token counts
             of captured verify or decode graphs.
         dtype: Activation and weight dtype.
@@ -435,6 +501,14 @@ def tune_hipblaslt_solutions(
             re-timed, and gets the new ones; without such a section a new
             one is added. Sections of other stacks are kept as they are.
         cold_bytes: Rotating buffer size in bytes.
+        groups: Tune the grouped projection ``torch.bmm(x.transpose(0, 1),
+            weight.transpose(1, 2))`` of ``x[m, groups, k]`` and
+            ``weight[groups, n, k]`` instead of ``torch.mm``.
+        out_dtype: Output dtype of ``torch.mm`` (``out_dtype=``), such as
+            FP32 for BF16 inputs. None or ``dtype`` is the plain GEMM.
+        report: Called once per GEMM with its shape and the TunableOp results
+            it added (``tuned`` False when it added none: TunableOp did not
+            tune that GEMM form, or the section already listed it).
 
     Returns:
         Number of tuned GEMMs in the running stack's section of ``path``:
@@ -475,12 +549,30 @@ def tune_hipblaslt_solutions(
         if stamp == current and not _read_section(stamp, section_rows):
             _disable_tunable()
             raise ValueError(f"Could not read tuned BLAS solutions {path}")
+    if groups is not None and out_dtype not in (None, dtype):
+        _disable_tunable()
+        raise ValueError("grouped projections write their input dtype")
     tunable.tuning_enable(True)
     for n, k in shapes:
-        weight = torch.randn(n, k, device="cuda", dtype=dtype)
         for m in rows:
-            x = torch.randn(m, k, device="cuda", dtype=dtype)
-            torch.mm(x, weight.t())
+            x, weight = _gemm_operands(m, n, k, dtype, groups)
+            known = _result_keys()
+            _run_gemm(x, weight, out_dtype)
+            torch.cuda.synchronize()
+            added = [
+                list(result)
+                for result in tunable.get_results()
+                if (result[0], result[1]) not in known
+            ]
+            if report is not None:
+                report(
+                    {
+                        **_gemm_label(m, n, k, groups, dtype, out_dtype),
+                        "tuned": bool(added),
+                        "results": added,
+                    }
+                )
+            del x, weight
     torch.cuda.synchronize()
     _disable_tunable()
     results = [
@@ -512,7 +604,185 @@ def tune_hipblaslt_solutions(
     return len(results)
 
 
-def _main() -> None:
+# A replayed solution may round differently from the default (README), but no
+# worse than twice the default's error against an FP32 reference, or BF16's
+# unit roundoff of the output's largest magnitude when the default is exact.
+CHECK_RULE = (
+    "tuned max |out - ref| / max |ref| <= max(2 x default's, 2^-8), ref the FP32 "
+    "GEMM of the same inputs"
+)
+
+
+def check_hipblaslt_solutions(
+    *,
+    path: str,
+    shapes: list[tuple[int, int]],
+    rows: list[int],
+    dtype: torch.dtype,
+    groups: int | None = None,
+    out_dtype: torch.dtype | None = None,
+    seed: int = 0,
+    report: Callable[[dict[str, object]], None] | None = None,
+) -> bool:
+    """Load a tuned file as serving does and check each GEMM's tuned output.
+
+    Runs each GEMM on the same seeded inputs with TunableOp off (the default
+    solution) and on (the loaded section's solution), and compares both with
+    the FP32 GEMM of those inputs (``CHECK_RULE``).
+
+    Args:
+        path: Tuned file, loaded with ``load_hipblaslt_tuned_solutions``.
+        shapes, rows, dtype, groups, out_dtype: The GEMMs, as for
+            ``tune_hipblaslt_solutions``.
+        seed: Seed of the inputs.
+        report: Called first with the loader's verdict (``loaded``, the
+            section's row count) and then once per GEMM with its errors.
+
+    Returns:
+        Whether the loader accepted the file and every GEMM passed.
+    """
+    tunable = torch.cuda.tunable
+    loaded = load_hipblaslt_tuned_solutions(path)
+    if report is not None:
+        report(
+            {
+                "loader": path,
+                "loaded": loaded,
+                "section_rows": len(tunable.get_results()) if loaded else 0,
+                "validators": dict(tunable.get_validators()),
+            }
+        )
+    ok = loaded
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    for n, k in shapes:
+        for m in rows:
+            x, weight = _gemm_operands(m, n, k, dtype, groups, generator)
+            tunable.enable(False)
+            default = _run_gemm(x, weight, out_dtype).float()
+            tunable.enable(loaded)
+            tuned = _run_gemm(x, weight, out_dtype).float()
+            reference = _run_gemm(x.float(), weight.float(), None)
+            scale = reference.abs().max().item() or 1.0
+            default_error = (default - reference).abs().max().item() / scale
+            tuned_error = (tuned - reference).abs().max().item() / scale
+            passed = tuned_error <= max(2.0 * default_error, 2.0**-8)
+            ok = ok and passed
+            if report is not None:
+                report(
+                    {
+                        **_gemm_label(m, n, k, groups, dtype, out_dtype),
+                        "default_rel_error": default_error,
+                        "tuned_rel_error": tuned_error,
+                        "max_abs_tuned_minus_default": (tuned - default)
+                        .abs()
+                        .max()
+                        .item(),
+                        "bitwise_equal": bool(torch.equal(tuned, default)),
+                        "passed": passed,
+                    }
+                )
+            del x, weight, default, tuned, reference
+    return ok
+
+
+_LOG_FIND = re.compile(
+    r"finding fastest for (?P<op>\S+?)\((?P<params>[^)]*)\) out of (?P<n>\d+) candidates"
+)
+_LOG_TIMED = re.compile(
+    r"found (?P<kind>better|slower) instance id=(?P<id>\d+)\. (?P<ms>\S+)ms\. "
+    r"(?P<name>\S+) min (?P<min>\S+) max (?P<max>\S+) mean (?P<mean>\S+) "
+    r"std (?P<std>\S+)"
+)
+_LOG_DROPPED = re.compile(
+    r"(?P<kind>unsupported|skip slow instance|2nd skip slow instance|"
+    r"numerics check failed for) id=(?P<id>\d+)"
+)
+_LOG_FASTEST = re.compile(
+    r"found fastest for (?P<op>\S+?)\((?P<params>[^)]*)\) (?P<name>\S+)$"
+)
+
+
+def parse_tunableop_log(lines: Iterable[str]) -> list[dict[str, object]]:
+    """The default and the fastest solution per GEMM of a TunableOp log.
+
+    Args:
+        lines: Output of tuning with ``PYTORCH_TUNABLEOP_VERBOSE=3``, other
+            lines mixed in.
+
+    Returns:
+        One record per tuned GEMM in log order: ``op``, ``params``, the
+        ``candidates`` offered, how many were ``timed``, ``unsupported`` or
+        skipped as slow (``skipped``), the ``default`` solution's timing
+        (candidate 0, ``Default``: ``mean_ms``, ``min_ms``, ``max_ms``,
+        ``std_ms``) and the ``fastest`` one's (with its ``name``), both as
+        TunableOp's tuning loop measured them, ``speedup``, the default's
+        mean over the fastest's, and ``fastest_by_library``: per library
+        (``Hipblaslt``, ``Rocblas``, from the ``Gemm_<library>_<index>``
+        name) its fastest fully timed candidate, so a hipBLASLt-only choice
+        can be read beside a rocBLAS winner.
+    """
+    records: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    for line in lines:
+        found = _LOG_FIND.search(line)
+        if found:
+            current = {
+                "op": found["op"],
+                "params": found["params"],
+                "candidates": int(found["n"]),
+                "timed": 0,
+                "unsupported": 0,
+                "skipped": 0,
+                "default": None,
+                "fastest": None,
+                "fastest_by_library": {},
+            }
+            records.append(current)
+            continue
+        if current is None:
+            continue
+        timed = _LOG_TIMED.search(line)
+        if timed:
+            current["timed"] += 1
+            entry = {
+                "name": timed["name"],
+                "mean_ms": float(timed["mean"]),
+                "min_ms": float(timed["min"]),
+                "max_ms": float(timed["max"]),
+                "std_ms": float(timed["std"]),
+            }
+            if timed["name"] == "Default":
+                current["default"] = entry
+            else:
+                library = timed["name"].split("_")[1]
+                best = current["fastest_by_library"].get(library)
+                if best is None or entry["mean_ms"] < best["mean_ms"]:
+                    current["fastest_by_library"][library] = entry
+            if timed["kind"] == "better":
+                current["fastest"] = entry
+            continue
+        dropped = _LOG_DROPPED.search(line)
+        if dropped:
+            key = "unsupported" if dropped["kind"] == "unsupported" else "skipped"
+            current[key] += 1
+            continue
+        fastest = _LOG_FASTEST.search(line.rstrip())
+        if fastest and fastest["params"] == current["params"]:
+            chosen = current["fastest"]
+            if chosen is None or chosen["name"] != fastest["name"]:
+                raise ValueError(
+                    f"log names {fastest['name']} fastest for "
+                    f"{current['params']}, its timings {chosen}"
+                )
+            default = current["default"]
+            current["speedup"] = (
+                default["mean_ms"] / chosen["mean_ms"] if default else None
+            )
+            current = None
+    return records
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Tune BLAS solutions (hipBLASLt and rocBLAS, via TunableOp) "
         "for dense projections "
@@ -520,13 +790,39 @@ def _main() -> None:
     )
     parser.add_argument(
         "--shapes",
-        required=True,
         help="comma-separated NxK weight shapes, e.g. 14336x5120,5120x6144",
     )
+    parser.add_argument("--rows", help="comma-separated row counts, e.g. 64,128,256")
+    parser.add_argument("--dtype", choices=("bfloat16", "float16"))
     parser.add_argument(
-        "--rows", required=True, help="comma-separated row counts, e.g. 64,128,256"
+        "--read-log",
+        metavar="LOG",
+        default=None,
+        help="tune nothing and use no GPU: print, one JSON line per GEMM, the "
+        "default and the fastest solution's times of a "
+        "PYTORCH_TUNABLEOP_VERBOSE=3 log",
     )
-    parser.add_argument("--dtype", required=True, choices=("bfloat16", "float16"))
+    parser.add_argument(
+        "--groups",
+        type=int,
+        default=None,
+        help="tune the grouped projection torch.bmm(x.transpose(0, 1), "
+        "w.transpose(1, 2)) of x[m, G, k] and w[G, n, k] (NxK per group)",
+    )
+    parser.add_argument(
+        "--out-dtype",
+        choices=("bfloat16", "float16", "float32"),
+        default=None,
+        help="torch.mm(..., out_dtype=) of the GEMMs (default: --dtype)",
+    )
+    parser.add_argument(
+        "--check",
+        metavar="FILE",
+        default=None,
+        help="tune nothing: load FILE as serving does and check each GEMM's "
+        "tuned output against its default and an FP32 reference "
+        "(one JSON line each; exit 1 when one fails)",
+    )
     parser.add_argument(
         "--out",
         default=None,
@@ -539,19 +835,47 @@ def _main() -> None:
         default=512 * 2**20,
         help="rotating weight buffer, larger than the last-level cache",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.read_log is not None:
+        with open(args.read_log) as f:
+            for record in parse_tunableop_log(f):
+                print(json.dumps(record))
+        return 0
+    if args.shapes is None or args.rows is None or args.dtype is None:
+        parser.error("--shapes, --rows and --dtype are required unless --read-log")
     shapes = [tuple(map(int, s.split("x"))) for s in args.shapes.split(",")]
     rows = [int(m) for m in args.rows.split(",")]
+    out_dtype = getattr(torch, args.out_dtype) if args.out_dtype else None
+
+    def report(record: dict[str, object]) -> None:
+        print(f"hipblaslt-tuning: {json.dumps(record)}", flush=True)
+
+    if args.check is not None:
+        ok = check_hipblaslt_solutions(
+            path=args.check,
+            shapes=shapes,
+            rows=rows,
+            dtype=getattr(torch, args.dtype),
+            groups=args.groups,
+            out_dtype=out_dtype,
+            report=report,
+        )
+        print(f"check {'passed' if ok else 'FAILED'}: {CHECK_RULE}")
+        return 0 if ok else 1
     count = tune_hipblaslt_solutions(
         shapes=shapes,
         rows=rows,
         dtype=getattr(torch, args.dtype),
         path=args.out,
         cold_bytes=args.cold_bytes,
+        groups=args.groups,
+        out_dtype=out_dtype,
+        report=report,
     )
     out = args.out or f"this GPU architecture's file in {TUNED_CONFIG_DIR}"
     print(f"wrote {count} tuned GEMMs to {out}")
+    return 0
 
 
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(_main())

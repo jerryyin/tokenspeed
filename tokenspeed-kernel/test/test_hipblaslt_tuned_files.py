@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import json
 import os
 from unittest.mock import patch
 
@@ -357,3 +358,158 @@ def test_online_tuning_is_noop_off_rocm():
         with hipblaslt.hipblaslt_online_tuning():
             pass
     online.assert_not_called()
+
+
+# Lines as PyTorch 2.15's TunableOp writes them at PYTORCH_TUNABLEOP_VERBOSE=3
+# (TunableOp.h's FindFastest), with another program's output mixed in.
+_VERBOSE_LOG = """\
+hipblaslt-tuning: {"m": 450}
+finding fastest for GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024) out of 4 candidates
+Rotating buffer 512 MiB. Needed Size: 72 MiB. Needed number of param copies: 8
+├──tuning using warmup iters 0 [0 ms] and tuning iters 100 [4.2 ms] instance id=0, GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024) Default
+├──offset at 0
+├──found better instance id=0. 0.042ms. Default min 0.04 max 0.05 mean 0.042 std 0.002
+├──unsupported id=1, GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024) Gemm_Hipblaslt_11
+├──found better instance id=2. 0.035ms. Gemm_Hipblaslt_12 min 0.034 max 0.037 mean 0.035 std 0.001
+├──skip slow instance id=3, GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024) Gemm_Rocblas_7
+└──found fastest for GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024) Gemm_Hipblaslt_12
+└──top five solutions for GemmStridedBatchedTunableOp_BFloat16_TN(tn_1024_450_4096_B_8_ld_4096_32768_1024)\x20
+   0.035000 Gemm_Hipblaslt_12
+finding fastest for GemmTunableOp_BFloat16_TN(tn_129280_450_5120_ld_5120_5120_129280) out of 2 candidates
+├──found better instance id=0. 0.5ms. Default min 0.49 max 0.52 mean 0.5 std 0.01
+├──found slower instance id=1. 0.6ms. Gemm_Hipblaslt_3 min 0.59 max 0.61 mean 0.6 std 0.005
+└──found fastest for GemmTunableOp_BFloat16_TN(tn_129280_450_5120_ld_5120_5120_129280) Default
+"""
+
+
+def test_tunableop_log_gives_default_and_fastest_per_gemm():
+    records = tuning.parse_tunableop_log(_VERBOSE_LOG.splitlines())
+    assert [r["op"] for r in records] == [
+        "GemmStridedBatchedTunableOp_BFloat16_TN",
+        "GemmTunableOp_BFloat16_TN",
+    ]
+    bmm, head = records
+    assert bmm["params"] == "tn_1024_450_4096_B_8_ld_4096_32768_1024"
+    assert (bmm["candidates"], bmm["timed"]) == (4, 2)
+    assert (bmm["unsupported"], bmm["skipped"]) == (1, 1)
+    assert bmm["default"]["mean_ms"] == 0.042
+    assert bmm["fastest"] == {
+        "name": "Gemm_Hipblaslt_12",
+        "mean_ms": 0.035,
+        "min_ms": 0.034,
+        "max_ms": 0.037,
+        "std_ms": 0.001,
+    }
+    assert bmm["speedup"] == pytest.approx(0.042 / 0.035)
+    # Gemm_Rocblas_7 was skipped as slow, never fully timed.
+    assert bmm["fastest_by_library"] == {"Hipblaslt": bmm["fastest"]}
+    assert head["fastest_by_library"]["Hipblaslt"]["mean_ms"] == 0.6
+    # No candidate beat the default: the default is the fastest.
+    assert head["fastest"]["name"] == "Default" and head["speedup"] == 1.0
+
+
+def test_tunableop_log_refuses_a_fastest_it_did_not_time():
+    log = _VERBOSE_LOG.replace(
+        "found fastest for GemmTunableOp_BFloat16_TN(tn_129280_450_5120_ld_5120_5120_129280) Default",
+        "found fastest for GemmTunableOp_BFloat16_TN(tn_129280_450_5120_ld_5120_5120_129280) Gemm_Hipblaslt_3",
+    )
+    with pytest.raises(ValueError, match="Gemm_Hipblaslt_3"):
+        tuning.parse_tunableop_log(log.splitlines())
+
+
+def test_read_log_cli_prints_one_json_line_per_gemm(tmp_path, capsys):
+    path = tmp_path / "tunableop.log"
+    path.write_text(_VERBOSE_LOG)
+    assert tuning._main(["--read-log", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [json.loads(line)["fastest"]["name"] for line in lines] == [
+        "Gemm_Hipblaslt_12",
+        "Default",
+    ]
+
+
+def test_grouped_projection_runs_as_the_served_bmm():
+    x = torch.randn(5, 3, 16)
+    weight = torch.randn(3, 8, 16)
+    out = tuning._run_gemm(x, weight, None)
+    # [groups, m, n], the bmm of numerics/torch/gemm.py before its transpose.
+    assert out.shape == (3, 5, 8)
+    torch.testing.assert_close(
+        out.transpose(0, 1), torch.einsum("tgd,grd->tgr", x, weight)
+    )
+
+
+def test_tuning_reports_gemms_tunableop_did_not_tune(tmp_path, _no_replayed):
+    fake = _FakeTunable(enabled=False, results=0)
+    fake.get_validators = lambda: {"GCN_ARCH_NAME": "gfx950:sramecc+:xnack-"}
+    fake.read_file = lambda name: True
+    reports = []
+    calls = []
+
+    def run(x, weight, out_dtype):
+        calls.append((tuple(x.shape), tuple(weight.shape), out_dtype))
+        if out_dtype is None:  # a GEMM TunableOp tunes adds a result
+            fake.results = fake.results + [("op", f"p{len(calls)}", "Gemm_1", 0.1)]
+
+    with (
+        _patched_tunable(fake),
+        patch.object(tuning, "_current_validators", fake.get_validators),
+        patch.object(
+            tuning,
+            "_gemm_operands",
+            lambda m, n, k, dtype, groups, generator=None: (
+                torch.empty(m, k),
+                torch.empty(n, k),
+            ),
+        ),
+        patch.object(tuning, "_run_gemm", run),
+    ):
+        out = tmp_path / "tuned.csv"
+        tuning.tune_hipblaslt_solutions(
+            shapes=[(384, 5120)],
+            rows=[450],
+            dtype=torch.bfloat16,
+            path=str(out),
+            cold_bytes=2**20,
+            out_dtype=torch.float32,
+            report=reports.append,
+        )
+        tuning.tune_hipblaslt_solutions(
+            shapes=[(512, 5120)],
+            rows=[450],
+            dtype=torch.bfloat16,
+            path=str(out),
+            cold_bytes=2**20,
+            report=reports.append,
+        )
+    assert calls == [
+        ((450, 5120), (384, 5120), torch.float32),
+        ((450, 5120), (512, 5120), None),
+    ]
+    assert [(r["n"], r["out_dtype"], r["tuned"]) for r in reports] == [
+        (384, "float32", False),
+        (512, "bfloat16", True),
+    ]
+    assert reports[1]["results"] == [["op", "p2", "Gemm_1", 0.1]]
+    # The section holds only the GEMM TunableOp tuned.
+    _, rows = tuning.hipblaslt_file_sections(str(out))[0]
+    assert rows == ["op,p2,Gemm_1,0.1"]
+
+
+def test_grouped_tuning_refuses_another_output_dtype(tmp_path, _no_replayed):
+    fake = _FakeTunable(enabled=False, results=0)
+    with (
+        _patched_tunable(fake),
+        patch.object(tuning, "_current_validators", lambda: {"GCN_ARCH_NAME": "a"}),
+    ):
+        with pytest.raises(ValueError, match="grouped projections"):
+            tuning.tune_hipblaslt_solutions(
+                shapes=[(1024, 4096)],
+                rows=[450],
+                dtype=torch.bfloat16,
+                path=str(tmp_path / "t.csv"),
+                cold_bytes=2**20,
+                groups=8,
+                out_dtype=torch.float32,
+            )
+    assert not fake.enabled
