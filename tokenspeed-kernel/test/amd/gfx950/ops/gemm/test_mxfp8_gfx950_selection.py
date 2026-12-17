@@ -71,6 +71,31 @@ def test_native_override_applies_inside_its_rows_only(monkeypatch):
     assert mm._native_launch_config(600, 5120, 2304).block_m == 256
 
 
+def test_native_tiles_below_256_columns_and_their_waves(monkeypatch):
+    sides = (32, 64, 128, 256)
+    supported = {
+        (bm, bn) for bm in sides for bn in sides if mm.supports_native_tile(bm, bn)
+    }
+    assert supported == {
+        (256, 256),
+        (256, 128),
+        (128, 256),
+        (128, 128),
+        (128, 64),
+        (64, 128),
+        (64, 64),
+    }
+    assert mm._native_waves(256, 256) == mm._native_waves(128, 128) == 8
+    assert mm._native_waves(128, 64) == mm._native_waves(64, 64) == 4
+    monkeypatch.setattr(
+        mm,
+        "_NATIVE_TUNED_CONFIGS",
+        {(5120, 8192): ((600, 600, mm._NativeLaunchConfig(64, 256, 1)),)},
+    )
+    with pytest.raises(ValueError, match="64x256"):
+        mm._native_launch_config(600, 5120, 8192)
+
+
 # DeepSeek V4.1 Flash DEP8 projections (N, K): the kernel and config the
 # selection gives at the served decode rows. "decode" is the decode kernel's
 # config tuple; a large-tile entry is (block_m, block_n, splits).
