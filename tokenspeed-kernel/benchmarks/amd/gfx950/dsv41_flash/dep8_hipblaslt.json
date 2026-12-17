@@ -1,0 +1,857 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m384-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 384,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m450-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 450,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m504-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 504,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m600-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 600,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m22408-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.grouped_bf16_projection/dep8-wo_a-m31083-g8-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 31083,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m384-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 384,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m450-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 450,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m504-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 504,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m600-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 600,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m22408-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 22408,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-router_gate-m31083-n384-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 31083,
+          "N": 384,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-lm_head-m384-n129280-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 384,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5703
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-lm_head-m450-n129280-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 450,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5703
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-lm_head-m504-n129280-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 504,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5703
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-lm_head-m600-n129280-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 600,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5703
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-draft_lm_head-m320-n129280-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 320,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5704
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-draft_lm_head-m375-n129280-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 375,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5704
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-draft_lm_head-m420-n129280-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 420,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5704
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-draft_lm_head-m500-n129280-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 500,
+          "N": 129280,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5704
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m384-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 384,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m450-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 450,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m504-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 504,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m600-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 600,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m22408-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 22408,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-joint_compressor_r2-m31083-n1056-k5120-float32",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 31083,
+          "N": 1056,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16",
+          "out_dtype": "float32"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m384-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 384,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m450-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 450,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m504-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 504,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m600-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 600,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m22408-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 22408,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-wkv_weights_proj_r1-m31083-n544-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 31083,
+          "N": 544,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m384-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 384,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m450-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 450,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m504-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 504,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m600-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 600,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m22408-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 22408,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.hipblaslt.mm/torch_mm/dep8-index_wk-m31083-n128-k512-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 31083,
+          "N": 128,
+          "K": 512,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

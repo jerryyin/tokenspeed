@@ -20,12 +20,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import tokenspeed_kernel.benchmark.ci as benchmark_ci
+import torch
 from tokenspeed_kernel.benchmark.ci import (
     SuiteConfigError,
     load_suite,
@@ -197,6 +199,39 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
         assert {r.timing_mode for r in requests} == {
             "eager" if mode == "eager" else "graph_replay"
         }
+
+
+def test_gfx950_dsv41_hipblaslt_suite_covers_the_blas_gemms_at_served_rows():
+    """DEP8's hipBLASLt GEMMs at decode rows 6 x {64, 75, 84, 100} (the draft
+    head 5 x) and the Mix pass's mean and largest prompt rows, cold."""
+    suite = load_suite(
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-hipblaslt.json"
+    )
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-hipblaslt"
+    decode, mix, draft = [384, 450, 504, 600], [22408, 31083], [320, 375, 420, 500]
+    rows: dict[tuple, list[int]] = {}
+    for case in suite.cases:
+        p = case.request.parameters
+        assert case.request.cold_cache
+        key = (case.request.mode, p["N"], p["K"], p.get("out_dtype", p["dtype"]))
+        rows.setdefault(key, []).append(p["M"])
+        assert case.id.split("-m")[1].startswith(f"{p['M']}-")
+        if case.request.mode == "grouped_bf16_projection":
+            assert (p["groups"], p["x_token_stride"]) == (8, 8 * 4096)
+        else:
+            assert case.request.registration == "torch_mm"
+    assert {key: sorted(m) for key, m in rows.items()} == {
+        ("grouped_bf16_projection", 1024, 4096, "bfloat16"): decode + mix,
+        ("mm", 384, 5120, "float32"): decode + mix,
+        ("mm", 129280, 5120, "bfloat16"): decode,
+        ("mm", 129280, 5120, "float32"): draft,
+        ("mm", 1056, 5120, "float32"): decode + mix,
+        ("mm", 544, 5120, "bfloat16"): decode + mix,
+        ("mm", 128, 512, "bfloat16"): decode + mix,
+    }
 
 
 def test_gfx950_dsv41_indexer_route_suites_cover_the_served_shapes():
@@ -848,3 +883,77 @@ def test_main_writes_successful_run_document(tmp_path, monkeypatch):
 
     assert exit_code == 0
     assert json.loads(output_path.read_text(encoding="utf-8")) == expected
+
+
+def test_main_replays_a_hipblaslt_tuned_file_and_records_it(tmp_path, monkeypatch):
+    suite_path = _write_suite(tmp_path, _suite_payload())
+    tuned_path = tmp_path / "tuned.csv"
+    tuned_path.write_text("Validator,PT_VERSION,2.15.0\n", encoding="utf-8")
+    output_path = tmp_path / "result.json"
+    loaded = []
+
+    def fake_load(path):
+        loaded.append(path)
+        return True
+
+    def fake_run_suite(
+        _suite, _revision, *, harness_factory, environment_provider, profiler
+    ):
+        return {"environment": environment_provider(), "cases": []}
+
+    from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
+
+    monkeypatch.setattr(tuning, "load_hipblaslt_tuned_solutions", fake_load)
+    monkeypatch.setattr(
+        torch.cuda.tunable, "get_results", lambda: [("op", "p", "s", 1.0)]
+    )
+    monkeypatch.setattr(benchmark_ci, "_collect_environment", lambda: {"arch": "9.5"})
+    monkeypatch.setattr(benchmark_ci, "run_suite", fake_run_suite)
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BENCHMARK_PROFILER", "none")
+
+    exit_code = main(
+        [
+            "--suite",
+            str(suite_path),
+            "--revision",
+            _REVISION,
+            "--output",
+            str(output_path),
+            "--hipblaslt-tuned-file",
+            str(tuned_path),
+        ]
+    )
+
+    assert exit_code == 0
+    assert loaded == [str(tuned_path)]
+    environment = json.loads(output_path.read_text(encoding="utf-8"))["environment"]
+    assert environment["arch"] == "9.5"
+    assert environment["hipblaslt_tuned_file"] == {
+        "path": str(tuned_path),
+        "sha256": hashlib.sha256(tuned_path.read_bytes()).hexdigest(),
+        "rows": 1,
+    }
+
+
+def test_main_refuses_a_tuned_file_the_loader_skips(tmp_path, monkeypatch):
+    suite_path = _write_suite(tmp_path, _suite_payload())
+    from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
+
+    monkeypatch.setattr(tuning, "load_hipblaslt_tuned_solutions", lambda path: False)
+    monkeypatch.setattr(
+        benchmark_ci, "run_suite", lambda *a, **k: pytest.fail("ran untuned")
+    )
+    with pytest.raises(SystemExit) as raised:
+        main(
+            [
+                "--suite",
+                str(suite_path),
+                "--revision",
+                _REVISION,
+                "--output",
+                "-",
+                "--hipblaslt-tuned-file",
+                str(tmp_path / "other-stack.csv"),
+            ]
+        )
+    assert raised.value.code == 2

@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
 import json
 import math
 import os
@@ -616,6 +618,42 @@ def _attach_profiles(
         case["profile"] = profiles.get(case["id"])
 
 
+def _load_hipblaslt_tuned_file(path: str) -> dict[str, Any]:
+    """Replay a tuned BLAS file's section for this stack, as serving does.
+
+    Returns:
+        The file's ``path``, ``sha256`` and the loaded section's row count
+        (``rows``), for the run's environment record.
+
+    Raises:
+        SuiteConfigError: The loader skipped the file: it cannot be read or
+            has no section for the running PyTorch, HIP, hipBLASLt and
+            rocBLAS builds.
+    """
+    from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (
+        load_hipblaslt_tuned_solutions,
+    )
+
+    if not load_hipblaslt_tuned_solutions(path):
+        raise SuiteConfigError(
+            f"hipBLASLt tuned file {path} not loaded (no section for this "
+            "stack, or unreadable; the loader's warning says which)"
+        )
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    return {
+        "path": str(path),
+        "sha256": digest,
+        "rows": len(torch.cuda.tunable.get_results()),
+    }
+
+
+def _environment_with(
+    extra: dict[str, Any], provider: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    return {**provider(), **extra}
+
+
 def _create_profiler(name: str | None) -> BenchmarkProfiler:
     if name == "none" or (name is None and torch.version.hip is None):
         return NullProfiler()
@@ -651,17 +689,32 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("TOKENSPEED_KERNEL_BENCHMARK_PROFILER"),
         help="Optional diagnostic profiler; defaults to Proton on AMD",
     )
+    parser.add_argument(
+        "--hipblaslt-tuned-file",
+        metavar="CSV",
+        default=None,
+        help="replay this tuned BLAS (TunableOp) file's section for the running "
+        "stack, as serving's loader does, for every case; refuse to run when "
+        "the loader skips it. Recorded in the environment as "
+        "hipblaslt_tuned_file (path, sha256, rows)",
+    )
     args = parser.parse_args(argv)
 
     try:
         suite = load_suite(args.suite, args.case_filter)
+        environment_provider = _collect_environment
+        if args.hipblaslt_tuned_file is not None:
+            tuned = _load_hipblaslt_tuned_file(args.hipblaslt_tuned_file)
+            environment_provider = functools.partial(
+                _environment_with, {"hipblaslt_tuned_file": tuned}, _collect_environment
+            )
         profiler = _create_profiler(args.profiler)
         with profiler:
             payload = run_suite(
                 suite,
                 args.revision,
                 harness_factory=_create_harness,
-                environment_provider=_collect_environment,
+                environment_provider=environment_provider,
                 profiler=None if isinstance(profiler, NullProfiler) else profiler,
             )
         _attach_profiles(payload, profiler.profiles)
