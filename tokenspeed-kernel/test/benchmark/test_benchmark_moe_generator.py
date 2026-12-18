@@ -341,11 +341,17 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
         captured["logits"] = logits
         fn = topk_mod.triton_sqrt_softplus_topk
         captured["num_warps"] = fn.__kwdefaults__["num_warps"]
+        captured["priority"] = fn.__kwdefaults__["priority"]
 
     monkeypatch.setattr(gemm_ops, "dsv4_linear_fp32", fake_gate)
     monkeypatch.setattr(moe_ops, "moe_topk", capture_topk)
     request = _router_request(
-        "topk", score_function="sqrt_softplus", tokens=450, gate=True, topk_num_warps=4
+        "topk",
+        score_function="sqrt_softplus",
+        tokens=450,
+        gate=True,
+        topk_num_warps=4,
+        topk_priority=3,
     )
     prepared = moe_generator.prepare_topk(request, None)
     prepared.invocation.invoke()
@@ -356,12 +362,16 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
         torch.bfloat16,
     )
     assert captured["logits"] is gate_logits
-    assert captured["num_warps"] == 4
+    assert captured["num_warps"] == 4 and captured["priority"] == 3
+    assert topk_mod.triton_sqrt_softplus_topk.__kwdefaults__["priority"] == (
+        topk_mod.TOPK_PRIORITY
+    )
     assert topk_mod.triton_sqrt_softplus_topk.__kwdefaults__["num_warps"] == (
         topk_mod.TOPK_NUM_WARPS
     )
     assert prepared.parameters["gate"] is True
     assert prepared.parameters["topk_num_warps"] == 4
+    assert prepared.parameters["topk_priority"] == 3
     # Without them: the case's own logits, the served wave count, nothing recorded.
     plain = moe_generator.prepare_topk(
         _router_request("topk", score_function="sqrt_softplus", tokens=450), None
@@ -369,6 +379,7 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
     plain.invocation.invoke()
     assert captured["logits"] is not gate_logits
     assert captured["num_warps"] == topk_mod.TOPK_NUM_WARPS
+    assert captured["priority"] == topk_mod.TOPK_PRIORITY
     assert "gate" not in plain.parameters and "topk_num_warps" not in plain.parameters
     # The wave count applies to the Triton launch only, and beside takes known chains.
     monkeypatch.setattr(

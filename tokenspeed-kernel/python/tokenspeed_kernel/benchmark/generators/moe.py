@@ -802,18 +802,25 @@ _IMPLEMENTED_BESIDE = frozenset({"none", "shared_gate_up"})
 
 
 @contextlib.contextmanager
-def _topk_num_warps(num_warps: int | None) -> Iterator[None]:
+def _topk_launch(num_warps: int | None, priority: int | None) -> Iterator[None]:
     """The Triton sqrt-softplus top-k launched on ``num_warps`` waves a token
-    for the scope (its ``num_warps`` default, which ``moe_topk`` does not
-    pass; the ids and weights are the same bits at any count), else as served."""
-    if num_warps is None:
+    at wave priority ``priority`` for the scope (its ``num_warps`` and
+    ``priority`` defaults, which ``moe_topk`` does not pass; the ids and
+    weights are the same bits at any count and priority); None keeps the
+    served value."""
+    launch = {
+        k: int(v)
+        for k, v in (("num_warps", num_warps), ("priority", priority))
+        if v is not None
+    }
+    if not launch:
         yield
         return
     from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as topk_mod
 
     fn = topk_mod.triton_sqrt_softplus_topk
     saved = dict(fn.__kwdefaults__ or {})
-    fn.__kwdefaults__ = {**saved, "num_warps": int(num_warps)}
+    fn.__kwdefaults__ = {**saved, **launch}
     try:
         yield
     finally:
@@ -826,60 +833,68 @@ def _topk_neighbours(
     tokens: int,
     experts: int,
     device: torch.device | str,
-) -> tuple[object | None, object | None, dict]:
-    """``moe.topk``'s ``gate`` and ``beside`` (served neighbours, above):
-    the gate's call returning the logits the top-k then reads (None without
-    ``gate``), the side stream's call (None for ``beside`` ``none``), and the
-    parameters the result records."""
+    layers: int = 1,
+) -> tuple[list | None, list | None, dict]:
+    """``moe.topk``'s ``gate`` and ``beside`` (served neighbours, above), one
+    a layer with its own inputs and weights: the gate's calls returning the
+    logits the top-k then reads (None without ``gate``), the side stream's
+    calls (None for ``beside`` ``none``), and the parameters the result
+    records."""
     parameters = request.parameters
     gate = bool(parameters.get("gate", False))
     beside = _implemented_value(
         "beside", parameters.get("beside", "none"), _IMPLEMENTED_BESIDE
     )
     recorded: dict = {}
-    gate_call = side_call = None
+    gate_calls = side_calls = None
     if gate:
         from tokenspeed_kernel.ops import gemm as gemm_ops
 
         host = torch.Generator().manual_seed(request.seed + 11)
-        x = torch.randn((tokens, _ROUTER_HIDDEN), generator=host).to(
-            device, torch.bfloat16
-        )
-        w = (torch.randn((experts, _ROUTER_HIDDEN), generator=host) * 0.02).to(
-            device, torch.bfloat16
-        )
 
-        def gate_call() -> torch.Tensor:
-            return gemm_ops.dsv4_linear_fp32(x, w)
+        def gate_call_of(x: torch.Tensor, w: torch.Tensor):
+            return lambda: gemm_ops.dsv4_linear_fp32(x, w)
 
+        gate_calls = []
+        for _ in range(layers):
+            x = torch.randn((tokens, _ROUTER_HIDDEN), generator=host).to(
+                device, torch.bfloat16
+            )
+            w = (torch.randn((experts, _ROUTER_HIDDEN), generator=host) * 0.02).to(
+                device, torch.bfloat16
+            )
+            gate_calls.append(gate_call_of(x, w))
         recorded["gate"] = True
     if beside == "shared_gate_up":
         from tokenspeed_kernel.benchmark.generators import gemm as gemm_generators
 
         n, k = _SHARED_GATE_UP
-        side = gemm_generators.prepare_mm(
-            BenchmarkRequest(
-                family="gemm",
-                mode="mm",
-                parameters={
-                    "M": tokens,
-                    "N": n,
-                    "K": k,
-                    "quant": "mxfp8",
-                    "block_size": [1, 32],
-                    "out_dtype": "bfloat16",
-                },
-                solution=None,
-                registration=None,
-                cold_cache=request.cold_cache,
-                seed=request.seed + 13,
-            ),
-            platform,
-        )
-        side_call = side.invocation.invoke
+        sides = [
+            gemm_generators.prepare_mm(
+                BenchmarkRequest(
+                    family="gemm",
+                    mode="mm",
+                    parameters={
+                        "M": tokens,
+                        "N": n,
+                        "K": k,
+                        "quant": "mxfp8",
+                        "block_size": [1, 32],
+                        "out_dtype": "bfloat16",
+                    },
+                    solution=None,
+                    registration=None,
+                    cold_cache=request.cold_cache,
+                    seed=request.seed + 13 + layer,
+                ),
+                platform,
+            )
+            for layer in range(layers)
+        ]
+        side_calls = [side.invocation.invoke for side in sides]
         recorded["beside"] = beside
-        recorded["beside_registration"] = side.registration.name
-    return gate_call, side_call, recorded
+        recorded["beside_registration"] = sides[0].registration.name
+    return gate_calls, side_calls, recorded
 
 
 def prepare_topk(
@@ -902,7 +917,13 @@ def prepare_topk(
     side stream before them and joins it after the top-k (one captured graph
     of two streams, as ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN`` orders a decode
     layer); ``topk_num_warps`` launches the Triton top-k on that many waves a
-    token (4: the launch before the dep8 token-time campaign's round 3).
+    token (4: the launch before the dep8 token-time campaign's round 3) and
+    ``topk_priority`` at that wave priority (AMD s_setprio, 0-3).
+    ``layers`` repeats the call that many times in one invocation, each
+    repetition with its own logits, gate and side weights (a decode pass's
+    MoE layers): HIP replays a captured graph with a few forks on one
+    hardware queue, so only a graph with a fork a layer for many layers (as
+    the served pass) runs the side stream beside the top-k.
     """
 
     _validate_request_options(request)
@@ -944,27 +965,38 @@ def prepare_topk(
         },
     )
     generator = _generator(request.seed)
-    router_logits = _randn(
-        (tokens, experts),
-        generator=generator,
-        dtype=router_logits_dtype,
-    )
+    layers = int(parameters.get("layers", 1))
+    if layers < 1:
+        raise BenchmarkCaseError(BenchmarkStatus.INVALID_CASE, "layers must be >= 1")
+    layer_logits = [
+        _randn(
+            (tokens, experts),
+            generator=generator,
+            dtype=router_logits_dtype,
+        )
+        for _ in range(layers)
+    ]
+    router_logits = layer_logits[0]
     correction_bias = _correction_bias(experts, device=router_logits.device)
     route_remap = _route_remap(parameters, experts, request.seed, router_logits.device)
     remap_kwargs = {} if route_remap is None else {"route_remap": route_remap}
     num_warps = parameters.get("topk_num_warps")
-    if num_warps is not None and spec.name != "triton_sqrt_softplus_topk":
+    priority = parameters.get("topk_priority")
+    if (num_warps is not None or priority is not None) and (
+        spec.name != "triton_sqrt_softplus_topk"
+    ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
-            f"topk_num_warps needs triton_sqrt_softplus_topk, selected {spec.name!r}",
+            "topk_num_warps and topk_priority need triton_sqrt_softplus_topk, "
+            f"selected {spec.name!r}",
         )
-    gate_call, side_call, neighbours = _topk_neighbours(
-        request, platform, tokens, experts, router_logits.device
+    gate_calls, side_calls, neighbours = _topk_neighbours(
+        request, platform, tokens, experts, router_logits.device, layers
     )
-    side_stream = torch.cuda.Stream() if side_call is not None else None
+    side_stream = torch.cuda.Stream() if side_calls is not None else None
 
     def route(logits: torch.Tensor) -> object:
-        with _topk_num_warps(num_warps):
+        with _topk_launch(num_warps, priority):
             return moe_ops.moe_topk(
                 logits,
                 topk,
@@ -978,17 +1010,20 @@ def prepare_topk(
 
     def invoke() -> object:
         main = torch.cuda.current_stream() if side_stream is not None else None
-        if side_stream is not None:
-            # The fork before the router: the side stream's GEMM may start
-            # with the gate (as the shared expert's branch, issued after the
-            # router on the host, waits only on the fork).
-            side_stream.wait_stream(main)
-        logits = gate_call() if gate_call is not None else router_logits
-        out = route(logits)
-        if side_stream is not None:
-            with torch.cuda.stream(side_stream):
-                side_call()
-            main.wait_stream(side_stream)
+        for layer in range(layers):
+            if side_stream is not None:
+                # The fork before the router: the side stream's GEMM may start
+                # with the gate (as the shared expert's branch, issued after
+                # the router on the host, waits only on the fork).
+                side_stream.wait_stream(main)
+            logits = (
+                gate_calls[layer]() if gate_calls is not None else layer_logits[layer]
+            )
+            out = route(logits)
+            if side_stream is not None:
+                with torch.cuda.stream(side_stream):
+                    side_calls[layer]()
+                main.wait_stream(side_stream)
         return out
 
     return PreparedBenchmark(
@@ -1005,6 +1040,8 @@ def prepare_topk(
             "normalize_topk_weights": normalize_topk_weights,
             **_remap_parameters(parameters),
             **({} if num_warps is None else {"topk_num_warps": int(num_warps)}),
+            **({} if priority is None else {"topk_priority": int(priority)}),
+            **({} if layers == 1 else {"layers": layers}),
             **neighbours,
         },
         validation=None,
