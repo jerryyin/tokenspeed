@@ -883,7 +883,8 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     GEMM, MXFP8 epilogue), its GEMM alone and its input quantize alone, and
     the attention before it with BF16 rows or the FP8 wo_a's group-32 input
     (out_group32), one case each at the DEP8 decode rows (graph replay) and
-    the Mix rows (eager), so a case filter can pick one row."""
+    the Mix rows (eager, with graph-replay twins of the GEMM sequences for
+    their kernels' times), so a case filter can pick one row."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -917,7 +918,10 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
             continue
         m = parameters["M"]
         assert f"-m{m}-" in case.id
-        assert (case.request.timing_mode == "eager") == (m > 1024)
+        # Mix rows run eagerly, as served; a -graph twin gives their kernels.
+        graph = case.id.endswith("-graph")
+        assert graph <= (m > 1024)
+        assert (case.request.timing_mode == "eager") == (m > 1024 and not graph)
         if case.request.mode == "fp8_with_scale":
             assert parameters["K"] == 32768
             assert (parameters["group_size"], parameters["scale_encoding"]) == (

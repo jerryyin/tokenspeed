@@ -660,6 +660,142 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 20.0
       }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m22408-served-bf16-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7609
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m22408-fp8-gemm-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7610
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m22408-fp8-switch-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7611
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m32768-served-bf16-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7613
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m32768-fp8-gemm-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7614
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m32768-fp8-switch-graph",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7615
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
     }
   ]
 }
