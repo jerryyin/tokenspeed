@@ -433,3 +433,94 @@ def test_router_to_mxfp4_experts(tokens: int) -> None:
     logits.neg_()
     graph.replay()
     torch.testing.assert_close(captured, reference(), atol=4e-3, rtol=1e-2)
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """A tensor's raw bits, so NaNs compare equal to the same NaN."""
+    return t.view({4: torch.int32, 2: torch.int16}[t.element_size()])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("tokens", [1, 7, 425, 2048, 22408])
+@pytest.mark.parametrize("kind", ["plain", "bias", "hash", "bias-remap"])
+@pytest.mark.parametrize("renormalize", [False, True])
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_router_one_wave_matches_four_waves_bit_for_bit(
+    tokens: int, kind: str, renormalize: bool, weights_dtype: torch.dtype
+) -> None:
+    """The top-k on one wave a token (TOPK_NUM_WARPS) writes the ids, weights,
+    scores and replica slots the four-wave launch wrote, bit for bit, on
+    random logits and on rows of ties, NaN, +-inf and values past softplus's
+    threshold."""
+    from tokenspeed_kernel.ops.moe import replica_hash_salt
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        TOPK_NUM_WARPS,
+        triton_sqrt_softplus_topk,
+    )
+
+    assert TOPK_NUM_WARPS == 1
+    generator = torch.Generator(device="cuda").manual_seed(tokens + len(kind))
+    logits = torch.randn(
+        (tokens, 384), device="cuda", dtype=torch.float32, generator=generator
+    )
+    special = [
+        torch.zeros(384, device="cuda"),  # every expert tied
+        torch.linspace(-100, 100, 384, device="cuda"),
+        torch.full((384,), 25.0, device="cuda"),  # tied past the threshold
+        torch.where(
+            torch.arange(384, device="cuda") % 7 == 0,
+            torch.tensor(float("nan"), device="cuda"),
+            torch.tensor(1.0, device="cuda"),
+        ),
+        torch.where(
+            torch.arange(384, device="cuda") % 5 == 0,
+            torch.tensor(float("inf"), device="cuda"),
+            torch.tensor(float("-inf"), device="cuda"),
+        ),
+    ]
+    for row, values in enumerate(special[: max(tokens - 1, 0)]):
+        logits[row + 1] = values
+    bias = (
+        torch.randn((384,), device="cuda", dtype=torch.float32, generator=generator)
+        * 0.01
+        if kind.startswith("bias")
+        else None
+    )
+    table = input_ids = None
+    if kind == "hash":
+        table = torch.stack(
+            [
+                torch.randperm(384, device="cuda", generator=generator)[:6]
+                for _ in range(64)
+            ]
+        ).to(torch.int32)
+        input_ids = torch.randint(
+            0, 64, (tokens,), device="cuda", generator=generator, dtype=torch.int64
+        )
+    route_remap = None
+    if kind == "bias-remap":
+        # 384 experts on 416 slots: the first 32 hold a second replica.
+        replicas = torch.full((384, 2), -1, dtype=torch.int32, device="cuda")
+        slots = torch.randperm(416, device="cuda", generator=generator).to(torch.int32)
+        replicas[:, 0] = slots[:384]
+        replicas[:32, 1] = slots[384:]
+        counts = torch.ones(384, dtype=torch.int32, device="cuda")
+        counts[:32] = 2
+        route_remap = (replicas, counts, replica_hash_salt(5, 3))
+    args = (
+        logits,
+        6,
+        renormalize,
+        bias,
+        table,
+        input_ids,
+        True,
+        1.5,
+        weights_dtype,
+        route_remap,
+    )
+    weights, ids, scores = triton_sqrt_softplus_topk(*args)
+    weights4, ids4, scores4 = triton_sqrt_softplus_topk(*args, num_warps=4)
+    assert torch.equal(ids, ids4)
+    assert torch.equal(_bits(weights), _bits(weights4))
+    assert torch.equal(_bits(scores), _bits(scores4))

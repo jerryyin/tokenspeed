@@ -26,6 +26,19 @@ import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
 
+# One 64-lane wave a token. Each selected expert is a max, a min and a sum
+# over the token's experts (and a renormalizing sum over the top-k): on one
+# wave every reduction combines in registers across lanes; on four (the
+# launch until the dep8 token-time campaign's round 3) each crossed the
+# waves through LDS with a barrier, 19 a token, and the launch took 8.0 us
+# at about 425 decode rows and 113.6 us at about 20,600 Mix rows in a traced
+# DEP8 pass against vLLM's one-wave top-6 (5.2 us) and topkGatingSoftplusSqrt
+# (51 us). The values combined do not change: max and min are exact, the
+# per-rank sum adds one nonzero score to zeros, and the BLOCK_K-lane
+# renormalizing sum lies within one wave at any count, so the ids and
+# weights are the same bits.
+TOPK_NUM_WARPS = 1
+
 
 @triton.jit(do_not_specialize=["remap_salt", "remap_num_logical"])
 def _sqrt_softplus_topk_kernel(
@@ -136,6 +149,8 @@ def triton_sqrt_softplus_topk(
     routed_scaling_factor: float,
     weights_dtype: torch.dtype,
     route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    *,
+    num_warps: int = TOPK_NUM_WARPS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select experts using the sqrt-softplus routing contract.
 
@@ -153,6 +168,8 @@ def triton_sqrt_softplus_topk(
             written as ``dispatch_topk_ids_hashed``'s expert slots over these
             int32 ``[num_logical, X]`` / ``[num_logical]`` tables, in this
             launch; the weights are unchanged.
+        num_warps: Waves a token's program runs on (``TOPK_NUM_WARPS``; the
+            ids and weights are the same bits at any count).
 
     Returns:
         Route weights in weights_dtype, INT32 expert ids (or slots), and FP32 scores
@@ -200,7 +217,7 @@ def triton_sqrt_softplus_topk(
             BIAS=bias_routing,
             RENORMALIZE=renormalize,
             NEED_SCORES=need_scores,
-            num_warps=4,
+            num_warps=num_warps,
             **_route_remap_kwargs(route_remap),
         )
     return weights, ids, scores
