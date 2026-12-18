@@ -398,13 +398,14 @@ SHARED_JOIN_MAIN_ENV = "TOKENSPEED_DSV41_SHARED_JOIN_MAIN"
 
 
 def shared_join_main_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1`` (off unless set to "1";
-    read when a layer is built) forks a Gluon Petit layer's shared expert
-    before the router instead of after it, in every forward, eager and
-    captured: the router's top-k is issued on main inside the fork's scope,
-    then the shared expert's branch on the auxiliary stream, then Petit on
-    main, as ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` orders them, without
-    its slot remap (the top-k and the routed path map ids as by default).
+    """Whether a Gluon Petit layer forks its shared expert before the router
+    instead of after it: on unless ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0``
+    (read when a layer is built; ``=0`` restores the order after the router),
+    in every forward, eager and captured: the router's top-k is issued on
+    main inside the fork's scope, then the shared expert's branch on the
+    auxiliary stream, then Petit on main, as
+    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` orders them, without its slot
+    remap (the top-k and the routed path map ids as by default).
 
     The fork stays, and so does the sum (routed + shared, the same kernels on
     the same inputs). What changes is where the HIP runtime (7.17's segmented
@@ -438,11 +439,18 @@ def shared_join_main_enabled() -> bool:
     GPU before the shared expert's first kernel: the add waited 37.6 us and
     a call took 0.3349 against 0.3260 ms (both without the router stand-in).
 
-    Off by default until a served probe pair measures it. Ignored with
+    On by default since a served same-lease pair measured it (the dep8
+    token-time campaign, round 3, r3-pair: DEP8 C=1024 AgentX, the switch
+    alone on one build): the decode-only pass -0.432 ms time-binned at equal
+    rows (largest rank 81.8 against 81.9 requests), by request bin -0.349 ms
+    at 85-128 requests, -0.212 at 77-84 and -0.036 at 17-48 (inside that
+    bin's spread), the Mix pass unchanged (+1.97 ms, inside its 3.06 ms
+    repeat RMS), and two hours at 20.738 ms per output token against
+    20.741 without it; no worse at any point it acts on. Ignored with
     ``TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1`` (nothing forks); with
-    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the order is already this one.
-    Other MoE backends are unchanged."""
-    return os.environ.get(SHARED_JOIN_MAIN_ENV, "0") == "1"
+    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the order is this one whatever
+    the switch. Other MoE backends are unchanged."""
+    return os.environ.get(SHARED_JOIN_MAIN_ENV) != "0"
 
 
 def static_route_remap(
@@ -486,10 +494,10 @@ def router_remap_launch_enabled() -> bool:
     token-time campaign's traced DEP8 pass (r2-trace) the separate launch
     took 6.5 us at decode rows (40 a pass, 0.262 ms; vLLM's own
     ``_remap_kernel`` 5.0 us, 0.196 ms) and 8.9 us at Mix rows (0.355 ms a
-    Mix pass). The fork order is unchanged (the
-    router before the shared expert's fork, unless
-    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` or
-    ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1`` moves it)."""
+    Mix pass). The fork order is the switches' (the shared expert's fork
+    before the router by default, ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN``;
+    after it with ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0`` unless
+    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1``)."""
     return os.environ.get(ROUTER_REMAP_LAUNCH_ENV, "0") == "1"
 
 
@@ -548,9 +556,10 @@ class DeepseekV4MoE(nn.Module):
     # (shared_expert_serial_enabled): the shared expert runs on main after
     # the routed experts instead of forking before them.
     shared_expert_serial: bool = False
-    # TOKENSPEED_DSV41_SHARED_JOIN_MAIN on a Gluon Petit layer
+    # TOKENSPEED_DSV41_SHARED_JOIN_MAIN (on unless "0") on a Gluon Petit layer
     # (shared_join_main_enabled): the shared expert's branch forks before the
-    # router, as with the fused remap, without the remap.
+    # router, as with the fused remap, without the remap. False on a layer
+    # that is not Petit's, and on one built with the switch at "0".
     shared_join_main: bool = False
 
     def __init__(

@@ -23,8 +23,9 @@
 Under Gluon Petit the shared expert is issued on the auxiliary stream before
 Petit in every forward, eager and captured (HIP graphs included), and main
 joins it before the routed + shared sum; with
-TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 it runs on main after Petit, and with
-TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 it forks before the router. Other backends
+TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 it runs on main after Petit. It forks
+before the router by default (TOKENSPEED_DSV41_SHARED_JOIN_MAIN), after it
+with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0. Other backends
 fork only under capture, after the routed experts, and a HIP capture keeps
 that branch on the capturing stream.
 
@@ -190,10 +191,20 @@ def _run(moe: DeepseekV4MoE, monkeypatch, captured: bool, rows: int = 4096):
     return main, hidden_states, out
 
 
+@pytest.mark.parametrize("join_main", ["default", "0"])
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
-def test_petit_issues_the_shared_expert_on_aux_before_petit(monkeypatch, captured):
+def test_petit_issues_the_shared_expert_on_aux_before_petit(
+    monkeypatch, captured, join_main
+):
+    """The shared expert on aux before Petit, forked before the router by
+    default and after it with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0."""
+    if join_main == "default":
+        monkeypatch.delenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, join_main)
     trace, aux = _Trace(), torch.cuda.Stream()
     moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
+    assert moe.shared_join_main == (join_main == "default")
     main, hidden_states, out = _run(moe, monkeypatch, captured)
     assert trace.order() == ["shared", "routed"]
     assert trace.stream_of("shared") == aux
@@ -260,12 +271,12 @@ def test_petit_shared_expert_serial_runs_on_main_after_petit(
 
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
 def test_petit_shared_join_main_forks_before_the_router(monkeypatch, captured):
-    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1: the top-k on main inside the fork's
-    scope, then the shared expert on aux, then Petit on main, eager and in a
-    replayed graph; the sum equals one stream's bit for bit (the shared
-    expert sleeps before it writes, so an add that did not wait for it would
-    read unwritten rows)."""
-    monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, "1")
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN (on by default): the top-k on main
+    inside the fork's scope, then the shared expert on aux, then Petit on
+    main, eager and in a replayed graph; the sum equals one stream's bit for
+    bit (the shared expert sleeps before it writes, so an add that did not
+    wait for it would read unwritten rows)."""
+    monkeypatch.delenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, raising=False)
     trace, aux = _Trace(), torch.cuda.Stream()
     moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
     assert moe.shared_join_main and not moe.shared_expert_serial
@@ -285,18 +296,18 @@ def test_petit_shared_join_main_forks_before_the_router(monkeypatch, captured):
     assert torch.equal(out, (hidden_states + 1) + (hidden_states + 3))
 
 
-@pytest.mark.parametrize("join_main", [False, True], ids=["default", "join_main"])
+@pytest.mark.parametrize("join_main", [True, False], ids=["default", "join_main_0"])
 def test_petit_shared_branch_overlaps_petit_in_a_replayed_graph(monkeypatch, join_main):
-    """The shared expert's branch overlaps Petit in a replayed graph with and
-    without TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (forked before or after the
-    router): the two sleeps overlap (a replay well under two sleeps in
-    sequence) and the sum is one stream's bit for bit. The graph holds several layers' forks,
-    as a decode graph does: the HIP runtime replays a graph with a single
-    fork on one queue."""
+    """The shared expert's branch overlaps Petit in a replayed graph with
+    TOKENSPEED_DSV41_SHARED_JOIN_MAIN by default and at "0" (forked before or
+    after the router): the two sleeps overlap (a replay well under two sleeps
+    in sequence) and the sum is one stream's bit for bit. The graph holds
+    several layers' forks, as a decode graph does: the HIP runtime replays a
+    graph with a single fork on one queue."""
     if join_main:
-        monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, "1")
-    else:
         monkeypatch.delenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, "0")
     trace, aux = _Trace(), torch.cuda.Stream()
     moe = _moe(
         monkeypatch,
@@ -345,6 +356,8 @@ def test_other_backends_fork_after_the_routed_experts_under_cuda_capture(
 ):
     trace, aux = _Trace(), torch.cuda.Stream()
     moe = _moe(monkeypatch, MoeBackend.TRITON, trace, aux)
+    # TOKENSPEED_DSV41_SHARED_JOIN_MAIN is on by default for Petit layers only.
+    assert not moe.shared_join_main
     main, hidden_states, out = _run(moe, monkeypatch, captured)
     forked = captured and torch.version.hip is None
     assert trace.order() == ["routed", "shared"]

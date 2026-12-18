@@ -538,15 +538,17 @@ def test_v41_shared_expert_serial_runs_after_the_routed_experts_unforked(
     torch.testing.assert_close(outputs[True], outputs[False], rtol=0, atol=0)
 
 
-def test_v41_shared_join_main_is_opt_in(monkeypatch):
-    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN is off unless set to "1"."""
+def test_v41_shared_join_main_is_on_unless_0(monkeypatch):
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN is on unless set to "0" (which
+    restores the fork after the router); a layer that is not Petit's keeps
+    the class's False."""
     monkeypatch.delenv(v4.SHARED_JOIN_MAIN_ENV, raising=False)
-    assert not v4.shared_join_main_enabled()
-    for value in ("0", "", "true", "2"):
-        monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, value)
-        assert not v4.shared_join_main_enabled()
-    monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, "1")
     assert v4.shared_join_main_enabled()
+    for value in ("1", "", "true", "2"):
+        monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, value)
+        assert v4.shared_join_main_enabled()
+    monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, "0")
+    assert not v4.shared_join_main_enabled()
     assert v4.DeepseekV4MoE.shared_join_main is False
 
 
@@ -556,13 +558,13 @@ def test_v41_shared_join_main_is_opt_in(monkeypatch):
 def test_v41_shared_join_main_forks_before_the_router(
     monkeypatch, captured, fused_remap, serial
 ):
-    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 on a Petit layer: the fork's scope
-    (enabled, forked in HIP graphs) opens before the router, the router's
-    top-k is issued on main, then the shared expert's branch, then Petit,
-    eager and under capture, as the fused remap orders them (with the fused
-    remap the order is unchanged); with TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1
-    nothing forks either way. The output equals the default path's bit for
-    bit."""
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN (on by default) on a Petit layer: the
+    fork's scope (enabled, forked in HIP graphs) opens before the router, the
+    router's top-k is issued on main, then the shared expert's branch, then
+    Petit, eager and under capture, as the fused remap orders them; with the
+    switch at "0" the router runs before the fork (with the fused remap the
+    order is unchanged); with TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 nothing
+    forks either way. The output equals the "0" path's bit for bit."""
     outputs = {}
     for join_main in (False, True):
         log = []
