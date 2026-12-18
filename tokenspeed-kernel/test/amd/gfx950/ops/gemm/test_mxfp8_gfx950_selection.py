@@ -142,11 +142,7 @@ def _expected(name: str, m: int):
             (769, 896, (128, 128, 1)),
             (897, 1024, small + (1,)),
         ],
-        "shared_down": [
-            (513, 640, (128, 64, 1)),
-            (641, 768, (128, 128, 1)),
-            (769, 1024, small + (1,)),
-        ],
+        "shared_down": [(513, 1024, small + (1,))],
         "dspark_context_wkv": [(513, 640, (128, 64, 2)), (641, 1024, small + (5,))],
         "engram_wkv": [(513, 640, small + (1,))],
         "dspark_main_proj": [(257, 384, small + (4,)), (385, 512, small + (3,))],
@@ -209,3 +205,17 @@ def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
         200, 5120, 2304, 256
     )
     assert decode._DECODE_CONFIGS[(4096, 1280)][512] == (128, 64, 256, 4, 1, 3, 1, 8)
+
+
+def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit():
+    """SHARED_DOWN_BESIDE_PETIT_RULE: the shared expert's down projection, which
+    runs beside Gluon Petit's combine, keeps 128x256 tiles above 512 rows, a
+    grid of at most half the CUs at the served rows (513-768)."""
+    n, k = mm.SHARED_DOWN_SHAPE
+    assert (n, k) == _DSV41_DEP8["shared_down"]
+    for m in range(513, 1025):
+        config = mm._native_launch_config(m, n, k)
+        assert config == (128, 256, 1), m
+        workgroups = -(-m // config.block_m) * -(-n // config.block_n) * config.splits
+        if m <= 768:
+            assert workgroups <= mm.SHARED_DOWN_MAX_WORKGROUPS, (m, workgroups)

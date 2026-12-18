@@ -2518,12 +2518,10 @@ _NATIVE_TUNED_CONFIGS: dict[
         (769, 896, _NativeLaunchConfig(128, 128, 1)),
         (897, 1024, _NativeLaunchConfig(128, 256, 1)),
     ),
-    # Shared expert down. Up to 512 rows the decode kernel serves it.
-    (5120, 2304): (
-        (513, 640, _NativeLaunchConfig(128, 64, 1)),
-        (641, 768, _NativeLaunchConfig(128, 128, 1)),
-        (769, 1024, _NativeLaunchConfig(128, 256, 1)),
-    ),
+    # Shared expert down. Up to 512 rows the decode kernel serves it. Above,
+    # 128x256 at every row (SHARED_DOWN_BESIDE_PETIT_RULE, below): faster
+    # alone, the 128x64 and 128x128 tiles are slower beside Gluon Petit.
+    (5120, 2304): ((513, 1024, _NativeLaunchConfig(128, 256, 1)),),
     # DSpark context_wkv. Up to 512 rows the decode kernel serves it.
     (1536, 5120): (
         (513, 640, _NativeLaunchConfig(128, 64, 2)),
@@ -2537,6 +2535,21 @@ _NATIVE_TUNED_CONFIGS: dict[
         (385, 512, _NativeLaunchConfig(128, 256, 3)),
     ),
 }
+
+
+# SHARED_DOWN_BESIDE_PETIT_RULE: DeepSeek V4.1's shared expert runs on the
+# auxiliary stream beside Gluon Petit's MoE; its down projection waits for its
+# gate/up split-K reduce, which cannot start while the persistent
+# MegaMoEStage12 holds every CU, so in the served decode pass the down GEMM
+# runs right after Stage12, beside MegaMoECombine, and the layer's add waits
+# for both. Its 128x64 (513-640 rows, 400 workgroups) and 128x128 (641-768,
+# 240) tiles beat 128x256 (100-120 workgroups) alone, but spread over every
+# CU beside the combine they lengthen the layer: the toolkit's petit_layer.py
+# (EP8, dsv41_flash_r32 on the served placement, the shared expert forked)
+# measured a call 6-11 us longer at 592, 690 and 768 rows (request
+# r3-regress). The down projection keeps a grid of at most half the CUs.
+SHARED_DOWN_SHAPE = (5120, 2304)
+SHARED_DOWN_MAX_WORKGROUPS = 128
 
 
 def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
