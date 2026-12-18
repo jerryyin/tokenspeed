@@ -97,6 +97,9 @@ MXFP8_REDUCE_US = 5.0
 MXFP8_REDUCE_BLOCK_M = 16
 MXFP8_REDUCE_BLOCK_N = 256
 MXFP8_K_UNROLL = 2 * MXFP8_BLOCK_K
+# The 256x256 UE8M0 tile walks K through buffer descriptors (DESC_WALK in
+# gluon_mm_mxfp8_gfx950); False keeps its base-pointer walk (bitwise equal).
+MXFP8_DESC_WALK = True
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
@@ -218,6 +221,59 @@ def _copy_k_tile(
         else:
             mask = in_k[None, :]
         async_copy.buffer_load_to_shared(dest, base, offsets, mask=mask)
+
+
+@gluon.jit
+def _walk_copy(
+    dest,
+    base,
+    offsets,
+    offs_k,
+    K_AXIS: gl.constexpr,
+    k_start,
+    shift,
+    EVEN_K: gl.constexpr,
+    K: gl.constexpr,
+    FP32_SCALES: gl.constexpr,
+    FULL_K_TILES: gl.constexpr,
+    ALIGNED_VALUES: gl.constexpr,
+    desc,
+    soffset,
+    DESC_WALK: gl.constexpr,
+):
+    """Copy one value tile of the K walk.
+
+    With ``DESC_WALK`` the copy reads through the workgroup's loop-invariant
+    buffer descriptor with the tile's K position as the scalar offset, so no
+    copy builds a buffer resource or adds a 64-bit base; otherwise it is
+    ``_copy_k_tile`` from a base pointer the walk advances.
+    """
+    if DESC_WALK:
+        cdna4.buffer.load_to_shared(dest, desc, offsets, soffset=soffset)
+    else:
+        _copy_k_tile(
+            dest,
+            base,
+            offsets,
+            offs_k,
+            K_AXIS,
+            k_start,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+
+
+@gluon.jit
+def _walk_scale_copy(dest, base, offsets, desc, soffset, DESC_WALK: gl.constexpr):
+    """Copy one tile of scales of the K walk, as ``_walk_copy`` copies values."""
+    if DESC_WALK:
+        cdna4.buffer.load_to_shared(dest, desc, offsets, soffset=soffset)
+    else:
+        async_copy.buffer_load_to_shared(dest, base, offsets)
 
 
 @gluon.jit
@@ -498,6 +554,8 @@ def gluon_mm_mxfp8_gfx950(
     # 1 KiB of consecutive weight bytes, and the K walk advances 16 bytes a K
     # column. The MFMA operands and so the results are the row-major weight's.
     B_PRESHUFFLED: gl.constexpr = False,
+    # False: the 256x256 tile walks K by base pointers (DESC_WALK, below).
+    DESC_WALK_ALLOWED: gl.constexpr = True,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
@@ -1009,6 +1067,45 @@ def gluon_mm_mxfp8_gfx950(
     as_next_k = (1 if FP32_SCALES else BLOCK_K // SCALE_GROUP) * stride_ask
     bs_next_k = (1 if FP32_SCALES else BLOCK_K // SCALE_GROUP) * stride_bsk
 
+    # The 256x256 UE8M0 tile (the prefill rows' tile, whose K walks are long)
+    # copies its K tiles through four buffer descriptors made once here, each
+    # copy's K position in the instruction's scalar offset: the walk keeps one
+    # K counter instead of four 64-bit bases, and no copy builds a buffer
+    # resource. The copies, their order and the MFMAs are unchanged, so the
+    # output is bitwise the pointer walk's (MXFP8_DESC_WALK=False launches it).
+    DESC_WALK: gl.constexpr = (
+        DESC_WALK_ALLOWED
+        and ASYNC_SCALES
+        and EVEN_K
+        and GROUP_N == 0
+        and not B_PRESHUFFLED
+        and BLOCK_M == 256
+        and BLOCK_N == 256
+    )
+    if DESC_WALK:
+        desc_a = cdna4.buffer.make_buffer_descriptor(
+            a_ptr + m_start * stride_am, 0xFFFFFFFF
+        )
+        desc_b = cdna4.buffer.make_buffer_descriptor(
+            b_ptr + n_start * stride_bn, 0xFFFFFFFF
+        )
+        desc_as = cdna4.buffer.make_buffer_descriptor(
+            a_scales_ptr + as_row_start, 0xFFFFFFFF
+        )
+        desc_bs = cdna4.buffer.make_buffer_descriptor(
+            b_scales_ptr + bs_row_start, 0xFFFFFFFF
+        )
+    else:
+        desc_a = None
+        desc_b = None
+        desc_as = None
+        desc_bs = None
+    # The prologue's K positions, the descriptors' scalar offsets (no shift).
+    start_a = k_group * SCALE_GROUP * stride_ak
+    start_b = k_group * SCALE_GROUP * b_kstep
+    start_as = k_group * stride_ask
+    start_bs = k_group * stride_bsk
+
     acc_tl = gl.zeros((BLOCK_M // 2, BLOCK_N // 2), gl.float32, mfma)
     acc_bl = gl.zeros((BLOCK_M // 2, BLOCK_N // 2), gl.float32, mfma)
     acc_tr = gl.zeros((BLOCK_M // 2, BLOCK_N // 2), gl.float32, mfma)
@@ -1018,7 +1115,7 @@ def gluon_mm_mxfp8_gfx950(
     # ping-pong schedule and wait distances are unchanged. Only these first two
     # K tiles can start below the shifted K origin; asynchronous scale copies
     # are limited to EVEN_K, where no shift exists.
-    _copy_k_tile(
+    _walk_copy(
         smem_b_left.index(0),
         b_base,
         b_off_left,
@@ -1031,9 +1128,14 @@ def gluon_mm_mxfp8_gfx950(
         FP32_SCALES,
         FULL_K_TILES,
         ALIGNED_VALUES,
+        desc_b,
+        start_b,
+        DESC_WALK,
     )
     if ASYNC_SCALES:
-        async_copy.buffer_load_to_shared(smem_bs, bs_base, bs_pair_copy_offsets)
+        _walk_scale_copy(
+            smem_bs, bs_base, bs_pair_copy_offsets, desc_bs, start_bs, DESC_WALK
+        )
     if FP32_B_PRELOAD:
         weight_copy_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
         weight_groups = gl.arange(0, FP32_B_PRELOAD_GROUPS, weight_copy_layout)
@@ -1045,7 +1147,7 @@ def gluon_mm_mxfp8_gfx950(
             mask=weight_groups < K // 128,
         )
     async_copy.commit_group()
-    _copy_k_tile(
+    _walk_copy(
         smem_a_top.index(0),
         a_base,
         a_off_top,
@@ -1058,12 +1160,17 @@ def gluon_mm_mxfp8_gfx950(
         FP32_SCALES,
         FULL_K_TILES,
         ALIGNED_VALUES,
+        desc_a,
+        start_a,
+        DESC_WALK,
     )
     if ASYNC_A_SCALES:
-        async_copy.buffer_load_to_shared(smem_as_top.index(0), as_base, as_copy_top)
+        _walk_scale_copy(
+            smem_as_top.index(0), as_base, as_copy_top, desc_as, start_as, DESC_WALK
+        )
     async_copy.commit_group()
     if FP32_SCALES:
-        _copy_k_tile(
+        _walk_copy(
             smem_b_right.index(0),
             b_base + b_right_delta,
             b_off_right,
@@ -1076,6 +1183,9 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_b,
+            start_b + b_right_delta,
+            DESC_WALK,
         )
         if FP32_B_PRELOAD:
             async_copy.buffer_load_to_shared(
@@ -1086,7 +1196,7 @@ def gluon_mm_mxfp8_gfx950(
             )
         async_copy.commit_group()
 
-        _copy_k_tile(
+        _walk_copy(
             smem_a_bot.index(0),
             a_base + a_bot_delta,
             a_off_bot,
@@ -1099,14 +1209,22 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_a,
+            start_a + a_bot_delta,
+            DESC_WALK,
         )
         if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(0), as_base + as_bot_delta, as_copy_bot
+            _walk_scale_copy(
+                smem_as_bot.index(0),
+                as_base + as_bot_delta,
+                as_copy_bot,
+                desc_as,
+                start_as + as_bot_delta,
+                DESC_WALK,
             )
         async_copy.commit_group()
     else:
-        _copy_k_tile(
+        _walk_copy(
             smem_a_bot.index(0),
             a_base + a_bot_delta,
             a_off_bot,
@@ -1119,13 +1237,21 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_a,
+            start_a + a_bot_delta,
+            DESC_WALK,
         )
         if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(0), as_base + as_bot_delta, as_copy_bot
+            _walk_scale_copy(
+                smem_as_bot.index(0),
+                as_base + as_bot_delta,
+                as_copy_bot,
+                desc_as,
+                start_as + as_bot_delta,
+                DESC_WALK,
             )
         async_copy.commit_group()
-        _copy_k_tile(
+        _walk_copy(
             smem_b_right.index(0),
             b_base + b_right_delta,
             b_off_right,
@@ -1138,10 +1264,13 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_b,
+            start_b + b_right_delta,
+            DESC_WALK,
         )
         async_copy.commit_group()
 
-    _copy_k_tile(
+    _walk_copy(
         smem_b_left.index(1),
         b_base + b_next_k,
         b_off_left,
@@ -1154,9 +1283,12 @@ def gluon_mm_mxfp8_gfx950(
         FP32_SCALES,
         FULL_K_TILES,
         ALIGNED_VALUES,
+        desc_b,
+        start_b + b_next_k,
+        DESC_WALK,
     )
     async_copy.commit_group()
-    _copy_k_tile(
+    _walk_copy(
         smem_a_top.index(1),
         a_base + a_next_k,
         a_off_top,
@@ -1169,14 +1301,22 @@ def gluon_mm_mxfp8_gfx950(
         FP32_SCALES,
         FULL_K_TILES,
         ALIGNED_VALUES,
+        desc_a,
+        start_a + a_next_k,
+        DESC_WALK,
     )
     if ASYNC_A_SCALES:
-        async_copy.buffer_load_to_shared(
-            smem_as_top.index(1), as_base + as_next_k, as_copy_top
+        _walk_scale_copy(
+            smem_as_top.index(1),
+            as_base + as_next_k,
+            as_copy_top,
+            desc_as,
+            start_as + as_next_k,
+            DESC_WALK,
         )
     async_copy.commit_group()
     if FP32_SCALES:
-        _copy_k_tile(
+        _walk_copy(
             smem_b_right.index(1),
             b_base + b_right_delta + b_next_k,
             b_off_right,
@@ -1189,10 +1329,13 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_b,
+            start_b + b_right_delta + b_next_k,
+            DESC_WALK,
         )
         async_copy.commit_group()
 
-        _copy_k_tile(
+        _walk_copy(
             smem_a_bot.index(1),
             a_base + a_bot_delta + a_next_k,
             a_off_bot,
@@ -1205,14 +1348,22 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_a,
+            start_a + a_bot_delta + a_next_k,
+            DESC_WALK,
         )
         if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(1), as_base + as_bot_delta + as_next_k, as_copy_bot
+            _walk_scale_copy(
+                smem_as_bot.index(1),
+                as_base + as_bot_delta + as_next_k,
+                as_copy_bot,
+                desc_as,
+                start_as + as_bot_delta + as_next_k,
+                DESC_WALK,
             )
         async_copy.commit_group()
     else:
-        _copy_k_tile(
+        _walk_copy(
             smem_a_bot.index(1),
             a_base + a_bot_delta + a_next_k,
             a_off_bot,
@@ -1225,13 +1376,21 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_a,
+            start_a + a_bot_delta + a_next_k,
+            DESC_WALK,
         )
         if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(1), as_base + as_bot_delta + as_next_k, as_copy_bot
+            _walk_scale_copy(
+                smem_as_bot.index(1),
+                as_base + as_bot_delta + as_next_k,
+                as_copy_bot,
+                desc_as,
+                start_as + as_bot_delta + as_next_k,
+                DESC_WALK,
             )
         async_copy.commit_group()
-        _copy_k_tile(
+        _walk_copy(
             smem_b_right.index(1),
             b_base + b_right_delta + b_next_k,
             b_off_right,
@@ -1244,6 +1403,9 @@ def gluon_mm_mxfp8_gfx950(
             FP32_SCALES,
             FULL_K_TILES,
             ALIGNED_VALUES,
+            desc_b,
+            start_b + b_right_delta + b_next_k,
+            DESC_WALK,
         )
         async_copy.commit_group()
 
@@ -1300,6 +1462,12 @@ def gluon_mm_mxfp8_gfx950(
         bs_right = bs_left
 
     for _ in tl.range(0, iterations - 2, 2):
+        # This iteration's K positions (DESC_WALK's scalar offsets): the
+        # walk's base pointers less the descriptors' bases.
+        walk_a = (k_group * SCALE_GROUP + 2 * BLOCK_K) * stride_ak
+        walk_b = (k_group * SCALE_GROUP + 2 * BLOCK_K) * b_kstep
+        walk_as = k_group * stride_ask
+        walk_bs = k_group * stride_bsk
         for phase in tl.range(0, 4 if FP32_SCALES else 1, loop_unroll_factor=1):
             if not FP32_SCALES or phase == 0:
                 async_copy.wait_group(5)
@@ -1342,7 +1510,7 @@ def gluon_mm_mxfp8_gfx950(
                                 EVEN_K,
                                 CHANNEL_SCALES,
                             )
-                    _copy_k_tile(
+                    _walk_copy(
                         smem_b_left.index(0),
                         b_base,
                         b_off_left,
@@ -1355,12 +1523,18 @@ def gluon_mm_mxfp8_gfx950(
                         FP32_SCALES,
                         FULL_K_TILES,
                         ALIGNED_VALUES,
+                        desc_b,
+                        walk_b,
+                        DESC_WALK,
                     )
                     if ASYNC_SCALES:
-                        async_copy.buffer_load_to_shared(
+                        _walk_scale_copy(
                             smem_bs,
                             bs_base + 2 * bs_next_k,
                             bs_pair_copy_offsets,
+                            desc_bs,
+                            walk_bs + 2 * bs_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1410,7 +1584,7 @@ def gluon_mm_mxfp8_gfx950(
                                 EVEN_K,
                                 CHANNEL_SCALES,
                             )
-                    _copy_k_tile(
+                    _walk_copy(
                         smem_a_top.index(0),
                         a_base,
                         a_off_top,
@@ -1423,12 +1597,18 @@ def gluon_mm_mxfp8_gfx950(
                         FP32_SCALES,
                         FULL_K_TILES,
                         ALIGNED_VALUES,
+                        desc_a,
+                        walk_a,
+                        DESC_WALK,
                     )
                     if ASYNC_A_SCALES:
-                        async_copy.buffer_load_to_shared(
+                        _walk_scale_copy(
                             smem_as_top.index(0),
                             as_base + 2 * as_next_k,
                             as_copy_top,
+                            desc_as,
+                            walk_as + 2 * as_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1457,7 +1637,7 @@ def gluon_mm_mxfp8_gfx950(
                             CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_b_right.index(0),
                             b_base + b_right_delta,
                             b_off_right,
@@ -1470,9 +1650,12 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_b,
+                            walk_b + b_right_delta,
+                            DESC_WALK,
                         )
                     else:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_a_bot.index(0),
                             a_base + a_bot_delta,
                             a_off_bot,
@@ -1485,12 +1668,18 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_a,
+                            walk_a + a_bot_delta,
+                            DESC_WALK,
                         )
                     if ASYNC_SCALES:
-                        async_copy.buffer_load_to_shared(
+                        _walk_scale_copy(
                             smem_as_bot.index(0),
                             as_base + as_bot_delta + 2 * as_next_k,
                             as_copy_bot,
+                            desc_as,
+                            walk_as + as_bot_delta + 2 * as_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1525,7 +1714,7 @@ def gluon_mm_mxfp8_gfx950(
                             CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_a_bot.index(0),
                             a_base + a_bot_delta,
                             a_off_bot,
@@ -1538,6 +1727,9 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_a,
+                            walk_a + a_bot_delta,
+                            DESC_WALK,
                         )
                         if FP32_A_STAGING:
                             async_copy.buffer_load_to_shared(
@@ -1546,7 +1738,7 @@ def gluon_mm_mxfp8_gfx950(
                                 as_copy_bot,
                             )
                     else:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_b_right.index(0),
                             b_base + b_right_delta,
                             b_off_right,
@@ -1559,6 +1751,9 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_b,
+                            walk_b + b_right_delta,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1604,7 +1799,7 @@ def gluon_mm_mxfp8_gfx950(
                                 EVEN_K,
                                 CHANNEL_SCALES,
                             )
-                    _copy_k_tile(
+                    _walk_copy(
                         smem_b_left.index(1),
                         b_base + b_next_k,
                         b_off_left,
@@ -1617,6 +1812,9 @@ def gluon_mm_mxfp8_gfx950(
                         FP32_SCALES,
                         FULL_K_TILES,
                         ALIGNED_VALUES,
+                        desc_b,
+                        walk_b + b_next_k,
+                        DESC_WALK,
                     )
                     async_copy.commit_group()
 
@@ -1666,7 +1864,7 @@ def gluon_mm_mxfp8_gfx950(
                                 EVEN_K,
                                 CHANNEL_SCALES,
                             )
-                    _copy_k_tile(
+                    _walk_copy(
                         smem_a_top.index(1),
                         a_base + a_next_k,
                         a_off_top,
@@ -1679,12 +1877,18 @@ def gluon_mm_mxfp8_gfx950(
                         FP32_SCALES,
                         FULL_K_TILES,
                         ALIGNED_VALUES,
+                        desc_a,
+                        walk_a + a_next_k,
+                        DESC_WALK,
                     )
                     if ASYNC_A_SCALES:
-                        async_copy.buffer_load_to_shared(
+                        _walk_scale_copy(
                             smem_as_top.index(1),
                             as_base + 3 * as_next_k,
                             as_copy_top,
+                            desc_as,
+                            walk_as + 3 * as_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1713,7 +1917,7 @@ def gluon_mm_mxfp8_gfx950(
                             CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_b_right.index(1),
                             b_base + b_right_delta + b_next_k,
                             b_off_right,
@@ -1726,9 +1930,12 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_b,
+                            walk_b + b_right_delta + b_next_k,
+                            DESC_WALK,
                         )
                     else:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_a_bot.index(1),
                             a_base + a_bot_delta + a_next_k,
                             a_off_bot,
@@ -1741,12 +1948,18 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_a,
+                            walk_a + a_bot_delta + a_next_k,
+                            DESC_WALK,
                         )
                     if ASYNC_SCALES:
-                        async_copy.buffer_load_to_shared(
+                        _walk_scale_copy(
                             smem_as_bot.index(1),
                             as_base + as_bot_delta + 3 * as_next_k,
                             as_copy_bot,
+                            desc_as,
+                            walk_as + as_bot_delta + 3 * as_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
 
@@ -1793,7 +2006,7 @@ def gluon_mm_mxfp8_gfx950(
                             CHANNEL_SCALES,
                         )
                     if FP32_SCALES:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_a_bot.index(1),
                             a_base + a_bot_delta + a_next_k,
                             a_off_bot,
@@ -1806,6 +2019,9 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_a,
+                            walk_a + a_bot_delta + a_next_k,
+                            DESC_WALK,
                         )
                         if FP32_A_STAGING:
                             async_copy.buffer_load_to_shared(
@@ -1814,7 +2030,7 @@ def gluon_mm_mxfp8_gfx950(
                                 as_copy_bot,
                             )
                     else:
-                        _copy_k_tile(
+                        _walk_copy(
                             smem_b_right.index(1),
                             b_base + b_right_delta + b_next_k,
                             b_off_right,
@@ -1827,6 +2043,9 @@ def gluon_mm_mxfp8_gfx950(
                             FP32_SCALES,
                             FULL_K_TILES,
                             ALIGNED_VALUES,
+                            desc_b,
+                            walk_b + b_right_delta + b_next_k,
+                            DESC_WALK,
                         )
                     async_copy.commit_group()
                     a_base += 2 * a_next_k
@@ -2857,6 +3076,7 @@ def _launch_pipeline_fp32_or_native(
             else {}
         ),
         **({"B_PRESHUFFLED": True} if b_preshuffled else {}),
+        **({} if MXFP8_DESC_WALK else {"DESC_WALK_ALLOWED": False}),
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),

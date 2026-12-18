@@ -210,6 +210,76 @@ def test_mxfp8_gemm_preshuffled_weight_is_bitwise_the_row_major_weight(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+# DeepSeek V4.1 DEP8 projections (N, K) at Mix-pass rows, where the served
+# tile is 256x256 unsplit: wq_a_wkv, wq_b, wo_b, the indexer's wq_b, Engram
+# wkv, the shared expert's gate_up and down, DSpark's context_wkv and
+# main_proj.
+DESC_WALK_SHAPES = [
+    (1792, 5120),
+    (32768, 1280),
+    (5120, 8192),
+    (4096, 1280),
+    (25600, 6144),
+    (4608, 5120),
+    (5120, 2304),
+    (1536, 5120),
+    (5120, 15360),
+]
+
+
+@pytest.mark.parametrize("m", [8192, 16384, 22408, 32768])
+@pytest.mark.parametrize("n,k", DESC_WALK_SHAPES)
+def test_mxfp8_gemm_descriptor_walk_is_bitwise_the_pointer_walk(
+    monkeypatch, m: int, n: int, k: int
+) -> None:
+    # The 256x256 tile copies its K tiles through buffer descriptors with
+    # the K position in the scalar offset: the same bytes reach the same LDS
+    # tiles, so the output is bitwise the base-pointer walk's.
+    assert mxfp8_mm._native_launch_config(m, n, k) == (256, 256, 1)
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", False)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,splits",
+    [
+        # Split K (each split's walk starts past K 0), a ragged last row and
+        # column tile, and fewer rows and columns than the tile.
+        (2048, 5120, 8192, 2),
+        (1531, 1296, 2304, 1),
+        (37, 208, 1280, 1),
+    ],
+)
+def test_mxfp8_gemm_descriptor_walk_edges_are_bitwise_the_pointer_walk(
+    monkeypatch, m: int, n: int, k: int, splits: int
+) -> None:
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
+    )
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", False)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 @pytest.mark.parametrize(
     "m,n,k",
     [
