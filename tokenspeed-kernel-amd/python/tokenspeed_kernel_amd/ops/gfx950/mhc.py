@@ -1323,6 +1323,10 @@ _MIXES_SMALL = (64, 4)
 _MIXES_LARGE = (256, 8)
 _MIXES_BLOCK_K = 64
 _MIXES_REDUCE_WARPS = 4
+# Decode-sized mixes (up to 1,024 tokens) with the K-tile and split counts
+# compiled in and their loops unrolled ("1"), or as runtime loops ("0",
+# default); read at import (a benchmark switch: both are bit for bit equal).
+_MIXES_UNROLL = os.environ.get("TOKENSPEED_MHC_MIXES_UNROLL", "0") == "1"
 
 
 def _mhc_mixes_project_metadata(grid, kernel, args):
@@ -1371,7 +1375,10 @@ def gluon_mhc_mixes_project_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    TILES: gl.constexpr = 0,
 ):
+    # TILES > 0: tiles_per_split is TILES, and the K loop is unrolled (the
+    # same tiles in the same order, so the same partials bit for bit).
     split = gl.program_id(0)
     row_block = gl.program_id(1)
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -1420,25 +1427,46 @@ def gluon_mhc_mixes_project_gfx950(
     # select instructions.
     x = cdna4.buffer_load(residual, a_offsets, mask=a_mask)
     w = cdna4.buffer_load(fn, w_offsets, mask=w_mask)
-    for tile in range(tiles_per_split):
-        # Prefetch the next tile before consuming this one; the final
-        # iteration's prefetch is masked off.
-        more = tile + 1 < tiles_per_split
-        next_offset = (tile + 1) * BLOCK_K
-        x_next = cdna4.buffer_load(
-            residual, a_offsets + next_offset, mask=a_mask & more
-        )
-        w_next = cdna4.buffer_load(fn, w_offsets + next_offset, mask=w_mask & more)
-        hi, mid, lo = _mhc_mixes_split_weight(w)
-        w_shared.index(0).store(lo)
-        w_shared.index(1).store(mid)
-        w_shared.index(2).store(hi)
-        x_fp32 = x.to(gl.float32)
-        square_sum += gl.sum(x_fp32 * x_fp32, axis=1)
-        for term in gl.static_range(3):
-            acc = cdna4.mfma(x, w_shared.index(term).load(b_layout), acc)
-        x = x_next
-        w = w_next
+    if TILES > 0:
+        for tile in gl.static_range(TILES):
+            # The loop below, unrolled: the last tile prefetches nothing.
+            if tile + 1 < TILES:
+                next_offset = (tile + 1) * BLOCK_K
+                x_next = cdna4.buffer_load(
+                    residual, a_offsets + next_offset, mask=a_mask
+                )
+                w_next = cdna4.buffer_load(fn, w_offsets + next_offset, mask=w_mask)
+            hi, mid, lo = _mhc_mixes_split_weight(w)
+            w_shared.index(0).store(lo)
+            w_shared.index(1).store(mid)
+            w_shared.index(2).store(hi)
+            x_fp32 = x.to(gl.float32)
+            square_sum += gl.sum(x_fp32 * x_fp32, axis=1)
+            for term in gl.static_range(3):
+                acc = cdna4.mfma(x, w_shared.index(term).load(b_layout), acc)
+            if tile + 1 < TILES:
+                x = x_next
+                w = w_next
+    else:
+        for tile in range(tiles_per_split):
+            # Prefetch the next tile before consuming this one; the final
+            # iteration's prefetch is masked off.
+            more = tile + 1 < tiles_per_split
+            next_offset = (tile + 1) * BLOCK_K
+            x_next = cdna4.buffer_load(
+                residual, a_offsets + next_offset, mask=a_mask & more
+            )
+            w_next = cdna4.buffer_load(fn, w_offsets + next_offset, mask=w_mask & more)
+            hi, mid, lo = _mhc_mixes_split_weight(w)
+            w_shared.index(0).store(lo)
+            w_shared.index(1).store(mid)
+            w_shared.index(2).store(hi)
+            x_fp32 = x.to(gl.float32)
+            square_sum += gl.sum(x_fp32 * x_fp32, axis=1)
+            for term in gl.static_range(3):
+                acc = cdna4.mfma(x, w_shared.index(term).load(b_layout), acc)
+            x = x_next
+            w = w_next
 
     out_rows = row_block * BLOCK_M + gl.arange(
         0, BLOCK_M, layout=gl.SliceLayout(1, mfma_layout)
@@ -1495,6 +1523,7 @@ def gluon_mhc_mixes_reduce_gfx950(
     SPLIT_LANES: gl.constexpr,
     SPLIT_WARPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    N_SPLITS: gl.constexpr = 0,
 ):
     # Sixteen lanes own one 4x4 element each of a token's coefficients; split
     # partials spread over registers, lane groups and waves. After the split
@@ -1536,13 +1565,24 @@ def gluon_mhc_mixes_reduce_gfx950(
     head = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
     comb = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
     squares = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
-    for split_start in range(0, n_splits, SPLIT_BLOCK):
-        split = (split_start + splits)[:, None, None, None]
-        live = (split < n_splits) & token_live
-        row = split * num_tokens + tokens[None, :, None, None]
-        head += gl.load(projection + row * 24 + matrix, mask=live, other=0.0)
-        comb += gl.load(projection + row * 24 + 8 + matrix, mask=live, other=0.0)
-        squares += gl.load(square_sum + row + matrix * 0, mask=live, other=0.0)
+    if N_SPLITS > 0:
+        # n_splits is N_SPLITS and the split loop is unrolled: the same
+        # partials added to the same slots in the same order, bit for bit.
+        for split_start in gl.static_range(0, N_SPLITS, SPLIT_BLOCK):
+            split = (split_start + splits)[:, None, None, None]
+            live = (split < N_SPLITS) & token_live
+            row = split * num_tokens + tokens[None, :, None, None]
+            head += gl.load(projection + row * 24 + matrix, mask=live, other=0.0)
+            comb += gl.load(projection + row * 24 + 8 + matrix, mask=live, other=0.0)
+            squares += gl.load(square_sum + row + matrix * 0, mask=live, other=0.0)
+    else:
+        for split_start in range(0, n_splits, SPLIT_BLOCK):
+            split = (split_start + splits)[:, None, None, None]
+            live = (split < n_splits) & token_live
+            row = split * num_tokens + tokens[None, :, None, None]
+            head += gl.load(projection + row * 24 + matrix, mask=live, other=0.0)
+            comb += gl.load(projection + row * 24 + 8 + matrix, mask=live, other=0.0)
+            squares += gl.load(square_sum + row + matrix * 0, mask=live, other=0.0)
     head = gl.sum(head, axis=0)
     comb = gl.sum(comb, axis=0)
     inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
@@ -1622,10 +1662,12 @@ def _launch_mhc_mixes_project(
     block_m: int,
     num_warps: int,
     splits: int,
+    unroll: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split-K projection partials ``[splits, T, 24]`` and squared sums
     ``[splits, T]`` of contiguous BF16 streams ``[T, 4, H]`` (T > 0), with
-    ``splits`` dividing the 64-wide K tiles."""
+    ``splits`` dividing the 64-wide K tiles; ``unroll`` unrolls the K loop
+    (the same partials, bit for bit)."""
     tokens, _, hidden_size = residual.shape
     k = 4 * hidden_size
     k_tiles = k // _MIXES_BLOCK_K
@@ -1643,6 +1685,7 @@ def _launch_mhc_mixes_project(
         BLOCK_M=block_m,
         BLOCK_K=_MIXES_BLOCK_K,
         NUM_WARPS=num_warps,
+        TILES=k_tiles // splits if unroll else 0,
         num_warps=num_warps,
         # Interleaving the four-wave tile's MFMAs with the next K tile's loads
         # makes it faster from 65 to 1024 tokens.
@@ -1659,6 +1702,7 @@ def launch_gluon_mhc_mixes_gfx950(
     rms_eps: float,
     hc_eps: float,
     sinkhorn_iters: int,
+    unroll: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute hc=4 mHC pre/post/combination coefficients on gfx950.
 
@@ -1670,6 +1714,10 @@ def launch_gluon_mhc_mixes_gfx950(
         rms_eps: Epsilon of the residual RMS normalization.
         hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
         sinkhorn_iters: Positive number of Sinkhorn iterations.
+        unroll: Up to 1,024 tokens, compile the K-tile and split counts in
+            and unroll the projection's K loop and the reduction's split
+            loop (the same sums in the same order, bit for bit); ``None``
+            takes ``_MIXES_UNROLL`` (``TOKENSPEED_MHC_MIXES_UNROLL``).
 
     Returns:
         FP32 pre ``[T, 4]``, post ``[T, 4]`` and combination ``[T, 4, 4]``
@@ -1687,8 +1735,9 @@ def launch_gluon_mhc_mixes_gfx950(
     comb = torch.empty((tokens, 4, 4), device=device, dtype=torch.float32)
     if tokens == 0:
         return pre, post, comb
+    unroll = (_MIXES_UNROLL if unroll is None else unroll) and tokens <= 1024
     projection, square_sum = _launch_mhc_mixes_project(
-        residual, weight, *_mhc_mixes_config(tokens, k // _MIXES_BLOCK_K)
+        residual, weight, *_mhc_mixes_config(tokens, k // _MIXES_BLOCK_K), unroll
     )
     splits = projection.shape[0]
     # Splits sit in registers for prefill, and also spread over lanes (and
@@ -1718,6 +1767,7 @@ def launch_gluon_mhc_mixes_gfx950(
         SPLIT_LANES=split_lanes,
         SPLIT_WARPS=split_warps,
         NUM_WARPS=_MIXES_REDUCE_WARPS,
+        N_SPLITS=splits if unroll else 0,
         num_warps=_MIXES_REDUCE_WARPS,
     )
     return pre, post, comb

@@ -73,6 +73,19 @@ def test_gluon_mhc_mixes_matches_reference(tokens: int, hidden: int) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "tokens", [1, 6, 64, 129, 256, 257, 384, 450, 504, 592, 600, 768, 1024]
+)
+def test_gluon_mhc_mixes_unrolled_loops_match_bitwise(tokens: int) -> None:
+    """TOKENSPEED_MHC_MIXES_UNROLL: the decode mixes with the K-tile and split
+    counts compiled in (unrolled loops) equal the runtime loops bit for bit."""
+    args = _mixes_args(tokens, 5120, seed=tokens + 11)
+    unrolled = mhc.launch_gluon_mhc_mixes_gfx950(*args, unroll=True)
+    looped = mhc.launch_gluon_mhc_mixes_gfx950(*args, unroll=False)
+    for actual, expected in zip(unrolled, looped, strict=True):
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
 def test_mhc_mixes_graph_replay_matches_eager() -> None:
     args = _mixes_args(32, 5120, seed=7)
     residual = args[0]
