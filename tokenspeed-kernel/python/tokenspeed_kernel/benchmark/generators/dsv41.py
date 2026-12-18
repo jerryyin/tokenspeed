@@ -82,7 +82,10 @@ _ROW_DIMS = {
 # The selected attention's cache rows: the checkpoint's V4.1 rows, or E4M3
 # rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format; the gfx950 FP8
 # mode reads them in place) for the SWA and global caches alike.
-_SELECTED_CACHE_FORMATS = {"v41": ("swa", "global"), "e4m3": ("swa_e4m3", "global_e4m3")}
+_SELECTED_CACHE_FORMATS = {
+    "v41": ("swa", "global"),
+    "e4m3": ("swa_e4m3", "global_e4m3"),
+}
 # Rows quantized per cache_scatter launch while filling a cache.
 _FILL_CHUNK_ROWS = 1 << 16
 # The backend's decode indexer tile and score tile.
@@ -382,9 +385,7 @@ def _with_selected_kernel(
     def invoke_held() -> object:
         with use_selected_waves(kind != "default"), use_selected_fp8(
             kind == "fp8"
-        ), use_selected_fp8_early_loads(
-            fp8_early_loads
-        ), use_selected_fp8_branch_dma(
+        ), use_selected_fp8_early_loads(fp8_early_loads), use_selected_fp8_branch_dma(
             fp8_branch_dma
         ):
             return invoke()
@@ -430,6 +431,11 @@ def prepare_dsv41_selected_attention(
     ``"fused"`` calls ``dsv41_selected_attention_qo_rope`` (the default),
     whose attention rotates the query in its prologue; the case's
     registration names that op's kernel.
+    ``out_group32`` (boolean, default false; with ``query_rope`` ``"fused"``)
+    calls ``dsv41.selected_attention_qo_rope`` with an ``out_group32``
+    destination: the output as the FP8 wo_a's group-32 E4M3 codes and UE8M0
+    bytes (``TOKENSPEED_DSV41_WO_A_FP8``), written in the kernel's epilogue
+    where it can, else quantized after it, as the model's call runs.
     """
 
     config = _resolve_config(request)
@@ -477,6 +483,11 @@ def prepare_dsv41_selected_attention(
         raise _invalid(
             "DSV4.1 query_rope must be 'separate' or 'fused', with output_rope"
         )
+    out_group32 = parameters.get("out_group32", False)
+    if not isinstance(out_group32, bool) or (out_group32 and query_rope != "fused"):
+        raise _invalid(
+            "DSV4.1 out_group32 must be a boolean, true only with query_rope 'fused'"
+        )
     cache_format = parameters.get("cache_format", "v41")
     if cache_format not in _SELECTED_CACHE_FORMATS or (
         cache_format != "v41" and selected_kernel != "fp8"
@@ -491,9 +502,11 @@ def prepare_dsv41_selected_attention(
         (
             "dsv41_selected_attention_qo_rope"
             if query_rope == "fused"
-            else "dsv41_selected_attention_rope"
-            if output_rope
-            else "dsv41_selected_attention"
+            else (
+                "dsv41_selected_attention_rope"
+                if output_rope
+                else "dsv41_selected_attention"
+            )
         ),
         {"x": torch.bfloat16},
         {} if output_rope else {"flashmla_eligible": False},
@@ -602,6 +615,39 @@ def prepare_dsv41_selected_attention(
                 )
 
             invoke_rope = invoke_fused if query_rope == "fused" else invoke_separate
+            if out_group32:
+                group32 = (
+                    torch.empty(
+                        (q.shape[0], q.shape[1] * _HEAD_DIM),
+                        dtype=torch.float8_e4m3fn,
+                        device=q.device,
+                    ),
+                    torch.empty(
+                        (q.shape[0], q.shape[1] * _HEAD_DIM // 32),
+                        dtype=torch.uint8,
+                        device=q.device,
+                    ),
+                )
+
+                def invoke_rope() -> object:
+                    return dsv41.selected_attention_qo_rope(
+                        q,
+                        swa_cache,
+                        swa_slots,
+                        swa_lens,
+                        global_cache,
+                        global_slots,
+                        global_lens,
+                        attn_sink,
+                        config.softmax_scale,
+                        None,
+                        None,
+                        None,
+                        positions,
+                        query_cos_sin,
+                        rope_cos_sin,
+                        out_group32=group32,
+                    )
 
     def invoke() -> object:
         return kernel(
@@ -639,6 +685,7 @@ def prepare_dsv41_selected_attention(
             "compress_ratio": ratio,
             "output_rope": output_rope,
             "query_rope": query_rope,
+            **({"out_group32": True} if out_group32 else {}),
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
             "cache_format": cache_format,
@@ -767,6 +814,11 @@ def _prefill_requests_case(
     qo_rope = request.parameters.get("qo_rope")
     if qo_rope not in (None, "separate", "fused"):
         raise _invalid("DSV4.1 qo_rope must be 'separate' or 'fused'")
+    out_group32 = request.parameters.get("out_group32", False)
+    if not isinstance(out_group32, bool) or (out_group32 and qo_rope != "fused"):
+        raise _invalid(
+            "DSV4.1 out_group32 must be a boolean, true only with qo_rope 'fused'"
+        )
     width = config.swa_window + (config.index_topk if ratio else 0)
     spec, _ = _select(
         request,
@@ -852,6 +904,29 @@ def _prefill_requests_case(
                 plain()
                 return dsv41.rope_inplace(out, positions, out_cos_sin, None)
 
+        elif out_group32:
+            # The FP8 wo_a's input (TOKENSPEED_DSV41_WO_A_FP8): group-32
+            # E4M3 codes and UE8M0 bytes in place of the BF16 rows.
+            group32 = (
+                torch.empty(
+                    (tokens, q.shape[1] * _HEAD_DIM),
+                    dtype=torch.float8_e4m3fn,
+                    device=q.device,
+                ),
+                torch.empty(
+                    (tokens, q.shape[1] * _HEAD_DIM // 32),
+                    dtype=torch.uint8,
+                    device=q.device,
+                ),
+            )
+
+            def attend() -> object:
+                return dsv41.selected_attention_qo_rope(
+                    q, None, None, None, None, None, None, attn_sink,
+                    config.softmax_scale, None, kv, indices, positions,
+                    query_cos_sin, out_cos_sin, out_group32=group32,
+                )  # fmt: skip
+
         else:
 
             def attend() -> object:
@@ -878,6 +953,7 @@ def _prefill_requests_case(
             "kv_dtype": kv_dtype,
             "selection": selection,
             "qo_rope": qo_rope,
+            **({"out_group32": True} if out_group32 else {}),
             "workspace_rows": rows,
         },
         validation=None,
@@ -988,7 +1064,9 @@ def prepare_dsv41_cache_insert(
     generator = _generator(request.seed)
     cache = torch.zeros(
         pages * page_stride, dtype=torch.uint8, device="cuda"
-    ).as_strided((pages, _PAGE_ROWS, _ROW_BYTES[fmt]), (page_stride, _ROW_BYTES[fmt], 1))
+    ).as_strided(
+        (pages, _PAGE_ROWS, _ROW_BYTES[fmt]), (page_stride, _ROW_BYTES[fmt], 1)
+    )
     # Page 0 is the null page; the rows land on distinct slots of the rest.
     order = 1 + torch.randperm(pages - 1, device="cuda", generator=generator)
     logical = torch.arange(rows, dtype=torch.int64, device="cuda")
@@ -1001,9 +1079,7 @@ def prepare_dsv41_cache_insert(
         spec, _ = _select(
             request, platform, "dsv41_swa_rope_scatter", {"x": torch.bfloat16}, {}
         )
-        positions = torch.randint(
-            0, 65536, (rows,), device="cuda", generator=generator
-        )
+        positions = torch.randint(0, 65536, (rows,), device="cuda", generator=generator)
         rope = _randn((65536, 64), generator=generator, dtype=torch.float32)
         weight = _randn((_HEAD_DIM,), generator=generator)
 
@@ -1021,9 +1097,7 @@ def prepare_dsv41_cache_insert(
             {},
         )
         q = _randn((rows, config.local_heads, _HEAD_DIM), generator=generator)
-        positions = torch.randint(
-            0, 65536, (rows,), device="cuda", generator=generator
-        )
+        positions = torch.randint(0, 65536, (rows,), device="cuda", generator=generator)
         rope = _randn((65536, 64), generator=generator, dtype=torch.float32)
         weight = _randn((_HEAD_DIM,), generator=generator)
 
@@ -1171,7 +1245,9 @@ def _context_lengths(parameters: dict[str, Any], batch: int) -> list[int]:
         try:
             contexts = [int(c) for c in contexts.split(",")]
         except ValueError:
-            raise _invalid("DSV4.1 context_lengths must hold one positive integer a request")
+            raise _invalid(
+                "DSV4.1 context_lengths must hold one positive integer a request"
+            )
     if (
         not isinstance(contexts, (list, tuple))
         or len(contexts) != batch
@@ -1179,7 +1255,9 @@ def _context_lengths(parameters: dict[str, Any], batch: int) -> list[int]:
             not isinstance(c, int) or isinstance(c, bool) or c <= 0 for c in contexts
         )
     ):
-        raise _invalid("DSV4.1 context_lengths must hold one positive integer a request")
+        raise _invalid(
+            "DSV4.1 context_lengths must hold one positive integer a request"
+        )
     return list(contexts)
 
 

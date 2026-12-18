@@ -880,9 +880,10 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_buckets_cover_every_decode_bucket():
 
 def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     """wo_a's served BF16 sequence, the FP8 switch's (input quantize, grouped
-    GEMM, MXFP8 epilogue), its GEMM alone and its input quantize alone, one
-    case each at the DEP8 decode rows (graph replay) and the Mix rows
-    (eager), so a case filter can pick one row."""
+    GEMM, MXFP8 epilogue), its GEMM alone and its input quantize alone, and
+    the attention before it with BF16 rows or the FP8 wo_a's group-32 input
+    (out_group32), one case each at the DEP8 decode rows (graph replay) and
+    the Mix rows (eager), so a case filter can pick one row."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -894,6 +895,26 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     seen = set()
     for case in suite.cases:
         parameters = case.request.parameters
+        if case.request.family == "attention":
+            m = int(case.id.split("-m")[1].split("-")[0])
+            if m > 1024:
+                assert case.request.mode == "dsv41_dense_prefill"
+                assert parameters["qo_rope"] == "fused"
+                assert parameters["kv_dtype"] == "fp8"
+                tokens = sum(
+                    int(r.split(":")[1]) for r in parameters["requests"].split(",")
+                )
+                assert tokens == m
+            else:
+                assert case.request.mode == "dsv41_selected_attention"
+                assert parameters["query_rope"] == "fused"
+                assert parameters["selected_kernel"] == "fp8"
+                assert parameters["live_rows"] == parameters["query_rows"] == m
+            group32 = parameters.get("out_group32", False)
+            assert ("group32" in case.id) == group32
+            seen.add((m, "attn-group32" if group32 else "attn-bf16"))
+            assert (case.request.timing_mode == "eager") == (m > 1024)
+            continue
         m = parameters["M"]
         assert f"-m{m}-" in case.id
         assert (case.request.timing_mode == "eager") == (m > 1024)
@@ -919,7 +940,14 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     assert seen == {
         (m, s)
         for m in (450, 592, 22408, 32768)
-        for s in ("served-bf16", "fp8-gemm", "fp8-switch", "input-quant")
+        for s in (
+            "served-bf16",
+            "fp8-gemm",
+            "fp8-switch",
+            "input-quant",
+            "attn-bf16",
+            "attn-group32",
+        )
     }
 
 
