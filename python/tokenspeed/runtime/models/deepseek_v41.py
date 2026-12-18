@@ -2700,12 +2700,47 @@ class DeepseekV41Attention(nn.Module):
             and (self.head_dim, self.rotary_emb.dim) == (512, 64)
         )
 
+    def _wo_a_input_destination(self, q):
+        """The group-32 E4M3 codes ``[T, heads * 512]`` and UE8M0 bytes
+        ``[T, heads * 16]`` the attention writes for the FP8 wo_a
+        (``TOKENSPEED_DSV41_WO_A_FP8`` on CDNA, where the attention rotates
+        its output back), in place of the BF16 rows and their separate
+        quantize; None where the BF16 rows stay (no FP8 wo_a, padded heads,
+        head TP)."""
+        if (
+            not self.wo_a_fp8
+            or self.mapping.attn.head_tp_size != 1
+            or q.shape[1] != self.n_local_heads
+            or self._out_rope_cache(q) is None
+        ):
+            return None
+        width = q.shape[1] * q.shape[2]
+        return (
+            torch.empty(
+                (q.shape[0], width), dtype=torch.float8_e4m3fn, device=q.device
+            ),
+            torch.empty((q.shape[0], width // 32), dtype=torch.uint8, device=q.device),
+        )
+
     def _project_output(self, out, positions, reduce_output):
         """Project BF16 attention rows through wo_a and wo_b.
 
-        ``out`` is [T, local heads, 512].
+        ``out`` is [T, local heads, 512], or (head TP 1, FP8 wo_a) the
+        attention's group-32 E4M3 codes [T, local heads * 512] and UE8M0
+        bytes [T, local heads * 16] (``_wo_a_input_destination``).
         """
         weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
+        if isinstance(out, tuple):
+            # The attention wrote wo_a's input as quantize_fp8 would have.
+            codes, scales = out
+            tokens = codes.shape[0]
+            return self._project_fp8(
+                codes.view(tokens, self.n_local_groups, -1),
+                scales.view(tokens, self.n_local_groups, -1),
+                weight,
+                self.wo_a_scales,
+                None,
+            )
         target = None
         if self.mapping.attn.head_tp_size > 1:
             target = _all_reduce_output(
@@ -3295,6 +3330,14 @@ class DeepseekV41Attention(nn.Module):
             live = q.shape[0]
             scrub_padding_tail(live, handoff_codes, handoff_scales)
             fp8_out = handoff_codes[:live], handoff_scales[:live]
+        group32 = (
+            self._wo_a_input_destination(q)
+            if not fused_decode
+            and query_rope_cache is not None
+            and out_rope_cache is not None
+            and isinstance(backend, DeepseekV41AttentionBackend)
+            else None
+        )
         out = backend.forward_v41(
             q,
             swa,
@@ -3317,11 +3360,14 @@ class DeepseekV41Attention(nn.Module):
             key_rows=query_gather,
             fp8_out=fp8_out,
             **_query_rope_kwargs(query_rope_cache),
+            **({"out_group32": group32} if group32 is not None else {}),
         )
         if fp8_out is not None:
             return None
         if q.shape[0] == 0:
             return hidden_states[:0]
+        if group32 is not None:
+            return self._project_output(out, positions, reduce_output)
         if not fused_decode:
             return self._project_output(
                 out[:, : self.n_local_heads], positions, reduce_output

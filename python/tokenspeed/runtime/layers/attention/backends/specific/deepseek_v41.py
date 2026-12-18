@@ -3125,6 +3125,41 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         q,
         swa_kv,
         *,
+        out_group32: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """``_forward_v41``, the attention (its arguments and BF16 output
+        documented there), or with ``out_group32`` its output as the FP8
+        wo_a's input.
+
+        ``out_group32`` (contiguous E4M3 codes ``[T, Hlocal * 512]`` and uint8
+        UE8M0 bytes ``[T, Hlocal * 16]``; not with ``fused_decode_groups``)
+        receives ``quantize_fp8(out.reshape(T, -1), granularity="token_group",
+        group_size=32, scale_encoding="ue8m0")`` of the BF16 output ``out``
+        bit for bit, and is returned. The paged decode and E4M3 prefill
+        attentions write it in their epilogue where they can (the query RoPE
+        and the output's inverse RoPE in the kernel); every other path's BF16
+        output is quantized into it after the attention.
+        """
+        if out_group32 is None:
+            return self._forward_v41(q, swa_kv, out_group32=None, **kwargs)
+        if kwargs.get("fused_decode_groups") is not None or (
+            kwargs.get("fp8_out") is not None
+        ):
+            raise ValueError("A group-32 output excludes fused V4.1 attention")
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        result = self._forward_v41(q, swa_kv, out_group32=out_group32, **kwargs)
+        if isinstance(result, tuple):
+            return result
+        return dsv41.quantize_group32_into(result, out_group32)
+
+    def _forward_v41(
+        self,
+        q,
+        swa_kv,
+        *,
+        out_group32: tuple[torch.Tensor, torch.Tensor] | None,
         layer_id: int,
         positions,
         request_indices,
@@ -3281,12 +3316,18 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             extend_tokens = extend_window.positions.numel() if canonical else 0
             # The two windows cover every parent row, including holes that the
             # prefill child fills with zeros.
+            # A group-32 destination takes the children's slices of the
+            # canonical windows; other row maps fill BF16 rows, quantized
+            # into it after (forward_v41).
+            group32 = out_group32 if canonical else None
             if fp8_out is not None:
                 out = fp8_out
             elif fused_decode_groups is not None:
                 out = dsv41.allocate_fp8_output(
                     q.device, fused_decode_groups, n, zeroed=False
                 )
+            elif group32 is not None:
+                out = group32
             else:
                 out = torch.empty_like(q)
             for mode, rows in (
@@ -3317,10 +3358,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
                 # The prefill rows' BF16 attention writes its rows of out
                 # directly: a copy of [rows, heads, 512] BF16 otherwise, the
-                # largest device copy of a Mix pass.
+                # largest device copy of a Mix pass. A group-32 destination
+                # takes both children's rows in place (out_group32 below).
                 child_bf16_out = (
                     out[rows]
                     if fused_decode_groups is None
+                    and group32 is None
                     and mode.is_extend()
                     and isinstance(rows, slice)
                     else None
@@ -3350,12 +3393,20 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     fp8_out=child_out,
                     swa_prefix_snapshot=swa_prefix_snapshot,
                     query_rope_cache=query_rope_cache,
-                    **({} if child_bf16_out is None else {"bf16_out": child_bf16_out}),
+                    **(
+                        {"out_group32": (out[0][rows], out[1][rows])}
+                        if group32 is not None
+                        else (
+                            {}
+                            if child_bf16_out is None
+                            else {"bf16_out": child_bf16_out}
+                        )
+                    ),
                 )
                 if fused_decode_groups is not None:
                     if child_out is None:
                         dsv41.scatter_attention_output_fp8(out, rows, result)
-                elif not (
+                elif group32 is None and not (
                     child_bf16_out is not None
                     and result.data_ptr() == child_bf16_out.data_ptr()
                 ):
@@ -3522,6 +3573,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     positions,
                     query_rope_cache,
                     out_rope_cache,
+                    out_group32=out_group32,
                 )
             if out_rope_cache is not None:
                 return dsv41.selected_attention_rope(
@@ -3646,6 +3698,38 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and isinstance(layout.batches[0].query_rows, slice)
             and layout.batches[0].query_rows == slice(0, q.shape[0])
         )
+        batches = list(zip(layout.batches, layout.history_slots, strict=True))
+        # The E4M3 workspace serves the plain path only: the fused FP8-output
+        # kernel and the head exchange read the BF16 workspace.
+        fp8 = (
+            self._prefill_kv_fp8 is not None
+            and fused_decode_groups is None
+            and q.shape[1] % 64 == 0
+            and not (
+                canonical
+                and q.is_cuda
+                and index_process_group is None
+                and len(self.spec.attention_query_group) > 1
+            )
+        )
+        # The E4M3 kernel with both RoPEs writes a group-32 destination in its
+        # epilogue, a batch's slice of rows at a time; any other path returns
+        # BF16 rows for forward_v41 to quantize.
+        group32 = (
+            out_group32
+            if (
+                fp8
+                and query_rope_cache is not None
+                and out_rope_cache is not None
+                and key_rows is None
+                and len(self.spec.attention_query_group) == 1
+                and all(
+                    isinstance(batch.query_rows, slice) or batch.query_rows is None
+                    for batch in layout.batches
+                )
+            )
+            else None
+        )
         if fp8_out is not None:
             out = fp8_out
             if not canonical and not whole:
@@ -3665,22 +3749,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             out = dsv41.allocate_fp8_output(
                 q.device, fused_decode_groups, n, zeroed=True
             )
+        elif group32 is not None:
+            # Rows no batch writes read as quantized zeros.
+            out = group32
+            out[0].view(torch.uint8).zero_()
+            out[1].fill_(dsv41.group32_zero_scale_byte())
         else:
             out = torch.zeros_like(q)
-        batches = list(zip(layout.batches, layout.history_slots, strict=True))
-        # The E4M3 workspace serves the plain path only: the fused FP8-output
-        # kernel and the head exchange read the BF16 workspace.
-        fp8 = (
-            self._prefill_kv_fp8 is not None
-            and fused_decode_groups is None
-            and q.shape[1] % 64 == 0
-            and not (
-                canonical
-                and q.is_cuda
-                and index_process_group is None
-                and len(self.spec.attention_query_group) > 1
-            )
-        )
         if query_rope_cache is not None and (not fp8 or out_rope_cache is None):
             # Only the E4M3 prefill attention rotates q (and its output) inside.
             dsv41.rope_inplace(q, positions, query_rope_cache, None)
@@ -3708,9 +3783,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # another owner or batch, or the owner has written new global rows.
             workspace = self._prefill_kv[: batch.kv_rows]
             # Histories go to the attention's workspace: BF16, or E4M3.
-            histories = (
-                self._prefill_kv_fp8[: batch.kv_rows] if fp8 else workspace
-            )
+            histories = self._prefill_kv_fp8[: batch.kv_rows] if fp8 else workspace
             reuse = self._holds_prefill_histories(owner, batch)
             # Mark the workspace as holding this batch only once its histories
             # are complete.
@@ -3772,6 +3845,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 out[rows]
                 if out is not None
                 and fused_decode_groups is None
+                and group32 is None
                 and isinstance(rows, slice)
                 else None
             )
@@ -3859,6 +3933,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     query_rope_cache,
                     out_rope_cache,
                     out=output,
+                    **(
+                        {
+                            "out_group32": (
+                                group32
+                                if whole
+                                else (group32[0][rows], group32[1][rows])
+                            )
+                        }
+                        if group32 is not None
+                        else {}
+                    ),
                 )
             else:
                 result = dsv41.selected_attention(
@@ -3882,6 +3967,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 out = result
             elif fused_decode_groups is not None:
                 dsv41.scatter_attention_output_fp8(out, rows, result)
+            elif group32 is not None:
+                pass  # the kernel wrote the batch's rows of the destination
             elif output is None:
                 out[rows] = result
             del workspace, indices

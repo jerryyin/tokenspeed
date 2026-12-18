@@ -230,3 +230,58 @@ def test_rows_without_rotated_output_keep_the_inverse_rope_quantizer(monkeypatch
     out = torch.randn(3, HEADS, HEAD_DIM).bfloat16()
     assert attn._project_output(out, torch.arange(3), True).shape == (3, 3)
     assert calls == [GROUPS]
+
+
+@torch.inference_mode()
+def test_attention_group32_output_feeds_wo_a_without_a_quantize(monkeypatch):
+    """With the attention's group-32 output (``_wo_a_input_destination``,
+    written in its epilogue) wo_a reads those codes and bytes as they are:
+    no quantize and no inverse RoPE run before it."""
+    attn = _attention(monkeypatch)
+    _prepare(attn, monkeypatch, [])
+
+    def no_quantize(*args, **kwargs):
+        raise AssertionError("the attention wrote wo_a's input already")
+
+    monkeypatch.setattr(v41_model, "quantize_fp8", no_quantize)
+    monkeypatch.setattr(attn.rotary_emb, "inverse_quantize_grouped", no_quantize)
+    projected = []
+
+    def project(codes, scales, weight, weight_scales, *, plan):
+        projected.append((codes, scales, weight_scales, plan))
+        return v41_quantize_fp8(
+            _grouped_reference(codes, scales, weight, weight_scales).flatten(1)
+        )
+
+    monkeypatch.setattr(v41_model, "grouped_fp8_projection_quantize_fp8", project)
+    monkeypatch.setattr(
+        attn.wo_b, "forward", lambda codes, *, scale, out: (codes.float()[:, :5], None)
+    )
+    tokens = 9
+    codes, scales = v41_quantize_fp8(torch.randn(tokens, HEADS * HEAD_DIM).bfloat16())
+    result = attn._project_output((codes, scales), torch.arange(tokens), True)
+    assert result.shape == (tokens, 5)
+    ((a_codes, a_scales, weight_scales, plan),) = projected
+    assert a_codes.shape == (tokens, GROUPS, INPUT)
+    assert a_codes.data_ptr() == codes.data_ptr()
+    assert a_scales.shape == (tokens, GROUPS, INPUT // 32)
+    assert a_scales.data_ptr() == scales.data_ptr()
+    assert weight_scales is attn.wo_a_scales and plan == "grouped_fp8_projection_fp8"
+
+
+def test_wo_a_input_destination_only_where_the_attention_rotates(monkeypatch):
+    """The FP8 wo_a's group-32 destination: E4M3 [T, heads x 512] and UE8M0
+    [T, heads x 16] where the CDNA attention rotates its output back and its
+    heads are the layer's own; none for padded heads or without the FP8
+    wo_a or the rotated output."""
+    attn = _attention(monkeypatch)
+    q = torch.zeros(5, HEADS, HEAD_DIM, dtype=torch.bfloat16)
+    assert attn._wo_a_input_destination(q) is None  # CPU: no rotated output
+    monkeypatch.setattr(attn, "_out_rope_cache", lambda out: object())
+    codes, scales = attn._wo_a_input_destination(q)
+    assert codes.shape == (5, HEADS * HEAD_DIM) and codes.dtype == torch.float8_e4m3fn
+    assert scales.shape == (5, HEADS * HEAD_DIM // 32) and scales.dtype == torch.uint8
+    padded = torch.zeros(5, 2 * HEADS, HEAD_DIM, dtype=torch.bfloat16)
+    assert attn._wo_a_input_destination(padded) is None
+    attn.wo_a_fp8 = False
+    assert attn._wo_a_input_destination(q) is None
