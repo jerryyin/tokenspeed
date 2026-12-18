@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
@@ -44,7 +46,25 @@ TOPK_NUM_WARPS = 1
 # waves share SIMDs with the shared expert's gate/up MXFP8 GEMM (prio 0) and
 # wait behind its waves for issue slots. A higher priority issues the top-k's
 # instructions first; the values computed do not change.
-TOPK_PRIORITY = 0
+# TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY=N (0-3; unset: 0) sets it, opt-in:
+# beside that GEMM in a 40-layer two-stream graph (the dep8 token-time
+# campaign's r3-router-miss, gfx950, rocprofv3 p50, median of 3 repetitions)
+# priority 3 took the one-wave top-k with the 416-slot remap from 13.24,
+# 14.68, 12.92 and 13.12 us to 11.68, 12.44, 11.48 and 11.12 us at 384, 470,
+# 592 and 768 rows, the GEMM unchanged (25.36-38.12 against 25.44-37.92 us),
+# alone level (6.00-6.16 against 5.96-6.16 us); Mix rows were not measured.
+TOPK_PRIORITY_ENV = "TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY"
+
+
+def topk_priority_from_env(environ=os.environ) -> int:
+    """``TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY`` as an int in 0-3 (0 unset)."""
+    value = environ.get(TOPK_PRIORITY_ENV, "").strip() or "0"
+    if value not in ("0", "1", "2", "3"):
+        raise ValueError(f"{TOPK_PRIORITY_ENV} must be 0, 1, 2 or 3, got {value!r}")
+    return int(value)
+
+
+TOPK_PRIORITY = topk_priority_from_env()
 
 
 @triton.jit(do_not_specialize=["remap_salt", "remap_num_logical"])

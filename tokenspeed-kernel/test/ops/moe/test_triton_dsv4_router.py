@@ -435,6 +435,23 @@ def test_router_to_mxfp4_experts(tokens: int) -> None:
     torch.testing.assert_close(captured, reference(), atol=4e-3, rtol=1e-2)
 
 
+def test_topk_priority_from_env() -> None:
+    """TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY: unset or empty is 0 (the
+    hardware default), 0-3 as given, anything else refused."""
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        TOPK_PRIORITY_ENV,
+        topk_priority_from_env,
+    )
+
+    assert topk_priority_from_env({}) == 0
+    assert topk_priority_from_env({TOPK_PRIORITY_ENV: ""}) == 0
+    for value in range(4):
+        assert topk_priority_from_env({TOPK_PRIORITY_ENV: str(value)}) == value
+    for bad in ("4", "-1", "high", "1.0"):
+        with pytest.raises(ValueError, match=TOPK_PRIORITY_ENV):
+            topk_priority_from_env({TOPK_PRIORITY_ENV: bad})
+
+
 def _bits(t: torch.Tensor) -> torch.Tensor:
     """A tensor's raw bits, so NaNs compare equal to the same NaN."""
     return t.view({4: torch.int32, 2: torch.int16}[t.element_size()])
