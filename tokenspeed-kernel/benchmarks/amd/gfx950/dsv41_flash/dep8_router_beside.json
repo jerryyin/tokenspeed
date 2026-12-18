@@ -2,32 +2,7 @@
   "schema_version": 1,
   "cases": [
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-alone-m384",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 384,
-          "score_function": "sqrt_softplus",
-          "redundant_experts": 32
-        },
-        "cold_cache": true,
-        "seed": 7701
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-alone-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -42,6 +17,33 @@
           "tokens": 384,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40
+        },
+        "cold_cache": true,
+        "seed": 7701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-beside-m384",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 384,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -53,7 +55,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -68,6 +70,7 @@
           "tokens": 384,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -79,7 +82,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-beside-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -94,6 +97,7 @@
           "tokens": 384,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -106,7 +110,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-alone-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-alone-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -120,8 +124,8 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "topk_num_warps": 4
+          "topk_num_warps": 4,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7705
@@ -132,7 +136,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-beside-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -146,8 +150,8 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -159,7 +163,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -173,8 +177,8 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -186,7 +190,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-beside-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -200,8 +204,8 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -214,7 +218,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-alone-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-alone-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -228,7 +232,9 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7709
@@ -239,7 +245,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-beside-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -253,7 +259,9 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -265,7 +273,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -279,7 +287,9 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -291,7 +301,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-beside-m384",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-beside-m384",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -305,7 +315,9 @@
           "normalize_topk_weights": true,
           "tokens": 384,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -416,32 +428,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-alone-m470",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 470,
-          "score_function": "sqrt_softplus",
-          "redundant_experts": 32
-        },
-        "cold_cache": true,
-        "seed": 7717
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-alone-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -456,6 +443,33 @@
           "tokens": 470,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40
+        },
+        "cold_cache": true,
+        "seed": 7717
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-beside-m470",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 470,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -467,7 +481,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -482,6 +496,7 @@
           "tokens": 470,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -493,7 +508,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-beside-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -508,6 +523,7 @@
           "tokens": 470,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -520,7 +536,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-alone-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-alone-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -534,8 +550,8 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "topk_num_warps": 4
+          "topk_num_warps": 4,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7721
@@ -546,7 +562,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-beside-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -560,8 +576,8 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -573,7 +589,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -587,8 +603,8 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -600,7 +616,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-beside-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -614,8 +630,8 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -628,7 +644,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-alone-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-alone-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -642,7 +658,9 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7725
@@ -653,7 +671,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-beside-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -667,7 +685,9 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -679,7 +699,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -693,7 +713,9 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -705,7 +727,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-beside-m470",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-beside-m470",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -719,7 +741,9 @@
           "normalize_topk_weights": true,
           "tokens": 470,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -830,32 +854,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-alone-m592",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 592,
-          "score_function": "sqrt_softplus",
-          "redundant_experts": 32
-        },
-        "cold_cache": true,
-        "seed": 7733
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-alone-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -870,6 +869,33 @@
           "tokens": 592,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40
+        },
+        "cold_cache": true,
+        "seed": 7733
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-beside-m592",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 592,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -881,7 +907,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -896,6 +922,7 @@
           "tokens": 592,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -907,7 +934,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-beside-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -922,6 +949,7 @@
           "tokens": 592,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -934,7 +962,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-alone-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-alone-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -948,8 +976,8 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "topk_num_warps": 4
+          "topk_num_warps": 4,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7737
@@ -960,7 +988,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-beside-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -974,8 +1002,8 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -987,7 +1015,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1001,8 +1029,8 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -1014,7 +1042,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-beside-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1028,8 +1056,8 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -1042,7 +1070,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-alone-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-alone-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1056,7 +1084,9 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7741
@@ -1067,7 +1097,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-beside-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1081,7 +1111,9 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -1093,7 +1125,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1107,7 +1139,9 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true
         },
         "cold_cache": true,
@@ -1119,7 +1153,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-beside-m592",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-beside-m592",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1133,7 +1167,9 @@
           "normalize_topk_weights": true,
           "tokens": 592,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
@@ -1196,80 +1232,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/router_gate-m592-gluon-nearest",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "gemm",
-        "mode": "dsv4_linear_fp32",
-        "parameters": {
-          "M": 592,
-          "N": 384,
-          "K": 5120,
-          "dtype": "bfloat16",
-          "gluon_config": "nearest",
-          "validation": {
-            "runs": 1
-          }
-        },
-        "cold_cache": true,
-        "seed": 7747
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 2.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/router_gate-m592-gluon-derived",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "gemm",
-        "mode": "dsv4_linear_fp32",
-        "parameters": {
-          "M": 592,
-          "N": 384,
-          "K": 5120,
-          "dtype": "bfloat16",
-          "gluon_config": "derived",
-          "validation": {
-            "runs": 1
-          }
-        },
-        "cold_cache": true,
-        "seed": 7748
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 2.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-alone-m768",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 768,
-          "score_function": "sqrt_softplus",
-          "redundant_experts": 32
-        },
-        "cold_cache": true,
-        "seed": 7749
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-beside-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-alone-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1284,6 +1247,88 @@
           "tokens": 768,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
+          "layers": 40
+        },
+        "cold_cache": true,
+        "seed": 7747
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-beside-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 768,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
+          "beside": "shared_gate_up"
+        },
+        "cold_cache": true,
+        "seed": 7748
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 768,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
+          "gate": true
+        },
+        "cold_cache": true,
+        "seed": 7749
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-L40-gate-beside-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "model_profile": "dsv41_flash_tp4",
+          "num_experts": 384,
+          "topk": 6,
+          "router_logits_dtype": "float32",
+          "routed_scaling_factor": 1.5,
+          "normalize_topk_weights": true,
+          "tokens": 768,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "layers": 40,
+          "gate": true,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -1295,7 +1340,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-alone-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1309,8 +1354,8 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "gate": true
+          "topk_num_warps": 4,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7751
@@ -1321,7 +1366,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-gate-beside-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-beside-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1335,8 +1380,8 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "gate": true,
+          "topk_num_warps": 4,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -1348,7 +1393,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-alone-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1362,8 +1407,9 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
-          "topk_num_warps": 4
+          "topk_num_warps": 4,
+          "layers": 40,
+          "gate": true
         },
         "cold_cache": true,
         "seed": 7753
@@ -1374,7 +1420,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-beside-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w4-L40-gate-beside-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1388,8 +1434,9 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "redundant_experts": 32,
           "topk_num_warps": 4,
+          "layers": 40,
+          "gate": true,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -1401,7 +1448,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-alone-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1416,8 +1463,8 @@
           "tokens": 768,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
-          "topk_num_warps": 4,
-          "gate": true
+          "topk_priority": 3,
+          "layers": 40
         },
         "cold_cache": true,
         "seed": 7755
@@ -1428,7 +1475,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-r32-gate-beside-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-beside-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1443,8 +1490,8 @@
           "tokens": 768,
           "score_function": "sqrt_softplus",
           "redundant_experts": 32,
-          "topk_num_warps": 4,
-          "gate": true,
+          "topk_priority": 3,
+          "layers": 40,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
@@ -1456,7 +1503,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-alone-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1470,7 +1517,10 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
+          "gate": true
         },
         "cold_cache": true,
         "seed": 7757
@@ -1481,7 +1531,7 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-beside-m768",
+      "id": "dsv41_flash.dep8_router_beside/topk-w1-r32-p3-L40-gate-beside-m768",
       "comparison_epoch": 1,
       "definition": {
         "family": "moe",
@@ -1495,64 +1545,14 @@
           "normalize_topk_weights": true,
           "tokens": 768,
           "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
-          "beside": "shared_gate_up"
-        },
-        "cold_cache": true,
-        "seed": 7758
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-m768",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 768,
-          "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
-          "gate": true
-        },
-        "cold_cache": true,
-        "seed": 7759
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/topk-w4-gate-beside-m768",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "moe",
-        "mode": "topk",
-        "parameters": {
-          "model_profile": "dsv41_flash_tp4",
-          "num_experts": 384,
-          "topk": 6,
-          "router_logits_dtype": "float32",
-          "routed_scaling_factor": 1.5,
-          "normalize_topk_weights": true,
-          "tokens": 768,
-          "score_function": "sqrt_softplus",
-          "topk_num_warps": 4,
+          "redundant_experts": 32,
+          "topk_priority": 3,
+          "layers": 40,
           "gate": true,
           "beside": "shared_gate_up"
         },
         "cold_cache": true,
-        "seed": 7760
+        "seed": 7758
       },
       "policy": {
         "max_regression_relative": 0.05,
@@ -1579,7 +1579,7 @@
           "out_dtype": "bfloat16"
         },
         "cold_cache": true,
-        "seed": 7761
+        "seed": 7759
       },
       "policy": {
         "max_regression_relative": 0.05,
@@ -1602,55 +1602,7 @@
           }
         },
         "cold_cache": true,
-        "seed": 7762
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 2.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/router_gate-m768-gluon-nearest",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "gemm",
-        "mode": "dsv4_linear_fp32",
-        "parameters": {
-          "M": 768,
-          "N": 384,
-          "K": 5120,
-          "dtype": "bfloat16",
-          "gluon_config": "nearest",
-          "validation": {
-            "runs": 1
-          }
-        },
-        "cold_cache": true,
-        "seed": 7763
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 2.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8_router_beside/router_gate-m768-gluon-derived",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "gemm",
-        "mode": "dsv4_linear_fp32",
-        "parameters": {
-          "M": 768,
-          "N": 384,
-          "K": 5120,
-          "dtype": "bfloat16",
-          "gluon_config": "derived",
-          "validation": {
-            "runs": 1
-          }
-        },
-        "cold_cache": true,
-        "seed": 7764
+        "seed": 7760
       },
       "policy": {
         "max_regression_relative": 0.05,
