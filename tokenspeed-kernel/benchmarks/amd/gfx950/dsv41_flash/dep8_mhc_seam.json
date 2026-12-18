@@ -51,6 +51,88 @@
       }
     },
     {
+      "id": "dsv41_flash.dep8.mhc_seam/attention-decode",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 592, 600, 768, 6, 64, 128, 256, 336, 1024],
+          "consumer": "attention",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7501
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/ffn-decode",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 592, 600, 768, 6, 64, 128, 256, 336, 1024],
+          "consumer": "ffn",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7502
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/attention-fused-input",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 592, 600, 768, 6, 64, 128, 256, 336, 1024],
+          "consumer": "attention",
+          "repeats": 1,
+          "fused_input": true,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7501
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/ffn-fused-input",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [384, 450, 504, 592, 600, 768, 6, 64, 128, 256, 336, 1024],
+          "consumer": "ffn",
+          "repeats": 1,
+          "fused_input": true,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "seed": 7502
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
       "id": "dsv41_flash.dep8.mhc_seam/layer-graph",
       "comparison_epoch": 1,
       "definition": {
@@ -60,6 +142,28 @@
           "tokens": [450, 504],
           "consumer": "layer",
           "repeats": 200
+        },
+        "cold_cache": false,
+        "timing_mode": "graph_replay",
+        "seed": 7503
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      },
+      "measurement_blocks": 20
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/layer-graph-fused-input",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 504],
+          "consumer": "layer",
+          "repeats": 200,
+          "fused_input": true
         },
         "cold_cache": false,
         "timing_mode": "graph_replay",

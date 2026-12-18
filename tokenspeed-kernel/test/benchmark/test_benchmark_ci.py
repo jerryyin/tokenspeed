@@ -282,7 +282,10 @@ def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
 
 def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     """The DEP8 decode rows (6 x 64, 75, 84, 100), the Mix pass's 22,408
-    prompt tokens, and a 2,000-launch layer sequence in graph replay and eager."""
+    prompt tokens, and a 2,000-launch layer sequence in graph replay and eager;
+    the decode rows with 592 and 768 (and 6-336 and 1,024, the switch's other
+    decode rows), four-kernel and with post and apply-pre fused
+    (``fused_input``), and the fused layer sequence in graph replay."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -293,7 +296,7 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-mhc-seam"
     by_id = {case.id: case.request for case in suite.cases}
-    assert len(by_id) == 14
+    assert len(by_id) == 64
     for consumer in ("attention", "ffn"):
         rows = sorted(
             request.parameters["tokens"]
@@ -301,6 +304,39 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
             if case_id.startswith(f"dsv41_flash.dep8.mhc_seam/{consumer}_")
         )
         assert rows == [384, 450, 504, 600, 22408]
+        for variant, fused in (("decode", False), ("fused-input", True)):
+            requests = [
+                request
+                for case_id, request in by_id.items()
+                if case_id.startswith(
+                    f"dsv41_flash.dep8.mhc_seam/{consumer}-{variant}_"
+                )
+            ]
+            assert sorted(r.parameters["tokens"] for r in requests) == [
+                6,
+                64,
+                128,
+                256,
+                336,
+                384,
+                450,
+                504,
+                592,
+                600,
+                768,
+                1024,
+            ]
+            assert all(
+                r.parameters.get("fused_input", False) is fused for r in requests
+            )
+            assert all(r.cold_cache for r in requests)
+    fused_layers = [
+        request
+        for case_id, request in by_id.items()
+        if case_id.startswith("dsv41_flash.dep8.mhc_seam/layer-graph-fused-input_")
+    ]
+    assert sorted(r.parameters["tokens"] for r in fused_layers) == [450, 504]
+    assert all(r.parameters["fused_input"] is True for r in fused_layers)
     for mode in ("graph", "eager"):
         requests = [
             request

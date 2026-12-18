@@ -375,6 +375,47 @@ def test_mhc_seam_generator_selects_the_served_kernels_in_order(
     ]
 
 
+def test_mhc_seam_fused_input_launches_and_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert residual_generator.mhc_seam_launches("attention", 1, True) == 3
+    assert residual_generator.mhc_seam_launches("ffn", 3, True) == 9
+    assert residual_generator.mhc_seam_launches("layer", 200, True) == 1600
+    captured: list[tuple[str, dict[str, object]]] = []
+
+    def capture_selection(family, mode, _signature, **kwargs):
+        captured.append((mode, kwargs["traits"]))
+        if mode == "mhc_post_apply_pre" and not kwargs["traits"]["quantize"]:
+            raise RuntimeError("selection captured")
+        return type("Kernel", (), {"name": f"k_{mode}"})()
+
+    monkeypatch.setattr(residual_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(residual_generator, "select_kernel", capture_selection)
+
+    with pytest.raises(RuntimeError, match="selection captured"):
+        residual_generator.prepare_mhc_seam(
+            _request("mhc_seam", consumer="layer", repeats=2, fused_input=True), None
+        )
+    fused = {
+        "num_tokens": 192,
+        "buffer_offsets_fit_int32": True,
+        "hc_mult": 4,
+        "hidden_size": 5120,
+    }
+    # The four served kernels are selected first (the unfused names), then
+    # the attention's quantizing and the FFN's BF16 post and apply-pre.
+    assert [mode for mode, _ in captured] == [
+        "mhc_post",
+        "mhc_mixes",
+        "mhc_apply_pre_fp8_group32",
+        "mhc_apply_pre",
+        "mhc_post_apply_pre",
+        "mhc_post_apply_pre",
+    ]
+    assert captured[-2][1] == {**fused, "quantize": True}
+    assert captured[-1][1] == {**fused, "quantize": False}
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -385,6 +426,7 @@ def test_mhc_seam_generator_selects_the_served_kernels_in_order(
             "validates one",
         ),
         ({"consumer": "ffn", "repeats": 1, "hc_mult": 8}, "hc_mult 4"),
+        ({"consumer": "ffn", "repeats": 1, "fused_input": 1}, "boolean"),
     ],
 )
 def test_mhc_seam_generator_rejects_invalid_cases(

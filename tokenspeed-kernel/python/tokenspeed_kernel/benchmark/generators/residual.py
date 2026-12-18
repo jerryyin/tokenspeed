@@ -704,17 +704,20 @@ _MHC_SEAM_CONSUMERS = ("attention", "ffn", "layer")
 _DSV41_Q_LORA_RANK = 1280
 
 
-def mhc_seam_launches(consumer: str, repeats: int) -> int:
+def mhc_seam_launches(consumer: str, repeats: int, fused_input: bool = False) -> int:
     """Kernel launches of one ``mhc_seam`` invocation on gfx950.
 
     A seam is ``mhc_post``, ``mhc_mixes`` (its project and reduce kernels) and
-    ``mhc_apply_pre``: 4 launches. ``layer`` is a decode layer's small kernels
-    in served order: the attention seam, the q RMSNorm + FP8 quantize, the FFN
-    seam and a BF16 add, 10 launches.
+    ``mhc_apply_pre``: 4 launches; with ``fused_input`` post and apply-pre are
+    one launch (``try_mhc_post_apply_pre``): 3. ``layer`` is a decode layer's
+    small kernels in served order: the attention seam, the q RMSNorm + FP8
+    quantize, the FFN seam and a BF16 add, 10 launches (8 with
+    ``fused_input``).
     """
     if consumer not in _MHC_SEAM_CONSUMERS:
         raise ValueError(f"consumer must be one of {', '.join(_MHC_SEAM_CONSUMERS)}")
-    return repeats * (10 if consumer == "layer" else 4)
+    seam = 3 if fused_input else 4
+    return repeats * (2 * seam + 2 if consumer == "layer" else seam)
 
 
 def mhc_seam_min_bytes(
@@ -758,7 +761,10 @@ def prepare_mhc_seam(
     (attention seam, q RMSNorm + FP8 quantize of ``[T, 1280]``, FFN seam,
     BF16 add of ``[T, H]``); ``repeats`` chains that many seams (or layers),
     each consuming the last one's streams and output, so one invocation holds
-    ``mhc_seam_launches`` launches (a decode pass's launch count). Validation
+    ``mhc_seam_launches`` launches (a decode pass's launch count). The
+    optional boolean ``fused_input`` (default false) runs post and apply-pre
+    as one launch (``try_mhc_post_apply_pre``,
+    ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``) before the mixes. Validation
     (one seam) checks every output against the torch references.
     """
 
@@ -785,6 +791,9 @@ def prepare_mhc_seam(
             raise _invalid(f"mHC {name} must be finite and positive")
         epsilons[name] = float(value)
     rms_eps, hc_eps = epsilons["rms_eps"], epsilons["hc_eps"]
+    fused_input = (
+        _flag(parameters, "fused_input") if "fused_input" in parameters else False
+    )
     validation_config = _mhc_validation_config(parameters.get("validation"))
     if validation_config is not None and (consumer == "layer" or repeats != 1):
         raise _invalid("mhc_seam validates one attention or ffn seam (repeats 1)")
@@ -867,6 +876,35 @@ def prepare_mhc_seam(
                     solution=None,
                 ).name
             )
+        if fused_input:
+            # Post and apply-pre are one launch: keep the mixes' name only.
+            names = names[1:2]
+            for quantize in {"attention": (True,), "ffn": (False,)}.get(
+                consumer, (True, False)
+            ):
+                names.append(
+                    select_kernel(
+                        "residual",
+                        "mhc_post_apply_pre",
+                        format_signature(
+                            hidden_states=dense_tensor_format(torch.bfloat16),
+                            residual=dense_tensor_format(torch.bfloat16),
+                            post=dense_tensor_format(torch.float32),
+                            comb=dense_tensor_format(torch.float32),
+                            pre=dense_tensor_format(torch.float32),
+                        ),
+                        platform=platform,
+                        traits={
+                            "num_tokens": tokens,
+                            "buffer_offsets_fit_int32": int32_ok,
+                            "hc_mult": hc_mult,
+                            "hidden_size": hidden_size,
+                            "quantize": quantize,
+                        },
+                        override=None,
+                        solution=None,
+                    ).name
+                )
     except NoKernelFoundError as error:
         raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
 
@@ -930,6 +968,21 @@ def prepare_mhc_seam(
             base,
             norm_weight,
         ) = values[:9]
+        if fused_input:
+            new_residual, *joined = residual_ops.try_mhc_post_apply_pre(
+                hidden_states,
+                residual,
+                post,
+                comb,
+                carried_pre,
+                norm_weight,
+                rms_eps,
+                quantize=quantize,
+            )
+            pre, next_post, next_comb = residual_ops.mhc_mixes(
+                new_residual, weight, scale, base, rms_eps, hc_eps, sinkhorn_iters
+            )
+            return (new_residual, pre, next_post, next_comb, *joined)
         new_residual = residual_ops.mhc_post(
             hidden_states, residual, post, comb, override=None, solution=None
         )
@@ -1038,8 +1091,9 @@ def prepare_mhc_seam(
         "rms_eps": rms_eps,
         "hc_eps": hc_eps,
         "dtype": "bfloat16",
+        **({"fused_input": True} if fused_input else {}),
         "kernels": names,
-        "launches": mhc_seam_launches(consumer, repeats),
+        "launches": mhc_seam_launches(consumer, repeats, fused_input),
         **mhc_seam_min_bytes(tokens, hc_mult, hidden_size, consumer != "ffn"),
     }
     validation = None
