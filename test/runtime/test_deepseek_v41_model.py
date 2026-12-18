@@ -3377,12 +3377,12 @@ def test_cuda_exact_fp8_linear_and_engram_method(monkeypatch):
 class _TinyFp8Model(BaseCausalLM):
     """One V4.1 FP8 projection behind the V4.1 weight-loading hooks."""
 
-    def __init__(self):
+    def __init__(self, input_size: int = 128):
         super().__init__(
             config=SimpleNamespace(), mapping=SimpleNamespace(), encoder_only=True
         )
         self.proj = ReplicatedLinear(
-            input_size=128,
+            input_size=input_size,
             output_size=256,
             bias=False,
             params_dtype=torch.bfloat16,
@@ -3442,6 +3442,60 @@ def test_sharded_state_load_prepares_fp8_scales_from_loaded_state(
     )
     x = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
     torch.testing.assert_close(model.proj(x)[0], source.proj(x)[0], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="requires gfx950",
+)
+@torch.inference_mode()
+def test_mxfp8_preshuffle_switch_keeps_outputs_and_saved_codes(monkeypatch):
+    """TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1: post_load_weights preshuffles the
+    projection weight in place; its outputs stay bitwise, a second hook call
+    leaves it, and the state dict still holds the checkpoint's codes."""
+    from tokenspeed_kernel.ops.gemm import is_mxfp8_preshuffled
+
+    monkeypatch.setitem(global_server_args_dict, "dense_gemm_backend", "auto")
+    # The load itself runs post_load_weights: off until the checks below.
+    monkeypatch.delenv("TOKENSPEED_DSV41_MXFP8_PRESHUFFLE", raising=False)
+    # K 512: the large-tile kernel serves every row count above the decode
+    # kernel's, which preshuffle_mxfp8_weight_ requires.
+    with torch.device("cuda"):
+        model = _TinyFp8Model(input_size=512)
+    codes = torch.randn(256, 512, device="cuda").to(torch.float8_e4m3fn)
+    model.load_weights(
+        [
+            ("proj.weight", codes),
+            (
+                "proj.weight_scale_inv",
+                torch.randint(118, 124, (8, 16), device="cuda", dtype=torch.uint8),
+            ),
+        ]
+    )
+    model.proj.quant_method.process_weights_after_loading(model.proj)
+    x = torch.randn(6, 512, device="cuda", dtype=torch.bfloat16)
+    expected = model.proj(x)[0]
+    model.post_load_weights()
+    assert not is_mxfp8_preshuffled(model.proj.weight)
+    monkeypatch.setenv("TOKENSPEED_DSV41_MXFP8_PRESHUFFLE", "1")
+    storage = model.proj.weight.data_ptr()
+    model.post_load_weights()
+    model.post_load_weights()
+    weight = model.proj.weight
+    assert is_mxfp8_preshuffled(weight) and weight.data_ptr() == storage
+    assert not torch.equal(weight.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(model.proj(x)[0].view(torch.int16), expected.view(torch.int16))
+    rows = torch.randn(600, 512, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.delenv("TOKENSPEED_DSV41_MXFP8_PRESHUFFLE")
+    with torch.device("cuda"):
+        row_major = _TinyFp8Model(input_size=512)
+    row_major.load_state_dict(model.state_dict())
+    row_major.proj.quant_method.process_weights_after_loading(row_major.proj)
+    assert torch.equal(
+        model.proj(rows)[0].view(torch.int16), row_major.proj(rows)[0].view(torch.int16)
+    )
+    saved = model.state_dict()["proj.weight"]
+    assert torch.equal(saved.view(torch.uint8), codes.view(torch.uint8))
 
 
 class _TinyFp8WoAModel(BaseCausalLM):

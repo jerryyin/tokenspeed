@@ -87,6 +87,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
+    dsv41_mxfp8_preshuffle_enabled,
     fp8_projection,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
@@ -98,7 +99,10 @@ from tokenspeed_kernel.ops.gemm import (
     prepare_fp8_projection,
     prepare_grouped_fp8_projection,
     prepare_mxfp8_weight_scales,
+    preshuffle_grouped_fp8_projection_weight_,
+    preshuffle_mxfp8_weight_,
     quantize_grouped_fp8_projection_input,
+    unshuffle_mxfp8_weight,
     warmup_fp8_projection,
     warmup_fp8_projections,
 )
@@ -296,6 +300,69 @@ def v41_mxfp8_config(quant_config: QuantizationConfig | None) -> Mxfp8Config | N
         weight_block_size=[1, 32],
         scale_fmt="ue8m0",
     )
+
+
+def _save_row_major_weight(module: nn.Module) -> None:
+    """Make ``module``'s state dict hold its preshuffled weight's row-major
+    codes (``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE``), once a module."""
+    if getattr(module, "_saves_row_major_weight", False):
+        return
+
+    def hook(module, state_dict, prefix, local_metadata):
+        key = prefix + "weight"
+        if key in state_dict:
+            state_dict[key] = unshuffle_mxfp8_weight(state_dict[key])
+
+    module.register_state_dict_post_hook(hook)
+    module._saves_row_major_weight = True
+
+
+@torch.no_grad()
+def _preshuffle_mxfp8_weights(model: nn.Module) -> None:
+    """``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1``: the gfx950 MXFP8 projection
+    weights in the (16, 16)-preshuffled layout their GEMMs read B from
+    coalesced, in place (no second copy).
+
+    Last in ``DeepseekV41ForCausalLM.post_load_weights`` (a function: tests
+    run that hook on other model classes), once every derived weight above
+    has read the row-major codes. The FP8 wo_a (``TOKENSPEED_DSV41_WO_A_FP8``)
+    marks its prepared scales for the grouped kernel; every other
+    projection that runs through its method's ``mm`` (no prepacked or
+    projection scales) marks its weight, which ``mm`` then runs only on
+    the gfx950 decode and large-tile MXFP8 kernels. Marked weights are
+    skipped when the hook runs again (``post_quant_warmup``); a state
+    dict saved afterwards holds the row-major codes (a sharded state loads
+    into a fresh model, which preshuffles them again), but a weight update
+    into the same model after load is not supported under the switch (its
+    new codes would be read as preshuffled). Off gfx950 nothing changes.
+    """
+    done: set[int] = set()
+    for module in model.modules():
+        if (
+            isinstance(module, DeepseekV41Attention)
+            and module.wo_a_fp8
+            and module.wo_a_scales is not None
+        ):
+            weight = module.wo_a.weight
+            if preshuffle_grouped_fp8_projection_weight_(weight, module.wo_a_scales):
+                done.add(weight.data_ptr())
+                _save_row_major_weight(module.wo_a)
+    for module in model.modules():
+        if not isinstance(module, LinearBase) or not isinstance(
+            module.quant_method, _ReferenceFp8LinearMethod
+        ):
+            continue
+        method = module.quant_method
+        weight = module.weight
+        if (
+            method.prepared_weight_scales is not None
+            or method.projection_weight_scales is not None
+            or weight.data_ptr() in done
+        ):
+            continue
+        if preshuffle_mxfp8_weight_(weight):
+            done.add(weight.data_ptr())
+            _save_row_major_weight(module)
 
 
 class _V41Fp8Config(Mxfp8Config):
@@ -6082,6 +6149,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if iris_shards is not None:
             # Peers read this rank's canonicalized rows from now on.
             iris_shards.publish_loaded()
+        if dsv41_mxfp8_preshuffle_enabled():
+            _preshuffle_mxfp8_weights(self)
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
