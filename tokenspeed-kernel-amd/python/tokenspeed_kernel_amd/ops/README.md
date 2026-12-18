@@ -721,6 +721,15 @@ ALU instructions. The copies, their order and the MFMAs are unchanged, so the
 output is bitwise the base-pointer walk's (`MXFP8_DESC_WALK = False`). The
 smaller tiles keep the base-pointer walk.
 
+Each `128 x 128` output quadrant goes through LDS into a row-major store
+layout. The `256 x 256` tile's store layout puts its eight waves on the
+quadrant's rows, 16 rows a wave (`MXFP8_QUADRANT_STORE`): every wave stores
+four 16-byte rows a quadrant. The layout the smaller tiles keep spans
+`[32, 512]` with the warps on `[WARPS_M, WARPS_N]`, which on this tile's
+quadrant holds every column four times: four times the LDS reads, and the
+two waves of the first N warp column issue all real stores (the copies'
+offsets are out of bounds), 64 store instructions a wave instead of 16.
+
 Ragged shapes keep the hot loop free of masks:
 
 - The last M or N tile is shifted back to end at the last row or column. It

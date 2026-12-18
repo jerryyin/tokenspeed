@@ -95,6 +95,10 @@ MXFP8_K_UNROLL = 2 * MXFP8_BLOCK_K
 # The 256x256 UE8M0 tile walks K through buffer descriptors (DESC_WALK in
 # gluon_mm_mxfp8_gfx950); False keeps its base-pointer walk (bitwise equal).
 MXFP8_DESC_WALK = True
+# The 256x256 UE8M0 tile stores each output quadrant from all eight waves
+# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950); False keeps the [WARPS_M,
+# WARPS_N] store layout (bitwise equal).
+MXFP8_QUADRANT_STORE = True
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
@@ -552,6 +556,9 @@ def gluon_mm_mxfp8_gfx950(
     SHUFFLED_B_SCALES: gl.constexpr,
     # False: the 256x256 tile walks K by base pointers (DESC_WALK, below).
     DESC_WALK_ALLOWED: gl.constexpr = True,
+    # False: the 256x256 tile stores through the [WARPS_M, WARPS_N] layout
+    # (QUADRANT_STORE, below).
+    QUADRANT_STORE_ALLOWED: gl.constexpr = True,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
@@ -2180,9 +2187,27 @@ def gluon_mm_mxfp8_gfx950(
                     bs_base += 2 * bs_next_k
                     k_group += 2 * (BLOCK_K // SCALE_GROUP)
 
-    store_layout: gl.constexpr = gl.BlockedLayout(
-        [4, 8], [4, 16], [WARPS_M, WARPS_N], [1, 0]
+    # The 256x256 UE8M0 tile stores each 128x128 quadrant from all eight
+    # waves, 16 rows a wave (QUADRANT_STORE). The other layout spans [32, 512]
+    # with its warps on [WARPS_M, WARPS_N]: on a 128-column quadrant of this
+    # tile it holds every column four times, so the conversion reads four
+    # times the quadrant from LDS and only the two waves of the first N warp
+    # column store it (the copies' offsets are out of bounds).
+    QUADRANT_STORE: gl.constexpr = (
+        QUADRANT_STORE_ALLOWED
+        and not FP32_SCALES
+        and not CHANNEL_SCALES
+        and BLOCK_M == 256
+        and BLOCK_N == 256
     )
+    if QUADRANT_STORE:
+        store_layout: gl.constexpr = gl.BlockedLayout(
+            [4, 8], [4, 16], [WARPS_M * WARPS_N, 1], [1, 0]
+        )
+    else:
+        store_layout: gl.constexpr = gl.BlockedLayout(
+            [4, 8], [4, 16], [WARPS_M, WARPS_N], [1, 0]
+        )
     offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, store_layout))
     offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, store_layout))
     c_offsets = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
@@ -3247,6 +3272,7 @@ def _launch_pipeline_fp32_or_native(
         CHANNEL_SCALES=channel_scales,
         SHUFFLED_B_SCALES=shuffled_b_scales,
         **({} if MXFP8_DESC_WALK else {"DESC_WALK_ALLOWED": False}),
+        **({} if MXFP8_QUADRANT_STORE else {"QUADRANT_STORE_ALLOWED": False}),
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),

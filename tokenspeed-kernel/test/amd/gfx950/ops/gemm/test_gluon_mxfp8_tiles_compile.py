@@ -191,6 +191,42 @@ def test_other_tiles_keep_the_pointer_walk(monkeypatch, block_m, block_n):
     assert _instructions(walk) == _instructions(compiled.asm["amdgcn"])
 
 
+def _stores(amdgcn):
+    return sum(
+        line.strip().startswith("buffer_store_dwordx4") for line in amdgcn.splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,splits",
+    [(22408, 5120, 8192, 1), (22408, 32768, 1280, 1), (8175, 5120, 576, 1)],
+)
+def test_256x256_tile_stores_quadrants_from_every_wave(monkeypatch, m, n, k, splits):
+    # Each wave stores 16 rows of each 128x128 BF16 quadrant: 4 x 16-byte
+    # stores a quadrant. The [WARPS_M, WARPS_N] layout holds each quadrant
+    # four times over its N warps: 16 stores a quadrant, three in four out
+    # of bounds.
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    quadrant = compiled.asm["amdgcn"]
+    assert "QUADRANT_STORE_ALLOWED" not in kwargs
+    monkeypatch.undo()
+    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", False)
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    assert _value(kwargs["QUADRANT_STORE_ALLOWED"]) is False
+    assert _stores(quadrant) == 16
+    assert _stores(compiled.asm["amdgcn"]) == 64
+
+
+@pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
+def test_other_tiles_keep_their_store_layout(monkeypatch, block_m, block_n):
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    quadrant = compiled.asm["amdgcn"]
+    monkeypatch.undo()
+    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", False)
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    assert _instructions(quadrant) == _instructions(compiled.asm["amdgcn"])
+
+
 decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
 
 

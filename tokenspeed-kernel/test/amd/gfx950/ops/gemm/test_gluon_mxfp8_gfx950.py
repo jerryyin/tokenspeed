@@ -317,6 +317,64 @@ def test_mxfp8_gemm_descriptor_walk_edges_are_bitwise_the_pointer_walk(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("m", [8192, 16384, 22408, 32768])
+@pytest.mark.parametrize("n,k", DESC_WALK_SHAPES)
+def test_mxfp8_gemm_quadrant_store_is_bitwise_the_warp_grid_store(
+    monkeypatch, m: int, n: int, k: int, shuffled: bool
+) -> None:
+    # The 256x256 tile stores each quadrant from all eight waves: the same
+    # BF16 values reach the same addresses as through the [WARPS_M, WARPS_N]
+    # store layout (also with #4563's shuffled weight scales, main's served
+    # call).
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    if shuffled:
+        kwargs["shuffled_B_scales"] = prepare_shuffled_mxfp8_weight_scales(b, b_scales)
+        assert kwargs["shuffled_B_scales"] is not None
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", False)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,splits",
+    [
+        # FP32 split-K partials, a ragged last row and column tile, fewer rows
+        # and columns than the tile (masked stores) and a K tail.
+        (2048, 5120, 8192, 2),
+        (1531, 1296, 2304, 1),
+        (37, 208, 1280, 1),
+        (8175, 5120, 576, 1),
+    ],
+)
+def test_mxfp8_gemm_quadrant_store_edges_are_bitwise_the_warp_grid_store(
+    monkeypatch, m: int, n: int, k: int, splits: int
+) -> None:
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
+    )
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", False)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_shuffled_weight_scales_skip_unshuffleable_k() -> None:
     weight = torch.zeros((64, 576), device="cuda", dtype=torch.float8_e4m3fn)
     scales = torch.zeros((64, 18), device="cuda", dtype=torch.uint8)
