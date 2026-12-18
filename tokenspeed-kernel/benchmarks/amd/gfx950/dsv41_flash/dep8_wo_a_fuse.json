@@ -1,0 +1,373 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m450-served-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 450,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7601
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m450-fp8-gemm",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 450,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7602
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m450-fp8-switch",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 450,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7603
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.quantization.fp8_with_scale/wo_a-fuse-m450-input-quant",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "quantization",
+        "mode": "fp8_with_scale",
+        "parameters": {
+          "M": 450,
+          "K": 32768,
+          "granularity": "token_group",
+          "group_size": 32,
+          "scale_encoding": "ue8m0",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 7604
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m592-served-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 592,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7605
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m592-fp8-gemm",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 592,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7606
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m592-fp8-switch",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 592,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7607
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.quantization.fp8_with_scale/wo_a-fuse-m592-input-quant",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "quantization",
+        "mode": "fp8_with_scale",
+        "parameters": {
+          "M": 592,
+          "K": 32768,
+          "granularity": "token_group",
+          "group_size": 32,
+          "scale_encoding": "ue8m0",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 7608
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m22408-served-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7609,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m22408-fp8-gemm",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7610,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m22408-fp8-switch",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 22408,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7611,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.quantization.fp8_with_scale/wo_a-fuse-m22408-input-quant",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "quantization",
+        "mode": "fp8_with_scale",
+        "parameters": {
+          "M": 22408,
+          "K": 32768,
+          "granularity": "token_group",
+          "group_size": 32,
+          "scale_encoding": "ue8m0",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 7612,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_bf16_projection/wo_a-fuse-m32768-served-bf16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16",
+          "form": "registered",
+          "quantize_output": true
+        },
+        "cold_cache": true,
+        "seed": 7613,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m32768-fp8-gemm",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": false
+        },
+        "cold_cache": true,
+        "seed": 7614,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fuse-m32768-fp8-switch",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_fp8_projection",
+        "parameters": {
+          "groups": 8,
+          "M": 32768,
+          "N": 1024,
+          "K": 4096,
+          "quantize_output": true,
+          "quantize_input": true
+        },
+        "cold_cache": true,
+        "seed": 7615,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.quantization.fp8_with_scale/wo_a-fuse-m32768-input-quant",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "quantization",
+        "mode": "fp8_with_scale",
+        "parameters": {
+          "M": 32768,
+          "K": 32768,
+          "granularity": "token_group",
+          "group_size": 32,
+          "scale_encoding": "ue8m0",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 7616,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}
