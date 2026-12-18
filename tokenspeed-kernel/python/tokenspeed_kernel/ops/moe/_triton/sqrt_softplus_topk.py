@@ -38,6 +38,13 @@ from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
 # renormalizing sum lies within one wave at any count, so the ids and
 # weights are the same bits.
 TOPK_NUM_WARPS = 1
+# The issue priority (AMD s_setprio, 0-3) a token's wave runs at; 0 is the
+# hardware's default. A decode layer forks the shared expert onto another
+# stream before the router (TOKENSPEED_DSV41_SHARED_JOIN_MAIN), so the top-k's
+# waves share SIMDs with the shared expert's gate/up MXFP8 GEMM (prio 0) and
+# wait behind its waves for issue slots. A higher priority issues the top-k's
+# instructions first; the values computed do not change.
+TOPK_PRIORITY = 0
 
 
 @triton.jit(do_not_specialize=["remap_salt", "remap_num_logical"])
@@ -68,12 +75,26 @@ def _sqrt_softplus_topk_kernel(
     remap_salt=None,
     remap_num_logical=None,
     REMAP_REPLICAS: tl.constexpr = 0,
+    PRIORITY: tl.constexpr = 0,
 ):
     """Write expert ids and sqrt-softplus weights using top-k or hash routing.
 
     REMAP_REPLICAS > 0 writes each id as its expert slot instead
     (``dispatch_topk_ids_hashed`` over a ``[num_logical, REMAP_REPLICAS]``
-    table); without it the remap arguments are None and compile away."""
+    table); without it the remap arguments are None and compile away.
+    PRIORITY > 0 (AMD only) raises the wave's issue priority first."""
+    if PRIORITY == 1:
+        tl.inline_asm_elementwise(
+            "s_setprio 1", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    elif PRIORITY == 2:
+        tl.inline_asm_elementwise(
+            "s_setprio 2", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    elif PRIORITY == 3:
+        tl.inline_asm_elementwise(
+            "s_setprio 3", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+        )
     token = tl.program_id(0)
     expert = tl.arange(0, BLOCK_E)
     logits = tl.load(
@@ -151,6 +172,7 @@ def triton_sqrt_softplus_topk(
     route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     *,
     num_warps: int = TOPK_NUM_WARPS,
+    priority: int = TOPK_PRIORITY,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Select experts using the sqrt-softplus routing contract.
 
@@ -170,6 +192,8 @@ def triton_sqrt_softplus_topk(
             launch; the weights are unchanged.
         num_warps: Waves a token's program runs on (``TOPK_NUM_WARPS``; the
             ids and weights are the same bits at any count).
+        priority: The waves' issue priority, 0-3 (``TOPK_PRIORITY``; AMD
+            s_setprio, ignored elsewhere; the same bits at any priority).
 
     Returns:
         Route weights in weights_dtype, INT32 expert ids (or slots), and FP32 scores
@@ -182,6 +206,8 @@ def triton_sqrt_softplus_topk(
     tokens, experts = router_logits.shape
     if not 0 < top_k <= experts:
         raise ValueError("top_k must be between one and the number of experts")
+    if priority not in (0, 1, 2, 3):
+        raise ValueError("priority must be 0, 1, 2 or 3")
     bias_routing = correction_bias is not None and hash_indices_table is None
     if bias_routing and correction_bias.device != router_logits.device:
         raise ValueError("correction_bias must share the router_logits device")
@@ -218,6 +244,7 @@ def triton_sqrt_softplus_topk(
             RENORMALIZE=renormalize,
             NEED_SCORES=need_scores,
             num_warps=num_warps,
+            PRIORITY=priority if torch.version.hip is not None else 0,
             **_route_remap_kwargs(route_remap),
         )
     return weights, ids, scores

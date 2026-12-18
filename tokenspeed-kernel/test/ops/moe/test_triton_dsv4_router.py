@@ -524,3 +524,8 @@ def test_router_one_wave_matches_four_waves_bit_for_bit(
     assert torch.equal(ids, ids4)
     assert torch.equal(_bits(weights), _bits(weights4))
     assert torch.equal(_bits(scores), _bits(scores4))
+    # The raised wave priority (s_setprio on AMD) changes no bit either.
+    weightsp, idsp, scoresp = triton_sqrt_softplus_topk(*args, priority=3)
+    assert torch.equal(ids, idsp)
+    assert torch.equal(_bits(weights), _bits(weightsp))
+    assert torch.equal(_bits(scores), _bits(scoresp))
