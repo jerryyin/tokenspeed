@@ -478,3 +478,73 @@ def test_v41_shared_expert_serial_runs_after_the_routed_experts_unforked(
             first = forked + ["topk"] if fused_remap else ["topk"] + forked
             assert log == first + ["branch", "shared", "routed"]
     torch.testing.assert_close(outputs[True], outputs[False], rtol=0, atol=0)
+
+
+def test_v41_shared_join_main_is_opt_in(monkeypatch):
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN is off unless set to "1"."""
+    monkeypatch.delenv(v4.SHARED_JOIN_MAIN_ENV, raising=False)
+    assert not v4.shared_join_main_enabled()
+    for value in ("0", "", "true", "2"):
+        monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, value)
+        assert not v4.shared_join_main_enabled()
+    monkeypatch.setenv(v4.SHARED_JOIN_MAIN_ENV, "1")
+    assert v4.shared_join_main_enabled()
+    assert v4.DeepseekV4MoE.shared_join_main is False
+
+
+@pytest.mark.parametrize("serial", [False, True])
+@pytest.mark.parametrize("fused_remap", [False, True])
+@pytest.mark.parametrize("captured", [False, True])
+def test_v41_shared_join_main_forks_before_the_router(
+    monkeypatch, captured, fused_remap, serial
+):
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 on a Petit layer: the fork's scope
+    (enabled, forked in HIP graphs) opens before the router, the router's
+    top-k is issued on main, then the shared expert's branch, then Petit,
+    eager and under capture, as the fused remap orders them (with the fused
+    remap the order is unchanged); with TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1
+    nothing forks either way. The output equals the default path's bit for
+    bit."""
+    outputs = {}
+    for join_main in (False, True):
+        log = []
+        moe, _ = _petit_moe(monkeypatch, torch.tensor([[0, 1, 0, 2, 1, 3]]))
+        if fused_remap:
+            _fused_remap(monkeypatch, moe, [])
+        moe.experts.overlaps_shared_experts = True
+        moe.shared_expert_serial = serial
+        moe.shared_join_main = join_main
+        moe.stream_fork = _ScopeLog(log)
+        monkeypatch.setattr(v4, "get_is_capture_mode", lambda: captured)
+        compute_topk = moe._compute_topk_output
+
+        def logged_topk(*args, **kwargs):
+            log.append("topk")
+            return compute_topk(*args, **kwargs)
+
+        def shared(hidden_states, ctx=None, comm_manager=None):
+            log.append("shared")
+            return hidden_states * 3
+
+        forward_routed = moe._forward_routed_experts
+
+        def routed(*args, **kwargs):
+            log.append("routed")
+            return forward_routed(*args, **kwargs)
+
+        monkeypatch.setattr(moe, "_compute_topk_output", logged_topk)
+        monkeypatch.setattr(moe, "_forward_shared_experts", shared)
+        monkeypatch.setattr(moe, "_forward_routed_experts", routed)
+        torch.manual_seed(0)
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        outputs[join_main] = moe.forward_normal(x, None, 4, 4)
+        if serial:
+            assert log == ["topk", ("fork", False, False), "routed", "branch", "shared"]
+            continue
+        forked = [("fork", True, True)]
+        if join_main or fused_remap:
+            assert log == forked + ["topk", "branch", "shared", "routed"]
+        else:
+            assert log == ["topk"] + forked + ["branch", "shared", "routed"]
+    torch.testing.assert_close(outputs[True], outputs[False], rtol=0, atol=0)
+    assert torch.equal(outputs[True], outputs[False])

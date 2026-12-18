@@ -23,9 +23,10 @@
 Under Gluon Petit the shared expert is issued on the auxiliary stream before
 Petit in every forward, eager and captured (HIP graphs included), and main
 joins it before the routed + shared sum; with
-TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 it runs on main after Petit. Other backends fork only under
-capture, after the routed experts, and a HIP capture keeps that branch on the
-capturing stream.
+TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 it runs on main after Petit, and with
+TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 it forks before the router. Other backends
+fork only under capture, after the routed experts, and a HIP capture keeps
+that branch on the capturing stream.
 
 The MoE layer, its ``StreamFork``, the streams, events and graphs are real. The
 router, routed experts and shared expert stand in for kernels and weights;
@@ -78,9 +79,17 @@ class _Trace:
 
 
 def _moe(
-    monkeypatch, backend: MoeBackend, trace: _Trace, aux: torch.cuda.Stream
+    monkeypatch,
+    backend: MoeBackend,
+    trace: _Trace,
+    aux: torch.cuda.Stream,
+    routed_sleep_cycles: int = 0,
 ) -> DeepseekV4MoE:
-    """A DeepSeek V4 MoE layer (EP4, rank 1) whose auxiliary stream is aux."""
+    """A DeepSeek V4 MoE layer (EP4, rank 1) whose auxiliary stream is aux.
+
+    routed_sleep_cycles: the routed experts sleep that long on the device
+    before they write (0: no sleep).
+    """
 
     class Gate(nn.Module):
         def __init__(self, config, layer_index, hash_indices_dtype):
@@ -113,6 +122,8 @@ def _moe(
 
         def __call__(self, *, hidden_states, **kwargs):
             trace.log("routed")
+            if routed_sleep_cycles:
+                torch.cuda._sleep(routed_sleep_cycles)
             return hidden_states + 1
 
     class SharedExpert(nn.Module):
@@ -245,6 +256,87 @@ def test_petit_shared_expert_serial_runs_on_main_after_petit(
     assert trace.stream_of("routed") == main
     assert trace.stream_of("shared") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_petit_shared_join_main_forks_before_the_router(monkeypatch, captured):
+    """TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1: the top-k on main inside the fork's
+    scope, then the shared expert on aux, then Petit on main, eager and in a
+    replayed graph; the sum equals one stream's bit for bit (the shared
+    expert sleeps before it writes, so an add that did not wait for it would
+    read unwritten rows)."""
+    monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, "1")
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
+    assert moe.shared_join_main and not moe.shared_expert_serial
+    assert not moe.router_fused_remap and moe.route_remap is None
+    compute_topk = moe._compute_topk_output
+
+    def topk(*args, **kwargs):
+        trace.log("topk")
+        return compute_topk(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_compute_topk_output", topk)
+    main, hidden_states, out = _run(moe, monkeypatch, captured)
+    assert trace.order() == ["topk", "shared", "routed"]
+    assert trace.stream_of("topk") == main
+    assert trace.stream_of("shared") == aux
+    assert trace.stream_of("routed") == main
+    assert torch.equal(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+@pytest.mark.parametrize("join_main", [False, True], ids=["default", "join_main"])
+def test_petit_shared_branch_overlaps_petit_in_a_replayed_graph(monkeypatch, join_main):
+    """The shared expert's branch overlaps Petit in a replayed graph with and
+    without TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (forked before or after the
+    router): the two sleeps overlap (a replay well under two sleeps in
+    sequence) and the sum is one stream's bit for bit. The graph holds several layers' forks,
+    as a decode graph does: the HIP runtime replays a graph with a single
+    fork on one queue."""
+    if join_main:
+        monkeypatch.setenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, "1")
+    else:
+        monkeypatch.delenv(deepseek_v41_moe.SHARED_JOIN_MAIN_ENV, raising=False)
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(
+        monkeypatch,
+        MoeBackend.GLUON_PETIT,
+        trace,
+        aux,
+        routed_sleep_cycles=_SHARED_SLEEP_CYCLES,
+    )
+    assert moe.shared_join_main == join_main
+    monkeypatch.setattr(deepseek_v41_moe, "get_is_capture_mode", lambda: True)
+    rows = 4096
+    hidden_states = torch.randn(rows, 64, device="cuda")
+    input_ids = torch.arange(rows, device="cuda")
+    calls = 4
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = [
+            moe.forward(hidden_states, input_ids, 4 * rows, rows) for _ in range(calls)
+        ]
+    assert trace.order() == ["shared", "routed"] * calls
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+        enable_timing=True
+    )
+    start.record()
+    torch.cuda._sleep(_SHARED_SLEEP_CYCLES)
+    end.record()
+    end.synchronize()
+    one_sleep_ms = start.elapsed_time(end)
+    graph.replay()
+    torch.cuda.synchronize()
+    hidden_states.copy_(torch.randn_like(hidden_states))
+    start.record()
+    graph.replay()
+    end.record()
+    end.synchronize()
+    replay_ms = start.elapsed_time(end)
+    print(f"replay {replay_ms:.3f} ms, {calls} calls, one sleep {one_sleep_ms:.3f} ms")
+    assert replay_ms < 1.5 * calls * one_sleep_ms, (replay_ms, one_sleep_ms)
+    for out in outs:
+        assert torch.equal(out, (hidden_states + 1) + (hidden_states + 3))
 
 
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
