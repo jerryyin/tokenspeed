@@ -337,7 +337,8 @@ def router_fused_remap_enabled() -> bool:
       (``moe_topk``'s ``route_remap``: the replica choice of
       ``petit_replica_dispatch``, or the static map of a permutation as a
       one-column table), so no clamp, gather or replica-choice launch runs
-      between the top-k and Petit;
+      between the top-k and Petit (with replicas the default does this too,
+      ``petit_route_remap``);
     - the shared expert's branch forks before the router instead of after
       it, so nothing forks between the top-k and Petit: a HIP graph keeps the
       routed path on the top-k's queue, with no cross-queue wait before the
@@ -468,6 +469,51 @@ def static_route_remap(
     )
 
 
+ROUTER_REMAP_LAUNCH_ENV = "TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH"
+
+
+def router_remap_launch_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH=1`` (off unless set to
+    "1"; read when a layer is built) keeps a replicated Gluon Petit layer's
+    per-route replica choice in its own launch after the router's top-k
+    (``dispatch_topk_ids_hashed``, ``_dispatch_topk_ids_hashed_kernel``), as
+    before the dep8 token-time campaign's round 3.
+
+    By default the top-k writes the replica slots itself (``moe_topk``'s
+    ``route_remap`` with the layer's ``petit_replica_dispatch`` tables and
+    salt: ``hashed_replica_slots`` in its epilogue), the same slots bit for
+    bit, one launch fewer between the router and Petit: in the dep8
+    token-time campaign's traced DEP8 pass (r2-trace) the separate launch
+    took 6.5 us at decode rows (40 a pass, 0.262 ms; vLLM's own
+    ``_remap_kernel`` 5.0 us, 0.196 ms) and 8.9 us at Mix rows (0.355 ms a
+    Mix pass). The fork order is unchanged (the
+    router before the shared expert's fork, unless
+    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` or
+    ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1`` moves it)."""
+    return os.environ.get(ROUTER_REMAP_LAUNCH_ENV, "0") == "1"
+
+
+def petit_route_remap(
+    static_dispatch: ExpertLocationDispatchInfo,
+    replica_dispatch: tuple[ExpertDispatch, int] | None,
+    *,
+    fused_remap: bool,
+) -> tuple[ExpertDispatch, int] | None:
+    """A Gluon Petit layer's ``route_remap`` under a static placement.
+
+    With ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP`` (``fused_remap``) the
+    placement's ``static_route_remap``, a permutation's map included. Else,
+    with replicas, the per-route replica choice in the top-k's launch unless
+    ``TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH=1`` (``router_remap_launch_
+    enabled``); a permutation keeps the static map after the top-k.
+    """
+    if fused_remap:
+        return static_route_remap(static_dispatch, replica_dispatch)
+    if replica_dispatch is None or router_remap_launch_enabled():
+        return None
+    return replica_dispatch
+
+
 def _routable_logical_ids(
     topk_ids: torch.Tensor, dispatch: ExpertLocationDispatchInfo
 ) -> torch.Tensor:
@@ -494,7 +540,8 @@ class DeepseekV4MoE(nn.Module):
     replica_dispatch: tuple[ExpertDispatch, int] | None = None
     # TOKENSPEED_DSV41_ROUTER_FUSED_REMAP on a Gluon Petit layer
     # (router_fused_remap_enabled), and its placement's route_remap
-    # (static_route_remap; None without a static placement).
+    # (petit_route_remap: the replica tables by default, static_route_remap
+    # with the switch; None without a static placement).
     router_fused_remap: bool = False
     route_remap: tuple[ExpertDispatch, int] | None = None
     # TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL on a Gluon Petit layer
@@ -578,10 +625,12 @@ class DeepseekV4MoE(nn.Module):
             self.shared_join_main = True
         if self.use_gluon_petit and router_fused_remap_enabled():
             self.router_fused_remap = True
-            if self.static_dispatch is not None:
-                self.route_remap = static_route_remap(
-                    self.static_dispatch, self.replica_dispatch
-                )
+        if self.use_gluon_petit and self.static_dispatch is not None:
+            self.route_remap = petit_route_remap(
+                self.static_dispatch,
+                self.replica_dispatch,
+                fused_remap=self.router_fused_remap,
+            )
         if self.use_mega_moe:
             if mapping.moe.ep_size <= 1:
                 raise ValueError("DeepSeek V4 MegaMoE requires expert parallelism.")

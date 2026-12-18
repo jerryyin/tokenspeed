@@ -3483,7 +3483,7 @@ class DeepseekV41MoE(DeepseekV4MoE):
         remap = getattr(self, "route_remap", None)
         if remap is not None:
             # The placement's slot ids from the router top-k's own launch
-            # (TOKENSPEED_DSV41_ROUTER_FUSED_REMAP); its warmup compiles them.
+            # (petit_route_remap); its warmup compiles them.
             kwargs["route_remap"] = remap
         return kwargs
 

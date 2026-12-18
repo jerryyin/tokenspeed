@@ -255,15 +255,21 @@ def test_v41_petit_spreads_a_replicated_experts_routes_per_route(monkeypatch, ep
     ]
 
 
-def _fused_remap(monkeypatch, moe, calls):
-    """Turn TOKENSPEED_DSV41_ROUTER_FUSED_REMAP on for ``moe`` as its build does,
-    with a fake moe_topk that maps as moe_topk's route_remap does
+def _fused_remap(monkeypatch, moe, calls, fused=True):
+    """Turn TOKENSPEED_DSV41_ROUTER_FUSED_REMAP on for ``moe`` as its build does
+    (``fused``; else the default's route_remap, petit_route_remap), with a
+    fake moe_topk that maps as moe_topk's route_remap does
     (dispatch_topk_ids_hashed) and records each call's route_remap; the routed
     path must then map nothing itself."""
-    monkeypatch.setenv(v4.ROUTER_FUSED_REMAP_ENV, "1")
-    assert v4.router_fused_remap_enabled()
-    moe.router_fused_remap = True
-    moe.route_remap = v4.static_route_remap(moe.static_dispatch, moe.replica_dispatch)
+    if fused:
+        monkeypatch.setenv(v4.ROUTER_FUSED_REMAP_ENV, "1")
+        assert v4.router_fused_remap_enabled()
+        moe.router_fused_remap = True
+    else:
+        monkeypatch.delenv(v4.ROUTER_REMAP_LAUNCH_ENV, raising=False)
+    moe.route_remap = v4.petit_route_remap(
+        moe.static_dispatch, moe.replica_dispatch, fused_remap=fused
+    )
     fake = _fake_moe_topk([])
 
     def moe_topk(*args, route_remap=None, **kwargs):
@@ -295,6 +301,51 @@ def test_v41_router_fused_remap_is_opt_in(monkeypatch):
     assert v4.DeepseekV4MoE.route_remap is None
 
 
+def test_v41_router_remap_launch_is_opt_in(monkeypatch):
+    """TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH is off unless set to "1"."""
+    monkeypatch.delenv(v4.ROUTER_REMAP_LAUNCH_ENV, raising=False)
+    assert not v4.router_remap_launch_enabled()
+    for value in ("0", "", "true", "2"):
+        monkeypatch.setenv(v4.ROUTER_REMAP_LAUNCH_ENV, value)
+        assert not v4.router_remap_launch_enabled()
+    monkeypatch.setenv(v4.ROUTER_REMAP_LAUNCH_ENV, "1")
+    assert v4.router_remap_launch_enabled()
+
+
+@pytest.mark.parametrize(
+    "physical_to_logical",
+    [torch.tensor([[2, 3, 0, 1]]), torch.tensor([[0, 1, 0, 2, 1, 3]])],
+    ids=["permutation", "replicas"],
+)
+@pytest.mark.parametrize("launch", [False, True], ids=["default", "remap-launch"])
+@pytest.mark.parametrize("fused", [False, True], ids=["", "fused-switch"])
+def test_v41_petit_route_remap_writes_replica_slots_in_the_topk_by_default(
+    monkeypatch, physical_to_logical, launch, fused
+):
+    """By default a replicated Petit layer's top-k takes its replica tables
+    (route_remap is the layer's replica_dispatch); a permutation, or
+    TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH=1, keeps the mapping after the
+    top-k (None); TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 gives the placement's
+    static_route_remap in every case, as before."""
+    moe, _ = _petit_moe(monkeypatch, physical_to_logical, layer_index=5)
+    if launch:
+        monkeypatch.setenv(v4.ROUTER_REMAP_LAUNCH_ENV, "1")
+    else:
+        monkeypatch.delenv(v4.ROUTER_REMAP_LAUNCH_ENV, raising=False)
+    remap = v4.petit_route_remap(
+        moe.static_dispatch, moe.replica_dispatch, fused_remap=fused
+    )
+    if fused:
+        expected = v4.static_route_remap(moe.static_dispatch, moe.replica_dispatch)
+        assert remap[1] == expected[1]
+        assert torch.equal(remap[0].replicas, expected[0].replicas)
+        assert torch.equal(remap[0].num_replicas, expected[0].num_replicas)
+    elif moe.replica_dispatch is None or launch:
+        assert remap is None
+    else:
+        assert remap is moe.replica_dispatch
+
+
 def test_v41_shared_expert_serial_is_opt_in(monkeypatch):
     """TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL is off unless set to "1"."""
     monkeypatch.delenv(v4.SHARED_EXPERT_SERIAL_ENV, raising=False)
@@ -320,8 +371,9 @@ def test_v41_shared_expert_serial_is_opt_in(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("rows", [0, 3, 16])
+@pytest.mark.parametrize("fused", [True, False], ids=["fused-switch", "default"])
 def test_v41_router_fused_remap_routes_the_same_slots(
-    monkeypatch, physical_to_logical, ep_rank, rows
+    monkeypatch, physical_to_logical, ep_rank, rows, fused
 ):
     """Verify the router's own slot ids reach Petit bit for bit as before.
 
@@ -342,8 +394,14 @@ def test_v41_router_fused_remap_routes_the_same_slots(
     moe, placed = _petit_moe(
         monkeypatch, physical_to_logical, ep_rank=ep_rank, layer_index=5
     )
+    if not fused and moe.replica_dispatch is None:
+        # By default a permutation keeps the static map after the top-k.
+        assert (
+            v4.petit_route_remap(moe.static_dispatch, None, fused_remap=False) is None
+        )
+        return
     calls = []
-    _fused_remap(monkeypatch, moe, calls)
+    _fused_remap(monkeypatch, moe, calls, fused=fused)
     if moe.replica_dispatch is None:
         dispatch, salt = moe.route_remap
         slots = moe.static_dispatch.partial_logical_to_rank_dispatch_physical_map
