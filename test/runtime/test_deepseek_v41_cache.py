@@ -2938,6 +2938,167 @@ def test_gpu_query_rope_cache_matches_rotated_query(monkeypatch, layer):
     torch.cuda.synchronize()
 
 
+def _group32_separate(out):
+    """The FP8 wo_a's separate input quantize of BF16 rows (the model's)."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    codes, scales = quantize_fp8(
+        out.reshape(out.shape[0], -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    return codes.view(torch.uint8), scales
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the group-32 attention epilogues are gfx950 only",
+)
+@pytest.mark.parametrize(
+    ("layer", "mode"),
+    [(0, "extend"), (20, "extend"), (0, "decode"), (20, "decode"), (0, "mixed")],
+)
+def test_gpu_group32_output_is_the_separate_quantize(monkeypatch, layer, mode):
+    """TOKENSPEED_DSV41_WO_A_FP8's backend call: forward_v41 with out_group32
+    (the layer's group-32 destination) against quantize_fp8 of the same
+    call's BF16 output, with the fused query RoPE and the output's inverse
+    RoPE on the served kernels (the E4M3 prefill's epilogue; the eight-wave
+    FP8 decode, whose two rows split, quantized after it): codes and bytes
+    bit-identical, every byte written, the same cache bytes, the destination
+    returned."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    backend = _backend("cuda", 2)
+    assert backend._prefill_kv_fp8 is not None
+    tables = _tables("cuda")
+    forward, inverse = _query_rope_tables(256, "cuda")
+    heads = 64
+    owner = backend.spec.kv_owners[layer]
+    sink = torch.linspace(-2, 2, heads, device="cuda", dtype=torch.float32)
+    torch.manual_seed(17)
+
+    def attend(q, swa, iq, iw, meta, forward_mode, group32):
+        return backend.forward_v41(
+            q.clone(),
+            swa,
+            layer_id=layer,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=forward_mode,
+            index_q=iq if owner >= 0 else None,
+            index_weights=iw if owner >= 0 else None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=None,
+            out_rope_cache=inverse,
+            key_rows=None,
+            query_rope_cache=forward,
+            **({"out_group32": group32} if group32 is not None else {}),
+        )
+
+    def inputs(n):
+        return (
+            torch.randn(n, heads, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(n, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(n, 2, 128, device="cuda", dtype=torch.bfloat16),
+            torch.rand(n, 2, device="cuda", dtype=torch.bfloat16),
+        )
+
+    def compare(args, metadata, forward_mode):
+        n = args[0].shape[0]
+        before = backend.cache_pool.arena.buffer.clone()
+        expected = _group32_separate(attend(*args, metadata(), forward_mode, None))
+        expected_cache = backend.cache_pool.arena.buffer.clone()
+        backend.cache_pool.arena.buffer.copy_(before)
+        codes = torch.full((n, heads * 512), 0x7F, dtype=torch.uint8, device="cuda")
+        scales = torch.full((n, heads * 16), 0xAB, dtype=torch.uint8, device="cuda")
+        destination = (codes.view(torch.float8_e4m3fn), scales)
+        result = attend(*args, metadata(), forward_mode, destination)
+        assert result[0] is destination[0] and result[1] is destination[1]
+        assert torch.equal(codes, expected[0])
+        assert torch.equal(scales, expected[1])
+        assert torch.equal(backend.cache_pool.arena.buffer, expected_cache)
+
+    if mode == "mixed":
+        # _check_mixed_swa_matches_separate's batch: request 0 extends 3
+        # prompt rows after its 2 cached ones, request 1 decodes after 129.
+        meta = _extend(backend, tables, [2, 129], [0, 0], [0, 0], [5, 200])
+        attend(*inputs(131), meta, ForwardMode.EXTEND, None)
+
+        def metadata():
+            backend.init_forward_metadata(
+                2,
+                1,
+                torch.tensor([0, 1], device="cuda"),
+                torch.tensor([5, 130], dtype=torch.int32, device="cuda"),
+                ForwardMode.MIXED,
+                block_tables=tables,
+                extend_seq_lens=torch.tensor([3], dtype=torch.int32, device="cuda"),
+                extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+                extend_prefix_lens=torch.tensor([2], dtype=torch.int32, device="cuda"),
+                extend_prefix_lens_cpu=torch.tensor([2], dtype=torch.int32),
+                extend_replay_lens_cpu=torch.tensor([0], dtype=torch.int32),
+                extend_prompt_lens_cpu=torch.tensor([5], dtype=torch.int32),
+                extend_with_prefix=True,
+                query_shard=None,
+            )
+            return backend.query_metadata(ForwardMode.MIXED)
+
+        with selected.use_selected_waves(True), selected.use_selected_fp8(True):
+            compare(inputs(4), metadata, ForwardMode.MIXED)
+        torch.cuda.synchronize()
+        return
+    prompt = inputs(153)
+    meta = _extend(backend, tables, [150, 3], [0, 0], [0, 0], _final([150, 3], [0, 0]))
+    if owner >= 0:
+        backend.write_global(
+            owner,
+            torch.randn(153, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(153, 128, device="cuda", dtype=torch.bfloat16),
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+    if mode == "extend":
+
+        def metadata():
+            return _extend(
+                backend, tables, [150, 3], [0, 0], [0, 0], _final([150, 3], [0, 0])
+            )
+
+        compare(prompt, metadata, ForwardMode.EXTEND)
+        torch.cuda.synchronize()
+        return
+    attend(*prompt, meta, ForwardMode.EXTEND, None)
+
+    def metadata():
+        backend.refresh_decode_metadata(
+            2,
+            2,
+            torch.tensor([0, 1], device="cuda"),
+            torch.tensor([151, 4], device="cuda"),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+            num_extends=0,
+            for_graph_replay=False,
+        )
+        return backend.query_metadata(ForwardMode.DECODE)
+
+    with selected.use_selected_waves(True), selected.use_selected_fp8(True):
+        compare(inputs(2), metadata, ForwardMode.DECODE)
+    torch.cuda.synchronize()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_batched_prefill_attention_matches_per_request_batches(monkeypatch):
     from tokenspeed_kernel.ops.attention import dsv41
@@ -7268,7 +7429,10 @@ def test_gpu_e4m3_rows_decode_capture_replay(e4m3_rows, verify_width):
 
 @pytest.mark.parametrize(
     ("cache_format", "parent_bytes", "parents", "capacity"),
-    [("v41", 3_225_600, 43_623, 148_606_720), ("v41_e4m3", 4_546_560, 30_948, 92_487_680)],
+    [
+        ("v41", 3_225_600, 43_623, 148_606_720),
+        ("v41_e4m3", 4_546_560, 30_948, 92_487_680),
+    ],
 )
 def test_served_pool_token_capacity_by_cache_format(
     cache_format, parent_bytes, parents, capacity
@@ -7284,9 +7448,7 @@ def test_served_pool_token_capacity_by_cache_format(
     spec = attn.component(DeepseekV41Config)
     attn = replace(
         attn,
-        components=(
-            replace(spec, cache_format=cache_format, max_query_tokens=32768),
-        ),
+        components=(replace(spec, cache_format=cache_format, max_query_tokens=32768),),
         context_len=1_048_558,
         max_bs=160,
         max_resident_requests=160,
