@@ -50,6 +50,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
     dense_prefill_fp8,
     dense_prefill_sparse,
 )
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.group32 import group32_output
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
     launch_gluon_dsv41_rope_inplace_gfx950,
 )
@@ -58,6 +59,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
 def rope_inplace(values, positions, cache):
     """The separate in-place RoPE launch (``dsv41_rope_inplace`` on gfx950)."""
     return launch_gluon_dsv41_rope_inplace_gfx950(values, positions, cache, None, 1.0)
+
 
 __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
@@ -1700,6 +1702,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     fp8_early_loads=None,
     fp8_branch_dma=None,
     query_cos_sin=None,
+    out_group32=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
@@ -1743,7 +1746,20 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` /
     ``use_selected_fp8_branch_dma``, on by default. Setting each variable to
     "0" (or passing False) gives the launch it had before these defaults.
+
+    ``out_group32`` (contiguous E4M3 codes ``[T, H * 512]`` and uint8 UE8M0
+    bytes ``[T, H * 16]``; ``out`` None) asks for the output as
+    ``gluon_quantize_fp8_group32_ue8m0_gfx950`` of the BF16 rows would write
+    it, bit for bit (the FP8 wo_a's input). The kernels whose epilogue writes
+    it (the eight-wave kernel's FP8 mode in one split, the rows of 129 and
+    more; the E4M3 prefill kernel) fill it and the launcher returns
+    ``out_group32``; every other launch returns the BF16 output as without
+    it, for the caller to quantize.
     """
+    if out_group32 is not None:
+        if out is not None:
+            raise ValueError("out and out_group32 are exclusive")
+        group32_output(out_group32, q.shape[0], q.shape[1])
     attn_sink = attn_sink[: q.shape[1]]
     for table in (rope_cos_sin, query_cos_sin):
         if table is not None and (
@@ -1783,7 +1799,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             raise ValueError("output RoPE of a prefill workspace needs query_cos_sin")
         from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
-        out = _output(out, q.shape, q.dtype, q.device)
+        if out_group32 is None or prefill_kv.dtype != torch.float8_e4m3fn:
+            out = _output(out, q.shape, q.dtype, q.device)
         lengths = torch.full(
             (q.shape[0],),
             prefill_indices.shape[-1],
@@ -1801,11 +1818,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
                 lens=lengths,
                 attn_sink=attn_sink,
                 softmax_scale=softmax_scale,
-                out=out,
+                out=None if out_group32 is not None else out,
                 positions=rope_positions,
                 cos_sin=query_cos_sin,
                 rotate_query=query_cos_sin is not None,
                 rotate_output=rope_cos_sin is not None,
+                out_group32=out_group32,
             )
         if q.shape[1] in (64, 128) and width > 128 and width % 32 != 0:
             # The dense-workspace kernel needs whole 32-row tiles, so this width
@@ -1861,8 +1879,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     if attn_sink.shape != (q.shape[1],) or attn_sink.dtype != torch.float32:
         raise ValueError("attn_sink must be FP32 [heads]")
     # E4M3 rows (512 bytes, unit scale) in both caches, or the V4.1 rows.
-    e4m3 = swa_cache is not None and swa_cache.ndim == 3 and (
-        swa_cache.shape[2] == _E4M3_ROW_BYTES
+    e4m3 = (
+        swa_cache is not None
+        and swa_cache.ndim == 3
+        and (swa_cache.shape[2] == _E4M3_ROW_BYTES)
     )
     swa_row_bytes = _E4M3_ROW_BYTES if e4m3 else _SWA_ROW_BYTES
     global_row_bytes = _E4M3_ROW_BYTES if e4m3 else _GLOBAL_ROW_BYTES
@@ -1921,9 +1941,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         # every other shape takes the portable gather and dense attention.
         plan = None
         if (True if waves is None else waves) and (True if fp8 is None else fp8):
-            plan = selected_waves_plan(
-                q.shape[1], swa_slots_i.shape[1], global_width
-            )
+            plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
         if plan is None:
             if query_cos_sin is not None:
                 # Only the eight-wave grid kernel rotates the queries in its
@@ -1965,11 +1983,16 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             rope_cos_sin,
             plan,
             True,
-            bool(_fp8_early_loads_default) if fp8_early_loads is None else fp8_early_loads,
+            (
+                bool(_fp8_early_loads_default)
+                if fp8_early_loads is None
+                else fp8_early_loads
+            ),
             False,
             query_cos_sin=query_cos_sin,
             query_positions=rope_positions,
             e4m3_slots=_E4M3_SLOTS,
+            out_group32=out_group32,
         )
 
     fp8 = _fp8_default if fp8 is None else fp8
@@ -2016,6 +2039,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             _fp8_branch_dma_default if fp8_branch_dma is None else fp8_branch_dma,
             query_cos_sin,
             rope_positions,
+            out_group32=out_group32 if fp8 else None,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -2190,13 +2214,16 @@ def _launch_waves(
     query_cos_sin=None,
     query_positions=None,
     e4m3_slots=0,
+    out_group32=None,
 ):
     """Launch the eight-wave kernel (and the reduce for split rows); ``fp8``:
     its FP8 operand mode (``fp8_early_loads``: with every load of a row's
     start issued before any wait; ``fp8_branch_dma``: each tile DMA's cache
     chosen by a branch); ``query_cos_sin``: its query RoPE prologue at
     ``query_positions``; ``e4m3_slots``: E4M3 cache rows read in place through
-    a ring of that many tiles)."""
+    a ring of that many tiles). ``out_group32`` (FP8 mode): the group-32
+    E4M3 codes and UE8M0 bytes in the kernel's epilogue where the rows run in
+    one split, returned in place of ``out``; ignored where they split."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -2221,6 +2248,10 @@ def _launch_waves(
     else:
         part_stats = part_acc = sink
         part_active = swa_lens_i
+    group32 = out_group32 is not None and fp8 and splits == 1
+    if group32:
+        codes, out_scales = out_group32
+        out = codes.view(tokens, heads, 512)
     swa_tiles, global_tiles = plan
     gluon_dsv41_selected_attention_waves_gfx950[(tokens, splits, head_blocks)](
         q,
@@ -2249,15 +2280,17 @@ def _launch_waves(
         swa_cache.shape[0] * _PAGE_ROWS,
         global_capacity,
         heads,
-        query_positions
-        if query_cos_sin is not None
-        else rope_positions
-        if rope
-        else swa_lens_i,
+        (
+            query_positions
+            if query_cos_sin is not None
+            else rope_positions if rope else swa_lens_i
+        ),
         rope_cos_sin if rope else sink,
-        (rope_cos_sin if rope else query_cos_sin).stride(0)
-        if rope or query_cos_sin is not None
-        else 0,
+        (
+            (rope_cos_sin if rope else query_cos_sin).stride(0)
+            if rope or query_cos_sin is not None
+            else 0
+        ),
         HAS_GLOBAL=has_global,
         SWA_TILES=swa_tiles,
         GLOBAL_TILES=global_tiles,
@@ -2271,9 +2304,20 @@ def _launch_waves(
             else {}
         ),
         **({"FP8_E4M3_SLOTS": e4m3_slots} if fp8 and e4m3_slots else {}),
+        **(
+            {
+                "out_scales": out_scales,
+                "STRIDE_OS_T": out_scales.stride(0),
+                "OUT_GROUP32": True,
+            }
+            if group32
+            else {}
+        ),
         num_warps=WAVES_NUM_WARPS,
         num_stages=1,
     )
+    if group32:
+        return out_group32
     if splits > 1:
         # Every 16-head group is active, so the row-sum inputs are not read.
         gluon_dsv41_selected_attention_reduce_gfx950[

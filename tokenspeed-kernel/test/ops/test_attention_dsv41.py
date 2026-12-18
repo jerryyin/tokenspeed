@@ -107,6 +107,7 @@ def test_public_argument_defaults():
                 ("index_query_rope_quant", "num_live_rows"),
                 ("selected_attention_fp8", "out"),
                 ("selected_attention_qo_rope", "out"),
+                ("selected_attention_qo_rope", "out_group32"),
                 ("swa_rope_scatter", "prefill_counts"),
             }:
                 assert parameter.default is None
