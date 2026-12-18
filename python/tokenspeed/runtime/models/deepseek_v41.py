@@ -125,6 +125,7 @@ from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
+    try_mhc_post_apply_pre,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -3648,6 +3649,22 @@ _MHC_ATTN_MAX_ROWS = 16
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
+MHC_POST_APPLY_PRE_ENV = "TOKENSPEED_DSV41_MHC_POST_APPLY_PRE"
+# The largest decode forward the fused post and apply-pre serves.
+_MHC_POST_APPLY_PRE_MAX_ROWS = 1024
+
+
+def mhc_post_apply_pre_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE=1`` (off unless set to
+    "1"; read when a layer is built) joins a decode seam's post-mapping and
+    its consumer's input (``mhc_post`` then ``mhc_apply_pre`` with RMSNorm,
+    and for the attention the group-32 FP8 codes) into one launch
+    (``try_mhc_post_apply_pre``) on the local four-kernel path, up to
+    ``_MHC_POST_APPLY_PRE_MAX_ROWS`` rows. Every output is bit for bit the
+    two kernels'; the mixes stay on the HC stream fork, as before.
+    """
+    return os.environ.get(MHC_POST_APPLY_PRE_ENV) == "1"
+
 
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
     """Let ``fork``'s coefficient branch read ``residual`` on its aux stream.
@@ -3683,6 +3700,8 @@ def _v41_hc_post_pre(
     prefer_overlap: bool,
     quantize_fp8: bool,
     fp8_staging: MegaMoEStagingBuffers | None,
+    fused_input: bool = False,
+    input_codes: bool = False,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
@@ -3697,6 +3716,14 @@ def _v41_hc_post_pre(
         ``fp8_staging`` (the FFN's MegaMoE staging buffers), MegaMHC writes
         the codes and scales into those buffers and ``quantized`` is their
         3-tuple ``x_quantized`` views. Otherwise ``quantized`` is ``None``.
+
+    With ``fused_input`` the local path (no join above served) completes the
+    residual and the consumer's input in one launch
+    (``try_mhc_post_apply_pre``, ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``):
+    ``x`` is ``norm`` of the new streams collapsed with ``pre_mix``, as
+    ``_v41_hc_input`` makes it, and with ``input_codes`` ``quantized`` is
+    its group-32 ``(codes, scales)``, as ``_v41_hc_input_fp8`` makes them;
+    the mixes are left to the caller.
     """
     if pending is None:
         return residual, None, None, None
@@ -3778,6 +3805,20 @@ def _v41_hc_post_pre(
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
             return residual, x, (pre, post, comb), tuple(quantized) or None
+    if fused_input:
+        fused = try_mhc_post_apply_pre(
+            pending.x,
+            residual,
+            pending.post,
+            pending.comb,
+            pre_mix,
+            norm.weight,
+            norm.variance_epsilon,
+            quantize=input_codes,
+        )
+        if fused is not None:
+            residual, x, *quantized = fused
+            return residual, x, None, tuple(quantized) or None
     return pending.finish(residual), None, None, None
 
 
@@ -3793,6 +3834,10 @@ class DeepseekV41DecoderLayer(nn.Module):
     FFN and joins them before it returns, so no side-stream work crosses a
     layer or a graph segment.
     """
+
+    # TOKENSPEED_DSV41_MHC_POST_APPLY_PRE (mhc_post_apply_pre_enabled), read
+    # when a layer is built.
+    mhc_post_apply_pre: bool = False
 
     def __init__(
         self,
@@ -3874,6 +3919,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
+        self.mhc_post_apply_pre = mhc_post_apply_pre_enabled()
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.
@@ -4053,6 +4099,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=False,
             fp8_staging=ffn_staging,
+            fused_input=self._fuses_mhc_input(decode_hc, residual),
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
@@ -4219,6 +4266,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             and attn_method.projection_weight_scales.dtype
             in (torch.int16, torch.int32),
             fp8_staging=None,
+            fused_input=self._fuses_mhc_input(decode_hc, hidden_states),
+            # As _v41_hc_input_fp8 below: codes for the reference FP8 wq_a_wkv.
+            input_codes=isinstance(attn_method, _ReferenceFp8LinearMethod),
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
@@ -4284,6 +4334,18 @@ class DeepseekV41DecoderLayer(nn.Module):
                 for tensor in (attn_pre, post, comb):
                     tensor.record_stream(consumer)
         return residual, x, (attn_pre, post, comb), defer_attn, captured
+
+    def _fuses_mhc_input(self, decode: bool, residual: torch.Tensor) -> bool:
+        """Whether a seam's local path joins its post and the consumer's
+        input in one launch (``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``):
+        decode forwards of device tensors up to ``_MHC_POST_APPLY_PRE_MAX_ROWS``
+        rows."""
+        return (
+            self.mhc_post_apply_pre
+            and decode
+            and residual.is_cuda
+            and residual.shape[0] <= _MHC_POST_APPLY_PRE_MAX_ROWS
+        )
 
     def _ffn_context(self, ctx: ForwardContext) -> ForwardContext:
         if ctx.query_shard is None:
