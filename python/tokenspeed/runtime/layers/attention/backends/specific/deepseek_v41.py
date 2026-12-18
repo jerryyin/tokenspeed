@@ -4038,8 +4038,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         prefill_query_rope_cache: torch.Tensor | None = None,
         query_rope_cache: torch.Tensor | None = None,
         mxfp8_out: bool = False,
+        bf16_out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
+
+        bf16_out optionally supplies the BF16 destination shaped like q of a
+        prefill call without fused_decode_groups (a mixed call passes its
+        prefill rows' view, so their attention writes the mixed output in
+        place instead of being copied into it). Other calls ignore it.
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
@@ -4232,6 +4238,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     if fused_decode_groups is not None and isinstance(rows, slice)
                     else None
                 )
+                # The prefill rows' BF16 attention writes its rows of out
+                # directly: a copy of [rows, heads, 512] BF16 otherwise, the
+                # largest device copy of a Mix pass.
+                child_bf16_out = (
+                    out[rows]
+                    if fused_decode_groups is None
+                    and mode.is_extend()
+                    and isinstance(rows, slice)
+                    else None
+                )
                 result = self.forward_v41(
                     q[rows],
                     swa_kv[rows],
@@ -4256,11 +4272,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     key_rows=None,
                     fp8_out=child_out,
                     swa_prefix_snapshot=swa_prefix_snapshot,
+                    **({} if child_bf16_out is None else {"bf16_out": child_bf16_out}),
                 )
                 if fused_decode_groups is not None:
                     if child_out is None:
                         dsv41.scatter_attention_output_fp8(out, rows, result)
-                else:
+                elif not (
+                    child_bf16_out is not None
+                    and result.data_ptr() == child_bf16_out.data_ptr()
+                ):
                     out[rows] = result
             return out
         if n == 0 and key_rows is None:
@@ -4582,6 +4602,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if not canonical and not whole:
                 out[0].zero_()
                 out[1].zero_()
+        elif bf16_out is not None and fused_decode_groups is None:
+            # The caller's rows: the whole batch writes every row, otherwise
+            # they start zeroed, as the allocated output below would.
+            if bf16_out.shape != q.shape or bf16_out.dtype != q.dtype:
+                raise ValueError("bf16_out must match q's shape and dtype")
+            out = bf16_out
+            if not whole:
+                out.zero_()
         elif whole:
             out = None
         elif fused_decode_groups is not None:

@@ -3611,15 +3611,23 @@ def test_gpu_mixed_swa_matches_separate_extend_and_decode(canonical):
     )
 
 
-def _check_mixed_swa_matches_separate(backend, tables, *, layer, rope, canonical):
-    """Compare mixed attention and cache writes with separate extend and decode."""
-    heads = backend.spec.num_attention_heads
+def _check_mixed_swa_matches_separate(
+    backend, tables, *, layer, rope, canonical, heads=None, query_rope=None
+):
+    """Compare mixed attention and cache writes with separate extend and decode.
+
+    ``heads`` overrides the backend's head count; ``query_rope`` (forward and
+    inverse tables) hands q before its RoPE with the output's inverse RoPE, as
+    the served prefill does (each call then gets its own copy of q, which the
+    kernels may rotate in place). Returns the mixed output.
+    """
+    heads = heads or backend.spec.num_attention_heads
     torch.manual_seed(9)
     sink = torch.zeros(heads, device="cuda", dtype=torch.float32)
 
     def attend(q, swa, meta, mode):
         return backend.forward_v41(
-            q,
+            q if query_rope is None else q.clone(),
             swa,
             layer_id=layer,
             positions=(
@@ -3643,6 +3651,14 @@ def _check_mixed_swa_matches_separate(backend, tables, *, layer, rope, canonical
             swa_norm_eps=0.0,
             fused_decode_groups=heads // 8 if rope is not None else None,
             key_rows=None,
+            **(
+                {}
+                if query_rope is None
+                else {
+                    "query_rope_cache": query_rope[0],
+                    "out_rope_cache": query_rope[1],
+                }
+            ),
         )
 
     # Request 0 has two prompt rows cached; request 1 a 129-row history.
@@ -3705,6 +3721,86 @@ def _check_mixed_swa_matches_separate(backend, tables, *, layer, rope, canonical
     torch.testing.assert_close(
         backend.cache_pool.arena.buffer, mixed_cache, rtol=0, atol=0
     )
+    return mixed
+
+
+def _spy_mixed_children(backend, monkeypatch):
+    """Record each call a MIXED ``forward_v41`` makes for its rows: (mode,
+    the ``bf16_out`` it was handed, its result)."""
+    forward = backend.forward_v41
+    depth = []
+    children = []
+
+    def spy(q, swa, **kwargs):
+        nested = bool(depth)
+        depth.append(kwargs["forward_mode"])
+        try:
+            result = forward(q, swa, **kwargs)
+        finally:
+            depth.pop()
+        if nested:
+            children.append((kwargs["forward_mode"], kwargs.get("bf16_out"), result))
+        return result
+
+    monkeypatch.setattr(backend, "forward_v41", spy)
+    return children
+
+
+def _assert_prefill_rows_in_place(children, mixed, canonical):
+    """The canonical mixed call's prefill rows were written into ``mixed``
+    itself (no [rows, heads, 512] device copy after their attention); a row
+    mask keeps the child's own output; the decode rows keep theirs."""
+    (extend_mode, bf16_out, result), (decode_mode, decode_out, _) = children
+    assert extend_mode == ForwardMode.EXTEND and decode_mode == ForwardMode.DECODE
+    assert decode_out is None
+    if canonical:
+        assert bf16_out is not None
+        assert bf16_out.data_ptr() == mixed.data_ptr() == result.data_ptr()
+        assert bf16_out.shape == result.shape
+    else:
+        assert bf16_out is None
+        assert result.data_ptr() != mixed.data_ptr()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gpu_mixed_prefill_rows_attend_in_place(canonical, monkeypatch):
+    """A canonical MIXED call hands its prefill rows' view of the mixed output
+    to their attention (``bf16_out``), which writes it in place: the copy of
+    [rows, heads, 512] BF16 after it is gone. The output and cache bytes stay
+    those of separate extend and decode calls."""
+    backend = _backend("cuda", 2)
+    children = _spy_mixed_children(backend, monkeypatch)
+    mixed = _check_mixed_swa_matches_separate(
+        backend, _tables("cuda"), layer=0, rope=None, canonical=canonical
+    )
+    _assert_prefill_rows_in_place(children, mixed, canonical)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the E4M3 prefill and fused query RoPE kernels are gfx950 only",
+)
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gpu_mixed_prefill_fp8_rows_attend_in_place(canonical, monkeypatch):
+    """The served Mix pass's attention call (TOKENSPEED_DSV41_PREFILL_FP8=1,
+    64 heads, q before its RoPE and the output's inverse RoPE inside the E4M3
+    prefill kernel): the prefill rows are written into the mixed output in
+    place, bit-identical to separate extend and decode calls."""
+    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    backend = _backend("cuda", 2)
+    assert backend._prefill_kv_fp8 is not None
+    children = _spy_mixed_children(backend, monkeypatch)
+    mixed = _check_mixed_swa_matches_separate(
+        backend,
+        _tables("cuda"),
+        layer=0,
+        rope=None,
+        canonical=canonical,
+        heads=64,
+        query_rope=_query_rope_tables(256, "cuda"),
+    )
+    _assert_prefill_rows_in_place(children, mixed, canonical)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
