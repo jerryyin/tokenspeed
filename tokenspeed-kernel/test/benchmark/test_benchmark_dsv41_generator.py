@@ -347,6 +347,14 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
             {"output_rope": True, "query_rope": "inline"},
             "query_rope must be 'separate' or 'fused'",
         ),
+        (
+            {"output_rope": True, "query_rope": "separate", "out_group32": True},
+            "out_group32 must be a boolean, true only with query_rope 'fused'",
+        ),
+        (
+            {"output_rope": True, "query_rope": "fused", "out_group32": 1},
+            "out_group32 must be a boolean, true only with query_rope 'fused'",
+        ),
     ],
 )
 def test_dsv41_selected_attention_rejects_inconsistent_serving_options(
@@ -446,9 +454,7 @@ def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts
     config = dsv41_generator._resolve_config(
         _request("dsv41_index_topk", {"batch": 3, "context_lengths": contexts})
     )
-    lens = dsv41_generator._context_lengths(
-        {"context_lengths": contexts}, 3
-    )
+    lens = dsv41_generator._context_lengths({"context_lengths": contexts}, 3)
     assert lens == [200, 700, 130]
     x = dsv41_generator.index_topk_inputs(config, lens, 2, 2, "full", 8, 42)
     assert x["positions"].tolist() == [198, 199, 698, 699, 128, 129]
@@ -524,6 +530,22 @@ def test_dsv41_dense_prefill_qo_rope_is_checked() -> None:
         {"requests": "0:8", "compress_ratio": 2, "kv_dtype": "fp8", "qo_rope": "both"},
     )
     with pytest.raises(BenchmarkCaseError, match="qo_rope must be"):
+        dsv41_generator.prepare_dsv41_dense_prefill(request, None)
+
+
+@pytest.mark.parametrize("qo_rope", [None, "separate"])
+def test_dsv41_dense_prefill_out_group32_needs_the_fused_rope(qo_rope) -> None:
+    request = _request(
+        "dsv41_dense_prefill",
+        {
+            "requests": "0:8",
+            "compress_ratio": 2,
+            "kv_dtype": "fp8",
+            "out_group32": True,
+            **({"qo_rope": qo_rope} if qo_rope else {}),
+        },
+    )
+    with pytest.raises(BenchmarkCaseError, match="out_group32 must be a boolean"):
         dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
@@ -621,11 +643,16 @@ def test_dep8_decode_suite_pairs_e4m3_query_rope_cases() -> None:
         assert params["cache_format"] == "e4m3"
         assert params["fp8_early_loads"] is True
         assert case.request.seed == base.request.seed == five.request.seed
-        assert case.request.registration == five.request.registration == (
-            "gluon_dsv41_selected_attention_qo_rope_gfx950"
-            if fused
-            else "gluon_dsv41_selected_attention_rope_gfx950"
+        assert (
+            case.request.registration
+            == five.request.registration
+            == (
+                "gluon_dsv41_selected_attention_qo_rope_gfx950"
+                if fused
+                else "gluon_dsv41_selected_attention_rope_gfx950"
+            )
         )
+
 
 @pytest.mark.parametrize(
     "parameters",
