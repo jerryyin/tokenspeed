@@ -183,6 +183,11 @@ def _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=False):
             return launch
 
     monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", _Warmup())
+    monkeypatch.setattr(
+        decode,
+        "_get_partial_scratch",
+        lambda device, numel: torch.empty((numel,), dtype=torch.float32),
+    )
 
     def tensor(shape, dtype):
         return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
@@ -194,7 +199,7 @@ def _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=False):
         tensor((n, k // 32), torch.uint8),
         tensor((m, n), torch.bfloat16),
         config,
-        tensor((1,), torch.int32),
+        tensor((4096,), torch.int32),  # split-K arrival counters
         b_preshuffled=b_preshuffled,
     )
     return compiled["kernel"], compiled["kwargs"]
@@ -239,3 +244,13 @@ def test_decode_scale_chunks_compile_beside_direct_b(
     assert compiled.metadata.shared <= decode._LDS_BYTES
     amdgcn = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
+
+
+@pytest.mark.parametrize("n,k,config", sorted(decode._PER_STAGE_SCALE_CONFIGS))
+def test_decode_per_stage_scales_where_chunks_were_slower(monkeypatch, n, k, config):
+    # These served launches keep one K tile's scales a stage (their measured
+    # rows were slower with chunks); the rule still allows a chunk there.
+    assert decode._scale_chunk(config, k, True) > 1
+    m = config[0] * 3
+    _, kwargs = _compile_decode(monkeypatch, m, n, k, config)
+    assert _value(kwargs["SCALE_CHUNK"]) == 1

@@ -1668,6 +1668,21 @@ if _MAX_SCALE_CHUNK not in (0, 1, 2, 4, 8):
 _LDS_BYTES = 160 * 1024
 
 
+# (N, K, config) launches that keep one K tile's scales a stage: at each, a
+# DEP8 or TP4 row measured slower with chunks in both leases of
+# dsv41-mi355-dep8-token-time r3-mxfp8 (shared down 400 rows, DSpark
+# context_wkv 96, TP4 5120 x 2048 448), or no row faster (wq_a_wkv 257-512:
+# 0 lower, 3 higher of 34 points). Their code is the per-stage copies'.
+_PER_STAGE_SCALE_CONFIGS = frozenset(
+    {
+        (1792, 5120, (128, 64, 256, 2, 1, 2, 2, 8)),
+        (5120, 2304, (128, 64, 128, 2, 1, 3, 1, 8)),
+        (1536, 5120, (64, 32, 256, 2, 1, 3, 5, 8)),
+        (5120, 2048, (128, 64, 128, 2, 1, 3, 1, 8)),
+    }
+)
+
+
 def _value_lds_bytes(rows: int, block_k: int) -> int:
     """LDS of one stage's ``[rows, block_k]`` E4M3 tile in the padded operand
     layouts (32 bytes of padding a KiB)."""
@@ -1816,7 +1831,11 @@ def _launch(
         LDS_SCALES=lds_scales,
         DIRECT_B=direct_b,
         B_PRESHUFFLED=b_preshuffled,
-        SCALE_CHUNK=_scale_chunk(config, K, lds_scales, b_in_lds),
+        SCALE_CHUNK=(
+            1
+            if (N, K, tuple(config)) in _PER_STAGE_SCALE_CONFIGS
+            else _scale_chunk(config, K, lds_scales, b_in_lds)
+        ),
         **extern_compile_options(),
     )
     return C
