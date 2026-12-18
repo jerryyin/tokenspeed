@@ -131,6 +131,66 @@ def test_256_column_tiles_keep_the_32x32_mfma(monkeypatch, block_m):
     assert _value(kwargs["SCALE_MODE"]) == _value(mm.MXFP8_SCALES_ASYNC)
 
 
+def _instructions(amdgcn):
+    """The instruction lines of a listing (no directives, labels or comments)."""
+    return [
+        line.split(";")[0].strip()
+        for line in amdgcn.splitlines()
+        if line.startswith("\t") and line.strip()[:1].isalpha()
+    ]
+
+
+def _lds_copy_soffsets(amdgcn):
+    """The scalar offset operand of every direct-to-LDS buffer load."""
+    return [
+        line.split()[-3]
+        for line in amdgcn.splitlines()
+        if line.strip().startswith("buffer_load_dword")
+        and line.rstrip().endswith(" lds")
+    ]
+
+
+@pytest.mark.parametrize(
+    "m,n,k,splits",
+    [
+        # DeepSeek V4.1 DEP8 Mix rows: wo_b, wq_b (short K) and Engram wkv, and
+        # a split-K launch of the same tile at decode rows.
+        (22408, 5120, 8192, 1),
+        (22408, 32768, 1280, 1),
+        (32768, 25600, 6144, 1),
+        (600, 5120, 8192, 4),
+    ],
+)
+def test_256x256_tile_walks_k_through_buffer_descriptors(monkeypatch, m, n, k, splits):
+    # The descriptor walk puts each copy's K position in the scalar offset;
+    # the base-pointer walk (MXFP8_DESC_WALK=False) builds a resource per copy
+    # and leaves the scalar offset 0.
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    walk = _lds_copy_soffsets(compiled.asm["amdgcn"])
+    assert "DESC_WALK_ALLOWED" not in kwargs
+    monkeypatch.undo()
+    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", False)
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    pointer = _lds_copy_soffsets(compiled.asm["amdgcn"])
+    assert _value(kwargs["DESC_WALK_ALLOWED"]) is False
+    assert len(walk) == len(pointer) > 0
+    assert all(s.startswith("s") for s in walk)
+    assert set(pointer) == {"0"}
+
+
+@pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
+def test_other_tiles_keep_the_pointer_walk(monkeypatch, block_m, block_n):
+    # The descriptor walk acts on the 256x256 tile only: the decode-row tiles
+    # compile the same instructions whichever MXFP8_DESC_WALK says.
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    walk = compiled.asm["amdgcn"]
+    monkeypatch.undo()
+    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", False)
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    assert set(_lds_copy_soffsets(walk)) == {"0"}
+    assert _instructions(walk) == _instructions(compiled.asm["amdgcn"])
+
+
 decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
 
 

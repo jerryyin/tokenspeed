@@ -710,6 +710,17 @@ steps in one LDS tile, then splits the four MFMA fragments in registers. Two
 waves per EU avoid spills from the longer-lived fragments. Output uses
 vectorized buffer stores.
 
+The `256 x 256` tile with dword-aligned scale rows and an even K walk (the
+prefill rows' tile) makes one buffer descriptor each for A, B and their
+scales at the workgroup's rows and columns, and every copy of the walk puts
+its K position (and the second half's row or column offset) in the
+instruction's scalar offset. The loop then keeps one K counter instead of
+four 64-bit base pointers and builds no buffer resource per copy: at wo_b
+(`5120 x 8192`) its iteration of two K tiles issues 68 instead of 108 scalar
+ALU instructions. The copies, their order and the MFMAs are unchanged, so the
+output is bitwise the base-pointer walk's (`MXFP8_DESC_WALK = False`). The
+smaller tiles keep the base-pointer walk.
+
 Ragged shapes keep the hot loop free of masks:
 
 - The last M or N tile is shifted back to end at the last row or column. It
