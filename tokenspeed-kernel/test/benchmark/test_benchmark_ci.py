@@ -215,6 +215,57 @@ def test_gfx950_dsv41_dense_tiles_suite_sweeps_the_decode_rows():
             assert request.cold_cache is True
 
 
+def test_gfx950_dsv41_mix_tiles_suite_sweeps_the_mix_rows():
+    """The DEP8 dense, shared-expert, DSpark and Engram GEMMs at a Mix
+    pass's rows (8,192, 16,384, 22,408 and 32,768 a GPU), timed eager as the
+    Mix pass runs, the served selection beside each forced UE8M0 large tile
+    other than 256x256 (large_tile_config), cold cache and validated."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-mix-tiles.json"
+    )
+    suite = load_suite(suite_path)
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-mix-tiles"
+    rows = [8192, 16384, 22408, 32768]
+    tiles = {(128, 256, 1), (256, 128, 1), (128, 128, 1), (128, 64, 1)}
+    tiles |= {(64, 128, 1), (64, 64, 1)}
+    shapes = {
+        "wq_a_wkv": (1792, 5120),
+        "wq_b": (32768, 1280),
+        "wo_b": (5120, 8192),
+        "idx_wq_b": (4096, 1280),
+        "shared_gate_up": (4608, 5120),
+        "shared_down": (5120, 2304),
+        "dspark_context_wkv": (1536, 5120),
+        "engram_wkv": (25600, 6144),
+        "dspark_main_proj": (5120, 15360),
+    }
+    assert len(suite.cases) == len(rows) * len(shapes) * (1 + len(tiles))
+    for name, (n, k) in shapes.items():
+        requests = [
+            case.request
+            for case in suite.cases
+            if case.id.startswith(f"dsv41_flash.dep8_mix_tiles.gemm.mm/{name}-")
+        ]
+        served = [r for r in requests if "large_tile_config" not in r.parameters]
+        assert sorted(r.parameters["M"] for r in served) == rows
+        forced = [
+            tuple(r.parameters["large_tile_config"])
+            for r in requests
+            if "large_tile_config" in r.parameters
+        ]
+        assert sorted(forced) == sorted(list(tiles) * len(rows))
+        for request in requests:
+            assert (request.parameters["N"], request.parameters["K"]) == (n, k)
+            assert request.parameters["block_size"] == [1, 32]
+            assert request.parameters["validation"] == {"runs": 1}
+            assert request.cold_cache is True
+            assert request.timing_mode == "eager"
+
+
 def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
     """The DEP8 dense GEMMs' served selection at the decode kernel's rows
     (1-256 by bucket, then 257-1,024 on the dense-tile grid) and, at 257-1,024,

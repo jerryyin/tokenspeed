@@ -1,0 +1,2651 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9301,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9302,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9303,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9304,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9305,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9306,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_a_wkv-n1792-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9307,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9308,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9309,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9310,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9311,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9312,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9313,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wq_b-n32768-k1280-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9314,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9315,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9316,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9317,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9318,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9319,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9320,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9321,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9322,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9323,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9324,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9325,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9326,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9327,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/idx_wq_b-n4096-k1280-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9328,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9329,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9330,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9331,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9332,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9333,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9334,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_gate_up-n4608-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 4608,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9335,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9336,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9337,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9338,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9339,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9340,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9341,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/shared_down-n5120-k2304-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 2304,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9342,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9343,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9344,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9345,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9346,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9347,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9348,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_context_wkv-n1536-k5120-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 1536,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9349,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9350,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9351,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9352,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9353,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9354,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9355,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/engram_wkv-n25600-k6144-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 25600,
+          "K": 6144,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9356,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          }
+        },
+        "cold_cache": true,
+        "seed": 9357,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x256s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9358,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t256x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9359,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9360,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t128x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              128,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9361,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t64x128s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9362,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_mix_tiles.gemm.mm/dspark_main_proj-n5120-k15360-mxfp8-t64x64s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [
+            8192,
+            16384,
+            22408,
+            32768
+          ],
+          "N": 5120,
+          "K": 15360,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "large_tile_config": [
+            [
+              64,
+              64,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9363,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}
