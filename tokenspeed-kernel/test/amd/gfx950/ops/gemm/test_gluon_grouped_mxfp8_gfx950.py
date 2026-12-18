@@ -439,6 +439,9 @@ def test_preshuffled_weight_is_bitwise_the_row_major_weight(
     # kernel past 1,024 rows read the preshuffled stacked weight into the
     # same MFMA operands: bitwise the row-major weight's codes and bytes.
     monkeypatch.setattr(decode, "_PRESHUFFLED_DIRECT_B", direct_b)
+    # The row-major table's tile for both (the preshuffled table's own tiles:
+    # test_preshuffled_table_tiles_are_bitwise_the_row_major_weight).
+    monkeypatch.setattr(grouped, "_GROUPED_PRESHUFFLED_DECODE_CONFIGS", {})
     x, xs, w, ws = checkpoint_operands(m, "cuda")
     expected = _run(x, xs, w, ws, quantize)
     pre = preshuffle_mxfp8_weight_gfx950(w)
@@ -448,6 +451,44 @@ def test_preshuffled_weight_is_bitwise_the_row_major_weight(
         assert torch.equal(actual[1], expected[1])
     else:
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_preshuffled_weight_takes_its_own_tiles_where_it_has_them():
+    pre = grouped._GROUPED_PRESHUFFLED_DECODE_CONFIGS[(GROUPS, N, K)]
+    for m in range(1, 1025):
+        bucket = grouped._bucket(m)
+        config = grouped.grouped_decode_config(m, GROUPS, N, K, True)
+        assert config == pre.get(bucket, grouped.grouped_decode_config(m, GROUPS, N, K))
+        assert N % config[1] == 0 and _lds_bytes(config) <= LDS_BYTES
+    assert grouped.grouped_decode_config(1025, GROUPS, N, K, True) is None
+
+
+@requires_gpu
+@pytest.mark.parametrize("quantize", [False, True])
+@pytest.mark.parametrize("m", [384, 450, 504, 600, 768])
+def test_preshuffled_table_tiles_are_bitwise_the_row_major_weight(
+    monkeypatch, m, quantize
+):
+    # The preshuffled table's tile (B straight to registers) against the
+    # row-major weight at the same tile, and the reference.
+    x, xs, w, ws = checkpoint_operands(m, "cuda")
+    tile = grouped.grouped_decode_config(m, GROUPS, N, K, True)
+    actual = _run(
+        x, xs, preshuffle_mxfp8_weight_gfx950(w), ws, quantize, b_preshuffled=True
+    )
+    table = {
+        **grouped._GROUPED_DECODE_CONFIGS[(GROUPS, N, K)],
+        grouped._bucket(m): tile,
+    }
+    monkeypatch.setitem(grouped._GROUPED_DECODE_CONFIGS, (GROUPS, N, K), table)
+    expected = _run(x, xs, w, ws, quantize)
+    if quantize:
+        assert torch.equal(actual[0].view(torch.uint8), expected[0].view(torch.uint8))
+        assert torch.equal(actual[1], expected[1])
+    else:
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        rel, cos, max_abs = errors(actual, reference_grouped(x, xs, w, ws))
+        assert rel <= REL_L2_MAX and cos >= COS_MIN, (m, rel, cos, max_abs)
 
 
 @requires_gpu

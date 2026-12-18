@@ -76,19 +76,42 @@ _GROUPED_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
 }
 
 
+# The tiles that read a (16, 16)-preshuffled stacked weight (b_preshuffled)
+# where they differ from the table above: a one-wave-row tile loads B straight
+# into registers, so B needs no LDS ring and a 64x128x256 tile (one A ring of
+# 48 KiB) keeps two workgroups a CU. Measured on MI355X (r2-preshuffle, FP8 wo_a
+# with the quantizing epilogue, graph replay, 256 MiB clear, 3 repetitions):
+# at 384 / 450 / 504 / 600 rows 41.7 / 42.8 / 45.2 / 54.5 us against the
+# row-major table's 128x128x128 1x4 tile's 45.2 / 45.4 / 45.6 / 70.9 and the
+# same tile preshuffled 44.2 / 44.7 / 45.3 / 57.7.
+_GROUPED_PRESHUFFLED_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
+    (8, 1024, 4096): {
+        512: (64, 128, 256, 1, 4, 3, 1, 8),
+        768: (64, 128, 256, 1, 4, 3, 1, 8),
+    },
+}
+
+
 def _bucket(m: int) -> int:
     return next(bound for bound in GROUPED_M_BUCKETS if m <= bound)
 
 
-def grouped_decode_config(m: int, groups: int, n: int, k: int) -> _Config | None:
+def grouped_decode_config(
+    m: int, groups: int, n: int, k: int, b_preshuffled: bool = False
+) -> _Config | None:
     """The decode-kernel config of an ``m``-row grouped launch, or None when
     the large-tile kernel serves it (above ``MAX_M`` rows with whole 256-column
     tiles in every group). Shapes without a table entry take the decode
     kernel's heuristic tile of the bucket (at most its 256-row one) without
-    split-K."""
+    split-K. ``b_preshuffled``: the preshuffled weight's own entries first."""
     if m > MAX_M and n % _mm.MXFP8_BLOCK_N == 0:
         return None
-    tuned = _GROUPED_DECODE_CONFIGS.get((groups, n, k), {}).get(_bucket(min(m, MAX_M)))
+    bucket = _bucket(min(m, MAX_M))
+    tuned = None
+    if b_preshuffled:
+        tuned = _GROUPED_PRESHUFFLED_DECODE_CONFIGS.get((groups, n, k), {}).get(bucket)
+    if tuned is None:
+        tuned = _GROUPED_DECODE_CONFIGS.get((groups, n, k), {}).get(bucket)
     if tuned is not None:
         return tuned
     bucket = min(_bucket(min(m, MAX_M)), 256)
@@ -260,7 +283,7 @@ def _launch_grouped(x, x_scales, b, b_scales, out, out_scales, *, b_preshuffled=
     a = x[:, 0, :]
     a_scales = x_scales[:, 0, :]
     c = out.view(m, groups * n)
-    config = grouped_decode_config(m, groups, n, k)
+    config = grouped_decode_config(m, groups, n, k, b_preshuffled)
     if config is not None:
         if n % config[1] or (quantize and config[1] % MXFP8_SCALE_GROUP):
             raise ValueError(f"grouped MXFP8 tile {config} does not divide N={n}")
