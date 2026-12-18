@@ -30,6 +30,7 @@ Every row width is a property of the cache format the caller selects through
 which.
 """
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -223,6 +224,17 @@ def v41_table_widths(context_len: int, reservation_tokens: int) -> dict[str, int
         gid: (context_len + reservation_tokens + rows * stride - 1) // (rows * stride)
         for gid, (rows, stride) in V41_GROUP_GEOMETRY.items()
     }
+
+
+# Opt-in: prefill attention over an E4M3 twin of the prefill KV workspace with
+# FP8 dots (vLLM's mechanism as far as V4.1's cache formats allow). The backend
+# allocates the twin and the KV recipe reserves its bytes.
+PREFILL_FP8_ENV = "TOKENSPEED_DSV41_PREFILL_FP8"
+
+
+def v41_prefill_fp8_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_PREFILL_FP8=1`` selects the E4M3 workspace."""
+    return os.environ.get(PREFILL_FP8_ENV, "0") == "1"
 
 
 def v41_prefill_kv_workspace_rows(

@@ -47,6 +47,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_WINDOW_SIZE,
     v41_dspark_field_name,
     v41_layer_mapping,
+    v41_prefill_fp8_enabled,
     v41_table_widths,
 )
 from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
@@ -354,11 +355,12 @@ class DeepseekV41Recipe(CacheRecipe):
             query_tile = min(local_queries, V41_PREFILL_QUERY_TILE)
             native_attention = 2 * query_tile * padded_heads * V41_HEAD_DIM * 2
         # Persistent BF16 workspace of batched prefill attention: each batch's
-        # owner histories and SWA keys, sized for a few worst-case requests.
+        # owner histories and SWA keys, sized for a few worst-case requests,
+        # and its one-byte E4M3 twin under TOKENSPEED_DSV41_PREFILL_FP8=1.
         compact_kv = (
             spec.prefill_kv_workspace_rows(self.attn_config.context_len)
             * V41_HEAD_DIM
-            * 2
+            * (2 + v41_prefill_fp8_enabled())
         )
         # Gathered BF16 current SWA covers all step rows; compact [T,128+512]
         # indices cover only local query rows.
