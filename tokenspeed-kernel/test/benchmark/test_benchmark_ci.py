@@ -878,6 +878,51 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_buckets_cover_every_decode_bucket():
         assert "decode_config" not in parameters
 
 
+def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
+    """wo_a's served BF16 sequence, the FP8 switch's (input quantize, grouped
+    GEMM, MXFP8 epilogue), its GEMM alone and its input quantize alone, one
+    case each at the DEP8 decode rows (graph replay) and the Mix rows
+    (eager), so a case filter can pick one row."""
+    suite_path = (
+        Path(__file__).parents[2]
+        / "benchmarks"
+        / "amd"
+        / "gfx950-dsv41-dep8-wo-a-fuse.json"
+    )
+    suite = load_suite(suite_path)
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fuse"
+    seen = set()
+    for case in suite.cases:
+        parameters = case.request.parameters
+        m = parameters["M"]
+        assert f"-m{m}-" in case.id
+        assert (case.request.timing_mode == "eager") == (m > 1024)
+        if case.request.mode == "fp8_with_scale":
+            assert parameters["K"] == 32768
+            assert (parameters["group_size"], parameters["scale_encoding"]) == (
+                32,
+                "ue8m0",
+            )
+            seen.add((m, "input-quant"))
+            continue
+        assert (parameters["groups"], parameters["N"], parameters["K"]) == (
+            8,
+            1024,
+            4096,
+        )
+        assert parameters["quantize_output"]
+        if case.request.mode == "grouped_bf16_projection":
+            assert parameters["form"] == "registered"
+            seen.add((m, "served-bf16"))
+        else:
+            seen.add((m, "fp8-switch" if parameters["quantize_input"] else "fp8-gemm"))
+    assert seen == {
+        (m, s)
+        for m in (450, 592, 22408, 32768)
+        for s in ("served-bf16", "fp8-gemm", "fp8-switch", "input-quant")
+    }
+
+
 def test_benchmark_exception_is_result_data_and_later_cases_run(tmp_path):
     cases = [
         {
