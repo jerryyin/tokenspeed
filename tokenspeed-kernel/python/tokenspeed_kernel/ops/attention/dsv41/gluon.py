@@ -229,10 +229,13 @@ if current_platform().is_amd:
         positions,
         query_cos_sin,
         cos_sin_cache,
+        out_group32=None,
     ):
         # The eight-wave grid kernel and the E4M3 prefill kernel rotate the
         # query in their prologue (and the prefill output in its epilogue);
-        # the launcher rotates in place around any other kernel.
+        # the launcher rotates in place around any other kernel. Both write
+        # out_group32 in their epilogue where they can; otherwise the BF16
+        # output returns for the caller to quantize.
         return _dsv41_selected_gfx950(
             q,
             swa_cache,
@@ -251,6 +254,7 @@ if current_platform().is_amd:
             positions,
             cos_sin_cache,
             query_cos_sin=query_cos_sin,
+            out_group32=out_group32,
         )
 
     @register_kernel(

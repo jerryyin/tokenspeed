@@ -100,6 +100,8 @@ __all__ = [
     "prepare_fused_decode_weights",
     "selected_attention_rope",
     "selected_attention_qo_rope",
+    "quantize_group32_into",
+    "group32_zero_scale_byte",
     "new_attention_schedule",
     "index_score",
     "index_topk",
@@ -881,7 +883,8 @@ def selected_attention_qo_rope(
     out_cos_sin_cache: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
-) -> torch.Tensor:
+    out_group32: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``selected_attention`` of a query before its RoPE, with the output's
     inverse RoPE: ``rope_inplace(q, positions, query_cos_sin_cache)``, the
     attention, then ``rope_inplace(out, positions, out_cos_sin_cache)``.
@@ -896,7 +899,16 @@ def selected_attention_qo_rope(
     does the rotations inside the attention where it can; it may rotate ``q``
     in place where it cannot, so ``q`` must be the caller's own scratch.
     Without one, the three ops run back to back.
+
+    ``out_group32`` (``out`` None): contiguous E4M3 codes ``[T, H * 512]``
+    and uint8 UE8M0 bytes ``[T, H * 16]`` that receive the output as
+    ``quantize_fp8(out.reshape(T, -1), granularity="token_group",
+    group_size=32, scale_encoding="ue8m0")`` would write it (the FP8 wo_a's
+    input), bit for bit; returns them. A kernel may write them in its
+    epilogue; otherwise its BF16 output is quantized into them after it.
     """
+    if out_group32 is not None and out is not None:
+        raise ValueError("out and out_group32 are exclusive")
     try:
         kernel = select_kernel(
             "attention",
@@ -911,7 +923,7 @@ def selected_attention_qo_rope(
     except NoKernelFoundError:
         rope_inplace(q, positions, query_cos_sin_cache, None)
         if prefill_kv is None:
-            return selected_attention_rope(
+            result = selected_attention_rope(
                 q,
                 swa_cache,
                 swa_slots,
@@ -925,6 +937,7 @@ def selected_attention_qo_rope(
                 positions,
                 out_cos_sin_cache,
             )
+            return quantize_group32_into(result, out_group32)
         result = selected_attention(
             q,
             None,
@@ -942,8 +955,9 @@ def selected_attention_qo_rope(
             prefill_indices,
             lse=None,
         )
-        return rope_inplace(result, positions, out_cos_sin_cache, None)
-    return kernel(
+        result = rope_inplace(result, positions, out_cos_sin_cache, None)
+        return quantize_group32_into(result, out_group32)
+    result = kernel(
         q,
         swa_cache,
         swa_slots,
@@ -960,7 +974,49 @@ def selected_attention_qo_rope(
         positions,
         query_cos_sin_cache,
         out_cos_sin_cache,
+        **({"out_group32": out_group32} if out_group32 is not None else {}),
     )
+    if isinstance(result, tuple):
+        return result
+    return quantize_group32_into(result, out_group32)
+
+
+def quantize_group32_into(
+    out: torch.Tensor, out_group32: tuple[torch.Tensor, torch.Tensor] | None
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """``out`` without a group-32 destination; else its BF16 rows ``[T,
+    ...]`` quantized (``quantize_fp8``, token groups of 32, UE8M0) into
+    ``out_group32`` (E4M3 codes and uint8 bytes of ``T`` rows), returned."""
+    if out_group32 is None:
+        return out
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    tokens = out.shape[0]
+    codes, scales = quantize_fp8(
+        out.reshape(tokens, -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    out_group32[0].view(torch.uint8).view(tokens, -1).copy_(
+        codes.view(torch.uint8).view(tokens, -1)
+    )
+    out_group32[1].copy_(scales.view(out_group32[1].shape))
+    return out_group32
+
+
+def group32_zero_scale_byte() -> int:
+    """The UE8M0 byte that group-32 quantization (``quantize_fp8``, UE8M0)
+    writes for an all-zero group: ``max(0, 1e-4) / 448`` in FP32 rounded up
+    to a power of two (the rows a destination's attention leaves empty)."""
+    product = torch.tensor(1.0e-4, dtype=torch.float32) * torch.tensor(
+        1.0 / 448.0, dtype=torch.float32
+    )
+    bits = int(product.view(torch.int32))
+    return ((bits >> 23) & 255) + int((bits & 0x7FFFFF) != 0)
 
 
 def index_score(

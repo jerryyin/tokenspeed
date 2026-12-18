@@ -68,12 +68,16 @@ main loop and the epilogue do not.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.group32 import (
+    store_group32_e4m3,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
     rope_tail_cos_sin,
     rope_tail_rotate,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     _dequant_global_rows,
+    _inverse_rope,
     _store_all_heads_chunk,
 )
 
@@ -114,9 +118,7 @@ def _load_ids(slots, slot_row, width, TILES: gl.constexpr, LAYOUT: gl.constexpr)
 
 
 @gluon.jit
-def _store_ids(
-    slot, bound, width, capacity, TILES: gl.constexpr, LAYOUT: gl.constexpr
-):
+def _store_ids(slot, bound, width, capacity, TILES: gl.constexpr, LAYOUT: gl.constexpr):
     """``_stage_ids``'s store of ``_load_ids``'s slots: [TILES, 64] in LDS,
     -1 past ``bound`` / ``width`` and for slots outside the cache."""
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
@@ -262,8 +264,12 @@ def _issue_tile(
         scale_plane = 64 * 512
         scale_bytes = 16
         if HAS_GLOBAL:
-            global_tile = gl.minimum(gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1)
-            slot = gl.where(is_swa, slot, global_ids.index(global_tile).load(row_layout))
+            global_tile = gl.minimum(
+                gl.maximum(absolute - swa_tiles, 0), GLOBAL_TILES - 1
+            )
+            slot = gl.where(
+                is_swa, slot, global_ids.index(global_tile).load(row_layout)
+            )
             s_slot = gl.where(
                 is_swa, s_slot, global_ids.index(global_tile).load(scale_row_layout)
             )
@@ -494,6 +500,9 @@ def _waves_metadata(grid, kernel, args):
     swa_width = args["swa_width"]
     global_width = args["global_width"] if args["HAS_GLOBAL"] else 0
     output_bytes = heads * 512 * (2 if splits == 1 else 4 * splits)
+    if args.get("OUT_GROUP32"):
+        # E4M3 codes and one UE8M0 byte a 32-dim group (one split).
+        output_bytes = heads * (512 + 16)
     return {
         "name": kernel.name,
         "flops16": 4 * tokens * heads * (swa_width + global_width) * 512,
@@ -605,10 +614,7 @@ def _row_queries(q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, til
 
 
 @gluon.jit
-def _query_rope_cos_sin(
-    q_rope_cos_sin, position, tiles, stride_rope, LAYOUT: gl.constexpr,
-    Q_ROPE: gl.constexpr,
-):  # fmt: skip
+def _query_rope_cos_sin(q_rope_cos_sin, position, tiles, stride_rope, LAYOUT: gl.constexpr, Q_ROPE: gl.constexpr,):  # fmt: skip
     """The cosines and sines of the row's query RoPE (``rope_tail_cos_sin``)
     for its last 128-dim chunk in LAYOUT, at ``position`` (loaded at the
     row's start, with its lengths; negative, a padding row: table row 0, as
@@ -621,10 +627,7 @@ def _query_rope_cos_sin(
 
 
 @gluon.jit
-def _row_queries_rope(
-    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin,
-    Q_ROPE: gl.constexpr,
-):  # fmt: skip
+def _row_queries_rope(q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin, Q_ROPE: gl.constexpr,):  # fmt: skip
     """``_row_queries`` with the last chunk's RoPE tail rotated by
     ``_query_rope_cos_sin``'s ``q_cos`` and ``q_sin`` (``_OUT_LAYOUT``) on its
     way to the A operand."""
@@ -1248,7 +1251,9 @@ _TILE8 = gl.constexpr(
         [64, 512],
     )
 )
-_P8 = gl.constexpr(gl.PaddedSharedLayout.with_identity_for([[64, 16]], [64, 64], [1, 0]))
+_P8 = gl.constexpr(
+    gl.PaddedSharedLayout.with_identity_for([[64, 16]], [64, 64], [1, 0])
+)
 # The FP8 prologue's BF16 query chunks [64, 128].
 _Q8_LOAD_LAYOUT = gl.constexpr(gl.BlockedLayout([1, 16], [8, 8], [8, 1], [1, 0]))
 
@@ -1326,10 +1331,7 @@ def _quantize_queries_fp8(x0, x1, x2, x3, q_cos, q_sin, Q_ROPE: gl.constexpr):
 
 
 @gluon.jit
-def _row_queries_fp8(
-    q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin,
-    Q_ROPE: gl.constexpr,
-):  # fmt: skip
+def _row_queries_fp8(q, token_idx, stride_q_t, stride_q_h, head_base, num_heads, tiles, q_cos, q_sin, Q_ROPE: gl.constexpr,):  # fmt: skip
     """The row's 64 queries as four MXFP8 128-dim chunks (values, scales); a
     row without keys reads none. With Q_ROPE the last chunk's RoPE tail is
     first rotated by ``_query_rope_cos_sin``'s ``q_cos`` and ``q_sin``
@@ -1998,6 +2000,41 @@ def _row_tiles_e4m3(
 
 
 @gluon.jit
+def _store_chunk_group32(
+    acc,
+    scale,
+    dim_base: gl.constexpr,
+    codes_base,
+    stride_o_h,
+    scales_base,
+    head_base,
+    num_heads,
+    rope_row,
+    ROPE_DIM: gl.constexpr,
+):
+    """``_store_all_heads_chunk``'s one-split store of a 128-dim chunk
+    (BF16 acc * scale, the inverse RoPE on the tail chunk), written as the
+    group-32 E4M3 codes and UE8M0 bytes of those BF16 values."""
+    result = gl.convert_layout((acc * scale[:, None]).to(gl.bfloat16), _OUT_LAYOUT)
+    if ROPE_DIM > 0:
+        if dim_base + 128 > 512 - ROPE_DIM:
+            heads = head_base + gl.arange(0, 64, layout=gl.SliceLayout(1, _OUT_LAYOUT))
+            dims = dim_base + gl.arange(0, 128, layout=gl.SliceLayout(0, _OUT_LAYOUT))
+            result = _inverse_rope(result, dims, heads, rope_row, dim_base, ROPE_DIM)
+    store_group32_e4m3(
+        result,
+        codes_base,
+        scales_base,
+        head_base,
+        num_heads,
+        stride_o_h,
+        64,
+        128,
+        dim_base,
+    )
+
+
+@gluon.jit
 def _row_store_fp8(
     out,
     part_stats,
@@ -2021,9 +2058,16 @@ def _row_store_fp8(
     rope_cos_sin,
     stride_rope,
     ROPE_DIM: gl.constexpr,
+    out_scales=None,
+    STRIDE_OS_T: gl.constexpr = 0,
+    OUT_GROUP32: gl.constexpr = False,
 ):
     """``_row_store`` for the FP8 pass: the stored partial max is the natural
-    log of the reference P is relative to (max - FP8_P_SHIFT, log2 units)."""
+    log of the reference P is relative to (max - FP8_P_SHIFT, log2 units).
+
+    ``OUT_GROUP32`` (one split only): ``out`` holds E4M3 codes and
+    ``out_scales`` the UE8M0 bytes (``STRIDE_OS_T`` a token, 16 a head) of
+    the BF16 rows the one-split store would write."""
     head_layout: gl.constexpr = gl.SliceLayout(1, _QK8)
     score_heads = head_base + gl.arange(0, 64, layout=head_layout)
     valid_heads = score_heads < num_heads
@@ -2039,77 +2083,96 @@ def _row_store_fp8(
     scale = gl.convert_layout(
         gl.where(denominator > 0.0, 1.0 / denominator, 0.0), gl.SliceLayout(1, _PV8)
     )
-    if not single:
-        stats = part_stats + (part_row * num_heads + score_heads) * 2
-        gl.store(stats, (max_value - FP8_P_SHIFT) * LN2, mask=valid_heads)
-        gl.store(stats + 1, denominator, mask=valid_heads)
-        if split_idx == 0:
-            # Every 16-head group is computed: the reduce merges all four.
-            gl.store(active_flag, 15)
-    _store_all_heads_chunk(
-        acc0,
-        scale,
-        0,
-        out_base,
-        stride_o_h,
-        part_acc,
-        part_row,
-        out_heads,
-        num_heads,
-        single,
-        rope_row,
-        128,
-        ROPE_DIM,
-        _OUT_LAYOUT,
-    )
-    _store_all_heads_chunk(
-        acc1,
-        scale,
-        128,
-        out_base,
-        stride_o_h,
-        part_acc,
-        part_row,
-        out_heads,
-        num_heads,
-        single,
-        rope_row,
-        128,
-        ROPE_DIM,
-        _OUT_LAYOUT,
-    )
-    _store_all_heads_chunk(
-        acc2,
-        scale,
-        2 * 128,
-        out_base,
-        stride_o_h,
-        part_acc,
-        part_row,
-        out_heads,
-        num_heads,
-        single,
-        rope_row,
-        128,
-        ROPE_DIM,
-        _OUT_LAYOUT,
-    )
-    _store_all_heads_chunk(
-        acc3,
-        scale,
-        3 * 128,
-        out_base,
-        stride_o_h,
-        part_acc,
-        part_row,
-        out_heads,
-        num_heads,
-        single,
-        rope_row,
-        128,
-        ROPE_DIM,
-        _OUT_LAYOUT,
-    )
+    if OUT_GROUP32:
+        scales_base = out_scales + token_idx.to(tl.int64) * STRIDE_OS_T
+        _store_chunk_group32(
+            acc0, scale, 0, out_base, stride_o_h, scales_base, head_base,
+            num_heads, rope_row, ROPE_DIM,
+        )  # fmt: skip
+        _store_chunk_group32(
+            acc1, scale, 128, out_base, stride_o_h, scales_base, head_base,
+            num_heads, rope_row, ROPE_DIM,
+        )  # fmt: skip
+        _store_chunk_group32(
+            acc2, scale, 2 * 128, out_base, stride_o_h, scales_base, head_base,
+            num_heads, rope_row, ROPE_DIM,
+        )  # fmt: skip
+        _store_chunk_group32(
+            acc3, scale, 3 * 128, out_base, stride_o_h, scales_base, head_base,
+            num_heads, rope_row, ROPE_DIM,
+        )  # fmt: skip
+    else:
+        if not single:
+            stats = part_stats + (part_row * num_heads + score_heads) * 2
+            gl.store(stats, (max_value - FP8_P_SHIFT) * LN2, mask=valid_heads)
+            gl.store(stats + 1, denominator, mask=valid_heads)
+            if split_idx == 0:
+                # Every 16-head group is computed: the reduce merges all four.
+                gl.store(active_flag, 15)
+        _store_all_heads_chunk(
+            acc0,
+            scale,
+            0,
+            out_base,
+            stride_o_h,
+            part_acc,
+            part_row,
+            out_heads,
+            num_heads,
+            single,
+            rope_row,
+            128,
+            ROPE_DIM,
+            _OUT_LAYOUT,
+        )
+        _store_all_heads_chunk(
+            acc1,
+            scale,
+            128,
+            out_base,
+            stride_o_h,
+            part_acc,
+            part_row,
+            out_heads,
+            num_heads,
+            single,
+            rope_row,
+            128,
+            ROPE_DIM,
+            _OUT_LAYOUT,
+        )
+        _store_all_heads_chunk(
+            acc2,
+            scale,
+            2 * 128,
+            out_base,
+            stride_o_h,
+            part_acc,
+            part_row,
+            out_heads,
+            num_heads,
+            single,
+            rope_row,
+            128,
+            ROPE_DIM,
+            _OUT_LAYOUT,
+        )
+        _store_all_heads_chunk(
+            acc3,
+            scale,
+            3 * 128,
+            out_base,
+            stride_o_h,
+            part_acc,
+            part_row,
+            out_heads,
+            num_heads,
+            single,
+            rope_row,
+            128,
+            ROPE_DIM,
+            _OUT_LAYOUT,
+        )
 
 
 @gluon.jit
@@ -2157,6 +2220,9 @@ def _waves_row_fp8(
     EARLY_LOADS: gl.constexpr = False,
     BRANCH_DMA: gl.constexpr = False,
     E4M3_SLOTS: gl.constexpr = 0,
+    out_scales=None,
+    STRIDE_OS_T: gl.constexpr = 0,
+    OUT_GROUP32: gl.constexpr = False,
 ):
     """``_waves_row`` with FP8 operands (see the section comment).
 
@@ -2247,13 +2313,9 @@ def _waves_row_fp8(
         )
 
     if E4M3_SLOTS:
-        ring8 = gl.allocate_shared_memory(
-            gl.uint8, [E4M3_SLOTS, 64, 512], _TILE8
-        )
+        ring8 = gl.allocate_shared_memory(gl.uint8, [E4M3_SLOTS, 64, 512], _TILE8)
     else:
-        ring_values = gl.allocate_shared_memory(
-            gl.uint8, [2, 64, 2, 256], ring_linear3
-        )
+        ring_values = gl.allocate_shared_memory(gl.uint8, [2, 64, 2, 256], ring_linear3)
         ring_scales = gl.allocate_shared_memory(gl.uint8, [2, 64, 32], ring_linear2)
         tile8 = gl.allocate_shared_memory(gl.uint8, [64, 512], _TILE8)
     p_shared = gl.allocate_shared_memory(gl.uint8, [64, 64], _P8)
@@ -2456,6 +2518,9 @@ def _waves_row_fp8(
         rope_cos_sin,
         stride_rope,
         ROPE_DIM,
+        out_scales,
+        STRIDE_OS_T,
+        OUT_GROUP32,
     )
 
 
@@ -2504,6 +2569,12 @@ def gluon_dsv41_selected_attention_waves_gfx950(
     # With FP8: E4M3 cache rows at unit scale, read in place through a ring
     # of this many E4M3 tiles (0: the raw rows, converted a tile at a time).
     FP8_E4M3_SLOTS: gl.constexpr = 0,
+    # With FP8 and one split: out holds E4M3 codes, out_scales the UE8M0
+    # bytes of each 32-dim group (STRIDE_OS_T a token, 16 a head), as
+    # gluon_quantize_fp8_group32_ue8m0_gfx950 would write for the BF16 rows.
+    out_scales=None,
+    STRIDE_OS_T: gl.constexpr = 0,
+    OUT_GROUP32: gl.constexpr = False,
 ):
     # Program (t, s, b): query row t, the s-th share of its selected tiles
     # (SWA first, then global; the four-wave kernel's split rule) and the
@@ -2557,6 +2628,9 @@ def gluon_dsv41_selected_attention_waves_gfx950(
             FP8_EARLY_LOADS,
             FP8_BRANCH_DMA,
             FP8_E4M3_SLOTS,
+            out_scales,
+            STRIDE_OS_T,
+            OUT_GROUP32,
         )
     else:
         _waves_row(
