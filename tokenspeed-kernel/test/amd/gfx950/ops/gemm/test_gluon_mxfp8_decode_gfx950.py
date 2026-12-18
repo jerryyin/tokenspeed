@@ -379,18 +379,37 @@ def test_scale_chunks_are_bitwise_the_per_stage_scales(
     assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))
 
 
-def test_scale_chunks_with_preshuffled_b_and_grouped_scales() -> None:
-    # B straight to registers keeps per-stage scale copies (the kernel ignores
-    # the chunk there); a preshuffled B through LDS takes the chunks. Both
-    # stay bitwise the row-major weight's.
+# A preshuffled B straight to registers (one wave row) with scale chunks: the
+# steady loop unrolls by lcm(register ring, chunk) (3 x 8, 2 x 8, 2 x 4, 3 x 2,
+# 4 x 8), plus a 2x2 tile whose preshuffled B goes through LDS.
+_DIRECT_CHUNK_CASES = [
+    (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 8),
+    (450, 5120, 4096, (64, 128, 256, 1, 4, 3, 1, 8), 8),
+    (600, 1792, 5120, (64, 128, 256, 1, 4, 3, 1, 8), 4),
+    (384, 5120, 2304, (128, 128, 128, 1, 4, 3, 1, 8), 2),
+    (77, 1008, 4096, (64, 128, 128, 1, 4, 5, 1, 8), 8),
+    (592, 5120, 8192, (128, 128, 128, 2, 2, 4, 1, 8), 8),
+]
+
+
+@pytest.mark.parametrize("m,n,k,config,chunk", _DIRECT_CHUNK_CASES)
+def test_scale_chunks_with_preshuffled_b(
+    m: int, n: int, k: int, config, chunk: int, monkeypatch
+) -> None:
+    # With a preshuffled B (straight to registers where one wave row reads
+    # it, else through LDS) the chunked output is bitwise the per-stage
+    # copies' and the row-major weight's.
+    b_in_lds = config[3] != 1
+    assert decode._scale_chunk(config, k, True, b_in_lds) == chunk
     torch.manual_seed(0)
-    m, n, k = 592, 5120, 8192
     a, b, a_scales, b_scales = _operands(m, n, k)
     pre = preshuffle_mxfp8_weight_gfx950(b)
-    for config in ((128, 128, 128, 1, 4, 4, 1, 8), (128, 128, 128, 2, 2, 4, 1, 8)):
-        expected = _run_config(a, b, a_scales, b_scales, config)
-        actual = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    expected = _run_config(a, b, a_scales, b_scales, config)
+    chunked = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
+    assert torch.equal(chunked.view(torch.int16), expected.view(torch.int16))
+    monkeypatch.setattr(decode, "_scale_chunk", lambda *args: 1)
+    per_stage = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
+    assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))
 
 
 def test_preshuffled_public_launch_and_contract() -> None:

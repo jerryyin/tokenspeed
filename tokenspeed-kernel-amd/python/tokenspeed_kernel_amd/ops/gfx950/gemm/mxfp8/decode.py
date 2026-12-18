@@ -36,6 +36,7 @@ partial.
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -137,6 +138,12 @@ def _scale_copy_layout(rows, groups, num_warps):
     """
     dwords = groups // 4
     return gl.BlockedLayout([1, 4], [64 // dwords, dwords], [num_warps, 1], [1, 0])
+
+
+@gluon.constexpr_function
+def _lcm(a, b):
+    """The least common multiple of two positive constexpr ints."""
+    return a * b // math.gcd(a, b)
 
 
 @gluon.jit
@@ -573,20 +580,45 @@ def _pipeline_step(
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    SCALE_CHUNK: gl.constexpr = 1,
+    j: gl.constexpr = 0,
+    slot=0,
+    ISSUE_CHUNK: gl.constexpr = False,
 ):
     """One steady-state step: wait for K tile ``t`` (its registers in
     ``stage``), issue tile ``t + NUM_BUFFERS - 1``, accumulate tile ``t``
     (then, with ``B_DIRECT``, load the issued tile's B into the freed
     registers). Every step issues one stage, so NUM_BUFFERS - 2 stay in
-    flight."""
+    flight.
+
+    With ``SCALE_CHUNK`` > 1 the scales come from chunk slot ``slot`` (tile
+    ``j`` of its chunk) and ``ISSUE_CHUNK`` first copies the next chunk into
+    the other slot, as ``_chunked_step`` does for B through LDS."""
+    SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
     a_s, b_s, b_v = stage
     issue = t + NUM_BUFFERS - 1
+    if ISSUE_CHUNK:
+        _issue_scale_chunk(
+            smem_as.index(1 - slot),
+            smem_bs.index(1 - slot),
+            a_scales_ptr,
+            b_scales_ptr,
+            as_copy,
+            bs_copy,
+            (t + SCALE_CHUNK) * SCALE_GROUPS,
+        )
+    if SCALE_CHUNK > 1:
+        stage_as = smem_as
+        stage_bs = smem_bs
+    else:
+        stage_as = smem_as.index(issue % NUM_BUFFERS)
+        stage_bs = smem_bs.index(issue % NUM_BUFFERS)
     nxt = _issue_stage(
         smem_a.index(issue % NUM_BUFFERS),
         smem_b.index(issue % NUM_BUFFERS),
-        smem_as.index(issue % NUM_BUFFERS),
-        smem_bs.index(issue % NUM_BUFFERS),
+        stage_as,
+        stage_bs,
         a_ptr,
         b_ptr,
         a_scales_ptr,
@@ -617,12 +649,19 @@ def _pipeline_step(
         stride_ask,
         stride_bsk,
         False,
+        SCALE_CHUNK == 1,
     )
+    if SCALE_CHUNK > 1:
+        buf_as = smem_as.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
+        buf_bs = smem_bs.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
+    else:
+        buf_as = smem_as.index(t % NUM_BUFFERS)
+        buf_bs = smem_bs.index(t % NUM_BUFFERS)
     acc = _mma_tile(
         smem_a.index(t % NUM_BUFFERS),
         smem_b.index(t % NUM_BUFFERS),
-        smem_as.index(t % NUM_BUFFERS),
-        smem_bs.index(t % NUM_BUFFERS),
+        buf_as,
+        buf_bs,
         a_s,
         b_s,
         b_v,
@@ -805,7 +844,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     the MFMA operands, their order and so the results are bitwise those of
     the row-major weight.
 
-    ``SCALE_CHUNK`` > 1 (where the scales stage through LDS and B does too)
+    ``SCALE_CHUNK`` > 1 (where the scales stage through LDS)
     copies ``SCALE_CHUNK`` K tiles of scales at once into one of two LDS
     chunk slots, every ``SCALE_CHUNK`` tiles, instead of one K tile's with
     every stage. A K tile's scales are 4 bytes of each of the tile's rows,
@@ -815,8 +854,10 @@ def gluon_mm_mxfp8_decode_gfx950(
     VMEM instructions queue behind them at issue, before the MFMAs. A chunk
     copy moves ``4 * SCALE_CHUNK`` contiguous bytes of a row
     (``64 / SCALE_CHUNK`` rows a wave instruction). The steady loop unrolls
-    by ``SCALE_CHUNK``; the scale bytes and the MFMA sequence are unchanged,
-    so results are bitwise those of the per-stage copies. Needs ``K_TILES / SPLIT_K`` a multiple of
+    by ``SCALE_CHUNK`` (with ``B_DIRECT`` by the least common multiple of
+    ``SCALE_CHUNK`` and its register ring, ``NUM_BUFFERS - 1``); the scale
+    bytes and the MFMA sequence are unchanged, so results are bitwise those
+    of the per-stage copies. Needs ``K_TILES / SPLIT_K`` a multiple of
     ``SCALE_CHUNK`` and ``SCALE_CHUNK >= NUM_BUFFERS - 1`` (the launcher
     checks, ``_scale_chunk``).
     """
@@ -909,7 +950,7 @@ def gluon_mm_mxfp8_decode_gfx950(
             b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_K, BLOCK_N], shared_b
         )
     # Scales a chunk copy moves: SCALE_CHUNK K tiles into one of two slots.
-    CHUNK: gl.constexpr = SCALE_CHUNK if LDS_STAGE and not B_DIRECT else 1
+    CHUNK: gl.constexpr = SCALE_CHUNK if LDS_STAGE else 1
     gl.static_assert(CHUNK == 1 or TILES_PER_SPLIT % CHUNK == 0)
     gl.static_assert(CHUNK == 1 or CHUNK >= NUM_BUFFERS - 1)
     SCALE_SLOTS: gl.constexpr = 2 if CHUNK > 1 else NUM_BUFFERS
@@ -1103,7 +1144,119 @@ def gluon_mm_mxfp8_decode_gfx950(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
     STEADY: gl.constexpr = TILES_PER_SPLIT - (NUM_BUFFERS - 1)
     RING: gl.constexpr = NUM_BUFFERS - 1
-    if B_DIRECT:
+    if B_DIRECT and CHUNK > 1:
+        # Both rings at once: unrolled by UNROLL = lcm(RING, CHUNK), tile
+        # base + j reads register slot j % RING and scale chunk slot
+        # (base / CHUNK + j / CHUNK) % 2, and each chunk's first step copies
+        # the next chunk (every chunk after one of these starts below STEADY).
+        UNROLL: gl.constexpr = _lcm(RING, CHUNK)
+        UNROLL_MAIN: gl.constexpr = STEADY - STEADY % UNROLL
+        for base in range(0, UNROLL_MAIN, UNROLL):
+            for j in gl.static_range(UNROLL):
+                acc, nxt = _pipeline_step(
+                    base + j,
+                    scales[j % RING],
+                    acc,
+                    smem_a,
+                    smem_b,
+                    smem_as,
+                    smem_bs,
+                    a_ptr,
+                    b_ptr,
+                    a_scales_ptr,
+                    b_scales_ptr,
+                    a_offsets,
+                    b_offsets,
+                    as_offsets,
+                    bs_offsets,
+                    as_copy,
+                    bs_copy,
+                    b_reg_offsets,
+                    a_k_offs,
+                    b_k_offs,
+                    a_row_mask,
+                    as_cols,
+                    bs_cols,
+                    k_begin,
+                    K,
+                    K_TAIL,
+                    GROUPS_PER_TILE,
+                    FP32_SCALES,
+                    ALIGNED_VALUES,
+                    LDS_A,
+                    LDS_B,
+                    B_DIRECT,
+                    B_KSTEP,
+                    stride_ask,
+                    stride_bsk,
+                    dot_a,
+                    dot_b,
+                    mfma,
+                    scale_a,
+                    scale_b,
+                    BLOCK_M,
+                    BLOCK_N,
+                    BLOCK_K,
+                    NUM_BUFFERS,
+                    CHUNK,
+                    j % CHUNK,
+                    (base // CHUNK + j // CHUNK) % 2,
+                    j % CHUNK == 0,
+                )
+                scales = scales[: j % RING] + (nxt,) + scales[j % RING + 1 :]
+        for j in gl.static_range(STEADY % UNROLL):
+            acc, nxt = _pipeline_step(
+                UNROLL_MAIN + j,
+                scales[j % RING],
+                acc,
+                smem_a,
+                smem_b,
+                smem_as,
+                smem_bs,
+                a_ptr,
+                b_ptr,
+                a_scales_ptr,
+                b_scales_ptr,
+                a_offsets,
+                b_offsets,
+                as_offsets,
+                bs_offsets,
+                as_copy,
+                bs_copy,
+                b_reg_offsets,
+                a_k_offs,
+                b_k_offs,
+                a_row_mask,
+                as_cols,
+                bs_cols,
+                k_begin,
+                K,
+                K_TAIL,
+                GROUPS_PER_TILE,
+                FP32_SCALES,
+                ALIGNED_VALUES,
+                LDS_A,
+                LDS_B,
+                B_DIRECT,
+                B_KSTEP,
+                stride_ask,
+                stride_bsk,
+                dot_a,
+                dot_b,
+                mfma,
+                scale_a,
+                scale_b,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                CHUNK,
+                j % CHUNK,
+                (UNROLL_MAIN + j) // CHUNK % 2,
+                j % CHUNK == 0 and UNROLL_MAIN + j + CHUNK < TILES_PER_SPLIT,
+            )
+            scales = scales[: j % RING] + (nxt,) + scales[j % RING + 1 :]
+    elif B_DIRECT:
         # Tile t's registers live in ring slot t % RING. Unrolling the steady
         # state by RING keeps every slot in place: rotating a tuple would copy
         # registers whose loads are still in flight, which waits for them.
@@ -1521,18 +1674,18 @@ def _value_lds_bytes(rows: int, block_k: int) -> int:
     return rows * block_k + rows * block_k // 1024 * 32
 
 
-def _scale_chunk(config, K, lds_scales: bool) -> int:
+def _scale_chunk(config, K, lds_scales: bool, b_in_lds: bool = True) -> int:
     """K tiles of UE8M0 scales a chunk copy moves (``SCALE_CHUNK``), 1 for one
     K tile's a stage.
 
     Chunks need the scales staged through LDS (``lds_scales``; the kernel
-    takes the chunk only where it stages them and B goes through LDS too,
-    which the LDS check below assumes), a split's K tiles a whole number of
-    chunks, at least
+    takes the chunk only where it stages them), a split's K tiles a whole
+    number of chunks, at least
     ``NUM_BUFFERS - 1`` tiles a chunk (the next chunk's copy rides in a
     stage that completes before its first tile), at most 64 dwords a chunk
     row (a wave instruction covers whole rows) and the two chunk slots in
-    LDS beside the value ring. The largest of 8, 4 and 2 that qualifies and
+    LDS beside the value ring (B's stages too unless ``b_in_lds`` is off: B
+    straight to registers). The largest of 8, 4 and 2 that qualifies and
     is at most ``TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`` (default 8).
     """
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, _ = config
@@ -1541,7 +1694,8 @@ def _scale_chunk(config, K, lds_scales: bool) -> int:
     tiles = K // block_k // split_k
     groups = block_k // MXFP8_SCALE_GROUP
     values = num_buffers * (
-        _value_lds_bytes(block_m, block_k) + _value_lds_bytes(block_n, block_k)
+        _value_lds_bytes(block_m, block_k)
+        + (_value_lds_bytes(block_n, block_k) if b_in_lds else 0)
     )
     for chunk in (8, 4, 2):
         if (
@@ -1606,6 +1760,12 @@ def _launch(
     # already list the warps they run; this covers heuristic ones.
     if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
+    aligned = all(
+        value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
+    )
+    direct_b = _direct_b(config, b_preshuffled)
+    # The kernel's B_DIRECT where its scales stage (the only tiles chunks act on).
+    b_in_lds = not (direct_b and warps_m == 1 and aligned)
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
         A,
         B,
@@ -1633,9 +1793,7 @@ def _launch(
         SPLIT_K=split_k,
         NUM_XCDS=num_xcds,
         FP32_SCALES=fp32_scales,
-        ALIGNED_VALUES=all(
-            value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
-        ),
+        ALIGNED_VALUES=aligned,
         num_warps=warps_m * warps_n,
         **(
             {
@@ -1656,9 +1814,9 @@ def _launch(
             else {}
         ),
         LDS_SCALES=lds_scales,
-        DIRECT_B=_direct_b(config, b_preshuffled),
+        DIRECT_B=direct_b,
         B_PRESHUFFLED=b_preshuffled,
-        SCALE_CHUNK=_scale_chunk(config, K, lds_scales),
+        SCALE_CHUNK=_scale_chunk(config, K, lds_scales, b_in_lds),
         **extern_compile_options(),
     )
     return C

@@ -160,7 +160,17 @@ def test_decode_scale_chunk_rules(config, k, chunk):
     assert decode._scale_chunk(config, k, False) == 1
 
 
-def _compile_decode(monkeypatch, m, n, k, config):
+def test_decode_scale_chunks_beside_b_in_registers():
+    # B straight to registers leaves its stages out of LDS: larger chunks fit.
+    config = (64, 128, 256, 1, 4, 3, 1, 8)
+    assert decode._scale_chunk(config, 4096, True) == 2
+    assert decode._scale_chunk(config, 4096, True, b_in_lds=False) == 8
+    config = (128, 256, 128, 1, 4, 3, 1, 8)
+    assert decode._scale_chunk(config, 5120, True) == 2
+    assert decode._scale_chunk(config, 5120, True, b_in_lds=False) == 8
+
+
+def _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=False):
     kernel = decode.gluon_mm_mxfp8_decode_gfx950
     compiled = {}
 
@@ -185,6 +195,7 @@ def _compile_decode(monkeypatch, m, n, k, config):
         tensor((m, n), torch.bfloat16),
         config,
         tensor((1,), torch.int32),
+        b_preshuffled=b_preshuffled,
     )
     return compiled["kernel"], compiled["kwargs"]
 
@@ -204,6 +215,27 @@ def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
     compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config)
     chunk = _value(kwargs["SCALE_CHUNK"])
     assert chunk == decode._scale_chunk(config, k, True) > 1
+    assert compiled.metadata.shared <= decode._LDS_BYTES
+    amdgcn = compiled.asm["amdgcn"]
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
+
+
+@pytest.mark.parametrize(
+    "m,n,k,config,chunk",
+    [
+        # wo_b's 1x4 tile: a 3-slot register ring and 8-tile chunks (24 steps).
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 8),
+        # The preshuffled FP8 wo_a's 512 / 768 tile on a dense shape.
+        (600, 5120, 4096, (64, 128, 256, 1, 4, 3, 1, 8), 8),
+    ],
+)
+def test_decode_scale_chunks_compile_beside_direct_b(
+    monkeypatch, m, n, k, config, chunk
+):
+    if not decode._PRESHUFFLED_DIRECT_B:
+        pytest.skip("TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0 keeps B in LDS")
+    compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=True)
+    assert _value(kwargs["DIRECT_B"]) and _value(kwargs["SCALE_CHUNK"]) == chunk
     assert compiled.metadata.shared <= decode._LDS_BYTES
     amdgcn = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
