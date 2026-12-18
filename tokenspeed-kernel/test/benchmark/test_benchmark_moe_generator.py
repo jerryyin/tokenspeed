@@ -318,6 +318,106 @@ def test_topk_generator_passes_the_served_route_remap(
     assert "redundant_experts" not in plain.parameters
 
 
+def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """gate runs the router gate GEMM first and the top-k on its logits;
+    topk_num_warps launches the Triton top-k on that many waves for the call
+    only (its num_warps default, restored after); both are recorded."""
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as topk_mod
+
+    captured: dict[str, object] = {}
+    spec = KernelSpec(
+        name="triton_sqrt_softplus_topk", family="moe", mode="topk", solution="triton"
+    )
+    _cpu_router_generator(monkeypatch)
+    monkeypatch.setattr(moe_generator, "_selected_spec", lambda *args: spec)
+    gate_logits = torch.full((450, 384), 0.5)
+
+    def fake_gate(x, w):
+        captured["gate"] = (tuple(x.shape), tuple(w.shape), x.dtype, w.dtype)
+        return gate_logits
+
+    def capture_topk(logits, *args, **kwargs):
+        captured["logits"] = logits
+        fn = topk_mod.triton_sqrt_softplus_topk
+        captured["num_warps"] = fn.__kwdefaults__["num_warps"]
+
+    monkeypatch.setattr(gemm_ops, "dsv4_linear_fp32", fake_gate)
+    monkeypatch.setattr(moe_ops, "moe_topk", capture_topk)
+    request = _router_request(
+        "topk", score_function="sqrt_softplus", tokens=450, gate=True, topk_num_warps=4
+    )
+    prepared = moe_generator.prepare_topk(request, None)
+    prepared.invocation.invoke()
+    assert captured["gate"] == (
+        (450, 5120),
+        (384, 5120),
+        torch.bfloat16,
+        torch.bfloat16,
+    )
+    assert captured["logits"] is gate_logits
+    assert captured["num_warps"] == 4
+    assert topk_mod.triton_sqrt_softplus_topk.__kwdefaults__["num_warps"] == (
+        topk_mod.TOPK_NUM_WARPS
+    )
+    assert prepared.parameters["gate"] is True
+    assert prepared.parameters["topk_num_warps"] == 4
+    # Without them: the case's own logits, the served wave count, nothing recorded.
+    plain = moe_generator.prepare_topk(
+        _router_request("topk", score_function="sqrt_softplus", tokens=450), None
+    )
+    plain.invocation.invoke()
+    assert captured["logits"] is not gate_logits
+    assert captured["num_warps"] == topk_mod.TOPK_NUM_WARPS
+    assert "gate" not in plain.parameters and "topk_num_warps" not in plain.parameters
+    # The wave count applies to the Triton launch only, and beside takes known chains.
+    monkeypatch.setattr(
+        moe_generator,
+        "_selected_spec",
+        lambda *args: KernelSpec(
+            name="unit_topk", family="moe", mode="topk", solution="unit"
+        ),
+    )
+    with pytest.raises(BenchmarkCaseError, match="topk_num_warps"):
+        moe_generator.prepare_topk(request, None)
+    with pytest.raises(BenchmarkCaseError, match="beside"):
+        moe_generator.prepare_topk(
+            _router_request(
+                "topk", score_function="sqrt_softplus", tokens=450, beside="mlp"
+            ),
+            None,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_topk_beside_shared_gate_up_forks_and_joins() -> None:
+    """beside shared_gate_up: the shared expert's gate/up MXFP8 GEMM on a side
+    stream joined after the top-k, in one captured graph whose top-k output
+    equals the case alone bit for bit."""
+    from tokenspeed_kernel.platform import current_platform
+
+    base = dict(score_function="sqrt_softplus", tokens=470, redundant_experts=32)
+    alone = moe_generator.prepare_topk(
+        _router_request("topk", **base), current_platform()
+    )
+    beside = moe_generator.prepare_topk(
+        _router_request("topk", beside="shared_gate_up", **base), current_platform()
+    )
+    assert beside.parameters["beside"] == "shared_gate_up"
+    want = alone.invocation.invoke()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        beside.invocation.invoke()
+        with torch.cuda.graph(graph, stream=stream):
+            got = beside.invocation.invoke()
+    graph.replay()
+    torch.cuda.synchronize()
+    for a, b in zip(want, got):
+        assert torch.equal(a, b)
+
+
 def test_dispatch_hashed_generator_maps_distinct_routes_onto_replicas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
