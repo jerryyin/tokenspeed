@@ -3655,15 +3655,17 @@ _MHC_POST_APPLY_PRE_MAX_ROWS = 1024
 
 
 def mhc_post_apply_pre_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE=1`` (off unless set to
-    "1"; read when a layer is built) joins a decode seam's post-mapping and
-    its consumer's input (``mhc_post`` then ``mhc_apply_pre`` with RMSNorm,
-    and for the attention the group-32 FP8 codes) into one launch
-    (``try_mhc_post_apply_pre``) on the local four-kernel path, up to
-    ``_MHC_POST_APPLY_PRE_MAX_ROWS`` rows. Every output is bit for bit the
-    two kernels'; the mixes stay on the HC stream fork, as before.
+    """Whether a decode seam's post-mapping and its consumer's input
+    (``mhc_post`` then ``mhc_apply_pre`` with RMSNorm, and for the attention
+    the group-32 FP8 codes) run as one launch (``try_mhc_post_apply_pre``)
+    on the local four-kernel path, up to ``_MHC_POST_APPLY_PRE_MAX_ROWS``
+    rows: on unless ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE=0`` (read when a
+    layer is built). Every output is bit for bit the two kernels'; the mixes
+    stay on the HC stream fork, as before. On by default because one seam
+    was faster at every decode row measured, 6-1,024, both consumers
+    (dep8 token-time campaign, r3-mhc).
     """
-    return os.environ.get(MHC_POST_APPLY_PRE_ENV) == "1"
+    return os.environ.get(MHC_POST_APPLY_PRE_ENV) != "0"
 
 
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:

@@ -36,9 +36,9 @@ ROWS, HIDDEN = 3, 256
 
 @pytest.mark.parametrize(
     ("value", "enabled"),
-    [(None, False), ("0", False), ("true", False), ("1", True)],
+    [(None, True), ("0", False), ("true", True), ("1", True)],
 )
-def test_switch_is_opt_in(monkeypatch, value, enabled):
+def test_switch_is_on_unless_0(monkeypatch, value, enabled):
     if value is None:
         monkeypatch.delenv(v41.MHC_POST_APPLY_PRE_ENV, raising=False)
     else:
