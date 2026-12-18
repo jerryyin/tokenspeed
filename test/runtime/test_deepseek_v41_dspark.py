@@ -1411,7 +1411,6 @@ def test_draft_plan_flag_refusals(dspark_checkpoint_dir, tmp_path):
     for overrides, match in (
         (dict(speculative_algorithm=None), "--speculative-algorithm"),
         (dict(ep_dispatch_algorithm=None), "--ep-dispatch-algorithm is required"),
-        (dict(ep_num_redundant_experts=2), "permutation of the draft's routed"),
         (
             dict(
                 enable_eplb=True,
@@ -1439,6 +1438,43 @@ def test_draft_plan_flag_refusals(dspark_checkpoint_dir, tmp_path):
     # ignoring it (the target architecture stands in for such a draft).
     with pytest.raises(ValueError, match="no placement of its own"):
         build_expert_placement(args, target, draft=True)
+
+
+def test_pinned_draft_plan_beside_the_targets_redundant_experts(
+    dspark_checkpoint_dir, tmp_path
+):
+    """The target's redundant slots are its own: with ``--ep-num-redundant-
+    experts`` the target's placement has ``E + R`` slots, and the draft's
+    pinned plan is still the permutation of its own routed experts it names,
+    slot by slot per rank (the slots a draft layer holds whatever the flag)."""
+    plan = tmp_path / "draft-plan.pt"
+    torch.save({"physical_to_logical_map": _DRAFT_PLAN}, plan)
+    args = _draft_plan_args(dspark_checkpoint_dir, plan, ep_num_redundant_experts=2)
+    assert args.ep_num_redundant_experts == 2
+    target, draft = _target_and_draft(args)
+    target_placement = build_expert_placement(args, target, draft=False)
+    experts = target.hf_text_config.n_routed_experts
+    assert target_placement.num_physical_experts == experts + 2
+    placement = build_expert_placement(args, draft, draft=True)
+    assert torch.equal(placement.physical_to_logical_map.cpu(), _DRAFT_PLAN)
+    assert (placement.num_layers, placement.num_physical_experts) == (3, 4)
+    for layer in range(3):
+        for rank in range(2):
+            assert (
+                placement.local_slot_logical_experts(layer, rank)
+                == _DRAFT_PLAN[layer, 2 * rank : 2 * rank + 2].tolist()
+            )
+    # The server's own options are untouched by the draft's view of them.
+    assert args.ep_num_redundant_experts == 2
+    # A draft-shaped map with the target's redundant slot count is refused.
+    wide = tmp_path / "wide-plan.pt"
+    torch.save({"physical_to_logical_map": torch.arange(6).repeat(3, 1) % 4}, wide)
+    with pytest.raises(ValueError, match="physical_to_logical_map has shape"):
+        build_expert_placement(
+            _draft_plan_args(dspark_checkpoint_dir, wide, ep_num_redundant_experts=2),
+            draft,
+            draft=True,
+        )
 
 
 def test_pinned_draft_placement_routes_each_draft_layers_petit_call(

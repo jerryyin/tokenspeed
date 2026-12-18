@@ -194,9 +194,12 @@ ts expert-placement --records /tmp/expert-load/*.draft-expert-load.pt \
 --ep-dispatch-algorithm static
 ```
 
-Under Gluon Petit the draft's plan, like the target's, must be a
-permutation of its routed experts. The draft's MoE layers map their routes
-to the plan's slots and the loader fills each rank's slots from the plan.
+Under Gluon Petit the draft's plan must be a permutation of its routed
+experts. It may sit beside a target plan with redundant experts
+(`--ep-num-redundant-experts`): those slots are the target's alone, and the
+draft keeps its own routed experts' slot count. The draft's MoE layers map
+their routes to the plan's slots and the loader fills each rank's slots from
+the plan.
 
 ## Dynamic expert rebalancing
 

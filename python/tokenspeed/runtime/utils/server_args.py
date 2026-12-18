@@ -3933,8 +3933,9 @@ class ServerArgs:
             )
         if self.init_draft_expert_location != "trivial":
             # The draft's plan is a permutation of its routed experts, pinned
-            # at start: online EPLB places the draft itself, and redundant
-            # experts would give the draft replicated slots the plan lacks.
+            # at start: online EPLB places the draft itself. Redundant experts
+            # (--ep-num-redundant-experts) are the target's slots alone: the
+            # draft's placement keeps its own routed experts' slot count.
             if self.speculative_algorithm is None:
                 raise ValueError(
                     "--init-draft-expert-location places a draft model's experts; "
@@ -3945,13 +3946,6 @@ class ServerArgs:
                 raise ValueError(
                     "--init-draft-expert-location pins the draft's placement, "
                     "which --enable-eplb rebalances online; use one of them."
-                )
-            if self.ep_num_redundant_experts > 0:
-                raise ValueError(
-                    "--init-draft-expert-location pins a permutation of the "
-                    "draft's routed experts; --ep-num-redundant-experts "
-                    f"{self.ep_num_redundant_experts} would give the draft "
-                    "replicated slots the plan does not hold."
                 )
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:

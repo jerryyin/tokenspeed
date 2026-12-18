@@ -55,6 +55,7 @@ than the widest count of the current placement.
 
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import logging
@@ -1332,14 +1333,32 @@ def _expert_load_record_paths(
     raise ValueError(f"{form} names no record files")
 
 
+def _without_redundant_experts(server_args: ServerArgs) -> ServerArgs:
+    """``server_args`` as the draft's placement reads it: no redundant slots.
+
+    ``--ep-num-redundant-experts`` adds slots to the target's MoE layers only;
+    a draft's plan is a permutation of its own routed experts (its MoE layers
+    hold ``n_routed_experts / ep_size`` slots a rank whatever the flag says),
+    so its placement is built over ``E`` slots. A shallow copy: the mapping
+    and every other option are the server's own.
+    """
+    if not server_args.ep_num_redundant_experts:
+        return server_args
+    view = copy.copy(server_args)
+    view.ep_num_redundant_experts = 0
+    return view
+
+
 def compute_initial_expert_location_metadata(
     server_args: ServerArgs, model_config: ModelConfig, *, draft: bool = False
 ) -> ExpertLocationMetadata:
     """The placement ``--init-expert-location`` names for the target, or with
     ``draft`` the one ``--init-draft-expert-location`` names for the draft
     (``model_config`` the draft's: its layers and experts; a directory is
-    scanned for ``*.draft-expert-load.pt``)."""
+    scanned for ``*.draft-expert-load.pt``; a permutation of the draft's
+    routed experts beside the target's redundant slots, if any)."""
     if draft:
+        server_args = _without_redundant_experts(server_args)
         data = server_args.init_draft_expert_location
         flag, name, suffix = (
             "--init-draft-expert-location",
