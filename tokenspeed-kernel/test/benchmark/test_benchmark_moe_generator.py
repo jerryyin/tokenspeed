@@ -229,6 +229,126 @@ def test_topk_generator_selects_and_calls_biased_sqrt_softplus_routing(
     assert captured["kwargs"]["correction_bias"].shape == (384,)
 
 
+def _cpu_router_generator(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_cpu_allocations(monkeypatch)
+    monkeypatch.setattr(moe_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(
+        moe_generator,
+        "_generator",
+        lambda seed: torch.Generator().manual_seed(seed),
+    )
+    monkeypatch.setattr(
+        moe_generator,
+        "_randn",
+        lambda shape, *, generator, dtype: torch.randn(
+            shape, generator=generator, dtype=dtype
+        ),
+    )
+
+
+def _router_request(mode: str, **parameters) -> BenchmarkRequest:
+    return BenchmarkRequest(
+        family="moe",
+        mode=mode,
+        parameters={
+            "model_profile": "dsv41_flash_tp4",
+            "num_experts": 384,
+            "topk": 6,
+            "router_logits_dtype": "float32",
+            "routed_scaling_factor": 1.5,
+            "normalize_topk_weights": True,
+            **parameters,
+        },
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=7601,
+    )
+
+
+def _check_served_replica_tables(dispatch: moe_ops.ExpertDispatch) -> None:
+    """384 experts on 416 slots: 32 experts with a second replica, every slot
+    held once."""
+    assert dispatch.replicas.shape == (384, 2)
+    assert dispatch.replicas.dtype == dispatch.num_replicas.dtype == torch.int32
+    assert sorted(dispatch.num_replicas.tolist()).count(2) == 32
+    assert int(dispatch.num_replicas.sum()) == 416
+    held = dispatch.replicas[dispatch.replicas >= 0]
+    assert sorted(held.tolist()) == list(range(416))
+    single = dispatch.num_replicas == 1
+    assert (dispatch.replicas[single, 1] == -1).all()
+
+
+def test_topk_generator_passes_the_served_route_remap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """redundant_experts makes the case route as a replicated Petit layer:
+    moe_topk takes route_remap (the placement's tables and the layer and
+    rank's salt), and the result records the replica parameters."""
+    captured: dict[str, object] = {}
+    spec = KernelSpec(name="unit_topk", family="moe", mode="topk", solution="unit")
+    _cpu_router_generator(monkeypatch)
+    monkeypatch.setattr(moe_generator, "_selected_spec", lambda *args: spec)
+
+    def capture_topk(*args, **kwargs):
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(moe_ops, "moe_topk", capture_topk)
+    request = _router_request(
+        "topk",
+        score_function="sqrt_softplus",
+        tokens=450,
+        redundant_experts=32,
+        replica_layer=5,
+        replica_rank=0,
+    )
+    prepared = moe_generator.prepare_topk(request, None)
+    prepared.invocation.invoke()
+
+    dispatch, salt = captured["kwargs"]["route_remap"]
+    _check_served_replica_tables(dispatch)
+    assert salt == moe_ops.replica_hash_salt(5, 0)
+    assert prepared.parameters["redundant_experts"] == 32
+    # Without redundant_experts the call is the plain top-k.
+    plain = moe_generator.prepare_topk(
+        _router_request("topk", score_function="sqrt_softplus", tokens=450), None
+    )
+    plain.invocation.invoke()
+    assert "route_remap" not in captured["kwargs"]
+    assert "redundant_experts" not in plain.parameters
+
+
+def test_dispatch_hashed_generator_maps_distinct_routes_onto_replicas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """moe.dispatch_hashed times dispatch_topk_ids_hashed on seeded distinct
+    logical ids over the served replica tables; every route lands on a slot
+    of its expert, the one the per-route hash picks."""
+    _cpu_router_generator(monkeypatch)
+    request = _router_request(
+        "dispatch_hashed", tokens=64, redundant_experts=32, replica_layer=5
+    )
+    prepared = moe_generator.prepare_dispatch_hashed(request, None)
+    assert prepared.registration.name == "triton_dispatch_topk_ids_hashed"
+    assert prepared.parameters["tokens"] == 64
+    slots = prepared.invocation.invoke()
+    assert slots.shape == (64, 6) and slots.dtype == torch.int32
+    with pytest.raises(BenchmarkCaseError, match="redundant_experts"):
+        moe_generator.prepare_dispatch_hashed(
+            _router_request("dispatch_hashed", tokens=64), None
+        )
+
+
+def test_served_replica_tables_are_seeded() -> None:
+    first = moe_generator._hashed_replica_dispatch(384, 32, 7601, "cpu")
+    _check_served_replica_tables(first)
+    again = moe_generator._hashed_replica_dispatch(384, 32, 7601, "cpu")
+    assert torch.equal(first.replicas, again.replicas)
+    plain = moe_generator._hashed_replica_dispatch(384, 0, 7601, "cpu")
+    assert plain.replicas.shape == (384, 1)
+    assert sorted(plain.replicas.flatten().tolist()) == list(range(384))
+
+
 def test_moe_apply_generator_precomputes_local_ep_routes(
     fresh_registry,
     monkeypatch,
