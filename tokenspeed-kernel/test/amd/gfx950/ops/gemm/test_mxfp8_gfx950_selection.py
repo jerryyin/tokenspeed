@@ -112,6 +112,11 @@ _DSV41_DEP8 = {
 }
 _DOWN_DECODE_512 = (128, 64, 128, 2, 1, 3, 1, 8)
 _CONTEXT_DECODE_512 = (128, 64, 256, 2, 1, 3, 2, 8)
+# The decode kernel's buckets the scale-chunk sweep picked (r3-mxfp8): wq_a_wkv
+# 513-1,024 and context_wkv 769-1,024 on 128x64x128 2x2, wo_b 513-768 on
+# 128x128x128 2x4.
+_DECODE_2X2_128X64 = (128, 64, 128, 2, 2, 4, 1, 8)
+_WO_B_DECODE_768 = (128, 128, 128, 2, 4, 4, 1, 8)
 
 
 def _expected(name: str, m: int):
@@ -150,6 +155,10 @@ def _expected(name: str, m: int):
         return "decode", _DOWN_DECODE_512
     if name == "dspark_context_wkv" and m <= 512:
         return "decode", _CONTEXT_DECODE_512
+    if (name == "wq_a_wkv" and m > 512) or (name == "dspark_context_wkv" and m > 768):
+        return "decode", _DECODE_2X2_128X64
+    if name == "wo_b" and 513 <= m <= 768:
+        return "decode", _WO_B_DECODE_768
     for first, last, config in table:
         if first <= m <= last:
             return "large", config
@@ -186,7 +195,7 @@ def test_dsv41_dep8_selection_is_pinned_at_the_served_rows():
                     (4096, 1280),
                     (1536, 5120),
                 )
-                assert m <= 512
+                assert m <= 512 or (n, k) in ((1792, 5120), (1536, 5120))
 
 
 def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():

@@ -1770,6 +1770,9 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         128: (64, 32, 256, 2, 1, 6, 2, 8),
         256: (128, 32, 128, 2, 1, 4, 2, 8),
         512: (128, 64, 256, 2, 1, 2, 2, 8),
+        # DSV41_DEP8_DECODE_BUCKETS (wq_a_wkv at DEP8, scale chunks).
+        768: (128, 64, 128, 2, 2, 4, 1, 8),
+        1024: (128, 64, 128, 2, 2, 4, 1, 8),
     },
     (4096, 1280): {
         16: (16, 16, 256, 1, 1, 6, 1, 8),
@@ -1792,6 +1795,11 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         256: (32, 64, 128, 1, 1, 4, 2, 8),
         # DSV41_DEP8_DECODE_BUCKETS (DSpark context_wkv at DEP8).
         512: (128, 64, 256, 2, 1, 3, 2, 8),
+        1024: (128, 64, 128, 2, 2, 4, 1, 8),
+    },
+    # DSV41_DEP8_DECODE_BUCKETS: wo_b at DEP8, 513-768 rows only.
+    (5120, 8192): {
+        768: (128, 128, 128, 2, 4, 4, 1, 8),
     },
     (25600, 6144): {
         16: (16, 64, 256, 1, 2, 2, 1, 8),
@@ -1817,6 +1825,12 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 # mm._NATIVE_TUNED_CONFIGS) at every row measured in its bucket. The indexer
 # wq_b's 768 and 1,024 buckets gave way to the large-tile kernel's 128x64
 # tile (mm._NATIVE_TUNED_CONFIGS), faster at every row of both buckets.
+# With the UE8M0 scales copied in chunks of K tiles (SCALE_CHUNK) the same
+# sweep picked (decode_floor.py --gemm-pick: faster than the served
+# large-tile kernel at every row of the bucket, disjoint repetitions, by at
+# least 0.5 us) wq_a_wkv's 768 and 1,024 buckets and DSpark context_wkv's
+# 1,024 bucket on a 128x64x128 tile of 2x2 waves, and wo_b's 768 bucket on
+# a 128x128x128 tile of 2x4 waves (dsv41-mi355-dep8-token-time r3-mxfp8).
 
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay
