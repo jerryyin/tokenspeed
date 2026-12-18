@@ -116,7 +116,7 @@ __all__ = [
     "preshuffle_mxfp8_weight_",
     "unshuffle_mxfp8_weight",
     "is_mxfp8_preshuffled",
-    "dsv41_mxfp8_preshuffle_enabled",
+    "dsv41_mxfp8_preshuffle_mode",
     "warmup_fp8_projection",
     "warmup_fp8_projections",
     # MV: small-M dense projection
@@ -1819,16 +1819,17 @@ MXFP8_PRESHUFFLED_ATTR = "tokenspeed_mxfp8_preshuffled"
 DSV41_MXFP8_PRESHUFFLE_ENV = "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE"
 
 
-def dsv41_mxfp8_preshuffle_enabled() -> bool:
-    """``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1`` (default off): DeepSeek V4.1
-    preshuffles its gfx950 MXFP8 projection weights at load
-    (``preshuffle_mxfp8_weight_``; wo_a under ``TOKENSPEED_DSV41_WO_A_FP8``
-    by ``preshuffle_grouped_fp8_projection_weight_``), read when a layer's
-    weights are prepared; the kernel benchmarks prepare their weights the
-    same way under it."""
+def dsv41_mxfp8_preshuffle_mode() -> str:
+    """Which DeepSeek V4.1 gfx950 MXFP8 weights load preshuffled
+    (``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE``), read when a layer's weights are
+    prepared: ``"all"`` (``1``) every projection; ``"wo_a"`` (unset, the
+    default) the FP8 wo_a only, which ``TOKENSPEED_DSV41_WO_A_FP8`` serves
+    (no worse preshuffled at any decode row measured: r2-preshuffle); ``"none"``
+    (``0``) no weight. The kernel benchmarks prepare their weights the same way."""
     import os
 
-    return os.environ.get(DSV41_MXFP8_PRESHUFFLE_ENV, "0") == "1"
+    value = os.environ.get(DSV41_MXFP8_PRESHUFFLE_ENV)
+    return {"1": "all", "0": "none"}.get(value or "", "wo_a")
 
 
 def is_mxfp8_preshuffled(tensor: torch.Tensor | None) -> bool:
