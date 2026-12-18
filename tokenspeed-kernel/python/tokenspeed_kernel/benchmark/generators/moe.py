@@ -20,8 +20,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from types import SimpleNamespace
 
 import torch
@@ -791,6 +792,98 @@ def _remap_parameters(parameters: dict) -> dict:
     }
 
 
+# ``moe.topk``'s served neighbours (DeepSeek V4.1 Flash at DEP8): the router
+# gate ``dsv4_linear_fp32`` (hidden 5120 -> the experts, FP32 logits) before
+# the top-k on the calling stream, and the shared expert's gate/up MXFP8 GEMM
+# (``[tokens, 5120] x [4608, 5120]``, 1 x 32 E8M0 scales) that
+# ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN`` (on by default) forks onto the
+# auxiliary stream before the router, so it runs beside the gate and the top-k.
+_ROUTER_HIDDEN = 5120
+_SHARED_GATE_UP = (4608, 5120)
+_IMPLEMENTED_BESIDE = frozenset({"none", "shared_gate_up"})
+
+
+@contextlib.contextmanager
+def _topk_num_warps(num_warps: int | None) -> Iterator[None]:
+    """The Triton sqrt-softplus top-k launched on ``num_warps`` waves a token
+    for the scope (its ``num_warps`` default, which ``moe_topk`` does not
+    pass; the ids and weights are the same bits at any count), else as served."""
+    if num_warps is None:
+        yield
+        return
+    from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as topk_mod
+
+    fn = topk_mod.triton_sqrt_softplus_topk
+    saved = dict(fn.__kwdefaults__ or {})
+    fn.__kwdefaults__ = {**saved, "num_warps": int(num_warps)}
+    try:
+        yield
+    finally:
+        fn.__kwdefaults__ = saved
+
+
+def _topk_neighbours(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+    tokens: int,
+    experts: int,
+    device: torch.device | str,
+) -> tuple[object | None, object | None, dict]:
+    """``moe.topk``'s ``gate`` and ``beside`` (served neighbours, above):
+    the gate's call returning the logits the top-k then reads (None without
+    ``gate``), the side stream's call (None for ``beside`` ``none``), and the
+    parameters the result records."""
+    parameters = request.parameters
+    gate = bool(parameters.get("gate", False))
+    beside = _implemented_value(
+        "beside", parameters.get("beside", "none"), _IMPLEMENTED_BESIDE
+    )
+    recorded: dict = {}
+    gate_call = side_call = None
+    if gate:
+        from tokenspeed_kernel.ops import gemm as gemm_ops
+
+        host = torch.Generator().manual_seed(request.seed + 11)
+        x = torch.randn((tokens, _ROUTER_HIDDEN), generator=host).to(
+            device, torch.bfloat16
+        )
+        w = (torch.randn((experts, _ROUTER_HIDDEN), generator=host) * 0.02).to(
+            device, torch.bfloat16
+        )
+
+        def gate_call() -> torch.Tensor:
+            return gemm_ops.dsv4_linear_fp32(x, w)
+
+        recorded["gate"] = True
+    if beside == "shared_gate_up":
+        from tokenspeed_kernel.benchmark.generators import gemm as gemm_generators
+
+        n, k = _SHARED_GATE_UP
+        side = gemm_generators.prepare_mm(
+            BenchmarkRequest(
+                family="gemm",
+                mode="mm",
+                parameters={
+                    "M": tokens,
+                    "N": n,
+                    "K": k,
+                    "quant": "mxfp8",
+                    "block_size": [1, 32],
+                    "out_dtype": "bfloat16",
+                },
+                solution=None,
+                registration=None,
+                cold_cache=request.cold_cache,
+                seed=request.seed + 13,
+            ),
+            platform,
+        )
+        side_call = side.invocation.invoke
+        recorded["beside"] = beside
+        recorded["beside_registration"] = side.registration.name
+    return gate_call, side_call, recorded
+
+
 def prepare_topk(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -804,6 +897,14 @@ def prepare_topk(
     route's replica chosen by ``dispatch_topk_ids_hashed``'s hash, as a
     Gluon Petit layer under ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP`` routes
     (the top-k kernels that take it write them in their own launch).
+
+    As served beside its neighbours (``_topk_neighbours``): ``gate`` runs the
+    router gate GEMM first and the top-k on its logits; ``beside``
+    ``"shared_gate_up"`` forks the shared expert's gate/up MXFP8 GEMM onto a
+    side stream before them and joins it after the top-k (one captured graph
+    of two streams, as ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN`` orders a decode
+    layer); ``topk_num_warps`` launches the Triton top-k on that many waves a
+    token (4: the launch before the dep8 token-time campaign's round 3).
     """
 
     _validate_request_options(request)
@@ -853,18 +954,44 @@ def prepare_topk(
     correction_bias = _correction_bias(experts, device=router_logits.device)
     route_remap = _route_remap(parameters, experts, request.seed, router_logits.device)
     remap_kwargs = {} if route_remap is None else {"route_remap": route_remap}
+    num_warps = parameters.get("topk_num_warps")
+    if num_warps is not None and spec.name != "triton_sqrt_softplus_topk":
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"topk_num_warps needs triton_sqrt_softplus_topk, selected {spec.name!r}",
+        )
+    gate_call, side_call, neighbours = _topk_neighbours(
+        request, platform, tokens, experts, router_logits.device
+    )
+    side_stream = torch.cuda.Stream() if side_call is not None else None
+
+    def route(logits: torch.Tensor) -> object:
+        with _topk_num_warps(num_warps):
+            return moe_ops.moe_topk(
+                logits,
+                topk,
+                score_function,
+                "topk",
+                normalize_topk_weights,
+                routed_scaling_factor,
+                correction_bias=correction_bias,
+                **remap_kwargs,
+            )
 
     def invoke() -> object:
-        return moe_ops.moe_topk(
-            router_logits,
-            topk,
-            score_function,
-            "topk",
-            normalize_topk_weights,
-            routed_scaling_factor,
-            correction_bias=correction_bias,
-            **remap_kwargs,
-        )
+        main = torch.cuda.current_stream() if side_stream is not None else None
+        if side_stream is not None:
+            # The fork before the router: the side stream's GEMM may start
+            # with the gate (as the shared expert's branch, issued after the
+            # router on the host, waits only on the fork).
+            side_stream.wait_stream(main)
+        logits = gate_call() if gate_call is not None else router_logits
+        out = route(logits)
+        if side_stream is not None:
+            with torch.cuda.stream(side_stream):
+                side_call()
+            main.wait_stream(side_stream)
+        return out
 
     return PreparedBenchmark(
         registration=spec,
@@ -879,6 +1006,8 @@ def prepare_topk(
             "routed_scaling_factor": routed_scaling_factor,
             "normalize_topk_weights": normalize_topk_weights,
             **_remap_parameters(parameters),
+            **({} if num_warps is None else {"topk_num_warps": int(num_warps)}),
+            **neighbours,
         },
         validation=None,
     )
