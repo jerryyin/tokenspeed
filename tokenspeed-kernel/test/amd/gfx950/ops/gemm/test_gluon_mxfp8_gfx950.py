@@ -44,6 +44,9 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     launch_gluon_mm_mxfp8_gfx950,
     supports_mxfp8_gemm_shape,
 )
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (  # noqa: E402
+    preshuffle_mxfp8_weight_gfx950,
+)
 
 # noqa: E402
 
@@ -164,6 +167,47 @@ def test_mxfp8_gemm_smaller_tiles_match_dequantized_reference(
     )
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+PRESHUFFLE_TILES = [(256, 256), (128, 256), (256, 128), (128, 128), (128, 64), (64, 64)]
+PRESHUFFLE_SHAPES = [
+    # DeepSeek V4.1 DEP8 Mix-pass rows (wo_b, shared down), a ragged N tile,
+    # split K, a shifted K walk (K tail) and fewer rows and columns than a tile.
+    (2048, 5120, 8192, 1),
+    (1531, 1296, 2304, 1),
+    (641, 1296, 5120, 2),
+    (600, 1152, 800, 1),
+    (37, 48, 1280, 1),
+]
+
+
+@pytest.mark.parametrize("block_m,block_n", PRESHUFFLE_TILES)
+@pytest.mark.parametrize("m,n,k,splits", PRESHUFFLE_SHAPES)
+def test_mxfp8_gemm_preshuffled_weight_is_bitwise_the_row_major_weight(
+    monkeypatch, block_m: int, block_n: int, m: int, n: int, k: int, splits: int
+) -> None:
+    # The large-tile kernel copies a preshuffled B into LDS in the preshuffled
+    # order and reads the same MFMA operands: bitwise the row-major result.
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(block_m, block_n, splits)),),
+    )
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a,
+        preshuffle_mxfp8_weight_gfx950(b),
+        a_scales,
+        b_scales,
+        torch.bfloat16,
+        b_preshuffled=True,
+        **kwargs,
+    )
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("k", [5120, 576])

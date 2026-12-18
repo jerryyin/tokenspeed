@@ -189,6 +189,7 @@ def launch_gluon_grouped_mm_mxfp8_gfx950(
     out: torch.Tensor | None = None,
     *,
     out_scales: torch.Tensor | None = None,
+    b_preshuffled: bool = False,
 ) -> torch.Tensor:
     """Grouped E4M3 GEMM ``out[m, g, :] = x[m, g, :] @ W[g]^T``.
 
@@ -202,6 +203,11 @@ def launch_gluon_grouped_mm_mxfp8_gfx950(
         weight_scales: ``prepare_gluon_grouped_mm_mxfp8_scales``' bytes.
         out: BF16 ``[M, groups, N]`` (or ``[M, groups * N]``), contiguous.
             With ``out_scales``: E4M3 ``[M, groups * N]`` codes instead.
+        b_preshuffled: ``weight`` holds the (16, 16)-preshuffled bytes of the
+            stacked ``[groups * N, K]`` weight
+            (``preshuffle_mxfp8_weight_gfx950``, which leaves each group's
+            rows in place), read by both kernels; bitwise the row-major
+            weight's result.
         out_scales: Contiguous uint8 ``[M, groups * N / 32]``:
             store the group-32 E4M3 codes of the BF16-rounded output and their
             UE8M0 bytes (``quantize_fp8``'s token-group rule) instead of BF16.
@@ -234,12 +240,18 @@ def launch_gluon_grouped_mm_mxfp8_gfx950(
         )
     if m:
         _launch_grouped(
-            x, x_scales, weight.view(groups * n, k), weight_scales, out, out_scales
+            x,
+            x_scales,
+            weight.view(groups * n, k),
+            weight_scales,
+            out,
+            out_scales,
+            b_preshuffled=b_preshuffled,
         )
     return out
 
 
-def _launch_grouped(x, x_scales, b, b_scales, out, out_scales):
+def _launch_grouped(x, x_scales, b, b_scales, out, out_scales, *, b_preshuffled=False):
     """Pick the kernel for ``x``'s rows and launch it (operands as checked by
     ``launch_gluon_grouped_mm_mxfp8_gfx950``; no device checks here)."""
     m, groups, k = x.shape
@@ -264,6 +276,7 @@ def _launch_grouped(x, x_scales, b, b_scales, out, out_scales):
             stride_ag=x.stride(1),
             stride_asg=x_scales.stride(1),
             out_scales=out_scales,
+            b_preshuffled=b_preshuffled,
         )
         return
     target = (
@@ -272,7 +285,15 @@ def _launch_grouped(x, x_scales, b, b_scales, out, out_scales):
         else c
     )
     _launch_large_tile(
-        a, b, a_scales, b_scales, target, n, x.stride(1), x_scales.stride(1)
+        a,
+        b,
+        a_scales,
+        b_scales,
+        target,
+        n,
+        x.stride(1),
+        x_scales.stride(1),
+        b_preshuffled=b_preshuffled,
     )
     if quantize:
         # gluon_quantize_fp8_group32_ue8m0_gfx950 straight into the caller's
@@ -295,7 +316,9 @@ def _launch_grouped(x, x_scales, b, b_scales, out, out_scales):
         )
 
 
-def _launch_large_tile(a, b, a_scales, b_scales, c, group_n, stride_ag, stride_asg):
+def _launch_large_tile(
+    a, b, a_scales, b_scales, c, group_n, stride_ag, stride_asg, *, b_preshuffled=False
+):
     """The 256 x 256 eight-wave kernel over all groups in one launch, one K
     split, native UE8M0 scales copied asynchronously beside the values."""
     m, k = a.shape
@@ -329,6 +352,7 @@ def _launch_large_tile(a, b, a_scales, b_scales, c, group_n, stride_ag, stride_a
         group_n=group_n,
         stride_ag=stride_ag,
         stride_asg=stride_asg,
+        b_preshuffled=b_preshuffled,
     )
 
 

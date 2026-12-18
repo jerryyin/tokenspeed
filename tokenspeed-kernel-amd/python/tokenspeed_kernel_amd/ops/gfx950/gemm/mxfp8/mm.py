@@ -58,6 +58,12 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     launch_gluon_mm_mxfp8_decode_gfx950,
     supports_gluon_mm_mxfp8_decode_gfx950,
 )
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
+    preshuffled_b_copy_layout,
+    preshuffled_b_shared_layout,
+    preshuffled_offsets,
+    supports_preshuffled_mxfp8_weight,
+)
 
 cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
@@ -487,6 +493,11 @@ def gluon_mm_mxfp8_gfx950(
     GROUP_N: gl.constexpr = 0,
     stride_ag=0,
     stride_asg=0,
+    # B is the (16, 16)-preshuffled weight (preshuffle.py; rows stride_bn = K
+    # bytes apart): its value copies take the preshuffled LDS order, a wave's
+    # 1 KiB of consecutive weight bytes, and the K walk advances 16 bytes a K
+    # column. The MFMA operands and so the results are the row-major weight's.
+    B_PRESHUFFLED: gl.constexpr = False,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
@@ -565,7 +576,8 @@ def gluon_mm_mxfp8_gfx950(
         block_bases=[],
         shape=[BLOCK_M // 2, BLOCK_K],
     )
-    gload_b: gl.constexpr = gl.DistributedLinearLayout(
+    gl.static_assert(not B_PRESHUFFLED or not (FP32_SCALES or CHANNEL_SCALES))
+    gload_b_rows: gl.constexpr = gl.DistributedLinearLayout(
         reg_bases=[[1, 0], [2, 0], [4, 0], [8, 0]]
         + ([[0, 8]] if BLOCK_N == 256 else [])
         + ([[0, 4]] if BLOCK_N == 128 and WAVES == 4 else []),
@@ -620,7 +632,7 @@ def gluon_mm_mxfp8_gfx950(
         [],
         [BLOCK_M // 2, BLOCK_K],
     )
-    shared_b: gl.constexpr = gl.PaddedSharedLayout(
+    shared_b_rows: gl.constexpr = gl.PaddedSharedLayout(
         [[1024, 16]],
         [
             [1, 0],
@@ -644,6 +656,14 @@ def gluon_mm_mxfp8_gfx950(
         [],
         [BLOCK_K, BLOCK_N // 2],
     )
+    if B_PRESHUFFLED:
+        shared_b: gl.constexpr = preshuffled_b_shared_layout(
+            BLOCK_K, BLOCK_N // 2, WAVES
+        )
+        gload_b: gl.constexpr = preshuffled_b_copy_layout(BLOCK_K, BLOCK_N // 2, WAVES)
+    else:
+        shared_b: gl.constexpr = shared_b_rows
+        gload_b: gl.constexpr = gload_b_rows
     shared_scale: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
 
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -871,9 +891,23 @@ def gluon_mm_mxfp8_gfx950(
         bs_pair_rows = offs_copy_scale_pair_row
         b_right_delta = (BLOCK_N // 2) * stride_bn
         bs_right_delta = (BLOCK_N // 2) * stride_bsn
-    b_off_left = offs_bk[:, None] * stride_bk + b_cols_left[None, :] * stride_bn
-    b_off_right = offs_bk[:, None] * stride_bk + b_cols_right[None, :] * stride_bn
-    b_base = b_ptr + n_start * stride_bn + (k_tile0 * BLOCK_K - shift) * stride_bk
+    if B_PRESHUFFLED:
+        # n_start and the right half's row offset are whole 16-row groups
+        # (N % 16 == 0), whose rows start n * stride_bn bytes in as a
+        # row-major weight's; a K column is 16 bytes (B_KSTEP). A shifted K
+        # walk starts at a multiple of 32 (K % 32 == 0).
+        b_kstep = 16
+        b_off_left = preshuffled_offsets(
+            b_cols_left[None, :], offs_bk[:, None], stride_bn
+        )
+        b_off_right = preshuffled_offsets(
+            b_cols_right[None, :], offs_bk[:, None], stride_bn
+        )
+    else:
+        b_kstep = stride_bk
+        b_off_left = offs_bk[:, None] * stride_bk + b_cols_left[None, :] * stride_bn
+        b_off_right = offs_bk[:, None] * stride_bk + b_cols_right[None, :] * stride_bn
+    b_base = b_ptr + n_start * stride_bn + (k_tile0 * BLOCK_K - shift) * b_kstep
     if FP32_SCALES:
         if UNIFORM_FP32_B_SCALE:
             # An aligned half-tile contains exactly one weight-scale block.
@@ -971,7 +1005,7 @@ def gluon_mm_mxfp8_gfx950(
         )
 
     a_next_k = BLOCK_K * stride_ak
-    b_next_k = BLOCK_K * stride_bk
+    b_next_k = BLOCK_K * b_kstep
     as_next_k = (1 if FP32_SCALES else BLOCK_K // SCALE_GROUP) * stride_ask
     bs_next_k = (1 if FP32_SCALES else BLOCK_K // SCALE_GROUP) * stride_bsk
 
@@ -2559,6 +2593,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     alpha: torch.Tensor | None,
     block_size: list[int],
     out: torch.Tensor | None,
+    b_preshuffled: bool = False,
 ) -> torch.Tensor:
     """Compute an E4M3 ``A @ B.T`` projection with either scale contract.
 
@@ -2573,6 +2608,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         block_size: Explicit scale block: ``[1, 32]`` for E8M0 or
             ``[128, 128]`` for FP32 (BF16 output only).
         out: Optional row-contiguous output buffer shaped ``[M, N]``.
+        b_preshuffled: ``B`` holds the (16, 16)-preshuffled bytes of the
+            weight (``preshuffle_mxfp8_weight_gfx950``): contiguous, UE8M0
+            scales; the result is bitwise the row-major weight's.
 
     Returns:
         The supplied ``out`` tensor or a newly allocated ``[M, N]`` tensor.
@@ -2610,6 +2648,15 @@ def launch_gluon_mm_mxfp8_gfx950(
     else:
         _validate_scale("A_scales", A_scales, m, k)
         _validate_scale("B_scales", B_scales, n, k)
+    if b_preshuffled and (
+        fp32_scales
+        or not B.is_contiguous()
+        or not supports_preshuffled_mxfp8_weight(n, k)
+    ):
+        raise ValueError(
+            "a preshuffled gfx950 MXFP8 weight must be a contiguous [N, K] with "
+            "N % 16 == 0 and UE8M0 scales"
+        )
 
     if out is None:
         output = torch.empty((m, n), device=A.device, dtype=out_dtype)
@@ -2688,6 +2735,7 @@ def launch_gluon_mm_mxfp8_gfx950(
             else MXFP8_WAVES_PER_EU
         ),
         channel_scales=False,
+        b_preshuffled=b_preshuffled,
     )
     if splits > 1:
         reduce_m, reduce_n = (
@@ -2738,6 +2786,7 @@ def _launch_pipeline_fp32_or_native(
     group_n: int = 0,
     stride_ag: int = 0,
     stride_asg: int = 0,
+    b_preshuffled: bool = False,
 ):
     # Four-wave launches: FP32-scale 64x64 tiles and UE8M0 tiles with a 64 side.
     warps_m, warps_n = (2, 2) if waves == 4 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2794,6 +2843,7 @@ def _launch_pipeline_fp32_or_native(
             if group_n
             else {}
         ),
+        **({"B_PRESHUFFLED": True} if b_preshuffled else {}),
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),

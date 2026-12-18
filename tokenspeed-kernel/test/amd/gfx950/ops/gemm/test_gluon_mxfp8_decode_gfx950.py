@@ -32,11 +32,16 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
+)
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (  # noqa: E402
+    preshuffle_mxfp8_weight_gfx950,
+    unshuffle_mxfp8_weight_gfx950,
 )
 
 # Inputs dequantize exactly and both sides accumulate in FP32 before one BF16
@@ -254,3 +259,106 @@ def test_unaligned_scale_rows_keep_register_scales() -> None:
         atol=_ATOL,
         rtol=_RTOL,
     )
+
+
+def test_preshuffle_is_aiters_16x16_layout() -> None:
+    # aiter's shuffle_weight(w, (16, 16)) for E4M3: [N/16, 16, K/32, 2, 16]
+    # permuted to [N/16, K/32, 2, 16, 16]; the byte of (n, k) at
+    # preshuffled_offsets' address; unshuffle inverts it.
+    n, k = 48, 160
+    w = torch.arange(n * k, dtype=torch.int32).remainder(251).to(torch.uint8)
+    w = w.view(n, k).view(torch.float8_e4m3fn)
+    pre = preshuffle_mxfp8_weight_gfx950(w)
+    aiter = w.view(-1, n // 16, 16, k // 32, 2, 16).permute(0, 1, 3, 4, 2, 5)
+    assert torch.equal(
+        pre.view(torch.uint8).flatten(), aiter.reshape(-1).view(torch.uint8)
+    )
+    rows = torch.arange(n)[:, None]
+    cols = torch.arange(k)[None, :]
+    address = (
+        (rows // 16) * 16 * k
+        + (cols // 32) * 512
+        + (cols % 32 // 16) * 256
+        + (rows % 16) * 16
+        + cols % 16
+    )
+    flat = pre.view(torch.uint8).flatten()
+    assert torch.equal(flat[address], w.view(torch.uint8))
+    assert torch.equal(
+        unshuffle_mxfp8_weight_gfx950(pre).view(torch.uint8), w.view(torch.uint8)
+    )
+    with pytest.raises(ValueError):
+        preshuffle_mxfp8_weight_gfx950(w[:40])
+
+
+def _run_config(a, b, a_scales, b_scales, config, *, b_preshuffled=False):
+    m, n = a.shape[0], b.shape[0]
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    counters = zeroed_state(
+        triton.cdiv(m, config[0]) * triton.cdiv(n, config[1]),
+        dtype=torch.int32,
+        device=a.device,
+    )
+    return decode._launch(
+        a, b, a_scales, b_scales, out, config, counters, b_preshuffled=b_preshuffled
+    )
+
+
+# Every tuned tile at three quarters of its bucket, the grouped wo_a tiles on
+# a dense shape (one wave row: B straight to registers), the 128x256 tile,
+# split K, ragged rows, a K tail (unstaged scales, B through LDS) and
+# heuristic tiles.
+_PRESHUFFLE_CASES = [
+    (m, n, k, decode._choose_config(m, n, k, False)) for m, n, k in _TUNED_CASES
+] + [
+    (450, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8)),
+    (600, 5120, 2304, (128, 128, 128, 1, 4, 3, 1, 8)),
+    (592, 1792, 5120, (128, 256, 128, 1, 4, 3, 1, 8)),
+    (384, 1536, 5120, (128, 128, 128, 1, 4, 4, 2, 8)),
+    (200, 4096, 1280, (64, 128, 256, 1, 4, 3, 1, 8)),
+    (77, 1008, 4096, (64, 128, 128, 1, 4, 5, 1, 8)),
+    (450, 5120, 8192, (128, 128, 128, 2, 2, 4, 1, 8)),
+    (96, 1024, 1312, decode._choose_config(96, 1024, 1312, False)),
+    (6, 4096, 1280, decode._choose_config(6, 4096, 1280, False)),
+    (40, 2048, 7168, decode._choose_config(40, 2048, 7168, False)),
+]
+
+
+@pytest.mark.parametrize("direct_b", [True, False])
+@pytest.mark.parametrize("m,n,k,config", _PRESHUFFLE_CASES)
+def test_preshuffled_b_is_bitwise_the_row_major_weight(
+    m: int, n: int, k: int, config, direct_b: bool, monkeypatch
+) -> None:
+    # The preshuffled weight feeds the same bytes to the same MFMA operands in
+    # the same order, B straight to registers (one wave row, staged scales)
+    # or through LDS in the preshuffled order: bitwise the row-major result.
+    monkeypatch.setattr(decode, "_PRESHUFFLED_DIRECT_B", direct_b)
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    expected = _run_config(a, b, a_scales, b_scales, config)
+    pre = preshuffle_mxfp8_weight_gfx950(b)
+    actual = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_preshuffled_public_launch_and_contract() -> None:
+    torch.manual_seed(0)
+    m, n, k = 384, 1792, 5120
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    counters = zeroed_state(
+        gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=False),
+        dtype=torch.int32,
+        device=a.device,
+    )
+    pre = preshuffle_mxfp8_weight_gfx950(b)
+    kwargs = dict(alpha=None, block_size=[1, 32], counters=counters, out=None)
+    actual = launch_gluon_mm_mxfp8_decode_gfx950(
+        a, pre, a_scales, b_scales, torch.bfloat16, b_preshuffled=True, **kwargs
+    )
+    assert torch.equal(actual, _run(a, b, a_scales, b_scales))
+    # A row-strided view is not a preshuffled weight.
+    strided = torch.cat([pre, pre[:, :32]], dim=1)[:, :k]
+    with pytest.raises(ValueError, match="preshuffled"):
+        launch_gluon_mm_mxfp8_decode_gfx950(
+            a, strided, a_scales, b_scales, torch.bfloat16, b_preshuffled=True, **kwargs
+        )

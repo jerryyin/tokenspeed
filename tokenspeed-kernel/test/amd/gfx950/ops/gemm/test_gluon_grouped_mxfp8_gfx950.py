@@ -62,6 +62,9 @@ from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
 grouped = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.grouped")
 decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
 mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+preshuffle_mxfp8_weight_gfx950 = importlib.import_module(
+    "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle"
+).preshuffle_mxfp8_weight_gfx950
 
 GROUPS, N, K = 8, 1024, 4096
 SWITCH = "TOKENSPEED_DSV41_WO_A_FP8"
@@ -348,15 +351,16 @@ def test_served_launches_compile_for_gfx950_without_spills(monkeypatch, m, quant
 # -- device -------------------------------------------------------------------
 
 
-def _run(x, xs, w, ws, quantize):
+def _run(x, xs, w, ws, quantize, *, b_preshuffled=False):
     prepared = grouped.prepare_gluon_grouped_mm_mxfp8_scales(ws, GROUPS)
+    pre = {"b_preshuffled": True} if b_preshuffled else {}
     if not quantize:
-        return grouped.launch_gluon_grouped_mm_mxfp8_gfx950(x, xs, w, prepared)
+        return grouped.launch_gluon_grouped_mm_mxfp8_gfx950(x, xs, w, prepared, **pre)
     m = x.shape[0]
     out = torch.empty((m, GROUPS * N), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((m, GROUPS * N // 32), dtype=torch.uint8, device=x.device)
     grouped.launch_gluon_grouped_mm_mxfp8_gfx950(
-        x, xs, w, prepared, out, out_scales=scales
+        x, xs, w, prepared, out, out_scales=scales, **pre
     )
     return out, scales
 
@@ -419,6 +423,31 @@ def test_lds_scales_are_bitwise_the_register_scales(monkeypatch, m, quantize):
         assert torch.equal(staged[1], direct[1])
     else:
         assert torch.equal(staged.view(torch.int16), direct.view(torch.int16))
+
+
+@requires_gpu
+@pytest.mark.parametrize("direct_b", [True, False])
+@pytest.mark.parametrize("quantize", [False, True])
+@pytest.mark.parametrize(
+    "m", [1, 6, 24, 48, 96, 192, 384, 450, 504, 600, 1024, 1100, 2048]
+)
+def test_preshuffled_weight_is_bitwise_the_row_major_weight(
+    monkeypatch, m, quantize, direct_b
+):
+    # Every decode bucket's tile (B straight to registers on the one-wave-row
+    # tiles, or through LDS in the preshuffled order) and the large-tile
+    # kernel past 1,024 rows read the preshuffled stacked weight into the
+    # same MFMA operands: bitwise the row-major weight's codes and bytes.
+    monkeypatch.setattr(decode, "_PRESHUFFLED_DIRECT_B", direct_b)
+    x, xs, w, ws = checkpoint_operands(m, "cuda")
+    expected = _run(x, xs, w, ws, quantize)
+    pre = preshuffle_mxfp8_weight_gfx950(w)
+    actual = _run(x, xs, pre, ws, quantize, b_preshuffled=True)
+    if quantize:
+        assert torch.equal(actual[0].view(torch.uint8), expected[0].view(torch.uint8))
+        assert torch.equal(actual[1], expected[1])
+    else:
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @requires_gpu
