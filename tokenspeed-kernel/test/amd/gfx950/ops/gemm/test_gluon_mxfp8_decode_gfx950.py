@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     silu_and_mul_quantize_fp8_group32,
 )
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950,
@@ -499,3 +500,54 @@ def test_unaligned_scale_rows_keep_register_scales() -> None:
         atol=_ATOL,
         rtol=_RTOL,
     )
+
+
+def _run_config(a, b, a_scales, b_scales, config):
+    m, n = a.shape[0], b.shape[0]
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    counters = zeroed_state(
+        triton.cdiv(m, config[0]) * triton.cdiv(n, config[1]),
+        dtype=torch.int32,
+        device=a.device,
+    )
+    return decode._launch(a, b, a_scales, b_scales, out, config, counters, None, None)
+
+
+# Tiles whose scales stage through LDS beside B, on K walks that take 8-, 4-
+# and 2-tile scale chunks (split K, ragged rows and columns, five buffers,
+# eight waves, 128x64x256 and 128x256 tiles whose LDS leaves room for 2-tile
+# chunks only), then every tuned config at three quarters of its bucket that
+# takes chunks.
+_CHUNK_CASES = [
+    (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 8),
+    (592, 4608, 5120, (128, 128, 128, 2, 2, 4, 1, 8), 8),
+    (300, 2048, 2560, (128, 128, 128, 1, 4, 4, 1, 8), 4),
+    (450, 1792, 5120, (128, 64, 256, 2, 1, 3, 1, 8), 2),
+    (384, 1536, 5120, (128, 64, 256, 2, 1, 3, 2, 8), 2),
+    (600, 5120, 2304, (128, 128, 128, 1, 4, 3, 1, 8), 2),
+    (77, 1008, 4096, (64, 128, 128, 1, 4, 5, 1, 8), 8),
+    (700, 1792, 5120, (128, 256, 128, 1, 4, 3, 1, 8), 2),
+    (513, 5120, 8192, (128, 128, 128, 2, 4, 4, 1, 8), 8),
+] + [
+    (m, n, k, config, decode._scale_chunk(config, k, True))
+    for m, n, k, config in (
+        (m, n, k, decode._choose_config(m, n, k, False)) for m, n, k in _TUNED_CASES
+    )
+    if decode._scale_chunk(config, k, True) > 1
+]
+
+
+@pytest.mark.parametrize("m,n,k,config,chunk", _CHUNK_CASES)
+def test_scale_chunks_are_bitwise_the_per_stage_scales(
+    m: int, n: int, k: int, config, chunk: int, monkeypatch
+) -> None:
+    # Copying several K tiles of scales at once moves the same bytes into
+    # LDS and reads the same ones back for each MFMA: bitwise the per-stage
+    # copies' output (itself bitwise the register path's, above).
+    assert decode._scale_chunk(config, k, True) == chunk
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    chunked = _run_config(a, b, a_scales, b_scales, config)
+    monkeypatch.setattr(decode, "_scale_chunk", lambda *args: 1)
+    per_stage = _run_config(a, b, a_scales, b_scales, config)
+    assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))

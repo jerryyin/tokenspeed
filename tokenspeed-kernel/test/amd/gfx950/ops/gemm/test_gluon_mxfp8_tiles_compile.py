@@ -129,3 +129,83 @@ def test_256_column_tiles_keep_the_32x32_mfma(monkeypatch, block_m):
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" not in amdgcn
     assert kwargs["num_warps"] == 8
     assert _value(kwargs["SCALE_MODE"]) == _value(mm.MXFP8_SCALES_ASYNC)
+
+
+decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
+
+
+@pytest.mark.parametrize(
+    "config,k,chunk",
+    [
+        # wo_b, gate_up / wq_a_wkv: 64 and 40 K tiles take 8-tile chunks.
+        ((128, 128, 128, 1, 4, 4, 1, 8), 8192, 8),
+        ((128, 128, 128, 2, 2, 4, 1, 8), 5120, 8),
+        # 20 tiles: 4; 18 and 10 tiles (shared down, wq_b): 2 with three
+        # buffers, none with four (a chunk covers the stages in flight).
+        ((128, 128, 128, 1, 4, 4, 1, 8), 2560, 4),
+        ((128, 128, 128, 1, 4, 3, 1, 8), 2304, 2),
+        ((128, 128, 128, 1, 4, 4, 1, 8), 2304, 1),
+        ((128, 128, 128, 1, 4, 3, 1, 8), 1280, 2),
+        ((128, 128, 128, 1, 4, 4, 1, 8), 1280, 1),
+        # Split K counts a split's tiles.
+        ((128, 64, 256, 2, 1, 3, 2, 8), 5120, 2),
+        # Two slots of 8- or 4-tile chunks do not fit beside these rings.
+        ((128, 64, 256, 2, 1, 3, 1, 8), 5120, 2),
+        ((128, 256, 128, 1, 4, 3, 1, 8), 5120, 2),
+    ],
+)
+def test_decode_scale_chunk_rules(config, k, chunk):
+    assert decode._scale_chunk(config, k, True) == chunk
+    # Register-path scales (FP32 scales, a K tail, unaligned rows) never chunk.
+    assert decode._scale_chunk(config, k, False) == 1
+
+
+def _compile_decode(monkeypatch, m, n, k, config):
+    kernel = decode.gluon_mm_mxfp8_decode_gfx950
+    compiled = {}
+
+    class _Warmup:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["kernel"] = kernel.warmup(*args, grid=grid, **kwargs)
+                compiled["kwargs"] = kwargs
+
+            return launch
+
+    monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", _Warmup())
+
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
+
+    decode._launch(
+        tensor((m, k), torch.float8_e4m3fn),
+        tensor((n, k), torch.float8_e4m3fn),
+        tensor((m, k // 32), torch.uint8),
+        tensor((n, k // 32), torch.uint8),
+        tensor((m, n), torch.bfloat16),
+        config,
+        tensor((1,), torch.int32),
+        None,
+        None,
+    )
+    return compiled["kernel"], compiled["kwargs"]
+
+
+@pytest.mark.parametrize(
+    "m,n,k,config",
+    [
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8)),
+        (592, 4608, 5120, (128, 128, 128, 2, 4, 3, 1, 8)),
+        (450, 1792, 5120, (128, 64, 256, 2, 1, 3, 1, 8)),
+        (600, 5120, 2304, (128, 256, 128, 1, 4, 3, 1, 8)),
+    ],
+)
+def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
+    # The chunked pipeline compiles within the LDS the launcher allows for it,
+    # and its K loop copies a chunk's scales once every SCALE_CHUNK tiles.
+    compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config)
+    chunk = _value(kwargs["SCALE_CHUNK"])
+    assert chunk == decode._scale_chunk(config, k, True) > 1
+    assert compiled.metadata.shared <= decode._LDS_BYTES
+    amdgcn = compiled.asm["amdgcn"]
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
