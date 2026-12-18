@@ -352,7 +352,10 @@ def test_mxfp8_gemm_async_scales_accept_row_padding() -> None:
 @pytest.mark.parametrize(
     "m,n,k,selected",
     [
-        (1024, 1792, 5120, True),
+        # wq_a_wkv: the decode kernel serves up to 1,024 rows (its DEP8 1,024
+        # bucket), the large tile above.
+        (1024, 1792, 5120, False),
+        (1025, 1792, 5120, True),
         (8175, 1152, 5120, True),
         (641, 5120, 576, True),
         (257, 256, 512, True),

@@ -459,8 +459,15 @@ def test_grouped_weight_prepare_keeps_only_exact_fp8_weights() -> None:
 
 # Every tuned UE8M0 config at a row count inside its bucket (the bucket's
 # three quarters, which leaves a ragged last M tile in most).
+def _inside(bucket: int) -> int:
+    """Three quarters of a bucket, or the row after the bucket below it when
+    three quarters falls there (1,024: 768 is the 768 bucket's)."""
+    below = max((b for b in decode.DECODE_M_BUCKETS if b < bucket), default=0)
+    return max(bucket * 3 // 4, below + 1)
+
+
 _TUNED_CASES = [
-    (bucket * 3 // 4, n, k)
+    (_inside(bucket), n, k)
     for (n, k), buckets in decode._DECODE_CONFIGS.items()
     for bucket in buckets
 ]
