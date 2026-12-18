@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.gemm import (
     MV_FP8_WEIGHT_MAX_M,
     grouped_bf16_projection,
 )
+from tokenspeed_kernel.ops.gemm import is_mxfp8_preshuffled as _is_mxfp8_preshuffled
 from tokenspeed_kernel.ops.gemm._gluon.gemv import gluon_simt_gemm_fp32
 from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
 from tokenspeed_kernel.ops.gemm.hipblaslt import hipblaslt_replays_tuned_mm
@@ -1270,6 +1271,7 @@ if platform.is_amd:
             "mnk_problem_filter": frozenset({_is_mxfp8_prefill_problem}),
             "a_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
+            "b_preshuffled": frozenset({False, True}),
             "block_scale_layout": frozenset({"canonical"}),
             # GEMM format signatures currently describe input roles only.
             "out_dtype": frozenset({torch.bfloat16, torch.float16}),
@@ -1300,6 +1302,7 @@ if platform.is_amd:
             alpha=alpha,
             block_size=block_size,
             out=out,
+            b_preshuffled=_is_mxfp8_preshuffled(B),
         )
 
     @register_kernel(
@@ -1380,6 +1383,7 @@ if platform.is_amd:
             "a_inner_stride_one": frozenset({True}),
             "a_scales_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
+            "b_preshuffled": frozenset({False, True}),
             "b_scales_inner_stride_one": frozenset({True}),
             "block_scale_layout": frozenset({"canonical"}),
             "out_dtype": frozenset({torch.bfloat16, torch.float16}),
@@ -1419,6 +1423,7 @@ if platform.is_amd:
             block_size=block_size,
             counters=counters,
             out=out,
+            b_preshuffled=_is_mxfp8_preshuffled(B),
         )
 
 else:
@@ -1606,7 +1611,14 @@ if platform.is_amd:
         out: torch.Tensor,
     ) -> torch.Tensor:
         """One-launch grouped MXFP8 GEMM, BF16 out; see ``grouped_fp8_projection``."""
-        return _grouped_mxfp8_impl(x, x_scales, weight, weight_scales, out)
+        return _grouped_mxfp8_impl(
+            x,
+            x_scales,
+            weight,
+            weight_scales,
+            out,
+            b_preshuffled=_is_mxfp8_preshuffled(weight_scales),
+        )
 
     @register_kernel(
         "gemm",
@@ -1631,7 +1643,13 @@ if platform.is_amd:
         """The grouped MXFP8 GEMM with its group-32 E4M3 epilogue (canonical
         uint8 scales); see ``grouped_fp8_projection_quantize_fp8``."""
         return _grouped_mxfp8_impl(
-            x, x_scales, weight, weight_scales, out, out_scales=out_scales
+            x,
+            x_scales,
+            weight,
+            weight_scales,
+            out,
+            out_scales=out_scales,
+            b_preshuffled=_is_mxfp8_preshuffled(weight_scales),
         )
 
 

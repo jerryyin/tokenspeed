@@ -210,6 +210,64 @@ def test_mxfp8_gemm_preshuffled_weight_is_bitwise_the_row_major_weight(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        # DeepSeek V4.1 DEP8 projections at decode rows (the decode kernel:
+        # 6, 450 and 504 on its tuned buckets) and at Mix rows (large tile).
+        (6, 1792, 5120),
+        (450, 1792, 5120),
+        (504, 5120, 2304),
+        (600, 5120, 8192),
+        (2048, 4608, 5120),
+        (22408, 1536, 5120),
+    ],
+)
+def test_mm_reads_a_marked_preshuffled_weight(m: int, n: int, k: int) -> None:
+    # preshuffle_mxfp8_weight_ rewrites a weight in place and marks it; mm
+    # then selects only the gfx950 MXFP8 kernels and passes the layout:
+    # bitwise the row-major weight's output, from BF16 or E4M3 activations.
+    from tokenspeed_kernel.ops.gemm import (
+        is_mxfp8_preshuffled,
+        preshuffle_mxfp8_weight_,
+    )
+
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(out_dtype=torch.bfloat16, quant="mxfp8", block_size=[1, 32])
+    expected = kernel_mm(a, b, A_scales=a_scales, B_scales=b_scales, **kwargs)
+    weight = b.clone()
+    storage = weight.data_ptr()
+    assert preshuffle_mxfp8_weight_(weight) and is_mxfp8_preshuffled(weight)
+    assert weight.data_ptr() == storage
+    assert torch.equal(
+        weight.view(torch.uint8), preshuffle_mxfp8_weight_gfx950(b).view(torch.uint8)
+    )
+    actual = kernel_mm(a, weight, A_scales=a_scales, B_scales=b_scales, **kwargs)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    rows = (a.float() * 4).to(torch.bfloat16)
+    assert torch.equal(
+        kernel_mm(rows, weight, B_scales=b_scales, **kwargs).view(torch.int16),
+        kernel_mm(rows, b, B_scales=b_scales, **kwargs).view(torch.int16),
+    )
+    # Idempotent: a marked weight is not shuffled again.
+    assert preshuffle_mxfp8_weight_(weight)
+    assert torch.equal(
+        weight.view(torch.uint8), preshuffle_mxfp8_weight_gfx950(b).view(torch.uint8)
+    )
+
+
+def test_preshuffle_refuses_weights_without_whole_tiles() -> None:
+    from tokenspeed_kernel.ops.gemm import (
+        is_mxfp8_preshuffled,
+        preshuffle_mxfp8_weight_,
+    )
+
+    _, b, _, _ = _inputs(8, 1000, 512)
+    before = b.clone()
+    assert not preshuffle_mxfp8_weight_(b) and not is_mxfp8_preshuffled(b)
+    assert torch.equal(b.view(torch.uint8), before.view(torch.uint8))
+
+
 @pytest.mark.parametrize("k", [5120, 576])
 def test_mxfp8_gemm_row_counts_reuse_compiled_kernels(k: int) -> None:
     n = 1152

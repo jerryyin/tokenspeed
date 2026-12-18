@@ -451,6 +451,35 @@ def test_preshuffled_weight_is_bitwise_the_row_major_weight(
 
 
 @requires_gpu
+@pytest.mark.parametrize("m", [6, 450, 600, 2048])
+def test_registered_projections_read_a_preshuffled_weight(switch, m):
+    # preshuffle_grouped_fp8_projection_weight_ rewrites the stacked weight in
+    # place and marks the prepared scales; the registered projections read
+    # it preshuffled: bitwise the row-major weight's outputs.
+    from tokenspeed_kernel.ops.gemm import (
+        is_mxfp8_preshuffled,
+        preshuffle_grouped_fp8_projection_weight_,
+    )
+
+    switch("1")
+    x, xs, w, ws = checkpoint_operands(m, "cuda")
+    prepared = grouped.prepare_gluon_grouped_mm_mxfp8_scales(ws, GROUPS)
+    expected = grouped_fp8_projection(x, xs, w.view(GROUPS, N, K), prepared, None)
+    expected_codes, expected_scales = grouped_fp8_projection_quantize_fp8(
+        x, xs, w.view(GROUPS, N, K), prepared
+    )
+    weight = w.clone()
+    marked = grouped.prepare_gluon_grouped_mm_mxfp8_scales(ws, GROUPS)
+    assert preshuffle_grouped_fp8_projection_weight_(weight, marked)
+    assert is_mxfp8_preshuffled(marked) and not is_mxfp8_preshuffled(prepared)
+    view = weight.view(GROUPS, N, K)
+    assert torch.equal(grouped_fp8_projection(x, xs, view, marked, None), expected)
+    codes, scales = grouped_fp8_projection_quantize_fp8(x, xs, view, marked)
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales, expected_scales)
+
+
+@requires_gpu
 @pytest.mark.parametrize("m", [6, 384, 450, 600])
 def test_registered_projections_replay_in_a_graph(switch, m):
     switch("1")

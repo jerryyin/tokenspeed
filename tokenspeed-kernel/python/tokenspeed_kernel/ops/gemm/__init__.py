@@ -112,6 +112,11 @@ __all__ = [
     "has_grouped_fp8_projection",
     "prepare_fp8_projection",
     "prepare_grouped_fp8_projection",
+    "preshuffle_grouped_fp8_projection_weight_",
+    "preshuffle_mxfp8_weight_",
+    "unshuffle_mxfp8_weight",
+    "is_mxfp8_preshuffled",
+    "dsv41_mxfp8_preshuffle_enabled",
     "warmup_fp8_projection",
     "warmup_fp8_projections",
     # MV: small-M dense projection
@@ -605,6 +610,12 @@ def plan_dense_gemm(
     )
 
 
+# The kernels that read a preshuffled MXFP8 weight (preshuffle_mxfp8_weight_).
+_MXFP8_PRESHUFFLED_KERNELS = frozenset(
+    {"gluon_mm_mxfp8_gfx950", "gluon_mm_mxfp8_decode_gfx950"}
+)
+
+
 def _mm_traits(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -664,6 +675,9 @@ def _mm_traits(
         "out_inner_stride_one": out is None or out.stride(-1) == 1,
         "pdl_enabled": enable_pdl,
     }
+    if is_mxfp8_preshuffled(B):
+        # Only the gfx950 MXFP8 kernels declare that they read it.
+        traits["b_preshuffled"] = True
     if quant == "fp8" or (
         quant == "mxfp8" and block_size is not None and tuple(block_size) == (128, 128)
     ):
@@ -1150,6 +1164,10 @@ def mm(
             traits=traits,
             solution=solution,
             override=override,
+        )
+    if traits.get("b_preshuffled") and kernel.name not in _MXFP8_PRESHUFFLED_KERNELS:
+        raise ValueError(
+            f"mm selected {kernel.name!r}, which cannot read a preshuffled MXFP8 weight"
         )
     # Online activation quantization
     if (
@@ -1791,6 +1809,119 @@ def _packed_fp8_scales(tokens: int, words: int, device: torch.device) -> torch.T
     aligned = (tokens + 3) // 4 * 4
     storage = torch.empty(words * aligned, dtype=torch.int32, device=device)
     return storage.as_strided((tokens, words), (1, aligned))
+
+
+# Marks a weight (or a grouped projection's prepared scales) whose E4M3 codes
+# hold the (16, 16)-preshuffled layout of the gfx950 MXFP8 GEMMs.
+MXFP8_PRESHUFFLED_ATTR = "tokenspeed_mxfp8_preshuffled"
+
+
+DSV41_MXFP8_PRESHUFFLE_ENV = "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE"
+
+
+def dsv41_mxfp8_preshuffle_enabled() -> bool:
+    """``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1`` (default off): DeepSeek V4.1
+    preshuffles its gfx950 MXFP8 projection weights at load
+    (``preshuffle_mxfp8_weight_``; wo_a under ``TOKENSPEED_DSV41_WO_A_FP8``
+    by ``preshuffle_grouped_fp8_projection_weight_``), read when a layer's
+    weights are prepared; the kernel benchmarks prepare their weights the
+    same way under it."""
+    import os
+
+    return os.environ.get(DSV41_MXFP8_PRESHUFFLE_ENV, "0") == "1"
+
+
+def is_mxfp8_preshuffled(tensor: torch.Tensor | None) -> bool:
+    """Whether ``tensor`` carries the preshuffled-weight mark
+    (``preshuffle_mxfp8_weight_``, ``preshuffle_grouped_fp8_projection_weight_``)."""
+    return bool(getattr(tensor, MXFP8_PRESHUFFLED_ATTR, False))
+
+
+def _preshuffles_mxfp8(weight: torch.Tensor) -> bool:
+    if not (
+        _platform.is_amd
+        and _platform.is_cdna4
+        and weight.is_cuda
+        and weight.ndim == 2
+        and weight.dtype == _fp8_dtype
+        and weight.is_contiguous()
+    ):
+        return False
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        supports_mxfp8_gemm_shape,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
+        supports_preshuffled_mxfp8_weight,
+    )
+
+    # The large-tile kernel must serve every row count the decode kernel
+    # does not (K > 256), so mm never needs another kernel for it.
+    n, k = weight.shape
+    return supports_preshuffled_mxfp8_weight(n, k) and supports_mxfp8_gemm_shape(
+        1, n, k
+    )
+
+
+@torch.no_grad()
+def preshuffle_mxfp8_weight_(weight: torch.Tensor) -> bool:
+    """Preshuffle an MXFP8 linear weight in place for the gfx950 GEMMs.
+
+    Rewrites the contiguous E4M3 ``[N, K]`` codes into the (16, 16) layout
+    aiter and amd_kernels load B from (``gfx950/gemm/mxfp8/preshuffle.py``)
+    and marks ``weight``, so ``mm(quant="mxfp8", block_size=[1, 32])`` runs it
+    only on the gfx950 MXFP8 decode and large-tile kernels, which read B
+    coalesced from it and give the row-major weight's result bitwise. The
+    storage, and so any captured graph's address, stays; the scales are
+    unchanged. Pass the marked tensor itself to ``mm`` (a view loses the mark).
+
+    Returns:
+        True when the weight was preshuffled (gfx950, E4M3, ``N % 16 == 0``,
+        ``K % 32 == 0``, ``K > 256``); False leaves it unchanged.
+    """
+    if is_mxfp8_preshuffled(weight):
+        return True
+    if not _preshuffles_mxfp8(weight):
+        return False
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
+        preshuffle_mxfp8_weight_gfx950_,
+    )
+
+    preshuffle_mxfp8_weight_gfx950_(weight)
+    setattr(weight, MXFP8_PRESHUFFLED_ATTR, True)
+    return True
+
+
+def unshuffle_mxfp8_weight(weight: torch.Tensor) -> torch.Tensor:
+    """The row-major ``[N, K]`` codes of a preshuffled weight (a new tensor,
+    unmarked), e.g. for a state dict saved after the preshuffle."""
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
+        unshuffle_mxfp8_weight_gfx950,
+    )
+
+    return unshuffle_mxfp8_weight_gfx950(weight)
+
+
+@torch.no_grad()
+def preshuffle_grouped_fp8_projection_weight_(
+    weight: torch.Tensor, prepared_scales: torch.Tensor
+) -> bool:
+    """Preshuffle a grouped projection's stacked E4M3 ``[groups * N, K]``
+    weight in place for the gfx950 grouped kernel, marking its prepared scales
+    (``prepare_grouped_fp8_projection``'s, passed with every call), so
+    ``grouped_fp8_projection`` reads it preshuffled; bitwise the same result.
+    Each group's rows stay in place. False (nothing changed) off gfx950 or for
+    a weight without whole 16-row groups."""
+    if is_mxfp8_preshuffled(prepared_scales):
+        return True
+    if not _preshuffles_mxfp8(weight):
+        return False
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
+        preshuffle_mxfp8_weight_gfx950_,
+    )
+
+    preshuffle_mxfp8_weight_gfx950_(weight)
+    setattr(prepared_scales, MXFP8_PRESHUFFLED_ATTR, True)
+    return True
 
 
 def has_grouped_fp8_projection(
