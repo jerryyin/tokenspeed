@@ -240,6 +240,7 @@ def _load_builtin_generators() -> None:
         prepare_mla_prefill,
     )
     from tokenspeed_kernel.benchmark.generators.moe import (
+        prepare_dispatch_hashed,
         prepare_latent_expert_shared,
         prepare_latent_input,
         prepare_moe_apply,
@@ -402,6 +403,9 @@ def _load_builtin_generators() -> None:
         ("moe", "sigmoid_bias_topk"), prepare_sigmoid_bias_topk
     )
     _BENCHMARK_GENERATORS.setdefault(("moe", "topk"), prepare_topk)
+    _BENCHMARK_GENERATORS.setdefault(
+        ("moe", "dispatch_hashed"), prepare_dispatch_hashed
+    )
     _BENCHMARK_GENERATORS.setdefault(("moe", "softmax_topk"), prepare_softmax_topk)
     _BENCHMARK_GENERATORS.setdefault(
         ("quantization", "fp8_with_scale"), prepare_fp8_with_scale

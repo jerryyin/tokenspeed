@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "dsv41_flash_tp4",
+    "num_experts": 384,
+    "topk": 6,
+    "router_logits_dtype": "float32",
+    "routed_scaling_factor": 1.5,
+    "normalize_topk_weights": true
+  },
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8.router/topk-m64",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 64,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7601
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m192",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 192,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7602
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m384",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 384,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7603
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m450",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 450,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7604
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m592",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 592,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7605
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 768,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7606
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m22408",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 22408,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7607
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-m32768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 32768,
+          "score_function": "sqrt_softplus"
+        },
+        "cold_cache": true,
+        "seed": 7608
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m64",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 64,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7609
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m192",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 192,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7610
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m384",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 384,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7611
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m450",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 450,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7612
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m592",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 592,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7613
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 768,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7614
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m22408",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 22408,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7615
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/topk-remap-r32-m32768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "topk",
+        "parameters": {
+          "tokens": 32768,
+          "score_function": "sqrt_softplus",
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7616
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m64",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 64,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7617
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m192",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 192,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7618
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m384",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 384,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7619
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m450",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 450,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7620
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m592",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 592,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7621
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 768,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7622
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m22408",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 22408,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7623
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.router/dispatch-hashed-r32-m32768",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "moe",
+        "mode": "dispatch_hashed",
+        "parameters": {
+          "tokens": 32768,
+          "redundant_experts": 32,
+          "replica_layer": 5,
+          "replica_rank": 0
+        },
+        "cold_cache": true,
+        "seed": 7624
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

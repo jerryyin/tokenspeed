@@ -49,6 +49,7 @@ __all__ = [
     "prepare_moe_apply",
     "prepare_routed_input_scale_rmsnorm_sum",
     "prepare_sigmoid_bias_topk",
+    "prepare_dispatch_hashed",
     "prepare_softmax_topk",
     "prepare_topk",
 ]
@@ -728,6 +729,68 @@ def prepare_softmax_topk(
     )
 
 
+def _hashed_replica_dispatch(
+    experts: int,
+    redundant_experts: int,
+    seed: int,
+    device: torch.device | str,
+) -> moe_ops.ExpertDispatch:
+    """A placement's replica tables: ``experts + redundant_experts`` slots,
+    ``redundant_experts`` seeded experts holding a second replica, every slot
+    at a seeded position (DeepSeek V4.1 Flash at EP8: 384 experts, 32
+    redundant, 416 slots). Only the tables' shape and values matter to the
+    replica choice's cost; its hash reads no load."""
+    if not 0 <= redundant_experts <= experts:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "redundant_experts must be in [0, num_experts]",
+        )
+    host = torch.Generator().manual_seed(seed)
+    hot = torch.randperm(experts, generator=host)[:redundant_experts]
+    slot_expert = torch.cat([torch.arange(experts), hot])
+    slot_expert = slot_expert[torch.randperm(slot_expert.numel(), generator=host)]
+    width = 2 if redundant_experts else 1
+    replicas = torch.full((experts, width), -1, dtype=torch.int32)
+    num_replicas = torch.zeros(experts, dtype=torch.int32)
+    for slot, expert in enumerate(slot_expert.tolist()):
+        replicas[expert, num_replicas[expert]] = slot
+        num_replicas[expert] += 1
+    return moe_ops.ExpertDispatch(
+        replicas.to(device).contiguous(), num_replicas.to(device).contiguous()
+    )
+
+
+def _route_remap(
+    parameters: dict,
+    experts: int,
+    seed: int,
+    device: torch.device | str,
+) -> tuple[moe_ops.ExpertDispatch, int] | None:
+    """``moe_topk``'s ``route_remap`` of a case with ``redundant_experts``
+    (the served placement's per-route replica choice, salted as layer
+    ``replica_layer`` of source rank ``replica_rank``), else None."""
+    redundant = parameters.get("redundant_experts")
+    if redundant is None:
+        return None
+    dispatch = _hashed_replica_dispatch(experts, int(redundant), seed, device)
+    salt = moe_ops.replica_hash_salt(
+        int(parameters.get("replica_layer", 5)),
+        int(parameters.get("replica_rank", 0)),
+    )
+    return dispatch, salt
+
+
+def _remap_parameters(parameters: dict) -> dict:
+    """The replica parameters a case gave, as its result records them."""
+    if parameters.get("redundant_experts") is None:
+        return {}
+    return {
+        "redundant_experts": int(parameters["redundant_experts"]),
+        "replica_layer": int(parameters.get("replica_layer", 5)),
+        "replica_rank": int(parameters.get("replica_rank", 0)),
+    }
+
+
 def prepare_topk(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -735,7 +798,12 @@ def prepare_topk(
     """Prepare one biased top-k router benchmark for a non-sigmoid score.
 
     Covers the ``moe.topk`` registrations, such as DeepSeek V4's
-    sqrt-softplus routing, with a per-expert correction bias.
+    sqrt-softplus routing, with a per-expert correction bias. With
+    ``redundant_experts`` the call also takes ``route_remap``: the returned
+    ids are the slots of a placement with that many redundant experts, each
+    route's replica chosen by ``dispatch_topk_ids_hashed``'s hash, as a
+    Gluon Petit layer under ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP`` routes
+    (the top-k kernels that take it write them in their own launch).
     """
 
     _validate_request_options(request)
@@ -783,6 +851,8 @@ def prepare_topk(
         dtype=router_logits_dtype,
     )
     correction_bias = _correction_bias(experts, device=router_logits.device)
+    route_remap = _route_remap(parameters, experts, request.seed, router_logits.device)
+    remap_kwargs = {} if route_remap is None else {"route_remap": route_remap}
 
     def invoke() -> object:
         return moe_ops.moe_topk(
@@ -793,6 +863,7 @@ def prepare_topk(
             normalize_topk_weights,
             routed_scaling_factor,
             correction_bias=correction_bias,
+            **remap_kwargs,
         )
 
     return PreparedBenchmark(
@@ -807,6 +878,64 @@ def prepare_topk(
             "router_logits_dtype": str(router_logits_dtype).removeprefix("torch."),
             "routed_scaling_factor": routed_scaling_factor,
             "normalize_topk_weights": normalize_topk_weights,
+            **_remap_parameters(parameters),
+        },
+        validation=None,
+    )
+
+
+def prepare_dispatch_hashed(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare one per-route hashed replica choice (``dispatch_topk_ids_hashed``).
+
+    The launch a Gluon Petit layer with redundant experts runs between the
+    router's top-k and the MoE (``deepseek_v41_moe.py``
+    ``_forward_routed_experts``): ``tokens x topk`` seeded distinct logical
+    ids mapped onto the slots of a placement with ``redundant_experts``
+    redundant experts (``_hashed_replica_dispatch``), salted as layer
+    ``replica_layer`` of source rank ``replica_rank``.
+    """
+
+    _validate_request_options(request)
+    parameters = request.parameters
+    model_profile = _implemented_value(
+        "model_profile",
+        parameters["model_profile"],
+        _IMPLEMENTED_MODEL_PROFILES,
+    )
+    tokens = int(parameters["tokens"])
+    experts = int(parameters["num_experts"])
+    topk = int(parameters["topk"])
+    if parameters.get("redundant_experts") is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "moe.dispatch_hashed needs redundant_experts",
+        )
+    generator = _generator(request.seed)
+    scores = _randn((tokens, experts), generator=generator, dtype=torch.float32)
+    topk_ids = scores.topk(topk, dim=1).indices.to(torch.int32).contiguous()
+    dispatch, salt = _route_remap(parameters, experts, request.seed, scores.device)
+    spec = KernelSpec(
+        name="triton_dispatch_topk_ids_hashed",
+        family="moe",
+        mode="dispatch_hashed",
+        solution="triton",
+    )
+
+    def invoke() -> object:
+        return moe_ops.dispatch_topk_ids_hashed(topk_ids, dispatch, salt)
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            "model_profile": model_profile,
+            "tokens": tokens,
+            "num_experts": experts,
+            "topk": topk,
+            **_remap_parameters(parameters),
         },
         validation=None,
     )
