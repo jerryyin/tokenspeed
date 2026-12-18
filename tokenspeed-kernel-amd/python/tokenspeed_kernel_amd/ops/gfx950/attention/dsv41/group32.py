@@ -75,9 +75,10 @@ def store_group32_e4m3(
     """Store BF16 ``values`` [ROWS heads, DIMS] (head dims DIM_BASE ..
     DIM_BASE + DIMS of 512) as group-32 E4M3 codes and UE8M0 bytes.
 
-    ``values`` is in a blocked layout whose lanes each hold eight adjacent
-    dims, four lanes a 32-dim group (the attention kernels' coalesced store
-    layouts); its rows are heads ``head_base`` onwards. ``codes_ptr`` points
+    ``values`` is in a blocked layout whose 32-dim groups lie in one lane or
+    in adjacent lanes (eight dims a lane, four lanes a group: the attention
+    kernels' coalesced store layouts); its rows are heads ``head_base``
+    onwards. ``codes_ptr`` points
     at the token's codes (head h, dim d at ``h * stride_codes_h + d``),
     ``scales_ptr`` at its bytes (16 a head). Heads at or past ``num_heads``
     store nothing.

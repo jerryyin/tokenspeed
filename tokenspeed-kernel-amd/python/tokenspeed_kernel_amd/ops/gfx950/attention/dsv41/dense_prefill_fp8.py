@@ -465,10 +465,14 @@ def gluon_dsv41_dense_prefill_fp8_kernel(
     if O_ROPE > 0:
         # In the PV layout, whose threads hold column pairs.
         o = rope_tail_rotate(o, o_cos, o_sin, 0, O_ROPE, INVERSE=True)
-    o = gl.convert_layout(o, cfg.WIDE_L)
     if OUT_GROUP32:
+        # Each lane holds a whole 32-dim group of a head: the group maximum,
+        # the scaling and the conversion stay in its registers.
+        group32_l: gl.constexpr = gl.BlockedLayout(
+            [1, 16], [2, 32], [cfg.NUM_WARPS, 1], [1, 0]
+        )
         store_group32_e4m3(
-            o,
+            gl.convert_layout(o, group32_l),
             out_ptr + row.to(gl.int64) * out_stride0,
             out_scales_ptr + row.to(gl.int64) * OS_STRIDE0,
             h0,
@@ -479,6 +483,7 @@ def gluon_dsv41_dense_prefill_fp8_kernel(
             0,
         )
     else:
+        o = gl.convert_layout(o, cfg.WIDE_L)
         ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.WIDE_L))
         co = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.WIDE_L))
         gl.amd.cdna4.buffer_store(
