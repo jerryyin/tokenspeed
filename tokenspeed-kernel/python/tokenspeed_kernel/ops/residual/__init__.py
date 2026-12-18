@@ -1091,6 +1091,93 @@ def mhc_apply_pre_quantize_fp8(
     return kernel(residual, pre, norm_weight, norm_eps)
 
 
+def try_mhc_post_apply_pre(
+    hidden_states: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    pre: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+    *,
+    quantize: bool,
+) -> tuple[_torch.Tensor, ...] | None:
+    """``mhc_post`` then ``mhc_apply_pre`` with RMSNorm in one launch, bit
+    for bit, where a kernel is registered for the shapes; else ``None``.
+
+    The layer input collapses the *new* streams with the given (carried)
+    ``pre``, as a decode seam does; the new streams' mixes are not computed.
+
+    Args:
+        hidden_states: BF16 layer output ``[..., hidden_size]``.
+        residual: BF16 residual streams ``[..., hc_mult, hidden_size]``.
+        post: FP32 post mix ``[..., hc_mult]`` (or ``[..., hc_mult, 1]``).
+        comb: FP32 combine mix ``[..., hc_mult, hc_mult]`` indexed [input,
+            output].
+        pre: FP32 pre coefficients ``[..., hc_mult]``.
+        norm_weight: RMSNorm weight ``[hidden_size]``.
+        norm_eps: RMSNorm epsilon.
+        quantize: Also return the group-32 E4M3 codes and UE8M0 scales of
+            ``mhc_apply_pre_quantize_fp8``.
+
+    Returns:
+        ``(new_residual, layer_input)``, plus ``(codes, scales)`` with
+        ``quantize``; ``None`` when no kernel serves the call.
+    """
+    hc_mult = int(residual.shape[-2])
+    hidden_size = int(residual.shape[-1])
+    if pre.shape != residual.shape[:-1]:
+        raise ValueError(
+            "mhc_post_apply_pre requires pre shaped like residual[..., :, 0]"
+        )
+    if post.numel() != pre.numel() or comb.numel() != pre.numel() * hc_mult:
+        raise ValueError("mhc_post_apply_pre requires one post and comb row per pre")
+    traits = {
+        "num_tokens": int(residual.numel() // (hc_mult * hidden_size)),
+        "buffer_offsets_fit_int32": residual.numel() < 2**31,
+        "hc_mult": hc_mult,
+        "hidden_size": hidden_size,
+        "quantize": bool(quantize),
+    }
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_post_apply_pre",
+            format_signature(
+                hidden_states=dense_tensor_format(hidden_states.dtype),
+                residual=dense_tensor_format(residual.dtype),
+                post=dense_tensor_format(post.dtype),
+                comb=dense_tensor_format(comb.dtype),
+                pre=dense_tensor_format(pre.dtype),
+            ),
+            traits=traits,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    ShapeCapture.get().record(
+        "residual", "mhc_post_apply_pre", kernel.name, residual.dtype, traits
+    )
+    with kernel_scope(
+        "residual",
+        "mhc_post_apply_pre",
+        residual.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            hidden_states,
+            residual,
+            post,
+            comb,
+            pre,
+            norm_weight,
+            norm_eps,
+            quantize=quantize,
+        )
+
+
 def mhc_pre(
     residual: _torch.Tensor,
     fn: _torch.Tensor,
@@ -1411,6 +1498,7 @@ __all__ = [
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
+    "try_mhc_post_apply_pre",
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",

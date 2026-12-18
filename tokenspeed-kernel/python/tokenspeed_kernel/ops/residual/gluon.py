@@ -365,6 +365,7 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         launch_gluon_mhc_apply_pre_gfx950,
         launch_gluon_mhc_mixes_gfx950,
+        launch_gluon_mhc_post_apply_pre_gfx950,
         launch_gluon_mhc_post_gfx950,
     )
 
@@ -486,6 +487,49 @@ if current_platform().is_amd:
         """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_post_apply_pre",
+        name="gluon_mhc_post_apply_pre_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    residual=dense_tensor_format(torch.bfloat16),
+                    post=dense_tensor_format(torch.float32),
+                    comb=dense_tensor_format(torch.float32),
+                    pre=dense_tensor_format(torch.float32),
+                )
+            }
+        ),
+        traits={
+            "buffer_offsets_fit_int32": frozenset({True}),
+            "hc_mult": frozenset({4}),
+            # Group-32 codes need whole groups.
+            "hidden_size": frozenset({4096, 5120, 6144, 7168, 8192}),
+            "quantize": frozenset({False, True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_post_apply_pre_gfx950(
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        quantize: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        """gluon_mhc_post_gfx950 then gluon_mhc_apply_pre_gfx950 (RMSNorm,
+        optionally the group-32 codes) in one launch, bit for bit."""
+        return launch_gluon_mhc_post_apply_pre_gfx950(
+            hidden_states, residual, post, comb, pre, norm_weight, norm_eps, quantize
         )
 
     @register_kernel(
