@@ -894,8 +894,20 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     suite = load_suite(suite_path)
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fuse"
     seen = set()
+    swept = {}
     for case in suite.cases:
         parameters = case.request.parameters
+        if "-sweep-" in case.id:
+            # The served rows between the four: BF16 served against the FP8
+            # GEMM with its epilogue (what the fused input leaves of the switch).
+            mix = "-sweep-mix-" in case.id
+            assert parameters["M"] > 1024 if mix else 257 <= parameters["M"] <= 1024
+            assert (case.request.timing_mode == "eager") == mix
+            assert parameters["quantize_output"]
+            assert not parameters.get("quantize_input", False)
+            kind = case.request.mode
+            swept.setdefault((mix, kind), set()).add(parameters["M"])
+            continue
         if case.request.family == "attention":
             m = int(case.id.split("-m")[1].split("-")[0])
             if m > 1024:
@@ -941,6 +953,10 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
             seen.add((m, "served-bf16"))
         else:
             seen.add((m, "fp8-switch" if parameters["quantize_input"] else "fp8-gemm"))
+    decode = {257, 320, 384, 512, 513, 640, 768, 769, 896, 1024}
+    for kind in ("grouped_bf16_projection", "grouped_fp8_projection"):
+        assert swept[(False, kind)] == decode
+        assert swept[(True, kind)] == {8192, 16384}
     assert seen == {
         (m, s)
         for m in (450, 592, 22408, 32768)
