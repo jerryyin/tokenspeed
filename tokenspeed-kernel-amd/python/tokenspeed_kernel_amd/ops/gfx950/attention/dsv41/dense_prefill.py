@@ -26,6 +26,10 @@ import math
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_fp8 import (
+    dense_prefill_fp8_applies,
+    gluon_dsv41_dense_prefill_fp8_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
     gluon_dsv41_dense_prefill_sparse_gfx950,
 )
@@ -571,7 +575,9 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
 
     Args:
         q: Contiguous BF16 queries shaped `[tokens, heads, 512]`.
-        kv: Contiguous BF16 storage reshapeable to rows of 512 channels.
+        kv: Contiguous BF16 storage reshapeable to rows of 512 channels, or
+            E4M3 storage (unit scale) for the opt-in FP8-dot kernel of
+            ``dense_prefill_fp8.py`` (64 or 128 heads).
         indices: Contiguous int32 selected-row indices shaped
             `[tokens, selected_width]`. Negative entries are ignored.
         lens: Contiguous int32 valid selected widths shaped `[tokens]`.
@@ -593,6 +599,20 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         The BF16 selected-attention output shaped `[tokens, heads, 512]`.
     """
 
+    if kv.dtype == torch.float8_e4m3fn:
+        if not dense_prefill_fp8_applies(q, kv):
+            raise ValueError(
+                "an E4M3 workspace needs BF16 q with a multiple of 64 heads"
+            )
+        return gluon_dsv41_dense_prefill_fp8_gfx950(
+            q=q,
+            kv=kv,
+            indices=indices,
+            lens=lens,
+            attn_sink=attn_sink,
+            softmax_scale=softmax_scale,
+            out=out,
+        )
     q = _check_tensor("q", q)
     kv = _check_tensor("kv", kv)
     indices = _check_tensor("indices", indices)

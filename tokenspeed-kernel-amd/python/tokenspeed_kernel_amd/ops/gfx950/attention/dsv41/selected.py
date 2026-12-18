@@ -41,6 +41,7 @@ from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
     dense_prefill,
+    dense_prefill_fp8,
     dense_prefill_sparse,
 )
 
@@ -1267,6 +1268,18 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             device=q.device,
         )
         width = prefill_indices.shape[-1]
+        if prefill_kv.dtype == torch.float8_e4m3fn:
+            # The opt-in E4M3 workspace: FP8 dots at any width (holes and the
+            # last tile's overhang are masked in the kernel).
+            return dense_prefill_fp8.gluon_dsv41_dense_prefill_fp8_gfx950(
+                q=q,
+                kv=prefill_kv,
+                indices=prefill_indices,
+                lens=lengths,
+                attn_sink=attn_sink,
+                softmax_scale=softmax_scale,
+                out=out,
+            )
         if q.shape[1] in (64, 128) and width > 128 and width % 32 != 0:
             # The dense-workspace kernel needs whole 32-row tiles, so this width
             # (the DSpark window plus its block, 133) would take the portable
