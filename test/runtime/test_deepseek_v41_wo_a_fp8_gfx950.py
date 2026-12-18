@@ -18,9 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4.1's FP8 wo_a on gfx950 (``TOKENSPEED_DSV41_WO_A_FP8=1``),
-without a device: where the model quantizes wo_a's input, which kernels it
-plans, and how wo_b reads wo_a's quantized output.
+"""DeepSeek V4.1's FP8 wo_a on gfx950 (``TOKENSPEED_DSV41_WO_A_FP8``, on by
+default; ``=0`` keeps the BF16 wo_a), without a device: where the model
+quantizes wo_a's input, which kernels it plans, and how wo_b reads wo_a's
+quantized output.
 
 The grouped kernel itself and its registry selection are tested in
 ``tokenspeed-kernel/test/amd/gfx950/ops/gemm/test_gluon_grouped_mxfp8_gfx950.py``;

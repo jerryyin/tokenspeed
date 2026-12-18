@@ -1555,15 +1555,16 @@ DSV41_WO_A_FP8_ENV = "TOKENSPEED_DSV41_WO_A_FP8"
 
 
 def dsv41_wo_a_fp8_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_WO_A_FP8=1`` (off unless set to "1"; read at
-    the first selection): the gfx950 grouped FP8 projection is offered, so
+    """Whether ``TOKENSPEED_DSV41_WO_A_FP8`` is on (on unless set to "0"; read
+    at the first selection): the gfx950 grouped FP8 projection is offered, so
     ``has_grouped_fp8_projection`` holds there and DeepSeek V4.1 keeps wo_a's
     checkpoint E4M3 codes and runs it in one grouped MXFP8 launch whose
     epilogue writes wo_b's group-32 input (amd_kernels'
-    ``mxfp8_grouped_g8_n1024_k4096`` does the same for vLLM). Off, wo_a stays
-    the dequantized BF16 bmm; the switch stays off until a GPU run proves the
-    kernel."""
-    return os.environ.get(DSV41_WO_A_FP8_ENV, "0") == "1"
+    ``mxfp8_grouped_g8_n1024_k4096`` does the same for vLLM). ``0`` keeps
+    wo_a the dequantized BF16 bmm. On by default: served at DEP8 C=1024 it
+    was no worse at any request count or prompt-token bin it acts on, and
+    GSM8K agreed with it on and off."""
+    return os.environ.get(DSV41_WO_A_FP8_ENV) != "0"
 
 
 if platform.is_amd:

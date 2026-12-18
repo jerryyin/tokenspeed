@@ -438,9 +438,9 @@ bytes. Main and index Q can share one GEMM when both consume the same
 normalized query rows. The combined operand stores the two canonical
 checkpoint weights and scales in adjacent rows.
 
-On gfx950, `TOKENSPEED_DSV41_WO_A_FP8=1` (off by default until a GPU run
-proves it) registers `gluon_grouped_fp8_projection_gfx950` and its `_fp8`
-twin (`tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/grouped.py`): one launch
+On gfx950, `TOKENSPEED_DSV41_WO_A_FP8` (on by default; `=0` keeps wo_a the
+dequantized BF16 bmm) registers `gluon_grouped_fp8_projection_gfx950` and
+its `_fp8` twin (`tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/grouped.py`): one launch
 over all groups, the stacked `[groups * N, K]` weight read as one GEMM whose N
 tiles offset the token-major `[tokens, groups, K]` activation by their group.
 Up to 1,024 rows it is the MXFP8 decode GEMM, whose epilogue can write the

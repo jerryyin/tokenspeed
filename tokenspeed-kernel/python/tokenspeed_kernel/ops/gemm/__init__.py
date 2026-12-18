@@ -2014,9 +2014,9 @@ def grouped_fp8_projection(
         x_scales: Packed UE8M0 activation scales. SM100 uses four exponents
             per int32 in TMA-aligned MN-major order. Ascend 950 uses two per
             int16 with shape ``[tokens, groups, input_dim // 64]``. gfx950
-            (``TOKENSPEED_DSV41_WO_A_FP8=1``) takes canonical uint8 bytes
-            ``[tokens, groups, input_dim // 32]`` with a unit inner stride, as
-            ``quantize_fp8``'s token-group rows write them.
+            (``TOKENSPEED_DSV41_WO_A_FP8``, on unless ``0``) takes canonical
+            uint8 bytes ``[tokens, groups, input_dim // 32]`` with a unit
+            inner stride, as ``quantize_fp8``'s token-group rows write them.
         weight: E4M3 ``[groups, output_dim, input_dim]`` codes, the weight
             given to ``prepare_grouped_fp8_projection`` viewed per group.
         weight_scales: Scales from ``prepare_grouped_fp8_projection``.

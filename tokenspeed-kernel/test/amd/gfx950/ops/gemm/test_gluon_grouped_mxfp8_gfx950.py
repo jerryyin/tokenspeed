@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """The gfx950 grouped MXFP8 GEMM: DeepSeek V4.1's wo_a under
-``TOKENSPEED_DSV41_WO_A_FP8=1`` (``gemm/mxfp8/grouped.py``).
+``TOKENSPEED_DSV41_WO_A_FP8`` (on by default, ``=0`` off;
+``gemm/mxfp8/grouped.py``).
 
 Without a device (the toolkit's ``run_cpu_tests.sh``): the tile table at every
 served row, the scale preparation, the operand checks, the registry's
@@ -56,6 +57,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     has_grouped_fp8_projection,
     plan_fp8_projection,
 )
+from tokenspeed_kernel.ops.gemm.gluon import dsv41_wo_a_fp8_enabled  # noqa: E402
 from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
 from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
 
@@ -93,7 +95,8 @@ def _clear_selection():
 
 @pytest.fixture
 def switch(monkeypatch):
-    """Set or clear TOKENSPEED_DSV41_WO_A_FP8 with fresh registry selections."""
+    """Set or clear TOKENSPEED_DSV41_WO_A_FP8 (None: unset, the default) with
+    fresh registry selections."""
 
     def set_switch(value: str | None):
         if value is None:
@@ -259,15 +262,17 @@ def test_operand_checks_name_the_contract():
         grouped.launch_gluon_grouped_mm_mxfp8_gfx950(x.float(), xs, w, ws)
 
 
-def test_switch_off_offers_no_grouped_fp8_kernel(switch):
-    switch(None)
-    assert not has_grouped_fp8_projection(torch.device("cuda"), N, K)
+def test_switch_0_offers_no_grouped_fp8_kernel(switch):
     switch("0")
+    assert not dsv41_wo_a_fp8_enabled()
     assert not has_grouped_fp8_projection(torch.device("cuda"), N, K)
 
 
-def test_switch_on_selects_the_gfx950_kernels(switch):
-    switch("1")
+@pytest.mark.parametrize("value", [None, "1"])
+def test_switch_on_selects_the_gfx950_kernels(switch, value):
+    # Unset is on: the FP8 wo_a is the default.
+    switch(value)
+    assert dsv41_wo_a_fp8_enabled()
     device = torch.device("cuda")
     assert has_grouped_fp8_projection(device, N, K)
     for mode, name in (

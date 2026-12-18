@@ -1733,8 +1733,8 @@ def prepare_grouped_fp8_projection(
     is that of a seeded BF16 weight cast to E4M3 with 32 x 32 checkpoint
     bytes 118..123 expanded to one a row and 32 K, prepared by
     ``prepare_grouped_fp8_projection`` (the model's load). As in the model, no
-    ``out`` is passed. The registrations take uint8 scales (gfx950 under
-    ``TOKENSPEED_DSV41_WO_A_FP8=1``); without one the case is not applicable.
+    ``out`` is passed. The registrations take uint8 scales (gfx950 unless
+    ``TOKENSPEED_DSV41_WO_A_FP8=0``); without one the case is not applicable.
 
     - ``quantize_output``: time ``grouped_fp8_projection_quantize_fp8`` (the
       E4M3 codes and bytes wo_b reads) instead of the BF16 projection.
