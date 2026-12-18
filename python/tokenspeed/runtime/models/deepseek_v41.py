@@ -3668,6 +3668,20 @@ def mhc_post_apply_pre_enabled() -> bool:
     return os.environ.get(MHC_POST_APPLY_PRE_ENV) != "0"
 
 
+def _fuses_mhc_input(layer, decode: bool, residual: torch.Tensor) -> bool:
+    """Whether ``layer``'s seam joins its post and the consumer's input in one
+    launch on the local path (``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``): decode
+    forwards of device tensors up to ``_MHC_POST_APPLY_PRE_MAX_ROWS`` rows.
+    A function of the layer's switch, not a layer method, so tests that run
+    the layer's sublayer methods on a stand-in object need neither."""
+    return (
+        getattr(layer, "mhc_post_apply_pre", False)
+        and decode
+        and residual.is_cuda
+        and residual.shape[0] <= _MHC_POST_APPLY_PRE_MAX_ROWS
+    )
+
+
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
     """Let ``fork``'s coefficient branch read ``residual`` on its aux stream.
 
@@ -4101,7 +4115,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=False,
             fp8_staging=ffn_staging,
-            fused_input=self._fuses_mhc_input(decode_hc, residual),
+            fused_input=_fuses_mhc_input(self, decode_hc, residual),
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
@@ -4268,7 +4282,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and attn_method.projection_weight_scales.dtype
             in (torch.int16, torch.int32),
             fp8_staging=None,
-            fused_input=self._fuses_mhc_input(decode_hc, hidden_states),
+            fused_input=_fuses_mhc_input(self, decode_hc, hidden_states),
             # As _v41_hc_input_fp8 below: codes for the reference FP8 wq_a_wkv.
             input_codes=isinstance(attn_method, _ReferenceFp8LinearMethod),
         )
@@ -4336,18 +4350,6 @@ class DeepseekV41DecoderLayer(nn.Module):
                 for tensor in (attn_pre, post, comb):
                     tensor.record_stream(consumer)
         return residual, x, (attn_pre, post, comb), defer_attn, captured
-
-    def _fuses_mhc_input(self, decode: bool, residual: torch.Tensor) -> bool:
-        """Whether a seam's local path joins its post and the consumer's
-        input in one launch (``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``):
-        decode forwards of device tensors up to ``_MHC_POST_APPLY_PRE_MAX_ROWS``
-        rows."""
-        return (
-            self.mhc_post_apply_pre
-            and decode
-            and residual.is_cuda
-            and residual.shape[0] <= _MHC_POST_APPLY_PRE_MAX_ROWS
-        )
 
     def _ffn_context(self, ctx: ForwardContext) -> ForwardContext:
         if ctx.query_shard is None:

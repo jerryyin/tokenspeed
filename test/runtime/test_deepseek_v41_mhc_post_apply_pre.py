@@ -64,8 +64,14 @@ def test_fused_input_acts_on_device_decode_rows_up_to_the_limit(
 ):
     layer = SimpleNamespace(mhc_post_apply_pre=enabled)
     residual = SimpleNamespace(is_cuda=is_cuda, shape=(rows, 4, HIDDEN))
-    fuses = v41.DeepseekV41DecoderLayer._fuses_mhc_input(layer, decode, residual)
-    assert fuses is expected
+    assert bool(v41._fuses_mhc_input(layer, decode, residual)) is expected
+
+
+def test_fused_input_needs_no_layer_attribute():
+    """A stand-in layer without the switch (a test running the sublayer
+    methods on a SimpleNamespace) keeps the unfused path."""
+    residual = SimpleNamespace(is_cuda=True, shape=(450, 4, HIDDEN))
+    assert not v41._fuses_mhc_input(SimpleNamespace(), True, residual)
 
 
 def _seam_inputs():
