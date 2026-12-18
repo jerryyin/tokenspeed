@@ -453,6 +453,21 @@ def test_preshuffled_weight_is_bitwise_the_row_major_weight(
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "value,mode", [(None, "wo_a"), ("", "wo_a"), ("1", "all"), ("0", "none")]
+)
+def test_preshuffle_mode_defaults_to_the_fp8_wo_a(monkeypatch, value, mode):
+    # TOKENSPEED_DSV41_MXFP8_PRESHUFFLE: unset, the FP8 wo_a loads preshuffled
+    # (no worse at any decode row measured); 1 every projection; 0 none.
+    from tokenspeed_kernel.ops.gemm import dsv41_mxfp8_preshuffle_mode
+
+    if value is None:
+        monkeypatch.delenv("TOKENSPEED_DSV41_MXFP8_PRESHUFFLE", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_DSV41_MXFP8_PRESHUFFLE", value)
+    assert dsv41_mxfp8_preshuffle_mode() == mode
+
+
 def test_preshuffled_weight_takes_its_own_tiles_where_it_has_them():
     pre = grouped._GROUPED_PRESHUFFLED_DECODE_CONFIGS[(GROUPS, N, K)]
     for m in range(1, 1025):

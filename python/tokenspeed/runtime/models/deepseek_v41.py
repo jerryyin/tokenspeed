@@ -87,7 +87,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
-    dsv41_mxfp8_preshuffle_enabled,
+    dsv41_mxfp8_preshuffle_mode,
     fp8_projection,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
@@ -318,10 +318,11 @@ def _save_row_major_weight(module: nn.Module) -> None:
 
 
 @torch.no_grad()
-def _preshuffle_mxfp8_weights(model: nn.Module) -> None:
-    """``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1``: the gfx950 MXFP8 projection
-    weights in the (16, 16)-preshuffled layout their GEMMs read B from
-    coalesced, in place (no second copy).
+def _preshuffle_mxfp8_weights(model: nn.Module, every_projection: bool) -> None:
+    """The gfx950 MXFP8 projection weights in the (16, 16)-preshuffled layout
+    their GEMMs read B from coalesced, in place (no second copy): the FP8 wo_a
+    by default, every projection too with ``every_projection``
+    (``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE``, ``dsv41_mxfp8_preshuffle_mode``).
 
     Last in ``DeepseekV41ForCausalLM.post_load_weights`` (a function: tests
     run that hook on other model classes), once every derived weight above
@@ -347,6 +348,8 @@ def _preshuffle_mxfp8_weights(model: nn.Module) -> None:
             if preshuffle_grouped_fp8_projection_weight_(weight, module.wo_a_scales):
                 done.add(weight.data_ptr())
                 _save_row_major_weight(module.wo_a)
+    if not every_projection:
+        return
     for module in model.modules():
         if not isinstance(module, LinearBase) or not isinstance(
             module.quant_method, _ReferenceFp8LinearMethod
@@ -6149,8 +6152,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if iris_shards is not None:
             # Peers read this rank's canonicalized rows from now on.
             iris_shards.publish_loaded()
-        if dsv41_mxfp8_preshuffle_enabled():
-            _preshuffle_mxfp8_weights(self)
+        mode = dsv41_mxfp8_preshuffle_mode()
+        if mode != "none":
+            _preshuffle_mxfp8_weights(self, every_projection=mode == "all")
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
