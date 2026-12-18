@@ -341,6 +341,58 @@ def test_preshuffled_b_is_bitwise_the_row_major_weight(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+# Tiles whose scales stage through LDS beside B, on K walks that take 8-, 4-
+# and 2-tile scale chunks (split K, ragged rows and columns, five buffers,
+# eight waves, 128x64x256 and 128x256 tiles whose LDS leaves room for 2-tile
+# chunks only), then every tuned config at three quarters of its bucket that
+# takes chunks.
+_CHUNK_CASES = [
+    (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 8),
+    (592, 4608, 5120, (128, 128, 128, 2, 2, 4, 1, 8), 8),
+    (300, 2048, 2560, (128, 128, 128, 1, 4, 4, 1, 8), 4),
+    (450, 1792, 5120, (128, 64, 256, 2, 1, 3, 1, 8), 2),
+    (384, 1536, 5120, (128, 64, 256, 2, 1, 3, 2, 8), 2),
+    (600, 5120, 2304, (128, 128, 128, 1, 4, 3, 1, 8), 2),
+    (77, 1008, 4096, (64, 128, 128, 1, 4, 5, 1, 8), 8),
+    (700, 1792, 5120, (128, 256, 128, 1, 4, 3, 1, 8), 2),
+    (513, 5120, 8192, (128, 128, 128, 2, 4, 4, 1, 8), 8),
+] + [
+    (m, n, k, config, decode._scale_chunk(config, k, True))
+    for m, n, k, config in _PRESHUFFLE_CASES[: len(_TUNED_CASES)]
+    if decode._scale_chunk(config, k, True) > 1
+]
+
+
+@pytest.mark.parametrize("m,n,k,config,chunk", _CHUNK_CASES)
+def test_scale_chunks_are_bitwise_the_per_stage_scales(
+    m: int, n: int, k: int, config, chunk: int, monkeypatch
+) -> None:
+    # Copying several K tiles of scales at once moves the same bytes into
+    # LDS and reads the same ones back for each MFMA: bitwise the per-stage
+    # copies' output (itself bitwise the register path's, above).
+    assert decode._scale_chunk(config, k, True) == chunk
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    chunked = _run_config(a, b, a_scales, b_scales, config)
+    monkeypatch.setattr(decode, "_scale_chunk", lambda *args: 1)
+    per_stage = _run_config(a, b, a_scales, b_scales, config)
+    assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))
+
+
+def test_scale_chunks_with_preshuffled_b_and_grouped_scales() -> None:
+    # B straight to registers keeps per-stage scale copies (the kernel ignores
+    # the chunk there); a preshuffled B through LDS takes the chunks. Both
+    # stay bitwise the row-major weight's.
+    torch.manual_seed(0)
+    m, n, k = 592, 5120, 8192
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    pre = preshuffle_mxfp8_weight_gfx950(b)
+    for config in ((128, 128, 128, 1, 4, 4, 1, 8), (128, 128, 128, 2, 2, 4, 1, 8)):
+        expected = _run_config(a, b, a_scales, b_scales, config)
+        actual = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_preshuffled_public_launch_and_contract() -> None:
     torch.manual_seed(0)
     m, n, k = 384, 1792, 5120

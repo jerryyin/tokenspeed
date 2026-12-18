@@ -195,6 +195,7 @@ def _issue_stage(
     stride_ask,
     stride_bsk,
     LOAD_B: gl.constexpr = True,
+    STAGE_SCALES: gl.constexpr = True,
 ):
     """Start loading one K tile: scales into registers or LDS, values into LDS.
 
@@ -215,6 +216,10 @@ def _issue_stage(
     and return as the third value, unless ``LOAD_B`` is off (the caller then
     loads them with ``_load_b``: the third value is a placeholder 0);
     otherwise B is copied into ``smem_b`` and only the scales return.
+
+    With ``STAGE_SCALES`` off an LDS-staged operand's scales are not copied
+    here: the caller copies several K tiles' scales at once
+    (``_issue_scale_chunk``, ``SCALE_CHUNK``).
     """
     # Advance the scalar base pointers rather than the per-lane offsets, so a
     # runtime K loop adds nothing per lane and keeps no extra offset vectors.
@@ -255,11 +260,13 @@ def _issue_stage(
         )
     else:
         if LDS_A:
-            async_copy.buffer_load_to_shared(smem_as, a_scales_ptr, as_copy + kg)
+            if STAGE_SCALES:
+                async_copy.buffer_load_to_shared(smem_as, a_scales_ptr, as_copy + kg)
         else:
             a_s = cdna4.buffer_load(a_scales_ptr + kg, as_offsets)
         if LDS_B:
-            async_copy.buffer_load_to_shared(smem_bs, b_scales_ptr, bs_copy + kg)
+            if STAGE_SCALES:
+                async_copy.buffer_load_to_shared(smem_bs, b_scales_ptr, bs_copy + kg)
         else:
             b_s = cdna4.buffer_load(b_scales_ptr + kg, bs_offsets)
     if not ALIGNED_VALUES:
@@ -308,6 +315,150 @@ def _issue_stage(
         # changes the row-major kernels' register allocation.
         stage = (a_s, b_s)
     return stage
+
+
+@gluon.jit
+def _issue_scale_chunk(
+    smem_as, smem_bs, a_scales_ptr, b_scales_ptr, as_copy, bs_copy, kg
+):
+    """Copy ``SCALE_CHUNK`` K tiles of both operands' UE8M0 scales into one
+    LDS chunk slot (``[rows, SCALE_CHUNK * BLOCK_K / 32]`` each), starting at
+    scale group ``kg``. Uncommitted: the copies join the caller's next
+    ``commit_group``, so the wait for that stage also covers them."""
+    async_copy.buffer_load_to_shared(smem_as, a_scales_ptr, as_copy + kg)
+    async_copy.buffer_load_to_shared(smem_bs, b_scales_ptr, bs_copy + kg)
+
+
+@gluon.jit
+def _chunked_step(
+    t,
+    j: gl.constexpr,
+    slot,
+    ISSUE_CHUNK: gl.constexpr,
+    stage,
+    acc,
+    smem_a,
+    smem_b,
+    smem_as,
+    smem_bs,
+    a_ptr,
+    b_ptr,
+    a_scales_ptr,
+    b_scales_ptr,
+    a_offsets,
+    b_offsets,
+    as_offsets,
+    bs_offsets,
+    as_copy,
+    bs_copy,
+    a_k_offs,
+    b_k_offs,
+    a_row_mask,
+    as_cols,
+    bs_cols,
+    k_begin,
+    K: gl.constexpr,
+    K_TAIL: gl.constexpr,
+    GROUPS_PER_TILE: gl.constexpr,
+    ALIGNED_VALUES: gl.constexpr,
+    B_KSTEP: gl.constexpr,
+    stride_ask,
+    stride_bsk,
+    dot_a: gl.constexpr,
+    dot_b: gl.constexpr,
+    mfma: gl.constexpr,
+    scale_a: gl.constexpr,
+    scale_b: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    SCALE_CHUNK: gl.constexpr,
+):
+    """One steady-state step of the chunked-scale pipeline (B through LDS).
+
+    K tile ``t`` is tile ``j`` of its scale chunk, held in chunk slot
+    ``slot``. With ``ISSUE_CHUNK`` (``j == 0``) the step first copies the next
+    chunk's scales into the other slot, in the commit group of the stage it
+    issues, ``t + NUM_BUFFERS - 1``, which completes before the next chunk's
+    first tile ``t + SCALE_CHUNK`` is read (``SCALE_CHUNK >= NUM_BUFFERS -
+    1``). The other slot's last reader, tile ``t - 1``, finished before the
+    workgroup barrier that precedes this step's copies.
+    """
+    SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
+    async_copy.wait_group(NUM_BUFFERS - 2)
+    a_s, b_s = stage
+    issue = t + NUM_BUFFERS - 1
+    if ISSUE_CHUNK:
+        _issue_scale_chunk(
+            smem_as.index(1 - slot),
+            smem_bs.index(1 - slot),
+            a_scales_ptr,
+            b_scales_ptr,
+            as_copy,
+            bs_copy,
+            (t + SCALE_CHUNK) * SCALE_GROUPS,
+        )
+    nxt = _issue_stage(
+        smem_a.index(issue % NUM_BUFFERS),
+        smem_b.index(issue % NUM_BUFFERS),
+        smem_as,
+        smem_bs,
+        a_ptr,
+        b_ptr,
+        a_scales_ptr,
+        b_scales_ptr,
+        a_offsets,
+        b_offsets,
+        as_offsets,
+        bs_offsets,
+        as_copy,
+        bs_copy,
+        0,
+        a_k_offs,
+        b_k_offs,
+        a_row_mask,
+        as_cols,
+        bs_cols,
+        issue * BLOCK_K,
+        k_begin,
+        K,
+        K_TAIL,
+        GROUPS_PER_TILE,
+        False,
+        ALIGNED_VALUES,
+        True,
+        True,
+        False,
+        B_KSTEP,
+        stride_ask,
+        stride_bsk,
+        True,
+        False,
+    )
+    acc = _mma_tile(
+        smem_a.index(t % NUM_BUFFERS),
+        smem_b.index(t % NUM_BUFFERS),
+        smem_as.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1),
+        smem_bs.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1),
+        a_s,
+        b_s,
+        0,
+        acc,
+        dot_a,
+        dot_b,
+        mfma,
+        scale_a,
+        scale_b,
+        BLOCK_M,
+        BLOCK_N,
+        GROUPS_PER_TILE,
+        False,
+        True,
+        True,
+        False,
+    )
+    return acc, nxt
 
 
 @gluon.jit
@@ -596,6 +747,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     LDS_SCALES: gl.constexpr = False,
     DIRECT_B: gl.constexpr = False,
     B_PRESHUFFLED: gl.constexpr = False,
+    SCALE_CHUNK: gl.constexpr = 1,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -652,6 +804,21 @@ def gluon_mm_mxfp8_decode_gfx950(
     LDS order, so each wave's copy is 1 KiB of consecutive weight bytes;
     the MFMA operands, their order and so the results are bitwise those of
     the row-major weight.
+
+    ``SCALE_CHUNK`` > 1 (where the scales stage through LDS and B does too)
+    copies ``SCALE_CHUNK`` K tiles of scales at once into one of two LDS
+    chunk slots, every ``SCALE_CHUNK`` tiles, instead of one K tile's with
+    every stage. A K tile's scales are 4 bytes of each of the tile's rows,
+    rows ``K / 32`` bytes apart, so a stage's dword copy touches one 128-byte
+    line a lane (64 a wave instruction; 8 such copies a 128x128 K tile on
+    four waves, twice the lines of its 32 value copies), and the stage's
+    VMEM instructions queue behind them at issue, before the MFMAs. A chunk
+    copy moves ``4 * SCALE_CHUNK`` contiguous bytes of a row
+    (``64 / SCALE_CHUNK`` rows a wave instruction). The steady loop unrolls
+    by ``SCALE_CHUNK``; the scale bytes and the MFMA sequence are unchanged,
+    so results are bitwise those of the per-stage copies. Needs ``K_TILES / SPLIT_K`` a multiple of
+    ``SCALE_CHUNK`` and ``SCALE_CHUNK >= NUM_BUFFERS - 1`` (the launcher
+    checks, ``_scale_chunk``).
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
@@ -741,11 +908,16 @@ def gluon_mm_mxfp8_decode_gfx950(
         smem_b = gl.allocate_shared_memory(
             b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_K, BLOCK_N], shared_b
         )
+    # Scales a chunk copy moves: SCALE_CHUNK K tiles into one of two slots.
+    CHUNK: gl.constexpr = SCALE_CHUNK if LDS_STAGE and not B_DIRECT else 1
+    gl.static_assert(CHUNK == 1 or TILES_PER_SPLIT % CHUNK == 0)
+    gl.static_assert(CHUNK == 1 or CHUNK >= NUM_BUFFERS - 1)
+    SCALE_SLOTS: gl.constexpr = 2 if CHUNK > 1 else NUM_BUFFERS
     shared_scale: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     if LDS_A:
         smem_as = gl.allocate_shared_memory(
             a_scales_ptr.dtype.element_ty,
-            [NUM_BUFFERS, BLOCK_M, SCALE_GROUPS],
+            [SCALE_SLOTS, BLOCK_M, CHUNK * SCALE_GROUPS],
             shared_scale,
         )
     else:
@@ -754,7 +926,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     if LDS_B:
         smem_bs = gl.allocate_shared_memory(
             b_scales_ptr.dtype.element_ty,
-            [NUM_BUFFERS, BLOCK_N, SCALE_GROUPS],
+            [SCALE_SLOTS, BLOCK_N, CHUNK * SCALE_GROUPS],
             shared_scale,
         )
     else:
@@ -839,26 +1011,30 @@ def gluon_mm_mxfp8_decode_gfx950(
     as_copy = 0
     bs_copy = 0
     if LDS_A:
-        gload_as: gl.constexpr = _scale_copy_layout(BLOCK_M, SCALE_GROUPS, NUM_WARPS)
+        gload_as: gl.constexpr = _scale_copy_layout(
+            BLOCK_M, CHUNK * SCALE_GROUPS, NUM_WARPS
+        )
         ca_rows = gl.minimum(
             pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, gload_as)),
             M - 1,
         )
         ca_cols = k_begin // SCALE_GROUP + gl.arange(
-            0, SCALE_GROUPS, gl.SliceLayout(0, gload_as)
+            0, CHUNK * SCALE_GROUPS, gl.SliceLayout(0, gload_as)
         )
         as_copy = gl.multiple_of(
             gl.multiple_of(ca_rows * stride_asm, 4)[:, None] + ca_cols[None, :],
             [1, 4],
         )
     if LDS_B:
-        gload_bs: gl.constexpr = _scale_copy_layout(BLOCK_N, SCALE_GROUPS, NUM_WARPS)
+        gload_bs: gl.constexpr = _scale_copy_layout(
+            BLOCK_N, CHUNK * SCALE_GROUPS, NUM_WARPS
+        )
         cb_rows = gl.minimum(
             pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, gload_bs)),
             N - 1,
         )
         cb_cols = k_begin // SCALE_GROUP + gl.arange(
-            0, SCALE_GROUPS, gl.SliceLayout(0, gload_bs)
+            0, CHUNK * SCALE_GROUPS, gl.SliceLayout(0, gload_bs)
         )
         bs_copy = gl.multiple_of(
             gl.multiple_of(cb_rows * stride_bsn, 4)[:, None] + cb_cols[None, :],
@@ -872,12 +1048,24 @@ def gluon_mm_mxfp8_decode_gfx950(
     # rotated every iteration.
     scales = ()
     for t in gl.static_range(NUM_BUFFERS - 1):
+        if CHUNK > 1:
+            if t == 0:
+                # The first chunk (tiles 0..CHUNK-1) rides in stage 0's group.
+                _issue_scale_chunk(
+                    smem_as.index(0),
+                    smem_bs.index(0),
+                    a_scales_ptr,
+                    b_scales_ptr,
+                    as_copy,
+                    bs_copy,
+                    0,
+                )
         scales = scales + (
             _issue_stage(
                 smem_a.index(t),
                 smem_b.index(t),
-                smem_as.index(t),
-                smem_bs.index(t),
+                smem_as.index(t % SCALE_SLOTS),
+                smem_bs.index(t % SCALE_SLOTS),
                 a_ptr,
                 b_ptr,
                 a_scales_ptr,
@@ -907,6 +1095,8 @@ def gluon_mm_mxfp8_decode_gfx950(
                 B_KSTEP,
                 stride_ask,
                 stride_bsk,
+                True,
+                CHUNK == 1,
             ),
         )
 
@@ -1015,6 +1205,110 @@ def gluon_mm_mxfp8_decode_gfx950(
                 NUM_BUFFERS,
             )
             scales = scales[:j] + (nxt,) + scales[j + 1 :]
+    elif CHUNK > 1:
+        # Unrolled by CHUNK: tile base + j reads chunk slot (base / CHUNK) % 2,
+        # and each chunk's first step copies the next chunk into the other.
+        # Every chunk after one of these starts before the split's last tile
+        # (CHUNK_MAIN <= STEADY < TILES_PER_SPLIT), so each copies its next.
+        CHUNK_MAIN: gl.constexpr = STEADY - STEADY % CHUNK
+        for base in range(0, CHUNK_MAIN, CHUNK):
+            slot = (base // CHUNK) % 2
+            for j in gl.static_range(CHUNK):
+                acc, nxt = _chunked_step(
+                    base + j,
+                    j,
+                    slot,
+                    j == 0,
+                    scales[0],
+                    acc,
+                    smem_a,
+                    smem_b,
+                    smem_as,
+                    smem_bs,
+                    a_ptr,
+                    b_ptr,
+                    a_scales_ptr,
+                    b_scales_ptr,
+                    a_offsets,
+                    b_offsets,
+                    as_offsets,
+                    bs_offsets,
+                    as_copy,
+                    bs_copy,
+                    a_k_offs,
+                    b_k_offs,
+                    a_row_mask,
+                    as_cols,
+                    bs_cols,
+                    k_begin,
+                    K,
+                    K_TAIL,
+                    GROUPS_PER_TILE,
+                    ALIGNED_VALUES,
+                    B_KSTEP,
+                    stride_ask,
+                    stride_bsk,
+                    dot_a,
+                    dot_b,
+                    mfma,
+                    scale_a,
+                    scale_b,
+                    BLOCK_M,
+                    BLOCK_N,
+                    BLOCK_K,
+                    NUM_BUFFERS,
+                    CHUNK,
+                )
+                scales = scales[1:] + (nxt,)
+        for j in gl.static_range(STEADY % CHUNK):
+            # The chunk after this one exists only if it starts before the
+            # split's last tile.
+            acc, nxt = _chunked_step(
+                CHUNK_MAIN + j,
+                j,
+                (CHUNK_MAIN // CHUNK) % 2,
+                j == 0 and CHUNK_MAIN + CHUNK < TILES_PER_SPLIT,
+                scales[0],
+                acc,
+                smem_a,
+                smem_b,
+                smem_as,
+                smem_bs,
+                a_ptr,
+                b_ptr,
+                a_scales_ptr,
+                b_scales_ptr,
+                a_offsets,
+                b_offsets,
+                as_offsets,
+                bs_offsets,
+                as_copy,
+                bs_copy,
+                a_k_offs,
+                b_k_offs,
+                a_row_mask,
+                as_cols,
+                bs_cols,
+                k_begin,
+                K,
+                K_TAIL,
+                GROUPS_PER_TILE,
+                ALIGNED_VALUES,
+                B_KSTEP,
+                stride_ask,
+                stride_bsk,
+                dot_a,
+                dot_b,
+                mfma,
+                scale_a,
+                scale_b,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                CHUNK,
+            )
+            scales = scales[1:] + (nxt,)
     else:
         for t in range(STEADY):
             # Every iteration issues one stage, so NUM_BUFFERS - 2 stay in flight.
@@ -1087,11 +1381,22 @@ def gluon_mm_mxfp8_decode_gfx950(
         else:
             a_s, b_s = scales[e]
             b_v = 0
+        if CHUNK > 1:
+            # Static: tile STEADY + e of its chunk, in that chunk's slot.
+            buf_as = smem_as.index((STEADY + e) // CHUNK % 2).slice(
+                (STEADY + e) % CHUNK * SCALE_GROUPS, SCALE_GROUPS, dim=1
+            )
+            buf_bs = smem_bs.index((STEADY + e) // CHUNK % 2).slice(
+                (STEADY + e) % CHUNK * SCALE_GROUPS, SCALE_GROUPS, dim=1
+            )
+        else:
+            buf_as = smem_as.index(t % NUM_BUFFERS)
+            buf_bs = smem_bs.index(t % NUM_BUFFERS)
         acc = _mma_tile(
             smem_a.index(t % NUM_BUFFERS),
             smem_b.index(t % NUM_BUFFERS),
-            smem_as.index(t % NUM_BUFFERS),
-            smem_bs.index(t % NUM_BUFFERS),
+            buf_as,
+            buf_bs,
             a_s,
             b_s,
             b_v,
@@ -1200,6 +1505,56 @@ def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
     )
 
 
+# UE8M0 scales copied several K tiles at a time (``SCALE_CHUNK``) where the
+# kernel stages them and B through LDS: the largest chunk in K tiles (8, 4
+# or 2; read once). "0" or "1" keeps one K tile's scales a stage.
+_MAX_SCALE_CHUNK = int(os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "8"))
+if _MAX_SCALE_CHUNK not in (0, 1, 2, 4, 8):
+    raise ValueError("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK takes 0, 1, 2, 4 or 8")
+# LDS a workgroup may allocate on gfx950.
+_LDS_BYTES = 160 * 1024
+
+
+def _value_lds_bytes(rows: int, block_k: int) -> int:
+    """LDS of one stage's ``[rows, block_k]`` E4M3 tile in the padded operand
+    layouts (32 bytes of padding a KiB)."""
+    return rows * block_k + rows * block_k // 1024 * 32
+
+
+def _scale_chunk(config, K, lds_scales: bool) -> int:
+    """K tiles of UE8M0 scales a chunk copy moves (``SCALE_CHUNK``), 1 for one
+    K tile's a stage.
+
+    Chunks need the scales staged through LDS (``lds_scales``; the kernel
+    takes the chunk only where it stages them and B goes through LDS too,
+    which the LDS check below assumes), a split's K tiles a whole number of
+    chunks, at least
+    ``NUM_BUFFERS - 1`` tiles a chunk (the next chunk's copy rides in a
+    stage that completes before its first tile), at most 64 dwords a chunk
+    row (a wave instruction covers whole rows) and the two chunk slots in
+    LDS beside the value ring. The largest of 8, 4 and 2 that qualifies and
+    is at most ``TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`` (default 8).
+    """
+    block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, _ = config
+    if not lds_scales:
+        return 1
+    tiles = K // block_k // split_k
+    groups = block_k // MXFP8_SCALE_GROUP
+    values = num_buffers * (
+        _value_lds_bytes(block_m, block_k) + _value_lds_bytes(block_n, block_k)
+    )
+    for chunk in (8, 4, 2):
+        if (
+            chunk <= _MAX_SCALE_CHUNK
+            and tiles % chunk == 0
+            and chunk >= num_buffers - 1
+            and chunk * groups // 4 <= 64
+            and values + 2 * (block_m + block_n) * chunk * groups <= _LDS_BYTES
+        ):
+            return chunk
+    return 1
+
+
 # B of a preshuffled weight straight into registers (``DIRECT_B``) where the
 # kernel allows it, rather than through the preshuffled LDS order; read once.
 _PRESHUFFLED_DIRECT_B = (
@@ -1245,6 +1600,7 @@ def _launch(
     else:
         partial = counters = C
     fp32_scales = A_scales.dtype == torch.float32
+    lds_scales = _lds_scales(config, K, A_scales, B_scales, stride_asg)
     # K128 FP8 operands need more per-wave state than one or two waves hold;
     # distribute a full 64-square tile over four waves. The tuned configs
     # already list the warps they run; this covers heuristic ones.
@@ -1299,9 +1655,10 @@ def _launch(
             if out_scales is not None
             else {}
         ),
-        LDS_SCALES=_lds_scales(config, K, A_scales, B_scales, stride_asg),
+        LDS_SCALES=lds_scales,
         DIRECT_B=_direct_b(config, b_preshuffled),
         B_PRESHUFFLED=b_preshuffled,
+        SCALE_CHUNK=_scale_chunk(config, K, lds_scales),
         **extern_compile_options(),
     )
     return C
