@@ -546,3 +546,56 @@ def test_router_one_wave_matches_four_waves_bit_for_bit(
     assert torch.equal(ids, idsp)
     assert torch.equal(_bits(weights), _bits(weightsp))
     assert torch.equal(_bits(scores), _bits(scoresp))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("splits", [1, 4, 5, 8, 10])
+@pytest.mark.parametrize("tokens", [1, 470, 1024])
+@pytest.mark.parametrize("kind", ["bias", "bias-remap"])
+def test_router_partials_match_their_ordered_sum_bit_for_bit(
+    splits: int, tokens: int, kind: str
+) -> None:
+    """FP32 split-K partials [splits, tokens, experts] (a split-K router
+    GEMM's output) route as the logits they sum to when added in slice order
+    (slice 0, then + slice 1, ...): the same ids, weights and replica slots,
+    bit for bit, as the 2-D launch on that sum, at any wave priority."""
+    from tokenspeed_kernel.ops.moe import replica_hash_salt
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        triton_sqrt_softplus_topk,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(splits * 7 + tokens)
+    partials = torch.randn(
+        (splits, tokens, 384), device="cuda", dtype=torch.float32, generator=generator
+    )
+    ordered = partials[0].clone()
+    for split in range(1, splits):
+        ordered += partials[split]
+    bias = (
+        torch.randn((384,), device="cuda", dtype=torch.float32, generator=generator)
+        * 0.01
+    )
+    route_remap = None
+    if kind == "bias-remap":
+        replicas = torch.full((384, 2), -1, dtype=torch.int32, device="cuda")
+        slots = torch.randperm(416, device="cuda", generator=generator).to(torch.int32)
+        replicas[:, 0] = slots[:384]
+        replicas[:32, 1] = slots[384:]
+        counts = torch.ones(384, dtype=torch.int32, device="cuda")
+        counts[:32] = 2
+        route_remap = (replicas, counts, replica_hash_salt(5, 3))
+    rest = (6, True, bias, None, None, False, 1.5, torch.float32, route_remap)
+    expected_weights, expected_ids, _ = triton_sqrt_softplus_topk(ordered, *rest)
+    for priority in (0, 3):
+        weights, ids, _ = triton_sqrt_softplus_topk(partials, *rest, priority=priority)
+        assert torch.equal(ids, expected_ids)
+        assert torch.equal(_bits(weights), _bits(expected_weights))
+    # A strided slice view (the partials of a larger buffer) reads the same.
+    wide = torch.zeros((splits, tokens + 3, 384), device="cuda", dtype=torch.float32)
+    wide[:, :tokens] = partials
+    weights, ids, _ = triton_sqrt_softplus_topk(wide[:, :tokens], *rest)
+    assert torch.equal(ids, expected_ids)
+    with pytest.raises(ValueError, match="float32"):
+        triton_sqrt_softplus_topk(partials.bfloat16(), *rest)
+    with pytest.raises(ValueError, match="scores"):
+        triton_sqrt_softplus_topk(partials, *rest[:5], True, *rest[6:])

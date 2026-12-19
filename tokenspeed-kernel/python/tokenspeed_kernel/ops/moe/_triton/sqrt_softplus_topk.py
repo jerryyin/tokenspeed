@@ -90,13 +90,19 @@ def _sqrt_softplus_topk_kernel(
     remap_num_logical=None,
     REMAP_REPLICAS: tl.constexpr = 0,
     PRIORITY: tl.constexpr = 0,
+    logits_stride_s=None,
+    SPLITS: tl.constexpr = 1,
+    SPLITS_P2: tl.constexpr = 1,
 ):
     """Write expert ids and sqrt-softplus weights using top-k or hash routing.
 
     REMAP_REPLICAS > 0 writes each id as its expert slot instead
     (``dispatch_topk_ids_hashed`` over a ``[num_logical, REMAP_REPLICAS]``
     table); without it the remap arguments are None and compile away.
-    PRIORITY > 0 (AMD only) raises the wave's issue priority first."""
+    PRIORITY > 0 (AMD only) raises the wave's issue priority first.
+    SPLITS > 1 reads FP32 split-K partials ``[SPLITS, tokens, experts]``
+    (``logits_stride_s`` apart) and adds them in slice order: slice 0, then
+    + slice 1, ...; with one slice the stride is None and compiles away."""
     if PRIORITY == 1:
         tl.inline_asm_elementwise(
             "s_setprio 1", "=r", [], dtype=tl.int32, is_pure=False, pack=1
@@ -116,6 +122,23 @@ def _sqrt_softplus_topk_kernel(
         mask=expert < EXPERTS,
         other=0,
     ).to(tl.float32)
+    if SPLITS > 1:
+        # Every slice in one load (all in flight at once: a load a slice,
+        # each waited on before the next add, cost about 0.4 us a slice),
+        # then added in slice order, each slice taken out exactly (a sum of
+        # one value and zeros).
+        split = tl.arange(0, SPLITS_P2)[:, None]
+        block = tl.load(
+            logits_ptr
+            + split * logits_stride_s
+            + token * logits_stride_m
+            + expert[None, :] * logits_stride_e,
+            mask=(split < SPLITS) & (expert[None, :] < EXPERTS),
+            other=0,
+        )
+        logits = tl.sum(tl.where(split == 0, block, 0.0), 0)
+        for s in tl.static_range(1, SPLITS):
+            logits += tl.sum(tl.where(split == s, block, 0.0), 0)
     softplus = tl.maximum(logits, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logits)))
     scores = tl.sqrt(tl.where(logits > 20.0, logits, softplus))
     if NEED_SCORES:
@@ -191,7 +214,10 @@ def triton_sqrt_softplus_topk(
     """Select experts using the sqrt-softplus routing contract.
 
     Args:
-        router_logits: Floating-point logits shaped [tokens, experts].
+        router_logits: Floating-point logits shaped [tokens, experts], or
+            FP32 split-K partials shaped [splits, tokens, experts] whose sum
+            over dim 0, added in slice order, is the logits (a split-K
+            router GEMM's output).
         top_k: Number of routes per token.
         renormalize: Normalize selected unbiased scores to sum to one.
         correction_bias: Optional selection-only bias, one value per expert.
@@ -213,11 +239,24 @@ def triton_sqrt_softplus_topk(
         Route weights in weights_dtype, INT32 expert ids (or slots), and FP32 scores
         (or the unused input logits when need_scores is false).
     """
-    if router_logits.ndim != 2:
-        raise ValueError("router_logits must have shape [tokens, experts]")
+    if router_logits.ndim == 3:
+        if router_logits.dtype != torch.float32:
+            raise ValueError("router logit partials must be float32")
+        if need_scores:
+            raise ValueError("router logit partials do not return scores")
+        splits = router_logits.shape[0]
+    elif router_logits.ndim == 2:
+        splits = 1
+    else:
+        raise ValueError(
+            "router_logits must have shape [tokens, experts] or "
+            "[splits, tokens, experts]"
+        )
     if not router_logits.is_cuda:
         raise RuntimeError("Triton DSV4 routing requires GPU tensors")
-    tokens, experts = router_logits.shape
+    tokens, experts = router_logits.shape[-2:]
+    if splits == 0:
+        raise ValueError("router logit partials need at least one slice")
     if not 0 < top_k <= experts:
         raise ValueError("top_k must be between one and the number of experts")
     if priority not in (0, 1, 2, 3):
@@ -234,6 +273,16 @@ def triton_sqrt_softplus_topk(
         if need_scores
         else router_logits
     )
+    # One slice reads as plain logits (the same launch as a 2-D input).
+    split_kwargs = (
+        dict(
+            logits_stride_s=router_logits.stride(0),
+            SPLITS=splits,
+            SPLITS_P2=triton.next_power_of_2(splits),
+        )
+        if splits > 1
+        else {}
+    )
     if tokens:
         _sqrt_softplus_topk_kernel[(tokens,)](
             router_logits,
@@ -243,8 +292,8 @@ def triton_sqrt_softplus_topk(
             weights,
             ids,
             scores,
-            router_logits.stride(0),
-            router_logits.stride(1),
+            router_logits.stride(-2),
+            router_logits.stride(-1),
             correction_bias.stride(0) if bias_routing else 0,
             hash_indices_table.stride(0) if hash_indices_table is not None else 0,
             hash_indices_table.stride(1) if hash_indices_table is not None else 0,
@@ -260,6 +309,7 @@ def triton_sqrt_softplus_topk(
             num_warps=num_warps,
             PRIORITY=priority if torch.version.hip is not None else 0,
             **_route_remap_kwargs(route_remap),
+            **split_kwargs,
         )
     return weights, ids, scores
 
