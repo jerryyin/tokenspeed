@@ -70,9 +70,9 @@ def test_fused_input_acts_on_device_decode_rows_up_to_the_limit(
 
 @pytest.mark.parametrize(
     ("value", "enabled"),
-    [(None, False), ("0", False), ("true", False), ("1", True)],
+    [(None, True), ("0", False), ("true", True), ("1", True)],
 )
-def test_mix_switch_is_opt_in(monkeypatch, value, enabled):
+def test_mix_switch_is_on_unless_0(monkeypatch, value, enabled):
     if value is None:
         monkeypatch.delenv(v41.MHC_POST_APPLY_PRE_MIX_ENV, raising=False)
     else:

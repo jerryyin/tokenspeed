@@ -3722,11 +3722,14 @@ def mhc_post_apply_pre_mix_enabled() -> bool:
     also serves the seams of non-decode forwards (Mix and prefill passes, at
     any rows: 8,192-32,768 a GPU in a DEP8 Mix pass), where the local path
     otherwise runs ``mhc_post`` and ``mhc_apply_pre`` (the four-kernel seam
-    with its mixes). Opt-in: ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX=1``
+    with its mixes): on unless ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX=0``
     (read when a layer is built); it acts only with the main switch on.
-    Every output is bit for bit the two kernels'.
+    Every output is bit for bit the two kernels'. On by default because the
+    eager seam with its mixes was faster at every row measured, 450-32,768,
+    both consumers (0.73-0.92 of the four kernels; dep8 token-time
+    campaign, r3-mhc2).
     """
-    return os.environ.get(MHC_POST_APPLY_PRE_MIX_ENV) == "1"
+    return os.environ.get(MHC_POST_APPLY_PRE_MIX_ENV) != "0"
 
 
 def _fuses_mhc_input(layer, decode: bool, residual: torch.Tensor) -> bool:
