@@ -245,16 +245,20 @@ def test_mxfp4_linear_times_the_registration_the_operation_dispatches():
     assert result.registration_name == prepared.registration.name
 
 
-def _gemm_mm_request(parameters, *, registration=None) -> BenchmarkRequest:
+def _gemm_request(mode, parameters, *, registration=None) -> BenchmarkRequest:
     return BenchmarkRequest(
         family="gemm",
-        mode="mm",
+        mode=mode,
         parameters=parameters,
         solution=None,
         registration=registration,
         cold_cache=True,
         seed=42,
     )
+
+
+def _gemm_mm_request(parameters, *, registration=None) -> BenchmarkRequest:
+    return _gemm_request("mm", parameters, registration=registration)
 
 
 @pytest.mark.parametrize(
@@ -1144,15 +1148,7 @@ def test_grouped_bf16_projection_quantizes_output_as_wo_b_input(
 def _grouped_fp8_request(**updates) -> BenchmarkRequest:
     parameters = {"groups": 2, "M": 3, "N": 64, "K": 128}
     parameters.update(updates)
-    return BenchmarkRequest(
-        family="gemm",
-        mode="grouped_fp8_projection",
-        parameters=parameters,
-        solution=None,
-        registration=None,
-        cold_cache=True,
-        seed=42,
-    )
+    return _gemm_request("grouped_fp8_projection", parameters)
 
 
 @pytest.mark.parametrize(
@@ -1354,15 +1350,7 @@ def test_prepared_router_gemv_runs_through_harness():
     ],
 )
 def test_mxfp8_mm_rejects_invalid_decode_configs_from(mi350_platform, value, match):
-    request = BenchmarkRequest(
-        family="gemm",
-        mode="mm",
-        parameters=_mxfp8_parameters(decode_configs_from=value),
-        solution=None,
-        registration=None,
-        cold_cache=True,
-        seed=42,
-    )
+    request = _gemm_mm_request(_mxfp8_parameters(decode_configs_from=value))
     with pytest.raises(BenchmarkCaseError, match=match):
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
 
@@ -1393,15 +1381,7 @@ def test_mxfp8_mm_rejects_invalid_decode_configs_from(mi350_platform, value, mat
     ],
 )
 def test_mxfp8_mm_rejects_invalid_forced_configs(mi350_platform, updates, match):
-    request = BenchmarkRequest(
-        family="gemm",
-        mode="mm",
-        parameters=_mxfp8_parameters(**updates),
-        solution=None,
-        registration=None,
-        cold_cache=True,
-        seed=42,
-    )
+    request = _gemm_mm_request(_mxfp8_parameters(**updates))
     with pytest.raises(BenchmarkCaseError, match=match):
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
 
@@ -1461,16 +1441,8 @@ def test_mxfp8_forced_config_does_not_reuse_or_leave_a_cached_selection(
         raise BenchmarkCaseError(BenchmarkStatus.INVALID_CASE, "stop here")
 
     monkeypatch.setattr(gemm_generator, "_select_registration", fake_select)
-    request = BenchmarkRequest(
-        family="gemm",
-        mode="mm",
-        parameters=_mxfp8_parameters(
-            M=600, N=5120, K=8192, large_tile_config=[128, 256, 1]
-        ),
-        solution=None,
-        registration=None,
-        cold_cache=True,
-        seed=42,
+    request = _gemm_mm_request(
+        _mxfp8_parameters(M=600, N=5120, K=8192, large_tile_config=[128, 256, 1])
     )
     with pytest.raises(BenchmarkCaseError, match="stop here"):
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
@@ -1480,15 +1452,7 @@ def test_mxfp8_forced_config_does_not_reuse_or_leave_a_cached_selection(
 def _dsv4_linear_fp32_request(registration=None, **updates):
     parameters = {"M": 450, "N": 384, "K": 5120, "dtype": "bfloat16"}
     parameters.update(updates)
-    return BenchmarkRequest(
-        family="gemm",
-        mode="dsv4_linear_fp32",
-        parameters=parameters,
-        solution=None,
-        registration=registration,
-        cold_cache=True,
-        seed=42,
-    )
+    return _gemm_request("dsv4_linear_fp32", parameters, registration=registration)
 
 
 @pytest.mark.parametrize(

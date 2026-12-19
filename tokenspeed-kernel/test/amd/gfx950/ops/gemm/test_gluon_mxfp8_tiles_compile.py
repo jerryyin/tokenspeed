@@ -52,23 +52,37 @@ def _value(constant):
     return getattr(constant, "value", constant)
 
 
+def _tensor(shape, dtype):
+    return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
+
+
+class _Warmup:
+    """``kernel[grid](...)`` -> ``kernel.warmup(..., grid=grid)``, keeping the
+    compiled kernel and the launch's keyword arguments."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.compiled = {}
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.compiled["kernel"] = self.kernel.warmup(*args, grid=grid, **kwargs)
+            self.compiled["kwargs"] = kwargs
+
+        return launch
+
+    def result(self):
+        return self.compiled["kernel"], self.compiled["kwargs"]
+
+
 def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
-    kernel = mm.gluon_mm_mxfp8_gfx950
-    compiled = {}
-
-    class _Warmup:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                compiled["kernel"] = kernel.warmup(*args, grid=grid, **kwargs)
-                compiled["kwargs"] = kwargs
-
-            return launch
+    warmup = _Warmup(mm.gluon_mm_mxfp8_gfx950)
 
     class _NoReduce:
         def __getitem__(self, grid):
             return lambda *args, **kwargs: None
 
-    monkeypatch.setattr(mm, "gluon_mm_mxfp8_gfx950", _Warmup())
+    monkeypatch.setattr(mm, "gluon_mm_mxfp8_gfx950", warmup)
     monkeypatch.setattr(mm, "gluon_mm_mxfp8_reduce_gfx950", _NoReduce())
     monkeypatch.setattr(
         mm,
@@ -80,21 +94,17 @@ def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
         (n, k),
         ((m, m, mm._NativeLaunchConfig(block_m, block_n, splits)),),
     )
-
-    def tensor(shape, dtype):
-        return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
-
     mm.launch_gluon_mm_mxfp8_gfx950(
-        tensor((m, k), torch.float8_e4m3fn),
-        tensor((n, k), torch.float8_e4m3fn),
-        tensor((m, k // 32), torch.uint8),
-        tensor((n, k // 32), torch.uint8),
+        _tensor((m, k), torch.float8_e4m3fn),
+        _tensor((n, k), torch.float8_e4m3fn),
+        _tensor((m, k // 32), torch.uint8),
+        _tensor((n, k // 32), torch.uint8),
         torch.bfloat16,
         alpha=None,
         block_size=[1, 32],
         out=None,
     )
-    return compiled["kernel"], compiled["kwargs"]
+    return warmup.result()
 
 
 SMALLER_TILES = [(128, 128), (256, 128), (128, 64), (64, 64), (64, 128)]
@@ -267,38 +277,24 @@ def test_decode_scale_chunks_beside_b_in_registers():
 
 
 def _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=False):
-    kernel = decode.gluon_mm_mxfp8_decode_gfx950
-    compiled = {}
-
-    class _Warmup:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                compiled["kernel"] = kernel.warmup(*args, grid=grid, **kwargs)
-                compiled["kwargs"] = kwargs
-
-            return launch
-
-    monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", _Warmup())
+    warmup = _Warmup(decode.gluon_mm_mxfp8_decode_gfx950)
+    monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", warmup)
     monkeypatch.setattr(
         decode,
         "_get_partial_scratch",
         lambda device, numel: torch.empty((numel,), dtype=torch.float32),
     )
-
-    def tensor(shape, dtype):
-        return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
-
     decode._launch(
-        tensor((m, k), torch.float8_e4m3fn),
-        tensor((n, k), torch.float8_e4m3fn),
-        tensor((m, k // 32), torch.uint8),
-        tensor((n, k // 32), torch.uint8),
-        tensor((m, n), torch.bfloat16),
+        _tensor((m, k), torch.float8_e4m3fn),
+        _tensor((n, k), torch.float8_e4m3fn),
+        _tensor((m, k // 32), torch.uint8),
+        _tensor((n, k // 32), torch.uint8),
+        _tensor((m, n), torch.bfloat16),
         config,
-        tensor((4096,), torch.int32),  # split-K arrival counters
+        _tensor((4096,), torch.int32),  # split-K arrival counters
         b_preshuffled=b_preshuffled,
     )
-    return compiled["kernel"], compiled["kwargs"]
+    return warmup.result()
 
 
 @pytest.mark.parametrize(
