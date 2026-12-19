@@ -28,6 +28,7 @@ selection.
 from __future__ import annotations
 
 import functools
+import os
 from typing import NamedTuple
 
 import torch
@@ -2297,7 +2298,9 @@ def dsv41_index_logits_gfx950(
             # Opt-in: rows a workgroup and KV splits with the walk's 32x32x64
             # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
             # or TOKENSPEED_DSV41_PREFILL_ROUTE=auto at the tile's shape).
-            dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, logits)
+            dsv41_index_prefill32_gfx950(
+                values, scales, w, cache_2d, table, visible, logits
+            )
             return
         # Every query reads the same page table row: score four queries per CTA.
         grid = (triton.cdiv(queries, 4), triton.cdiv(width, chunk_n))
@@ -3727,6 +3730,22 @@ def _launch_select(
     gather: (logits, row stride, visible, width, out, live) for the kernel's
     GATHER (the picks are block ids of logits), or None."""
     queries = row_out.shape[0] // chunks
+    if (
+        ids is None
+        and chunks == 1
+        and window is None
+        and values is None
+        and gather is None
+        and unit == 1
+        and logits.dim() == 2
+        and radix_select_acts(queries, width, topk, candidates is not None)
+    ):
+        # The one-read radix select (TOKENSPEED_DSV41_RADIX_SELECT): an
+        # unsplit call of whole rows without ids, windows or a gather.
+        _launch_radix_select(
+            logits, candidates, live_widths, row_out, row_lens, topk, take
+        )
+        return
     widest = width if widest is None else widest
     # Rows start 16-byte aligned (the register select's vector loads rely on
     # it) and hold whole 4-column groups.
@@ -3798,6 +3817,652 @@ def _launch_select(
         GATHER=gather is not None,
         num_warps=warps,
         **({} if gather is None else _extern.extern_compile_options()),
+    )
+
+
+# The one-read radix select (r5-idx): a workgroup of _RADIX_WARPS waves reads
+# its row from memory once and keeps its order keys on chip, in registers
+# (gluon_dsv41_index_topk_radix_gfx950: CHUNKS vectors of four columns a lane,
+# up to _RADIX_REG_CHUNKS) or in LDS (gluon_dsv41_index_topk_radix_lds_gfx950:
+# up to _RADIX_LDS_CHUNKS chunks of 4,096 columns), finds the exact K-th key
+# with up to three MSD radix digits over them (11 + 11 + 10 bits, as the
+# two-pass select's fallback) and writes the picks at their column-order
+# ranks. The two-pass select reads the row twice (three times when the
+# boundary digit's bin overflows its LDS regions). Same selections: the K =
+# min(take, finite count) largest finite logits by the FP32 order key (-0.0
+# below +0.0, NaN never picked), boundary ties to the lowest columns, ids
+# ascending, -1 past K. It takes unsplit calls of _RADIX_MIN_ROWS or more rows
+# whose keys fit, of candidate rows or more than 512 picks
+# (radix_select_kernel); TOKENSPEED_DSV41_RADIX_SELECT=0 keeps the two-pass
+# select everywhere, =1 takes the radix select for every unsplit call whose
+# keys fit.
+_RADIX_WARPS = 16
+_RADIX_BLOCK = 4 * 64 * _RADIX_WARPS
+_RADIX_MIN_ROWS = 288
+_RADIX_MODE = os.environ.get("TOKENSPEED_DSV41_RADIX_SELECT", "auto")
+# Register keys up to 4 vectors a lane (16,384 columns) compile without
+# spills at 16 waves; wider rows keep their keys in LDS, 16 KiB a chunk, up to
+# 9 chunks (36,864 columns: 144 KiB beside the 8 KiB histogram, one workgroup
+# a CU's 160 KiB).
+_RADIX_REG_CHUNKS = int(os.environ.get("TOKENSPEED_DSV41_RADIX_REG_CHUNKS", "4"))
+_RADIX_LDS_CHUNKS = 9
+
+
+def radix_select_kernel(
+    queries: int, width: int, topk: int = 512, candidates: bool = False
+) -> str | None:
+    """The one-read radix select an unsplit select call of ``queries`` rows
+    ``width`` columns wide takes ("regs" or "lds"), or None for the two-pass
+    select."""
+    if _RADIX_MODE == "0" or int(width) < 1 or int(topk) > 2048:
+        return None
+    if _RADIX_MODE != "1" and (
+        int(queries) < _RADIX_MIN_ROWS or not (candidates or int(topk) > 512)
+    ):
+        # By default only candidate rows (the consumers' calls) and the block
+        # select's 2,048 picks: rows of 512 plain picks (prefill windows)
+        # timed 1.17-1.23x the two-pass select's at 2,048-8,192 rows of
+        # 12K-37K columns (r5-idx), candidate rows 0.92x.
+        return None
+    chunks = triton.cdiv(int(width), _RADIX_BLOCK)
+    if triton.next_power_of_2(chunks) <= _RADIX_REG_CHUNKS:
+        return "regs"
+    # Candidate picks take 16 bytes a pick of LDS beside the keys (16 KiB a
+    # chunk): 8 KiB at 512 picks, 32 KiB at 2,048.
+    limit = _RADIX_LDS_CHUNKS
+    if candidates:
+        limit -= 1 if int(topk) <= 512 else 2
+    return "lds" if chunks <= limit else None
+
+
+def radix_select_acts(
+    queries: int, width: int, topk: int = 512, candidates: bool = False
+) -> bool:
+    """Whether an unsplit select call takes a one-read radix select."""
+    return radix_select_kernel(queries, width, topk, candidates) is not None
+
+
+def radix_select_chunks(width: int, warps: int = _RADIX_WARPS) -> int:
+    """Four-column vectors a lane holds: a power of two covering ``width``."""
+    return triton.next_power_of_2(triton.cdiv(int(width), 4 * 64 * warps))
+
+
+def _radix_launch_metadata(grid, kernel, args):
+    """A program reads its row once and writes its picks."""
+    return {
+        "name": kernel.name,
+        "bytes": grid[0] * (4 * args["width"] + args["topk"] * 4),
+    }
+
+
+@gluon.jit
+def _radix_first_digit(
+    key,
+    dump,
+    take,
+    hist_smem,
+    d,
+    SHIFT: gl.constexpr,
+    BINS: gl.constexpr,
+    LBIN: gl.constexpr,
+    DUMP: gl.constexpr,
+):
+    """Histogram the top digit of the live register keys (key 0 is a dead
+    column); return the pivot digit, K, the picks left in the pivot bin and
+    the pivot bin's size. The atomics are unmasked (a masked LDS atomic
+    branches a key): with ``dump`` (DUMP, rows with many dead columns)
+    ``hist_smem`` holds 2 * BINS bins and a dead key counts in its own
+    column's dump bin ``dump`` of the upper half, never read; else in bin 0,
+    which no live key reaches (a live key is at least 0x00800000)."""
+    hist = hist_smem.slice(0, BINS)
+    hist.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    gl.barrier()
+    ones = gl.full(key.shape, 1, gl.int32, layout=key.type.layout)
+    bins = (key >> SHIFT).to(gl.int32)
+    if DUMP:
+        bins = gl.where(key != 0, bins, dump)
+    hist_smem.atomic_scatter_add(ones, bins, axis=0)
+    gl.barrier()
+    hist = hist.load(LBIN)
+    if not DUMP:
+        hist = gl.where(d == 0, 0, hist)
+    count = gl.minimum(take, gl.sum(hist, 0))
+    at_or_above = gl.cumsum(hist, 0, reverse=True)
+    pick = gl.maximum(gl.sum((at_or_above >= count).to(gl.int32), 0) - 1, 0)
+    higher = gl.sum(gl.where(d > pick, hist, 0), 0)
+    size = gl.sum(gl.where(d == pick, hist, 0), 0)
+    return pick.to(gl.uint32), count, count - higher, size
+
+
+@gluon.jit
+def _radix_next_digit(
+    key,
+    dump,
+    prefix,
+    keep,
+    hist_smem,
+    d,
+    SHIFT: gl.constexpr,
+    DIGIT_BITS: gl.constexpr,
+    BINS: gl.constexpr,
+    LBIN: gl.constexpr,
+    DUMP: gl.constexpr,
+):
+    """The next MSD digit of the register keys whose higher bits equal
+    ``prefix``: the extended prefix, the picks left in its bin, its size (with
+    DUMP the other keys count in their dump bins, as _radix_first_digit's;
+    else the atomics are masked)."""
+    hist = hist_smem.slice(0, BINS)
+    gl.barrier()
+    hist.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    gl.barrier()
+    ones = gl.full(key.shape, 1, gl.int32, layout=key.type.layout)
+    match = (key != 0) & ((key >> (SHIFT + DIGIT_BITS)) == prefix)
+    digit = ((key >> SHIFT) & ((1 << DIGIT_BITS) - 1)).to(gl.int32)
+    if DUMP:
+        hist_smem.atomic_scatter_add(ones, gl.where(match, digit, dump), axis=0)
+    else:
+        hist_smem.atomic_scatter_add(ones, digit, axis=0, mask=match)
+    gl.barrier()
+    hist = hist.load(LBIN)
+    at_or_above = gl.cumsum(hist, 0, reverse=True)
+    pick = gl.maximum(gl.sum((at_or_above >= keep).to(gl.int32), 0) - 1, 0)
+    higher = gl.sum(gl.where(d > pick, hist, 0), 0)
+    size = gl.sum(gl.where(d == pick, hist, 0), 0)
+    return (prefix << DIGIT_BITS) | pick.to(gl.uint32), keep - higher, size
+
+
+@gluon.jit(
+    launch_metadata=_radix_launch_metadata,
+    do_not_specialize=(
+        "cand_stride",
+        "out_stride",
+        "row_limits_stride",
+        "width",
+        "topk",
+        "take",
+    ),
+)
+def gluon_dsv41_index_topk_radix_gfx950(
+    logits,  # [Q, width] fp32, -inf = unscored
+    candidates,  # [Q, blocks] int32/int64 block ids, or logits when unused
+    row_limits,  # [Q] live widths, or logits when unused
+    row_out,  # [Q, TOPK] int32
+    row_lens,  # [Q] int32
+    logits_stride,
+    cand_stride,
+    out_stride,
+    row_limits_stride,
+    width,
+    topk,  # row_out width
+    take,  # min(topk, width)
+    TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
+    CHUNKS: gl.constexpr,  # four-column vectors a lane: CHUNKS * 256 * NUM_WARPS >= width
+    HAS_CANDIDATES: gl.constexpr,
+    HAS_LIMITS: gl.constexpr,
+    RADIX_BITS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    VEC: gl.constexpr,  # the row capacity is a multiple of four columns
+    DUMP: gl.constexpr,  # live widths, or CHUNKS vectors past the width: dump bins
+):
+    """Top-``take`` finite logits of one query row as position-sorted ids,
+    the row read once: the selections of gluon_dsv41_index_topk_select_gfx950.
+
+    The row's order keys stay in registers (a dead column, past the live
+    width or not finite-or-+inf, keys 0). The first digit's histogram gives
+    the pivot bin of the K-th key (K = min(take, finite count)); while the
+    bin holds more keys than the picks left in it, the next digit refines it
+    (at most three digits, the last one exact). A column is picked when its
+    key's prefix is above the threshold, or equal to it with fewer than the
+    picks left equal ones to its left; one scan of both counts in column order
+    gives each pick its output rank. Positions >= K are written as -1.
+    """
+    BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
+    CAP: gl.constexpr = CHUNKS * BLOCK
+    BINS: gl.constexpr = 1 << RADIX_BITS
+    L: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
+    LBIN: gl.constexpr = gl.BlockedLayout(
+        [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    TOP: gl.constexpr = 32 - RADIX_BITS
+    LOW_BITS: gl.constexpr = 32 - 2 * RADIX_BITS
+    # Free picked-id slots hold the int64 maximum, so they rank after all ids.
+    EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
+    # Packed scan: the above-threshold count in the low bits (at most K <=
+    # 2048), the boundary ties above them (at most 65536 columns).
+    TIE_SHIFT: gl.constexpr = 12
+
+    q = gl.program_id(0).to(gl.int64)
+    row = logits + q * logits_stride
+    if HAS_LIMITS:
+        # Columns at or past the row's live width are -inf: skip them.
+        width = gl.minimum(
+            width,
+            gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
+        ).to(gl.int32)
+    col = gl.arange(0, CAP, layout=L)
+    # Masking whole 4-column groups keeps the load vectorized when the row
+    # capacity is a multiple of four; the tail is masked by value.
+    group = (col // 4) * 4 if VEC else col
+    # Buffer loads mask by offset, without a branch, so the loads issue
+    # together.
+    values = gl.amd.cdna4.buffer_load(row, col, mask=group < width, other=-float("inf"))
+    live = (col < width) & (values > -float("inf"))
+    key = gl.where(live, _select_order_key(values), 0)
+
+    # Bins, then (DUMP) a dump bin a column (mod BINS) for the keys a digit
+    # skips.
+    hist_smem = gl.allocate_shared_memory(gl.int32, [2 * BINS if DUMP else BINS], SL)
+    d = gl.arange(0, BINS, layout=LBIN)
+    dump = BINS + (col & (BINS - 1))
+    prefix, count, keep, size = _radix_first_digit(
+        key, dump, take, hist_smem, d, TOP, BINS, LBIN, DUMP
+    )
+    shift = TOP
+    if keep < size:
+        prefix, keep, size = _radix_next_digit(
+            key, dump, prefix, keep, hist_smem, d, LOW_BITS, RADIX_BITS, BINS,
+            LBIN, DUMP,
+        )  # fmt: skip
+        shift = LOW_BITS
+        if keep < size:
+            prefix, keep, size = _radix_next_digit(
+                key, dump, prefix, keep, hist_smem, d, 0, LOW_BITS, BINS, LBIN,
+                DUMP,
+            )  # fmt: skip
+            shift = 0
+
+    # Picks: every key whose prefix is above the threshold's, and the first
+    # ``keep`` keys (in column order) whose prefix equals it.
+    high = key >> shift
+    above = high > prefix
+    tie = (key != 0) & (high == prefix)
+    packed = above.to(gl.int32) | (tie.to(gl.int32) << TIE_SHIFT)
+    before = gl.cumsum(packed, 0) - packed
+    ties_before = before >> TIE_SHIFT
+    pick = above | (tie & (ties_before < keep))
+    slot = (before & ((1 << TIE_SHIFT) - 1)) + gl.minimum(ties_before, keep)
+
+    out = row_out + q * out_stride
+    LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
+    LR: gl.constexpr = gl.SliceLayout(1, LT)
+    LC: gl.constexpr = gl.SliceLayout(0, LT)
+    i = gl.arange(0, TOPK, layout=LR)
+    if HAS_CANDIDATES:
+        block = gl.load(
+            candidates + q * cand_stride + col // 8, mask=pick, other=-1
+        ).to(gl.int64)
+        logical = block * 8 + (col % 8).to(gl.int64)
+        # Unpicked lanes write the scratch half [TOPK, 2 * TOPK).
+        picked_smem = gl.allocate_shared_memory(gl.int64, [2 * TOPK], SL)
+        LP: gl.constexpr = gl.BlockedLayout(
+            [2 * TOPK // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+        )
+        picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
+        gl.barrier()
+        picked_smem.scatter(logical, gl.where(pick, slot, TOPK + col % TOPK), axis=0)
+        # Rank sort of the picked ids: ids are unique, unpicked slots hold the
+        # int64 max and rank after them. Candidate blocks listed in ascending
+        # order already give position order; sort only otherwise.
+        gl.barrier()
+        mine = picked_smem.slice(0, TOPK).load(LR)
+        rank = i
+        previous = gl.gather(mine, gl.maximum(i - 1, 0), axis=0)
+        descents = gl.sum(((i > 0) & (i < count) & (mine < previous)).to(gl.int32), 0)
+        if descents > 0:
+            rank = gl.zeros([TOPK], gl.int32, layout=LR)
+            chunks = picked_smem.reinterpret(shape=[2 * TOPK // 64, 64], layout=SL)
+            for j in range(0, gl.cdiv(count, 64)):
+                other = chunks.index(j).load(LC)
+                rank += gl.sum(
+                    (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
+                    axis=1,
+                )
+        gl.store(out + rank, mine.to(gl.int32), mask=i < count)
+    else:
+        gl.store(out + slot, col, mask=pick)
+    gl.store(
+        out + i,
+        gl.full([TOPK], -1, gl.int32, layout=LR),
+        mask=(i >= count) & (i < topk),
+    )
+    gl.store(row_lens + q, count)
+
+
+@gluon.jit(
+    launch_metadata=_radix_launch_metadata,
+    do_not_specialize=(
+        "cand_stride",
+        "out_stride",
+        "row_limits_stride",
+        "width",
+        "topk",
+        "take",
+    ),
+)
+def gluon_dsv41_index_topk_radix_lds_gfx950(
+    logits,  # [Q, width] fp32, -inf = unscored
+    candidates,  # [Q, blocks] int32/int64 block ids, or logits when unused
+    row_limits,  # [Q] live widths, or logits when unused
+    row_out,  # [Q, TOPK] int32
+    row_lens,  # [Q] int32
+    logits_stride,
+    cand_stride,
+    out_stride,
+    row_limits_stride,
+    width,
+    topk,  # row_out width
+    take,  # min(topk, width)
+    TOPK: gl.constexpr,  # power-of-two capacity >= topk, at least 512
+    CHUNKS: gl.constexpr,  # chunks of 4 * 64 * NUM_WARPS columns covering width
+    HAS_CANDIDATES: gl.constexpr,
+    HAS_LIMITS: gl.constexpr,
+    RADIX_BITS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    VEC: gl.constexpr,  # the row capacity is a multiple of four columns
+    HEAD: gl.constexpr,  # the largest power of two <= CHUNKS
+    TAIL_CAP: gl.constexpr,  # the smallest power of two >= CHUNKS - HEAD, or 1
+):
+    """gluon_dsv41_index_topk_radix_gfx950 with the row's order keys in LDS,
+    a chunk at a time in registers: the same selections, the row read once.
+    The first digit's histogram is taken as the chunks load; the later digits
+    and the column-order ranks scan the LDS chunks in order. The keys take two
+    power-of-two buffers: HEAD chunks, then the next power of two at or above
+    the CHUNKS - HEAD others."""
+    BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
+    BINS: gl.constexpr = 1 << RADIX_BITS
+    L: gl.constexpr = gl.BlockedLayout([4], [64], [NUM_WARPS], [0])
+    LBIN: gl.constexpr = gl.BlockedLayout(
+        [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    TOP: gl.constexpr = 32 - RADIX_BITS
+    LOW_BITS: gl.constexpr = 32 - 2 * RADIX_BITS
+    EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
+
+    q = gl.program_id(0).to(gl.int64)
+    row = logits + q * logits_stride
+    if HAS_LIMITS:
+        width = gl.minimum(
+            width,
+            gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
+        ).to(gl.int32)
+    TAIL: gl.constexpr = CHUNKS - HEAD
+    keys_smem = gl.allocate_shared_memory(gl.uint32, [HEAD, BLOCK], SL)
+    if TAIL > 0:
+        tail_smem = gl.allocate_shared_memory(gl.uint32, [TAIL_CAP, BLOCK], SL)
+    else:
+        tail_smem = keys_smem
+    hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
+    d = gl.arange(0, BINS, layout=LBIN)
+    lane = gl.arange(0, BLOCK, layout=L)
+    ones = gl.full([BLOCK], 1, gl.int32, layout=L)
+    # The chunks' loads are independent of the LDS stores, so they issue
+    # together; the histogram atomics come after, from LDS.
+    # Buffer loads mask by offset, without a branch, and no atomic comes
+    # between them, so the chunks' loads issue together; the first digit's
+    # histogram is taken from LDS after.
+    for j in gl.static_range(CHUNKS):
+        col = j * BLOCK + lane
+        group = (j * BLOCK + (lane // 4) * 4) if VEC else col
+        values = gl.amd.cdna4.buffer_load(
+            row, col, mask=group < width, other=-float("inf")
+        )
+        live = (col < width) & (values > -float("inf"))
+        key = gl.where(live, _select_order_key(values), 0)
+        if j < HEAD:
+            keys_smem.index(j).store(key)
+        else:
+            tail_smem.index(j - HEAD).store(key)
+    hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    gl.barrier()
+    # Chunks past the live width hold dead keys only: every scan skips them.
+    live = gl.cdiv(width, BLOCK)
+    full = width // BLOCK
+    _radix_lds_chunk_digits(
+        keys_smem, 0, HEAD, live, full, 0, hist_smem, ones, TOP, RADIX_BITS, L
+    )
+    if TAIL > 0:
+        _radix_lds_chunk_digits(
+            tail_smem, HEAD, TAIL, live, full, 0, hist_smem, ones, TOP, RADIX_BITS, L
+        )
+    gl.barrier()
+    # Dead keys counted in bin 0, which no live key reaches.
+    hist = gl.where(d == 0, 0, hist_smem.load(LBIN))
+    count = gl.minimum(take, gl.sum(hist, 0))
+    at_or_above = gl.cumsum(hist, 0, reverse=True)
+    pivot = gl.maximum(gl.sum((at_or_above >= count).to(gl.int32), 0) - 1, 0)
+    keep = count - gl.sum(gl.where(d > pivot, hist, 0), 0)
+    size = gl.sum(gl.where(d == pivot, hist, 0), 0)
+    prefix = pivot.to(gl.uint32)
+    shift = TOP
+    if keep < size:
+        prefix, keep, size = _radix_lds_digit(
+            keys_smem, tail_smem, prefix, keep, hist_smem, d, ones, LOW_BITS,
+            RADIX_BITS, HEAD, TAIL, BINS, L, LBIN, live,
+        )  # fmt: skip
+        shift = LOW_BITS
+        if keep < size:
+            prefix, keep, size = _radix_lds_digit(
+                keys_smem, tail_smem, prefix, keep, hist_smem, d, ones, 0,
+                LOW_BITS, HEAD, TAIL, BINS, L, LBIN, live,
+            )  # fmt: skip
+            shift = 0
+
+    out = row_out + q * out_stride
+    LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
+    LR: gl.constexpr = gl.SliceLayout(1, LT)
+    LC: gl.constexpr = gl.SliceLayout(0, LT)
+    i = gl.arange(0, TOPK, layout=LR)
+    if HAS_CANDIDATES:
+        # Unpicked lanes write the scratch half [TOPK, 2 * TOPK).
+        picked_smem = gl.allocate_shared_memory(gl.int64, [2 * TOPK], SL)
+        LP: gl.constexpr = gl.BlockedLayout(
+            [2 * TOPK // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+        )
+        picked_smem.store(gl.full([2 * TOPK], EMPTY_ID, gl.int64, layout=LP))
+    gl.barrier()
+    # Column-order ranks, a chunk at a time: the keys above the threshold
+    # prefix (low bits of the packed scan) and the first ``keep`` equal ones.
+    if not HAS_CANDIDATES:
+        picked_smem = hist_smem  # unused
+    n_above, n_ties = _radix_lds_ranks(
+        keys_smem, 0, gl.minimum(HEAD, live), count * 0, count * 0, prefix,
+        shift, keep, lane, out, picked_smem, candidates + q * cand_stride,
+        HAS_CANDIDATES, TOPK, BLOCK, L,
+    )  # fmt: skip
+    if TAIL > 0:
+        _radix_lds_ranks(
+            tail_smem, HEAD, gl.minimum(TAIL, gl.maximum(live - HEAD, 0)), n_above,
+            n_ties, prefix, shift, keep, lane, out, picked_smem,
+            candidates + q * cand_stride, HAS_CANDIDATES, TOPK, BLOCK, L,
+        )  # fmt: skip
+    if HAS_CANDIDATES:
+        gl.barrier()
+        mine = picked_smem.slice(0, TOPK).load(LR)
+        rank = i
+        previous = gl.gather(mine, gl.maximum(i - 1, 0), axis=0)
+        descents = gl.sum(((i > 0) & (i < count) & (mine < previous)).to(gl.int32), 0)
+        if descents > 0:
+            rank = gl.zeros([TOPK], gl.int32, layout=LR)
+            pieces = picked_smem.reinterpret(shape=[2 * TOPK // 64, 64], layout=SL)
+            for piece in range(0, gl.cdiv(count, 64)):
+                other = pieces.index(piece).load(LC)
+                rank += gl.sum(
+                    (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
+                    axis=1,
+                )
+        gl.store(out + rank, mine.to(gl.int32), mask=i < count)
+    gl.store(
+        out + i,
+        gl.full([TOPK], -1, gl.int32, layout=LR),
+        mask=(i >= count) & (i < topk),
+    )
+    gl.store(row_lens + q, count)
+
+
+@gluon.jit
+def _radix_lds_chunk_digits(
+    keys_smem,
+    first,
+    chunks,
+    live,
+    full,
+    prefix,
+    hist_smem,
+    ones,
+    SHIFT: gl.constexpr,
+    DIGIT_BITS: gl.constexpr,
+    L: gl.constexpr,
+):
+    """One digit's histogram over the buffer's chunks ``first`` ..
+    ``first + chunks`` that hold live columns (below ``live`` chunks): the
+    top digit unmasked in a chunk all of whose columns are below the live
+    width (below ``full``; a masked LDS atomic branches a key, and a dead key
+    there, -inf or NaN, counts in bin 0, which the caller clears), masked
+    elsewhere and for the later digits."""
+    for j in range(gl.minimum(chunks, gl.maximum(live - first, 0))):
+        key = keys_smem.index(j).load(L)
+        digit = ((key >> SHIFT) & ((1 << DIGIT_BITS) - 1)).to(gl.int32)
+        if SHIFT + DIGIT_BITS == 32:
+            if first + j < full:
+                hist_smem.atomic_scatter_add(ones, digit, axis=0)
+            else:
+                hist_smem.atomic_scatter_add(ones, digit, axis=0, mask=key != 0)
+        else:
+            match = (key != 0) & ((key >> (SHIFT + DIGIT_BITS)) == prefix)
+            hist_smem.atomic_scatter_add(ones, digit, axis=0, mask=match)
+
+
+@gluon.jit
+def _radix_lds_digit(
+    keys_smem,
+    tail_smem,
+    prefix,
+    keep,
+    hist_smem,
+    d,
+    ones,
+    SHIFT: gl.constexpr,
+    DIGIT_BITS: gl.constexpr,
+    HEAD: gl.constexpr,
+    TAIL: gl.constexpr,
+    BINS: gl.constexpr,
+    L: gl.constexpr,
+    LBIN: gl.constexpr,
+    live,
+):
+    """_radix_next_digit over the LDS keys of the ``live`` chunks, a chunk at
+    a time."""
+    gl.barrier()
+    hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    gl.barrier()
+    _radix_lds_chunk_digits(
+        keys_smem, 0, HEAD, live, 0, prefix, hist_smem, ones, SHIFT, DIGIT_BITS, L
+    )
+    if TAIL > 0:
+        _radix_lds_chunk_digits(
+            tail_smem, HEAD, TAIL, live, 0, prefix, hist_smem, ones, SHIFT,
+            DIGIT_BITS, L,
+        )  # fmt: skip
+    gl.barrier()
+    hist = hist_smem.load(LBIN)
+    at_or_above = gl.cumsum(hist, 0, reverse=True)
+    pick = gl.maximum(gl.sum((at_or_above >= keep).to(gl.int32), 0) - 1, 0)
+    higher = gl.sum(gl.where(d > pick, hist, 0), 0)
+    size = gl.sum(gl.where(d == pick, hist, 0), 0)
+    return (prefix << DIGIT_BITS) | pick.to(gl.uint32), keep - higher, size
+
+
+@gluon.jit
+def _radix_lds_ranks(
+    keys_smem,
+    first,
+    chunks,
+    n_above,
+    n_ties,
+    prefix,
+    shift,
+    keep,
+    lane,
+    out,
+    picked_smem,
+    cand_row,
+    HAS_CANDIDATES: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK: gl.constexpr,
+    L: gl.constexpr,
+):
+    """Column-order ranks of LDS chunks ``first`` .. ``first + chunks``: the
+    keys above the threshold prefix and the first ``keep`` equal ones (counts
+    so far ``n_above``, ``n_ties``); returns the counts after them."""
+    TIE_SHIFT: gl.constexpr = 16
+    for j in range(chunks):
+        key = keys_smem.index(j).load(L)
+        col = (first + j) * BLOCK + lane
+        high = key >> shift
+        above = high > prefix
+        tie = (key != 0) & (high == prefix)
+        # One scan counts both: the keys above in the low 16 bits, the ties
+        # above them (a chunk holds fewer than 2**16 columns).
+        packed = above.to(gl.int32) | (tie.to(gl.int32) << TIE_SHIFT)
+        before = gl.cumsum(packed, 0) - packed
+        ties_before = n_ties + (before >> TIE_SHIFT)
+        pick = above | (tie & (ties_before < keep))
+        slot = n_above + (before & 0xFFFF) + gl.minimum(ties_before, keep)
+        if HAS_CANDIDATES:
+            block = gl.load(cand_row + col // 8, mask=pick, other=-1).to(gl.int64)
+            logical = block * 8 + (col % 8).to(gl.int64)
+            # Unpicked lanes write the scratch half [TOPK, 2 * TOPK).
+            picked_smem.scatter(
+                logical, gl.where(pick, slot, TOPK + col % TOPK), axis=0
+            )
+        else:
+            gl.store(out + slot, col, mask=pick)
+        total = gl.sum(packed, 0)
+        n_above += total & 0xFFFF
+        n_ties += total >> TIE_SHIFT
+    return n_above, n_ties
+
+
+def _launch_radix_select(
+    logits, candidates, live_widths, row_out, row_lens, topk, take
+):
+    queries, width = logits.shape
+    if radix_select_kernel(queries, width, topk, candidates is not None) == "lds":
+        chunks = triton.cdiv(width, _RADIX_BLOCK)
+        kernel = gluon_dsv41_index_topk_radix_lds_gfx950
+        head = 1 << (chunks.bit_length() - 1)
+        extra = {
+            "HEAD": head,
+            "TAIL_CAP": 1 << max(chunks - head - 1, 0).bit_length(),
+        }
+    else:
+        kernel, chunks = gluon_dsv41_index_topk_radix_gfx950, radix_select_chunks(width)
+        extra = {"DUMP": live_widths is not None or chunks * _RADIX_BLOCK != width}
+    kernel[(queries,)](
+        logits,
+        logits if candidates is None else candidates,
+        logits if live_widths is None else live_widths,
+        row_out,
+        row_lens,
+        logits.stride(0),
+        0 if candidates is None else candidates.stride(0),
+        row_out.stride(0),
+        0 if live_widths is None else live_widths.stride(0),
+        width,
+        topk,
+        min(take, width),
+        TOPK=max(512, triton.next_power_of_2(topk)),
+        CHUNKS=chunks,
+        HAS_CANDIDATES=candidates is not None,
+        HAS_LIMITS=live_widths is not None,
+        RADIX_BITS=_SELECT_RADIX_BITS,
+        NUM_WARPS=_RADIX_WARPS,
+        VEC=width % 4 == 0,
+        num_warps=_RADIX_WARPS,
+        **extra,
     )
 
 

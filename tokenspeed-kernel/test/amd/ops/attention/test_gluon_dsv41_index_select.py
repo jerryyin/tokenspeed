@@ -284,3 +284,201 @@ def test_select_rejects_layouts_the_kernel_would_misaddress():
         args.update(bad)
         with pytest.raises(ValueError):
             launch(**args)
+
+
+def _order_keys(logits):
+    """The selectors' FP32 order key as int64 (larger value, larger key; -0.0
+    below +0.0), -1 for columns that are not finite-or-+inf (-inf, NaN)."""
+    bits = logits.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    key = torch.where(bits >= 2**31, 0xFFFFFFFF - bits, bits + 2**31)
+    return torch.where(logits > -torch.inf, key, -1)
+
+
+def _exact_select(logits, candidates, live_widths, topk, take=None):
+    """The served select's selections, exactly: each row's K = min(take,
+    finite count) largest finite logits by the order key, boundary ties to the
+    lowest columns; their ids (columns, or candidate rows) ascending, then -1;
+    and K."""
+    queries, width = logits.shape
+    take = topk if take is None else take
+    key = _order_keys(logits)
+    if live_widths is not None:
+        columns = torch.arange(width, device=DEVICE)
+        key = key.masked_fill(columns[None] >= live_widths[:, None].long(), -1)
+    k = min(take, width)
+    # A stable descending sort keeps equal keys in column order.
+    order = torch.sort(key, dim=1, descending=True, stable=True).indices[:, :k]
+    count = torch.clamp((key >= 0).sum(dim=1), max=k)
+    valid = torch.arange(k, device=DEVICE)[None] < count[:, None]
+    ids = order.long()
+    if candidates is not None:
+        ids = candidates.gather(1, ids // 8).long() * 8 + ids % 8
+    ids = torch.where(valid, ids, torch.iinfo(torch.int64).max).sort(dim=1).values
+    ids = ids.masked_fill(ids == torch.iinfo(torch.int64).max, -1)
+    rows = torch.full((queries, topk), -1, dtype=torch.int32, device=DEVICE)
+    rows[:, :k] = ids.to(torch.int32)
+    return rows, count.to(torch.int32)
+
+
+def _adversarial_logits(queries, width, generator, kind):
+    """Rows whose top-k boundary the radix digits find hard: ``levels`` (few
+    distinct values: long runs of equal keys), ``digits`` (keys sharing their
+    top 11 or 22 bits, so the second and third digits decide), ``zeros``
+    (+0.0 and -0.0 ties), ``specials`` (NaN, +inf, -inf among finite values),
+    ``constant`` (one value: every pick is a boundary tie), ``sparse`` (fewer
+    finite columns than the picks)."""
+    x = torch.randn(queries, width, device=DEVICE, generator=generator)
+    if kind == "levels":
+        x = (x * 2).round()
+    elif kind == "digits":
+        base = torch.tensor(1.5, device=DEVICE).view(torch.int32)
+        low = torch.randint(
+            0, 1 << 12, (queries, width), device=DEVICE, generator=generator
+        )
+        x = (base + low.to(torch.int32)).view(torch.float32)
+        # Every fourth row spreads its keys over the second digit too.
+        x[::4] = (base + (low[::4].to(torch.int32) << 10)).view(torch.float32)
+    elif kind == "zeros":
+        sign = torch.rand(queries, width, device=DEVICE, generator=generator) < 0.5
+        x = torch.where(sign, -0.0, 0.0)
+        x[:, ::7] = 1.0
+    elif kind == "specials":
+        r = torch.rand(queries, width, device=DEVICE, generator=generator)
+        x = torch.where(r < 0.02, torch.nan, x)
+        x = torch.where((r >= 0.02) & (r < 0.025), torch.inf, x)
+        x = torch.where((r >= 0.025) & (r < 0.2), -torch.inf, x)
+        x = torch.where((r >= 0.2) & (r < 0.21), -torch.nan, x)
+    elif kind == "constant":
+        x = torch.full((queries, width), 0.25, device=DEVICE)
+    elif kind == "sparse":
+        r = torch.rand(queries, width, device=DEVICE, generator=generator)
+        x = torch.where(r < 300 / width, x, -torch.inf)
+    return x
+
+
+def _radix(monkeypatch, mode, reg_chunks):
+    monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", mode)
+    monkeypatch.setattr(gfx950_indexer, "_RADIX_REG_CHUNKS", reg_chunks)
+
+
+_RADIX_WIDTHS = [64, 1000, 4096, 4097, 12288, 16384, 16385, 20480, 36864]
+_RADIX_KINDS = ["random", "levels", "digits", "zeros", "specials", "constant", "sparse"]
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
+@pytest.mark.parametrize("width", _RADIX_WIDTHS)
+@pytest.mark.parametrize("kind", _RADIX_KINDS)
+@pytest.mark.parametrize("keys", ["regs", "lds"])
+def test_radix_select_is_the_two_pass_selection(monkeypatch, width, kind, keys):
+    """Both one-read radix selects (register and LDS keys) write exactly the
+    two-pass select's rows and lengths, and both are the exact rule
+    (_exact_select), on adversarial boundaries and live widths."""
+    reg_chunks = 4 if keys == "regs" else 0
+    _radix(monkeypatch, "1", reg_chunks)
+    kernel = gfx950_indexer.radix_select_kernel(64, width)
+    if keys == "regs" and kernel != "regs":
+        pytest.skip("rows this wide keep their keys in LDS")
+    assert kernel == keys
+    generator = torch.Generator(device=DEVICE).manual_seed(width * 31 + len(kind))
+    queries = 64
+    logits = _adversarial_logits(queries, width, generator, kind)
+    visible = torch.randint(
+        0, width + 1, (queries,), device=DEVICE, generator=generator
+    )
+    visible[0], visible[1], visible[2] = width, 0, min(width, 511)
+    visible = visible.to(torch.int32)
+    for live in (None, visible):
+        rows, lens = _select(launch_select, logits, None, 512, live)
+        _radix(monkeypatch, "0", reg_chunks)
+        old_rows, old_lens = _select(launch_select, logits, None, 512, live)
+        _radix(monkeypatch, "1", reg_chunks)
+        ref_rows, ref_lens = _exact_select(logits, None, live, 512)
+        assert torch.equal(old_lens, ref_lens) and torch.equal(old_rows, ref_rows)
+        assert torch.equal(lens, old_lens)
+        assert torch.equal(rows, old_rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
+@pytest.mark.parametrize("candidates", ["ordered", "shuffled"])
+@pytest.mark.parametrize("kind", ["random", "levels", "constant"])
+@pytest.mark.parametrize("keys", ["regs", "lds"])
+def test_radix_select_candidates_and_take(monkeypatch, candidates, kind, keys):
+    """Candidate consumers (16,384 candidate columns, ids through their
+    blocks, sorted) and the source's block select (take below topk, 2,048
+    picks) select as the two-pass select does."""
+    _radix(monkeypatch, "1", 4 if keys == "regs" else 0)
+    generator = torch.Generator(device=DEVICE).manual_seed(11 + len(kind))
+    queries, width = 48, 16384
+    logits = _adversarial_logits(queries, width, generator, kind)
+    blocks = _candidates(queries, width, candidates == "ordered", generator)
+    rows, lens = _select(launch_select, logits, blocks, 512)
+    _radix(monkeypatch, "0", 4)
+    old_rows, old_lens = _select(launch_select, logits, blocks, 512)
+    ref_rows, ref_lens = _exact_select(logits, blocks, None, 512)
+    assert torch.equal(old_rows, ref_rows) and torch.equal(old_lens, ref_lens)
+    assert torch.equal(lens, old_lens) and torch.equal(rows, old_rows)
+    # The block select's call: 2,048 picks a row, take below the capacity.
+    width = 8192
+    logits = _adversarial_logits(queries, width, generator, kind)
+    visible = torch.randint(
+        0, width + 1, (queries,), device=DEVICE, generator=generator
+    )
+    visible = visible.to(torch.int32)
+    out = {}
+    for mode in ("1", "0"):
+        _radix(monkeypatch, mode, 4 if keys == "regs" else 0)
+        r = torch.empty(queries, 2048, dtype=torch.int32, device=DEVICE)
+        n = torch.empty(queries, dtype=torch.int32, device=DEVICE)
+        launch_select(logits, None, visible, 2048, r, n, take=1500)
+        out[mode] = (r, n)
+    ref_rows, ref_lens = _exact_select(logits, None, visible, 2048, take=1500)
+    assert torch.equal(out["0"][0], ref_rows) and torch.equal(out["0"][1], ref_lens)
+    assert torch.equal(out["1"][0], out["0"][0]) and torch.equal(
+        out["1"][1], out["0"][1]
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
+def test_radix_select_window_rows(monkeypatch):
+    """A prefill window's call: 288+ rows, live widths growing with the row,
+    taken by the radix select when forced (=1; the default keeps the two-pass
+    select there), selects as the two-pass select does."""
+    _radix(monkeypatch, "1", 4)
+    generator = torch.Generator(device=DEVICE).manual_seed(12)
+    for queries, width in ((288, 12288), (1024, 20480), (512, 36864)):
+        assert gfx950_indexer.radix_select_acts(queries, width)
+        logits = torch.randn(queries, width, device=DEVICE, generator=generator)
+        visible = torch.linspace(width // 2, width, queries, device=DEVICE).to(
+            torch.int32
+        )
+        rows, lens = _select(launch_select, logits, None, 512, visible)
+        _radix(monkeypatch, "0", 4)
+        old_rows, old_lens = _select(launch_select, logits, None, 512, visible)
+        _radix(monkeypatch, "1", 4)
+        assert torch.equal(lens, old_lens) and torch.equal(rows, old_rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
+def test_radix_select_route(monkeypatch):
+    """Which select an unsplit call takes: by default (auto) the radix select
+    for 288+ rows of candidates or more than 512 picks while its keys fit
+    (registers to 16,384 columns, LDS to 36,864; with candidates to 32,768,
+    or 28,672 at 2,048 picks), else the two-pass select; =1 for every call
+    whose keys fit."""
+    k = gfx950_indexer.radix_select_kernel
+    _radix(monkeypatch, "auto", 4)
+    assert k(8192, 12288) is None and k(8192, 36864) is None
+    assert k(287, 16384, 512, True) is None and k(288, 16384, 512, True) == "regs"
+    assert k(540, 16384, 512, True) == "regs" and k(8192, 8192, 2048) == "regs"
+    assert k(8192, 36864, 2048) == "lds" and k(8192, 36865, 2048) is None
+    assert k(8192, 36864, 512, True) is None and k(8192, 32768, 512, True) == "lds"
+    assert k(8192, 32768, 2048, True) is None and k(8192, 28672, 2048, True) == "lds"
+    _radix(monkeypatch, "1", 4)
+    assert k(288, 12288) == "regs" and k(8192, 16385) == "lds"
+    assert k(8192, 36864) == "lds" and k(8192, 36865) is None
+    _radix(monkeypatch, "1", 4)
+    assert k(1, 64) == "regs"
+    _radix(monkeypatch, "1", 0)
+    assert k(1, 64) == "lds"
+    _radix(monkeypatch, "0", 4)
+    assert k(8192, 12288) is None
