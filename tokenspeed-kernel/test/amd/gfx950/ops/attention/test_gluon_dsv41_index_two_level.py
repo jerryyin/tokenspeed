@@ -306,6 +306,31 @@ def test_fused_select_is_exact(ratio, shape):
     print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
 
 
+def test_prefill_windows_take_eight_waves():
+    """two_level_warps: a prefill window's shared page-table row (stride 0)
+    takes _PREFILL_WARPS (8) waves a row, per-row tables (decode, verify)
+    _WARPS (16)."""
+    m = _mod()
+    per_row = torch.zeros((4, 3), dtype=torch.int32)
+    shared = torch.zeros((1, 3), dtype=torch.int32).expand(4, 3)
+    assert m.two_level_warps(shared) == m._PREFILL_WARPS == 8
+    assert m.two_level_warps(per_row) == m._WARPS == 16
+    assert m.two_level_warps(per_row[:1]) == m._WARPS
+
+
+@pytest.mark.parametrize("shape", ["small", "long"])
+@pytest.mark.parametrize("ratio", [2, 1])
+def test_fused_select_is_exact_at_eight_waves(ratio, shape, monkeypatch):
+    """The fused select at 8 waves a row (prefill windows' default) is the
+    exact torch top-512 of the walk's logits, resident and streamed rows."""
+    _gpu()
+    monkeypatch.setenv("TOKENSPEED_TWO_LEVEL_WARPS", "8")
+    w = _walk_tests()
+    contexts = _SMALL if shape == "small" else _LONG
+    x = w.make_inputs(contexts, ratio, "full" if ratio == 2 else "full_candidates")
+    print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
+
+
 # Visible keys around the short-row limits (512 = topk; 8,192 = one resident
 # chunk and the candidate source's limit; 16,384 = two streamed chunks, the
 # largest SHORT), as contexts: ratio 2 sees (position + 1) // 2 keys.
