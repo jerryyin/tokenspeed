@@ -216,6 +216,71 @@ def test_tile_table_serves_every_decode_row(m):
     assert config == grouped._GROUPED_DECODE_CONFIGS[(GROUPS, N, K)][grouped._bucket(m)]
 
 
+def _warmup_counts(max_tokens: int) -> list[int]:
+    """The row counts warmup_fp8_projections launches the gfx950 grouped
+    projection at: each of the grouped kernel's M buckets (clipped to
+    max_tokens), largest first, and max_tokens itself above the last."""
+    counts = sorted({min(b, max_tokens) for b in grouped.GROUPED_M_BUCKETS})[::-1]
+    return ([max_tokens] if max_tokens > grouped.GROUPED_M_BUCKETS[-1] else []) + counts
+
+
+@pytest.mark.parametrize("max_tokens", [6, 600, 1024, 8192])
+def test_warmup_launches_each_grouped_bucket(monkeypatch, max_tokens):
+    """warmup_fp8_projections warms the grouped projection, BF16 and
+    quantized, at one row count per bucket of the grouped kernel's table
+    (grouped.GROUPED_M_BUCKETS, the decode kernel's buckets) and at
+    max_tokens above them (the large-tile kernel), largest first. The
+    launches are recorded, not run."""
+    ops_gemm = importlib.import_module("tokenspeed_kernel.ops.gemm")
+    launched = []
+
+    def record(form):
+        def launch(x, *args, **kwargs):
+            launched.append((form, x.shape[0]))
+            return x
+
+        return launch
+
+    monkeypatch.setattr(ops_gemm, "grouped_fp8_projection", record("bf16"))
+    monkeypatch.setattr(ops_gemm, "grouped_fp8_projection_quantize_fp8", record("fp8"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    weight = torch.empty((2, 32, 64), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((2, 32, 2), dtype=torch.uint8)
+    ops_gemm.warmup_fp8_projections(weight, scales, None, None, max_tokens)
+    counts = _warmup_counts(max_tokens)
+    assert launched == [(form, m) for m in counts for form in ("bf16", "fp8")]
+    assert grouped.GROUPED_M_BUCKETS == decode.DECODE_M_BUCKETS
+
+
+@requires_gpu
+@torch.inference_mode()
+def test_warmup_runs_each_grouped_bucket_on_the_device(monkeypatch, switch):
+    """warmup_fp8_projections on DeepSeek V4.1's wo_a (8 x 1024 x 4096 with
+    its prepared scales, the switch at its default) launches the gfx950
+    grouped kernels, BF16 and quantized, at each bucket's row count and at
+    max_tokens, and they run."""
+    ops_gemm = importlib.import_module("tokenspeed_kernel.ops.gemm")
+    from tokenspeed_kernel.ops.gemm import prepare_grouped_fp8_projection
+
+    switch(None)
+    launched = []
+    for name in ("grouped_fp8_projection", "grouped_fp8_projection_quantize_fp8"):
+        real = getattr(ops_gemm, name)
+
+        def launch(x, *args, _real=real, _name=name, **kwargs):
+            launched.append((_name, x.shape[0]))
+            return _real(x, *args, **kwargs)
+
+        monkeypatch.setattr(ops_gemm, name, launch)
+    _, _, w, ws = checkpoint_operands(1, "cuda")
+    prepared = prepare_grouped_fp8_projection(w, ws, GROUPS)
+    assert prepared is not None
+    ops_gemm.warmup_fp8_projections(w.view(GROUPS, N, K), prepared, None, None, 2048)
+    torch.cuda.synchronize()
+    names = ("grouped_fp8_projection", "grouped_fp8_projection_quantize_fp8")
+    assert launched == [(name, m) for m in _warmup_counts(2048) for name in names]
+
+
 @pytest.mark.parametrize("m", [1025, 22408, 31083, 32768])
 def test_rows_past_1024_take_the_large_tile_kernel(m):
     assert grouped.grouped_decode_config(m, GROUPS, N, K) is None

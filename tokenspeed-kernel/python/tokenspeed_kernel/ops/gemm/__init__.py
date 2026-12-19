@@ -2250,11 +2250,16 @@ def warmup_fp8_projections(
     if grouped_weight_scales.dtype == torch.uint8:
         # gfx950: token-major codes and canonical uint8 scales, as
         # quantize_fp8's token-group rows give them. The grouped kernel
-        # compiles one binary per tile configuration (an M bucket up to 1,024
-        # rows, the large-tile kernel above): warm both output forms there.
-        buckets = (16, 32, 64, 128, 256, 512, 768, 1024)
-        counts = sorted({min(count, max_tokens) for count in buckets}, reverse=True)
-        if max_tokens > 1024:
+        # compiles one binary per tile configuration (an M bucket up to its
+        # last, the large-tile kernel above): warm both output forms there.
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.grouped import (
+            GROUPED_M_BUCKETS,
+        )
+
+        counts = sorted(
+            {min(count, max_tokens) for count in GROUPED_M_BUCKETS}, reverse=True
+        )
+        if max_tokens > GROUPED_M_BUCKETS[-1]:
             counts.insert(0, max_tokens)
         for tokens in counts:
             x = torch.zeros(
