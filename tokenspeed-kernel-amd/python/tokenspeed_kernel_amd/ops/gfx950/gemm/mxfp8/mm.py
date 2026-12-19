@@ -2708,23 +2708,21 @@ def supports_native_tile(block_m: int, block_n: int) -> bool:
 # the 256 CUs or split K 3-4 ways. Swept on MI355X under HIP graph replay
 # after the benchmark's 256 MiB cache clear (gfx950-dsv41-dep8-dense suite,
 # decode_config / large_tile_config sweep cases); each range is faster than
-# the derived policy at every row measured in it.
+# the derived policy at every row measured in it. A range holds only rows mm
+# serves with this kernel: where the decode kernel's buckets cover a shape
+# (decode._DECODE_CONFIGS: wq_a_wkv at 1-1,024 rows, wo_b at 513-768, DSpark
+# context_wkv at 769-1,024) it wins by registry priority, so no entry lists
+# those rows.
 _NATIVE_TUNED_CONFIGS: dict[
     tuple[int, int], tuple[tuple[int, int, _NativeLaunchConfig], ...]
 ] = {
-    # wq_a_wkv (fused q_a and kv). Up to 512 rows the decode kernel serves it.
-    (1792, 5120): (
-        (513, 768, _NativeLaunchConfig(128, 256, 5)),
-        (769, 1024, _NativeLaunchConfig(128, 256, 4)),
-    ),
     # wq_b: 128-row tiles split the 1.5-wave 256x256 grid above 512 rows;
     # from 769 rows the 256x256 grid is faster again.
     (32768, 1280): ((513, 768, _NativeLaunchConfig(128, 256, 1)),),
-    # wo_b.
+    # wo_b (513-768 rows: the decode kernel).
     (5120, 8192): (
         (257, 384, _NativeLaunchConfig(128, 256, 4)),
         (385, 512, _NativeLaunchConfig(128, 256, 3)),
-        (513, 768, _NativeLaunchConfig(128, 256, 2)),
         (769, 1024, _NativeLaunchConfig(128, 256, 1)),
     ),
     # Indexer wq_b. Up to 512 rows the decode kernel serves it.
@@ -2741,10 +2739,11 @@ _NATIVE_TUNED_CONFIGS: dict[
     # 128x256 at every row (SHARED_DOWN_BESIDE_PETIT_RULE, below): faster
     # alone, the 128x64 and 128x128 tiles are slower beside Gluon Petit.
     (5120, 2304): ((513, 1024, _NativeLaunchConfig(128, 256, 1)),),
-    # DSpark context_wkv. Up to 512 rows the decode kernel serves it.
+    # DSpark context_wkv. Up to 512 and at 769-1,024 rows the decode kernel
+    # serves it.
     (1536, 5120): (
         (513, 640, _NativeLaunchConfig(128, 64, 2)),
-        (641, 1024, _NativeLaunchConfig(128, 256, 5)),
+        (641, 768, _NativeLaunchConfig(128, 256, 5)),
     ),
     # Engram wkv: from 641 rows the 256x256 grid is as fast.
     (25600, 6144): ((513, 640, _NativeLaunchConfig(128, 256, 1)),),
