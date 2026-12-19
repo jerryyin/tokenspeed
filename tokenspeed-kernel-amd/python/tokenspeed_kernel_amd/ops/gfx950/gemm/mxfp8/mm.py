@@ -65,6 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
     supports_preshuffled_mxfp8_weight,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.psh_tile import (
+    PshTileConfig,
     launch_gluon_mm_mxfp8_psh_gfx950,
     psh_tile_operands_aligned,
     supports_psh_tile_shape,
@@ -2667,31 +2668,53 @@ def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
 
 
 # Rows (inclusive) where a preshuffled weight runs the four-wave 128x256
-# tile (psh_tile.py) instead of the 256x256 tile, keyed by (N, K): DeepSeek
-# V4.1 Flash's DEP8 dense projections at Mix-pass rows.
-_PSH_TILE_ROWS: dict[tuple[int, int], tuple[int, int]] = {
-    (1792, 5120): (8192, 32768),
-    (32768, 1280): (8192, 32768),
-    (5120, 8192): (8192, 32768),
-    (4096, 1280): (8192, 32768),
-    (25600, 6144): (8192, 32768),
-    (4608, 5120): (8192, 32768),
-    (5120, 2304): (8192, 32768),
-    (1536, 5120): (8192, 32768),
-    (5120, 15360): (8192, 32768),
+# tile (psh_tile.py) instead of the 256x256 tile, and its launch, keyed by
+# (N, K): DeepSeek V4.1 Flash's DEP8 projections at Mix-pass rows where it
+# measured no worse (MI355X, r5-mixgemm).
+# - The K = 1,280 projections, alone on the main stream (Mix-row suite,
+#   eager, 256 MiB cleared before every sample, 5 interleaved repetitions):
+#   at 8,192 / 16,384 / 22,408 / 32,768 rows wq_b 445.6 / 813.0 / 982.5 /
+#   1,580.8 us on the 256x256 tile, 402.4 / 773.3 / 969.6 / 1,507.5 with
+#   rows grouped by 4; the indexer's wq_b 49.8 / 96.5 / 131.8 / 192.8 us,
+#   46.2 / 94.1 / 122.9 / 186.7 with two stages.
+# - The shared expert's gate_up and down, forked beside Gluon Petit's MoE
+#   (SHARED_DOWN_BESIDE_PETIT_RULE): alone they are 7-17 % slower on this
+#   tile, but a Petit layer call at EP8 with the shared expert forked
+#   (petit_layer.py, eager, 8,192 / 16,384 rows a GPU) took 4.715 / 8.630
+#   ms with the 256x256 tile and 4.563 / 8.109 ms with this one (inferred:
+#   a CU the persistent MoE kernels share fits a 54 KiB four-wave
+#   workgroup sooner than the 256x256 tile's 137 KiB one).
+# The other long-K projections (wq_a_wkv, wo_b, Engram wkv; K 5,120-8,192)
+# run alone and measured 3-23 % slower here (each wave loading its own B
+# puts 1.5 times the 256x256 tile's vector-memory traffic on a K step), so
+# they keep the 256x256 tile.
+_PSH_TILE_ROWS: dict[tuple[int, int], tuple[tuple[int, int, PshTileConfig], ...]] = {
+    # wq_b.
+    (32768, 1280): ((8192, 32768, PshTileConfig(group_size_m=4, num_buffers=3)),),
+    # The indexer's wq_b.
+    (4096, 1280): ((8192, 32768, PshTileConfig(group_size_m=8, num_buffers=2)),),
+    # The shared expert's gate_up and down (beside the MoE).
+    (4608, 5120): ((8192, 32768, PshTileConfig(group_size_m=8, num_buffers=3)),),
+    (5120, 2304): ((8192, 32768, PshTileConfig(group_size_m=8, num_buffers=3)),),
 }
+
+
+def psh_tile_config(m: int, n: int, k: int) -> PshTileConfig | None:
+    """The four-wave 128x256 tile's launch for a preshuffled ``[n, k]``
+    weight at ``m`` rows, or None where the 256x256 tile runs
+    (``_PSH_TILE_ROWS``, ``MXFP8_PSH_TILE``)."""
+    if not MXFP8_PSH_TILE or not supports_psh_tile_shape(m, n, k):
+        return None
+    for first_m, last_m, config in _PSH_TILE_ROWS.get((n, k), ()):
+        if first_m <= m <= last_m:
+            return config
+    return None
 
 
 def psh_tile_selected(m: int, n: int, k: int) -> bool:
     """Whether a preshuffled ``[n, k]`` weight at ``m`` rows runs the
-    four-wave 128x256 tile (``_PSH_TILE_ROWS``, ``MXFP8_PSH_TILE``)."""
-    rows = _PSH_TILE_ROWS.get((n, k))
-    return (
-        MXFP8_PSH_TILE
-        and rows is not None
-        and rows[0] <= m <= rows[1]
-        and supports_psh_tile_shape(m, n, k)
-    )
+    four-wave 128x256 tile."""
+    return psh_tile_config(m, n, k) is not None
 
 
 def _validate_scale(name: str, scale: torch.Tensor, rows: int, k: int) -> None:
@@ -2967,14 +2990,16 @@ def launch_gluon_mm_mxfp8_gfx950(
                 "unit inner stride"
             )
 
+    psh_config = psh_tile_config(m, n, k) if b_preshuffled else None
     if (
-        b_preshuffled
-        and psh_tile_selected(m, n, k)
+        psh_config is not None
         and psh_tile_operands_aligned(A_scales, B_scales)
         and A.stride(0) % 16 == 0
         and A.data_ptr() % 16 == 0
     ):
-        launch_gluon_mm_mxfp8_psh_gfx950(A, B, A_scales, B_scales, output)
+        launch_gluon_mm_mxfp8_psh_gfx950(
+            A, B, A_scales, B_scales, output, config=psh_config
+        )
         if alpha is not None:
             output.mul_(alpha.to(device=output.device, dtype=output.dtype))
         return output

@@ -126,12 +126,25 @@ MIX_SHAPES = [
 
 
 @pytest.mark.parametrize("n,k", MIX_SHAPES)
-def test_psh_tile_fits_two_workgroups_a_cu(monkeypatch, n, k):
+@pytest.mark.parametrize(
+    "config",
+    [
+        psh_tile.PshTileConfig(),
+        psh_tile.PshTileConfig(group_size_m=4, num_buffers=3),
+        psh_tile.PshTileConfig(group_size_m=8, num_buffers=2),
+    ],
+)
+def test_psh_tile_fits_two_workgroups_a_cu(monkeypatch, n, k, config):
+    # Every DEP8 shape at a Mix row (the selected ones and, installed here,
+    # the others) and the selection's launches.
+    monkeypatch.setitem(mm._PSH_TILE_ROWS, (n, k), ((22408, 22408, config),))
     compiled = _launch(monkeypatch, 22408, n, k)
     assert set(compiled) == {"psh"}
     kernel, grid, kwargs = compiled["psh"]
     assert grid == ((22408 + 127) // 128 * (n // 256),)
     assert kwargs["num_warps"] == 4 and kwargs["waves_per_eu"] == 2
+    assert kwargs["GROUP_SIZE_M"] == config.group_size_m
+    assert kwargs["NUM_BUFFERS"] == config.num_buffers
     amdgcn = kernel.asm["amdgcn"]
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in amdgcn
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" not in amdgcn
@@ -142,26 +155,42 @@ def test_psh_tile_fits_two_workgroups_a_cu(monkeypatch, n, k):
     # a wave (no AGPRs), and two workgroups' LDS.
     assert _field(amdgcn, ".vgpr_count:") <= 256
     assert 2 * kernel.metadata.shared <= CU_LDS_BYTES
-    # B loads straight into registers: no B tile in LDS (A's three 16 KiB
-    # stages and the scale stages only).
-    assert kernel.metadata.shared < 3 * 16 * 1024 + 8 * 1024
+    # B loads straight into registers: no B tile in LDS (A's 16 KiB stages
+    # and the scale stages only).
+    assert kernel.metadata.shared < config.num_buffers * (16 + 3) * 1024
 
 
 @pytest.mark.parametrize(
-    "m,n,k,preshuffled,expected",
+    "m,n,k,preshuffled,expected,config",
     [
         # The row-major weight keeps the 256x256 tile.
-        (22408, 32768, 1280, False, "large"),
-        # Below the selected rows, and a shape outside the table.
-        (8191, 32768, 1280, True, "large"),
-        (22408, 1152, 5120, True, "large"),
-        (8192, 32768, 1280, True, "psh"),
-        (32768, 5120, 8192, True, "psh"),
+        (22408, 32768, 1280, False, "large", None),
+        # Below the selected rows, and shapes outside the table (the long-K
+        # projections that run alone keep the 256x256 tile).
+        (8191, 32768, 1280, True, "large", None),
+        (22408, 1152, 5120, True, "large", None),
+        (22408, 5120, 8192, True, "large", None),
+        (22408, 1792, 5120, True, "large", None),
+        (22408, 25600, 6144, True, "large", None),
+        (22408, 1536, 5120, True, "large", None),
+        (22408, 5120, 15360, True, "large", None),
+        # The shared expert's gate_up and down (beside the MoE).
+        (8192, 4608, 5120, True, "psh", (8, 3)),
+        (32768, 5120, 2304, True, "psh", (8, 3)),
+        # wq_b and the indexer's wq_b at Mix rows: their launches.
+        (8192, 32768, 1280, True, "psh", (4, 3)),
+        (32768, 32768, 1280, True, "psh", (4, 3)),
+        (8192, 4096, 1280, True, "psh", (8, 2)),
+        (22408, 4096, 1280, True, "psh", (8, 2)),
+        (32768, 4096, 1280, True, "psh", (8, 2)),
     ],
 )
-def test_psh_tile_selection(monkeypatch, m, n, k, preshuffled, expected):
+def test_psh_tile_selection(monkeypatch, m, n, k, preshuffled, expected, config):
     compiled = _launch(monkeypatch, m, n, k, b_preshuffled=preshuffled)
     assert set(compiled) == {expected}
+    if config is not None:
+        kwargs = compiled["psh"][2]
+        assert (kwargs["GROUP_SIZE_M"], kwargs["NUM_BUFFERS"]) == config
 
 
 def test_psh_tile_switch_off_keeps_the_256x256_tile(monkeypatch):

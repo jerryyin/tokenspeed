@@ -109,14 +109,20 @@ MIX_SHAPES = [
 ]
 
 
+# Where mm selects the tile at Mix rows: wq_b, the indexer's wq_b and the
+# shared expert's gate_up and down.
+SELECTED_SHAPES = {(32768, 1280), (4096, 1280), (4608, 5120), (5120, 2304)}
+
+
 @pytest.mark.parametrize("m", [8192, 16384, 22408, 32768])
 @pytest.mark.parametrize("n,k", MIX_SHAPES)
 def test_psh_tile_is_bitwise_the_served_256x256_tile(m: int, n: int, k: int) -> None:
-    # The launcher selects the 128x256 tile for a preshuffled weight at these
-    # rows; its output is bitwise the served 256x256 tile's on the row-major
-    # weight and on the preshuffled one (MXFP8_PSH_TILE off).
+    # The tile's output is bitwise the served 256x256 tile's on the row-major
+    # weight at every DEP8 shape and Mix row, with the default launch and
+    # with the launch mm selects; where mm selects the tile (wq_b, the
+    # indexer's wq_b, the shared expert), through mm too, and the 256x256 tile on the
+    # preshuffled weight (MXFP8_PSH_TILE off) as well.
     assert mxfp8_mm._native_launch_config(m, n, k) == (256, 256, 1)
-    assert mxfp8_mm.psh_tile_selected(m, n, k)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     expected = launch_gluon_mm_mxfp8_gfx950(
@@ -124,6 +130,19 @@ def test_psh_tile_is_bitwise_the_served_256x256_tile(m: int, n: int, k: int) -> 
     )
     b_psh = preshuffle_mxfp8_weight_gfx950(b)
     del b
+    out = torch.empty_like(expected)
+    psh_tile.launch_gluon_mm_mxfp8_psh_gfx950(a, b_psh, a_scales, b_scales, out)
+    _bitwise(out, expected)
+    config = mxfp8_mm.psh_tile_config(m, n, k)
+    assert (config is not None) == ((n, k) in SELECTED_SHAPES)
+    if config is None:
+        return
+    out.fill_(0)
+    psh_tile.launch_gluon_mm_mxfp8_psh_gfx950(
+        a, b_psh, a_scales, b_scales, out, config=config
+    )
+    _bitwise(out, expected)
+    del out
     actual = launch_gluon_mm_mxfp8_gfx950(
         a, b_psh, a_scales, b_scales, torch.bfloat16, b_preshuffled=True, **kwargs
     )
@@ -137,6 +156,28 @@ def test_psh_tile_is_bitwise_the_served_256x256_tile(m: int, n: int, k: int) -> 
     finally:
         mxfp8_mm.MXFP8_PSH_TILE = True
     _bitwise(old, expected)
+
+
+@pytest.mark.parametrize(
+    "group_size_m,num_buffers", [(1, 2), (4, 2), (4, 3), (8, 2), (16, 3), (8, 4)]
+)
+def test_psh_tile_launches_are_bitwise_alike(
+    monkeypatch, group_size_m: int, num_buffers: int
+) -> None:
+    # Row grouping and stages move no MFMA: every launch gives the same bits.
+    m, n, k = 8200, 4096, 1280
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    expected = _served_256x256(monkeypatch, a, b, a_scales, b_scales)
+    out = torch.empty_like(expected)
+    psh_tile.launch_gluon_mm_mxfp8_psh_gfx950(
+        a,
+        preshuffle_mxfp8_weight_gfx950(b),
+        a_scales,
+        b_scales,
+        out,
+        config=psh_tile.PshTileConfig(group_size_m, num_buffers),
+    )
+    _bitwise(out, expected)
 
 
 @pytest.mark.parametrize(
@@ -172,7 +213,7 @@ def test_psh_tile_edges_are_bitwise_the_256x256_tile(
 
 
 def test_psh_tile_applies_alpha_after_the_gemm() -> None:
-    m, n, k = 8192, 1792, 5120
+    m, n, k = 8192, 4096, 1280
     a, b, a_scales, b_scales = _inputs(m, n, k)
     alpha = torch.tensor(0.5, device="cuda")
     kwargs = dict(block_size=[1, 32], out=None)
@@ -195,7 +236,7 @@ def test_psh_tile_applies_alpha_after_the_gemm() -> None:
 def test_psh_tile_keeps_256x256_for_unaligned_scales(monkeypatch) -> None:
     # Scale rows that are not dword aligned cannot take the tile's dword
     # copies: the launcher keeps the 256x256 tile (bitwise anyway).
-    m, n, k = 8192, 1792, 5120
+    m, n, k = 8192, 4096, 1280
     a, b, a_scales, b_scales = _inputs(m, n, k)
     padded = torch.empty((m, k // 32 + 1), device="cuda", dtype=torch.uint8)
     padded[:, : k // 32] = a_scales

@@ -49,6 +49,8 @@ rows its neighbor also writes, with the same values).
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
@@ -65,10 +67,25 @@ PSH_NUM_WARPS = 4
 # Two workgroups a CU: two waves a SIMD, at most 256 VGPRs a wave.
 PSH_WAVES_PER_EU = 2
 # Stages of A and its scales in LDS; B's register ring holds the stages in
-# flight (PSH_NUM_BUFFERS - 1 K tiles of a wave's B operand).
+# flight (PSH_NUM_BUFFERS - 1 K tiles of a wave's B operand). The default
+# launch; mm's selection names its own per shape (PshTileConfig).
 PSH_NUM_BUFFERS = 3
 PSH_NUM_XCDS = 8
 PSH_GROUP_SIZE_M = 8
+# The fewest stages the ring takes (two: one K tile of B in flight).
+PSH_MIN_BUFFERS = 2
+
+
+class PshTileConfig(NamedTuple):
+    """A launch of the 128x256 tile: row tiles grouped over all column tiles
+    (``GROUP_SIZE_M``) and LDS stages of A (``NUM_BUFFERS``; B's register
+    ring holds ``num_buffers - 1`` K tiles). Neither changes the MFMAs, so
+    every config's output is the same bits."""
+
+    group_size_m: int = PSH_GROUP_SIZE_M
+    num_buffers: int = PSH_NUM_BUFFERS
+
+
 PSH_SCALE_GROUP = 32
 
 
@@ -527,6 +544,7 @@ def launch_gluon_mm_mxfp8_psh_gfx950(
     out: torch.Tensor,
     *,
     b_preshuffled: bool = True,
+    config: PshTileConfig = PshTileConfig(),
 ) -> torch.Tensor:
     """``out = A @ B.T`` with UE8M0 K32 scales on the preshuffled ``B``.
 
@@ -534,7 +552,10 @@ def launch_gluon_mm_mxfp8_psh_gfx950(
     operands, scales and output; this checks the tile's own conditions.
     ``b_preshuffled`` False reads a row-major ``B`` (the kernel's
     measurement form; ``mm`` selects the tile for a preshuffled weight only).
+    ``config`` is the launch's row grouping and stages.
     """
+    if config.num_buffers < PSH_MIN_BUFFERS or config.group_size_m < 1:
+        raise ValueError(f"invalid 128x256 preshuffled MXFP8 tile config {config}")
     m, k = A.shape
     n = B.shape[0]
     if not supports_psh_tile_shape(m, n, k):
@@ -567,9 +588,9 @@ def launch_gluon_mm_mxfp8_psh_gfx950(
         BLOCK_M=PSH_BLOCK_M,
         BLOCK_N=PSH_BLOCK_N,
         BLOCK_K=PSH_BLOCK_K,
-        NUM_BUFFERS=PSH_NUM_BUFFERS,
+        NUM_BUFFERS=config.num_buffers,
         NUM_XCDS=PSH_NUM_XCDS,
-        GROUP_SIZE_M=PSH_GROUP_SIZE_M,
+        GROUP_SIZE_M=config.group_size_m,
         B_PRESHUFFLED=b_preshuffled,
         num_warps=PSH_NUM_WARPS,
         waves_per_eu=PSH_WAVES_PER_EU,
@@ -579,6 +600,7 @@ def launch_gluon_mm_mxfp8_psh_gfx950(
 
 
 __all__ = [
+    "PshTileConfig",
     "PSH_BLOCK_M",
     "PSH_BLOCK_N",
     "gluon_mm_mxfp8_psh_gfx950",
