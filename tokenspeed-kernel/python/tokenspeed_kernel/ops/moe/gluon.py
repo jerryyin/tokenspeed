@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -459,6 +460,106 @@ if platform.is_amd:
             input_ids,
             False,
             routed_scaling_factor,
+            route_remap=route_remap,
+        )
+        return weights, ids
+
+
+# The split-K router gate GEMM above the GEMV's rows (AMD gfx950): FP32
+# k-slice partials the Triton top-k sums on load, in place of the BF16
+# hipBLASLt GEMM (torch.mm, FP32 out) and the top-k over its logits that serve
+# 129-1,024 rows otherwise (no router_topk kernel there). The logits differ
+# from that GEMM's in their last FP32 bits (another summation order), so a
+# row's ids may differ where its 6th and 7th biased scores nearly tie: not
+# bitwise, opt-in. TOKENSPEED_DSV41_ROUTER_SPLITK=1 serves it at 129-640 rows
+# (unset or 0: not selected): in a 40-layer bench (gfx950-dsv41-dep8-router-
+# splitk) its GEMM plus top-k took 1.8-3.7 us less than hipBLASLt's plus the
+# top-k at 384-592 rows and 1.3-4.2 us more at 768-1,024.
+ROUTER_SPLITK_ENV = "TOKENSPEED_DSV41_ROUTER_SPLITK"
+ROUTER_SPLITK_MIN_ROWS = 129
+ROUTER_SPLITK_SERVED_MAX_ROWS = 640
+
+
+def router_splitk_rows_from_env(environ=os.environ) -> frozenset[int]:
+    """The rows ``TOKENSPEED_DSV41_ROUTER_SPLITK`` serves the split-K router
+    at: 129-640 with "1", none unset or "0"; anything else is refused."""
+    value = environ.get(ROUTER_SPLITK_ENV, "").strip() or "0"
+    if value not in ("0", "1"):
+        raise ValueError(f"{ROUTER_SPLITK_ENV} must be 0 or 1, got {value!r}")
+    if value == "0":
+        return frozenset()
+    return frozenset(range(ROUTER_SPLITK_MIN_ROWS, ROUTER_SPLITK_SERVED_MAX_ROWS + 1))
+
+
+if platform.is_amd:
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        triton_sqrt_softplus_topk as _triton_topk_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_router_splitk_gemm_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_gemv import (
+        shuffled_router_gate,
+    )
+
+    @register_kernel(
+        "moe",
+        "router_topk",
+        name="gluon_router_splitk_sqrt_softplus_topk_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    gate_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            "tokens": router_splitk_rows_from_env(),
+            "experts": frozenset({256, 384}),
+            "hidden": frozenset({5120}),
+            "top_k": frozenset({6}),
+            "routing_kind": frozenset({"plain", "bias"}),
+            "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_router_splitk_sqrt_softplus_topk_gfx950(
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        correction_bias: torch.Tensor | None,
+        hash_indices_table: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        routed_scaling_factor: float,
+        route_remap: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Split-K GEMM partials over the gate's shuffled copy (coalesced
+        # fragments, the same values); the top-k adds them in slice order.
+        partials = launch_gluon_router_splitk_gemm_gfx950(
+            hidden_states,
+            gate_weight,
+            weight_shuffled=shuffled_router_gate(gate_weight),
+        )
+        weights, ids, _ = _triton_topk_impl(
+            partials,
+            top_k,
+            renormalize,
+            correction_bias,
+            hash_indices_table,
+            input_ids,
+            False,
+            routed_scaling_factor,
+            torch.float32,
             route_remap=route_remap,
         )
         return weights, ids

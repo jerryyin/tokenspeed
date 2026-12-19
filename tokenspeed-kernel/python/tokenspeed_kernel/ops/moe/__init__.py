@@ -1844,6 +1844,7 @@ _ROUTE_REMAP_TOPK_KERNELS = frozenset(
         "triton_sqrt_softplus_topk",
         "gluon_sqrt_softplus_topk_gfx950",
         "gluon_router_sqrt_softplus_topk_gfx950",
+        "gluon_router_splitk_sqrt_softplus_topk_gfx950",
     }
 )
 
