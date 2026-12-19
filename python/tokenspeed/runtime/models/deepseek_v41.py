@@ -3714,18 +3714,34 @@ def mhc_post_apply_pre_enabled() -> bool:
     return os.environ.get(MHC_POST_APPLY_PRE_ENV) != "0"
 
 
+MHC_POST_APPLY_PRE_MIX_ENV = "TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX"
+
+
+def mhc_post_apply_pre_mix_enabled() -> bool:
+    """Whether the fused post and apply-pre (``mhc_post_apply_pre_enabled``)
+    also serves the seams of non-decode forwards (Mix and prefill passes, at
+    any rows: 8,192-32,768 a GPU in a DEP8 Mix pass), where the local path
+    otherwise runs ``mhc_post`` and ``mhc_apply_pre`` (the four-kernel seam
+    with its mixes). Opt-in: ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX=1``
+    (read when a layer is built); it acts only with the main switch on.
+    Every output is bit for bit the two kernels'.
+    """
+    return os.environ.get(MHC_POST_APPLY_PRE_MIX_ENV) == "1"
+
+
 def _fuses_mhc_input(layer, decode: bool, residual: torch.Tensor) -> bool:
     """Whether ``layer``'s seam joins its post and the consumer's input in one
     launch on the local path (``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``): decode
-    forwards of device tensors up to ``_MHC_POST_APPLY_PRE_MAX_ROWS`` rows.
-    A function of the layer's switch, not a layer method, so tests that run
-    the layer's sublayer methods on a stand-in object need neither."""
-    return (
-        getattr(layer, "mhc_post_apply_pre", False)
-        and decode
-        and residual.is_cuda
-        and residual.shape[0] <= _MHC_POST_APPLY_PRE_MAX_ROWS
-    )
+    forwards of device tensors up to ``_MHC_POST_APPLY_PRE_MAX_ROWS`` rows,
+    and with ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX`` non-decode forwards
+    (Mix and prefill) at any rows. A function of the layer's switches, not a
+    layer method, so tests that run the layer's sublayer methods on a
+    stand-in object need neither."""
+    if not (getattr(layer, "mhc_post_apply_pre", False) and residual.is_cuda):
+        return False
+    if decode:
+        return residual.shape[0] <= _MHC_POST_APPLY_PRE_MAX_ROWS
+    return bool(getattr(layer, "mhc_post_apply_pre_mix", False))
 
 
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
@@ -3897,9 +3913,11 @@ class DeepseekV41DecoderLayer(nn.Module):
     layer or a graph segment.
     """
 
-    # TOKENSPEED_DSV41_MHC_POST_APPLY_PRE (mhc_post_apply_pre_enabled), read
-    # when a layer is built.
+    # TOKENSPEED_DSV41_MHC_POST_APPLY_PRE (mhc_post_apply_pre_enabled) and
+    # TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX (mhc_post_apply_pre_mix_enabled),
+    # read when a layer is built.
     mhc_post_apply_pre: bool = False
+    mhc_post_apply_pre_mix: bool = False
 
     def __init__(
         self,
@@ -3982,6 +4000,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
         self.mhc_post_apply_pre = mhc_post_apply_pre_enabled()
+        self.mhc_post_apply_pre_mix = mhc_post_apply_pre_mix_enabled()
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.

@@ -55,6 +55,7 @@ def test_switch_is_on_unless_0(monkeypatch, value, enabled):
         (True, True, True, v41._MHC_POST_APPLY_PRE_MAX_ROWS, True),
         (True, True, True, v41._MHC_POST_APPLY_PRE_MAX_ROWS + 1, False),
         (True, False, True, 450, False),
+        (True, False, True, 22408, False),
         (True, True, False, 450, False),
         (False, True, True, 450, False),
     ],
@@ -63,6 +64,45 @@ def test_fused_input_acts_on_device_decode_rows_up_to_the_limit(
     enabled, decode, is_cuda, rows, expected
 ):
     layer = SimpleNamespace(mhc_post_apply_pre=enabled)
+    residual = SimpleNamespace(is_cuda=is_cuda, shape=(rows, 4, HIDDEN))
+    assert bool(v41._fuses_mhc_input(layer, decode, residual)) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "enabled"),
+    [(None, False), ("0", False), ("true", False), ("1", True)],
+)
+def test_mix_switch_is_opt_in(monkeypatch, value, enabled):
+    if value is None:
+        monkeypatch.delenv(v41.MHC_POST_APPLY_PRE_MIX_ENV, raising=False)
+    else:
+        monkeypatch.setenv(v41.MHC_POST_APPLY_PRE_MIX_ENV, value)
+    assert v41.MHC_POST_APPLY_PRE_MIX_ENV == "TOKENSPEED_DSV41_MHC_POST_APPLY_PRE_MIX"
+    assert v41.mhc_post_apply_pre_mix_enabled() is enabled
+    assert v41.DeepseekV41DecoderLayer.mhc_post_apply_pre_mix is False
+
+
+@pytest.mark.parametrize(
+    ("enabled", "mix", "decode", "rows", "is_cuda", "expected"),
+    [
+        # Non-decode (Mix, prefill) forwards at any rows with both switches.
+        (True, True, False, 450, True, True),
+        (True, True, False, 1025, True, True),
+        (True, True, False, 22408, True, True),
+        (True, True, False, 32768, True, True),
+        # Decode keeps its own row limit.
+        (True, True, True, v41._MHC_POST_APPLY_PRE_MAX_ROWS + 1, True, False),
+        (True, True, True, 450, True, True),
+        # Either switch off, or a host tensor: the unfused seam.
+        (True, False, False, 22408, True, False),
+        (False, True, False, 22408, True, False),
+        (True, True, False, 22408, False, False),
+    ],
+)
+def test_fused_input_acts_on_mix_rows_with_the_mix_switch(
+    enabled, mix, decode, rows, is_cuda, expected
+):
+    layer = SimpleNamespace(mhc_post_apply_pre=enabled, mhc_post_apply_pre_mix=mix)
     residual = SimpleNamespace(is_cuda=is_cuda, shape=(rows, 4, HIDDEN))
     assert bool(v41._fuses_mhc_input(layer, decode, residual)) is expected
 
