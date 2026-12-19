@@ -1027,8 +1027,8 @@ _POST_APPLY_PRE_HALVES = (
 # gluon_mhc_post_gfx950 does above _POST_STREAM_TOKENS; read at import (a
 # benchmark switch: the cache modifiers leave every bit unchanged). Eager
 # Mix-row seams on gfx950: the cached form is faster through 8,192 rows
-# (2-4 %), the streaming one from 16,384 (1-2.5 %); 12,288 splits them.
-_POST_APPLY_PRE_STREAM_DEFAULT = 12288
+# (1-4 %), the streaming one from 10,240 (1-3 %).
+_POST_APPLY_PRE_STREAM_DEFAULT = 8192
 _POST_APPLY_PRE_STREAM_TOKENS = int(
     os.environ.get(
         "TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS",
@@ -1292,7 +1292,7 @@ def launch_gluon_mhc_post_apply_pre_gfx950(
             non-temporally (Mix-pass rows); ``None`` streams above
             ``_POST_APPLY_PRE_STREAM_TOKENS`` tokens
             (``TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS``, default
-            12,288). The same bits either way.
+            8,192). The same bits either way.
 
     Returns:
         The new BF16 streams shaped like ``residual`` and the BF16 layer input
