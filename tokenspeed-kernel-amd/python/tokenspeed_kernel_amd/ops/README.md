@@ -722,14 +722,15 @@ is bitwise its output (`MXFP8_PSH_TILE = False` keeps the `256 x 256` tile).
 It needs `M >= 128`, `N` a multiple of 256, `K` a multiple of 256 and
 dword-aligned scale rows; elsewhere the `256 x 256` tile serves. The table
 selects it at 8,192-32,768 rows for DeepSeek V4.1's K = 1,280 projections
-(wq_b, rows grouped by 4; the indexer's wq_b, two stages), where it measured
-faster or within the spread, and for the shared expert's gate_up and down,
-which run beside Gluon Petit's MoE: alone they are slower on this tile, but
-the Petit layer call with the shared expert forked measured shorter with it
-(inferred: a CU the persistent MoE kernels share fits a 54 KiB four-wave
-workgroup sooner than a 137 KiB `256 x 256` one). The other long-K projections run alone and measured
-3-23 % slower here, since each wave loading its own B columns puts 1.5 times
-the `256 x 256` tile's vector-memory traffic on every K step.
+(wq_b, rows grouped by 4 with two stages; the indexer's wq_b, two stages),
+where it measured faster or within the spread, and for the shared expert's
+gate_up and down, which run beside Gluon Petit's MoE: alone they are slower
+on this tile, but the Petit layer call with the shared expert forked
+measured shorter with it (inferred: a CU the persistent MoE kernels share
+fits a 54 KiB four-wave workgroup sooner than a 137 KiB `256 x 256` one).
+The other long-K projections run alone and measured 3-23 % slower here,
+since each wave loading its own B columns puts 1.5 times the `256 x 256`
+tile's vector-memory traffic on every K step.
 
 Ragged shapes keep the hot loop free of masks:
 

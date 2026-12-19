@@ -2676,7 +2676,10 @@ def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
 #   at 8,192 / 16,384 / 22,408 / 32,768 rows wq_b 445.6 / 813.0 / 982.5 /
 #   1,580.8 us on the 256x256 tile, 402.4 / 773.3 / 969.6 / 1,507.5 with
 #   rows grouped by 4; the indexer's wq_b 49.8 / 96.5 / 131.8 / 192.8 us,
-#   46.2 / 94.1 / 122.9 / 186.7 with two stages.
+#   46.2 / 94.1 / 122.9 / 186.7 with two stages. A second lease (7
+#   repetitions) timed wq_b's launches: 446.4 / 816.8 / 968.4 / 1,567.9 us
+#   on the 256x256 tile, 397.8 / 778.4 / 962.0 / 1,501.1 grouped by 4 with
+#   three stages, 394.1 / 768.4 / 928.1 / 1,467.5 grouped by 4 with two.
 # - The shared expert's gate_up and down, forked beside Gluon Petit's MoE
 #   (SHARED_DOWN_BESIDE_PETIT_RULE): alone they are 7-17 % slower on this
 #   tile, but a Petit layer call at EP8 with the shared expert forked
@@ -2690,7 +2693,7 @@ def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
 # they keep the 256x256 tile.
 _PSH_TILE_ROWS: dict[tuple[int, int], tuple[tuple[int, int, PshTileConfig], ...]] = {
     # wq_b.
-    (32768, 1280): ((8192, 32768, PshTileConfig(group_size_m=4, num_buffers=3)),),
+    (32768, 1280): ((8192, 32768, PshTileConfig(group_size_m=4, num_buffers=2)),),
     # The indexer's wq_b.
     (4096, 1280): ((8192, 32768, PshTileConfig(group_size_m=8, num_buffers=2)),),
     # The shared expert's gate_up and down (beside the MoE).

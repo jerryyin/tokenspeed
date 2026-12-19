@@ -130,7 +130,7 @@ MIX_SHAPES = [
     "config",
     [
         psh_tile.PshTileConfig(),
-        psh_tile.PshTileConfig(group_size_m=4, num_buffers=3),
+        psh_tile.PshTileConfig(group_size_m=4, num_buffers=2),
         psh_tile.PshTileConfig(group_size_m=8, num_buffers=2),
     ],
 )
@@ -178,8 +178,8 @@ def test_psh_tile_fits_two_workgroups_a_cu(monkeypatch, n, k, config):
         (8192, 4608, 5120, True, "psh", (8, 3)),
         (32768, 5120, 2304, True, "psh", (8, 3)),
         # wq_b and the indexer's wq_b at Mix rows: their launches.
-        (8192, 32768, 1280, True, "psh", (4, 3)),
-        (32768, 32768, 1280, True, "psh", (4, 3)),
+        (8192, 32768, 1280, True, "psh", (4, 2)),
+        (32768, 32768, 1280, True, "psh", (4, 2)),
         (8192, 4096, 1280, True, "psh", (8, 2)),
         (22408, 4096, 1280, True, "psh", (8, 2)),
         (32768, 4096, 1280, True, "psh", (8, 2)),
