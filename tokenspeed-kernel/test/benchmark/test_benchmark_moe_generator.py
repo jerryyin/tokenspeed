@@ -400,6 +400,118 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
         )
 
 
+def test_topk_generator_splitk_gate_feeds_its_partials_to_the_top_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gate splitk runs the split-K router GEMM (gate_config forcing its tile)
+    and hands its 3-D partials to the Triton top-k with the route remap's
+    tables, as the fused split-K router launches them; gate_config and
+    shared_quantize are refused where they do not apply."""
+    from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as topk_mod
+
+    captured: dict[str, object] = {}
+    spec = KernelSpec(
+        name="triton_sqrt_softplus_topk", family="moe", mode="topk", solution="triton"
+    )
+    _cpu_router_generator(monkeypatch)
+    monkeypatch.setattr(moe_generator, "_selected_spec", lambda *args: spec)
+    partials = torch.zeros((4, 470, 384))
+
+    def fake_gate(x, w, config):
+        captured["gate"] = (tuple(x.shape), tuple(w.shape), config)
+        return partials
+
+    def fake_topk(logits, *args, **kwargs):
+        captured["topk"] = (logits, args, kwargs)
+        fn = topk_mod.triton_sqrt_softplus_topk
+        captured["priority"] = fn.__kwdefaults__["priority"]
+        return "w", "ids", "scores"
+
+    monkeypatch.setattr(moe_generator, "_splitk_gate", fake_gate)
+    monkeypatch.setattr(topk_mod, "triton_sqrt_softplus_topk", fake_topk)
+    request = _router_request(
+        "topk",
+        score_function="sqrt_softplus",
+        tokens=470,
+        gate="splitk",
+        gate_config="32x64x256x5",
+        redundant_experts=32,
+        topk_priority=3,
+    )
+    prepared = moe_generator.prepare_topk(request, None)
+    assert prepared.invocation.invoke() == ("w", "ids")
+    assert captured["gate"] == ((470, 5120), (384, 5120), (32, 64, 256, 5))
+    logits, args, kwargs = captured["topk"]
+    assert logits is partials and args[:2] == (6, True) and args[6] == 1.5
+    replicas, counts, salt = kwargs["route_remap"]
+    assert replicas.shape == (384, 2) and counts.shape == (384,)
+    assert salt == moe_ops.replica_hash_salt(5, 0)
+    assert captured["priority"] == 3
+    assert prepared.parameters["gate"] == "splitk"
+    assert prepared.parameters["gate_config"] == "32x64x256x5"
+    for bad in (
+        dict(gate=True, gate_config="32x64x256x5"),
+        dict(gate="splitk", gate_config="32x64x256"),
+        dict(gate="splitk", gate_config="32x64x256x5x1x1x1"),
+        dict(gate="cublas"),
+        dict(shared_quantize="main"),
+        dict(beside="shared_gate_up", shared_quantize="early"),
+    ):
+        with pytest.raises(BenchmarkCaseError):
+            moe_generator.prepare_topk(
+                _router_request(
+                    "topk", score_function="sqrt_softplus", tokens=470, **bad
+                ),
+                None,
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("shared_quantize", ["side", "main", "after_topk"])
+@pytest.mark.parametrize("gate", [True, "splitk"])
+def test_topk_beside_shared_quantize_orders_and_routes_alike(
+    shared_quantize: str, gate: object
+) -> None:
+    """shared_quantize side / main / after_topk with the gate (hipBLASLt or
+    split-K) over
+    two layers: the captured two-stream graph's top-k output equals the same
+    case without the side stream, bit for bit."""
+    from tokenspeed_kernel.platform import current_platform
+
+    base = dict(
+        score_function="sqrt_softplus",
+        tokens=470,
+        redundant_experts=32,
+        gate=gate,
+        layers=2,
+    )
+    alone = moe_generator.prepare_topk(
+        _router_request("topk", **base), current_platform()
+    )
+    beside = moe_generator.prepare_topk(
+        _router_request(
+            "topk",
+            beside="shared_gate_up",
+            shared_quantize=shared_quantize,
+            **base,
+        ),
+        current_platform(),
+    )
+    assert beside.parameters["shared_quantize"] == shared_quantize
+    want = alone.invocation.invoke()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        beside.invocation.invoke()
+        with torch.cuda.graph(graph, stream=stream):
+            got = beside.invocation.invoke()
+    graph.replay()
+    torch.cuda.synchronize()
+    for a, b in zip(want, got):
+        assert torch.equal(a, b)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_topk_beside_shared_gate_up_forks_and_joins() -> None:
     """beside shared_gate_up: the shared expert's gate/up MXFP8 GEMM on a side

@@ -801,6 +801,37 @@ def _remap_parameters(parameters: dict) -> dict:
 _ROUTER_HIDDEN = 5120
 _SHARED_GATE_UP = (4608, 5120)
 _IMPLEMENTED_BESIDE = frozenset({"none", "shared_gate_up"})
+# ``gate`` (false, true or "splitk"): the served route's GEMM (true:
+# ``dsv4_linear_fp32``, hipBLASLt on gfx950) or the gfx950 split-K router
+# GEMM ("splitk"), whose FP32 partials
+# the top-k sums (``gluon_router_splitk_sqrt_softplus_topk_gfx950``'s two
+# launches; ``gate_config`` "BMxBNxBKxKI[xWAVES[xXCD]]" forces its tile).
+# ``shared_quantize`` with ``beside`` shared_gate_up: where the shared
+# expert's input quantize (BF16 x to group-32 E4M3 / UE8M0, the gate/up
+# linear's own) runs: "none" (the GEMM reads ready codes), "side" (on the
+# side stream before the GEMM, as served), "main" (on the calling stream
+# before the fork, so the side GEMM starts with the gate GEMM) or
+# "after_topk" (on the side stream at the fork, and the GEMM then waits for
+# the router's top-k: nothing of the shared expert's GEMM beside the top-k).
+_IMPLEMENTED_SHARED_QUANTIZE = frozenset({"none", "side", "main", "after_topk"})
+
+
+def _gate_config(value: object) -> tuple[int, ...] | None:
+    """``gate_config`` "BMxBNxBKxKI[xWAVES[xXCD]]" as four to six ints (None
+    when absent; XCD 0 or 1, the per-XCD row slabs)."""
+    if value is None:
+        return None
+    try:
+        config = tuple(int(v) for v in str(value).split("x"))
+    except ValueError:
+        config = ()
+    if len(config) not in (4, 5, 6) or min(config[:5]) < 1 or min(config) < 0:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gate_config must be BLOCK_MxBLOCK_NxBLOCK_KxK_ITERS[xWAVES[xXCD]], "
+            f"got {value!r}",
+        )
+    return config
 
 
 @contextlib.contextmanager
@@ -843,10 +874,29 @@ def _topk_neighbours(
     calls (None for ``beside`` ``none``), and the parameters the result
     records."""
     parameters = request.parameters
-    gate = bool(parameters.get("gate", False))
+    gate = parameters.get("gate", False)
+    if not any(gate is value or gate == value for value in ("splitk", True, False)):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"Implemented MoE gate values: false, true, splitk (got {gate!r})",
+        )
+    gate_config = _gate_config(parameters.get("gate_config"))
+    if gate_config is not None and gate != "splitk":
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "gate_config needs gate splitk"
+        )
     beside = _implemented_value(
         "beside", parameters.get("beside", "none"), _IMPLEMENTED_BESIDE
     )
+    shared_quantize = _implemented_value(
+        "shared_quantize",
+        parameters.get("shared_quantize", "none"),
+        _IMPLEMENTED_SHARED_QUANTIZE,
+    )
+    if shared_quantize != "none" and beside != "shared_gate_up":
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "shared_quantize needs beside shared_gate_up"
+        )
     recorded: dict = {}
     gate_calls = side_calls = None
     if gate:
@@ -855,6 +905,8 @@ def _topk_neighbours(
         host = torch.Generator().manual_seed(request.seed + 11)
 
         def gate_call_of(x: torch.Tensor, w: torch.Tensor):
+            if gate == "splitk":
+                return lambda: _splitk_gate(x, w, gate_config)
             return lambda: gemm_ops.dsv4_linear_fp32(x, w)
 
         gate_calls = []
@@ -866,7 +918,9 @@ def _topk_neighbours(
                 device, torch.bfloat16
             )
             gate_calls.append(gate_call_of(x, w))
-        recorded["gate"] = True
+        recorded["gate"] = gate
+        if gate_config is not None:
+            recorded["gate_config"] = "x".join(map(str, gate_config))
     if beside == "shared_gate_up":
         from tokenspeed_kernel.benchmark.generators import gemm as gemm_generators
 
@@ -896,7 +950,61 @@ def _topk_neighbours(
         side_calls = [side.invocation.invoke for side in sides]
         recorded["beside"] = beside
         recorded["beside_registration"] = sides[0].registration.name
+        if shared_quantize != "none":
+            side_calls = [
+                _with_shared_quantize(call, tokens, k, device, shared_quantize)
+                for call in side_calls
+            ]
+            recorded["shared_quantize"] = shared_quantize
     return gate_calls, side_calls, recorded
+
+
+def _splitk_gate(x: torch.Tensor, w: torch.Tensor, config) -> torch.Tensor:
+    """The gfx950 split-K router GEMM's FP32 partials of ``x @ w.T``, over
+    the gate's shuffled copy as the fused split-K router reads it."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_router_splitk_gemm_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_gemv import (
+        shuffled_router_gate,
+    )
+
+    return launch_gluon_router_splitk_gemm_gfx950(
+        x, w, config, weight_shuffled=shuffled_router_gate(w)
+    )
+
+
+def _with_shared_quantize(
+    gemm_call, tokens: int, hidden: int, device, where: str
+) -> tuple:
+    """The side GEMM with the shared expert's input quantize ahead of it:
+    ``(main_call, side_call, after_topk_call)``, the quantize
+    (``quantize_fp8`` group-32 UE8M0 of a BF16 [tokens, hidden] row block, the
+    gate/up linear's own) in ``main_call`` (``where`` "main") or in front of
+    the GEMM in ``side_call`` ("side"); "after_topk": the quantize is
+    ``side_call`` and the GEMM ``after_topk_call``, which the side stream
+    issues once the top-k is done. Its codes are not the GEMM's input (the
+    GEMM keeps its seeded codes): the launches and their order are the
+    served ones."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    x = torch.randn((tokens, hidden), device=device).to(torch.bfloat16)
+
+    def quantize():
+        return quantize_fp8(
+            x, granularity="token_group", group_size=32, scale_encoding="ue8m0"
+        )
+
+    if where == "main":
+        return quantize, gemm_call, None
+    if where == "after_topk":
+        return None, quantize, gemm_call
+
+    def side():
+        quantize()
+        return gemm_call()
+
+    return None, side, None
 
 
 def prepare_topk(
@@ -921,6 +1029,11 @@ def prepare_topk(
     layer); ``topk_num_warps`` launches the Triton top-k on that many waves a
     token (4: the earlier launch) and
     ``topk_priority`` at that wave priority (AMD s_setprio, 0-3).
+    ``gate`` "splitk" runs the gfx950 split-K router GEMM instead
+    (``gate_config`` "BMxBNxBKxKI[xWAVES[xXCD]]" forces its tile) and the top-k sums its
+    partials; ``shared_quantize`` puts the shared expert's input quantize on
+    the side stream before the GEMM ("side", as served) or on the calling
+    stream before the fork ("main").
     ``layers`` repeats the call that many times in one invocation, each
     repetition with its own logits, gate and side weights (a decode pass's
     MoE layers): HIP replays a captured graph with a few forks on one
@@ -999,6 +1112,32 @@ def prepare_topk(
 
     def route(logits: torch.Tensor) -> object:
         with _topk_launch(num_warps, priority):
+            if logits.ndim == 3:
+                # The split-K gate's partials: the top-k sums them on load, as
+                # gluon_router_splitk_sqrt_softplus_topk_gfx950 launches it.
+                from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk
+
+                remap = (
+                    None
+                    if route_remap is None
+                    else (
+                        route_remap[0].replicas,
+                        route_remap[0].num_replicas,
+                        int(route_remap[1]),
+                    )
+                )
+                return sqrt_softplus_topk.triton_sqrt_softplus_topk(
+                    logits,
+                    topk,
+                    normalize_topk_weights,
+                    correction_bias,
+                    None,
+                    None,
+                    False,
+                    routed_scaling_factor,
+                    torch.float32,
+                    route_remap=remap,
+                )[:2]
             return moe_ops.moe_topk(
                 logits,
                 topk,
@@ -1013,6 +1152,14 @@ def prepare_topk(
     def invoke() -> object:
         main = torch.cuda.current_stream() if side_stream is not None else None
         for layer in range(layers):
+            side = side_calls[layer] if side_calls is not None else None
+            after_topk = None
+            if isinstance(side, tuple):
+                # shared_quantize: "main" quantizes before the fork;
+                # "after_topk" holds the GEMM back until the top-k is done.
+                before_fork, side, after_topk = side
+                if before_fork is not None:
+                    before_fork()
             if side_stream is not None:
                 # The fork before the router: the side stream's GEMM may start
                 # with the gate (as the shared expert's branch, issued after
@@ -1024,7 +1171,10 @@ def prepare_topk(
             out = route(logits)
             if side_stream is not None:
                 with torch.cuda.stream(side_stream):
-                    side_calls[layer]()
+                    side()
+                    if after_topk is not None:
+                        side_stream.wait_stream(main)
+                        after_topk()
                 main.wait_stream(side_stream)
         return out
 
