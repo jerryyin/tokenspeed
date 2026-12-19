@@ -22,8 +22,11 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
     tiled_index_logit_bytes,
     tiled_index_logit_rows,
@@ -245,6 +248,142 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     return values, scales, folded
 
 
+@triton.jit(do_not_specialize=["Q0", "Q1", "W0", "W1", "P0"])
+def _rope_pack_index_queries(
+    Q,
+    POS,
+    CS,
+    W,
+    V,
+    S,
+    F,
+    Q0,
+    Q1,
+    W0,
+    W1,
+    P0,
+    CS0,
+    WEIGHT_SCALE,
+    HEADS: tl.constexpr,
+    ROTARY: tl.constexpr,
+    MAX_POS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """RoPE then _pack_index_queries_padded of one token's BLOCK_H heads, bit
+    for bit as the gfx950 in-place RoPE (gluon_dsv41_rope_inplace_gfx950:
+    FP32 products rounded one by one, the sum, one BF16 rounding; positions
+    past the table leave the row as it is) and the head weights' BF16 scaling
+    write them for the pack to read."""
+    token = tl.program_id(0).to(tl.int64)
+    head = (tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)).to(tl.int64)
+    live = head < HEADS
+    d = tl.arange(0, 128)
+    x = tl.load(Q + token * Q0 + head[:, None] * Q1 + d[None, :], live[:, None], 0.0)
+    # Negative (padding) positions take row 0 of the table.
+    position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
+    valid = position < MAX_POS
+    FIRST: tl.constexpr = (128 - ROTARY) // 2
+    pair = tl.arange(0, 64)
+    rope = (pair >= FIRST) & valid
+    j = tl.maximum(pair - FIRST, 0)
+    cosine = tl.load(CS + position * CS0 + j, rope, 1.0)[None, :]
+    sine = tl.load(CS + position * CS0 + ROTARY // 2 + j, rope, 0.0)[None, :]
+    even, odd = tl.split(tl.reshape(x, (BLOCK_H, 64, 2)))
+    e = even.to(tl.float32)
+    o = odd.to(tl.float32)
+    out_even = tl.where(rope[None, :], (e * cosine - o * sine).to(x.dtype), even)
+    out_odd = tl.where(rope[None, :], (o * cosine + e * sine).to(x.dtype), odd)
+    x = tl.reshape(tl.join(out_even, out_odd), (BLOCK_H, 128)).to(tl.float32)
+    grouped = tl.reshape(x, (BLOCK_H, 4, 32))
+    # Match cache_pack(index): multiplication by the rounded reciprocal of six.
+    raw = tl.maximum(tl.max(tl.abs(grouped), 2), 6 * 2.0**-126) * (1.0 / 6.0)
+    packed, exponent = _mxfp4_index_rows(grouped, raw, BLOCK_H)
+    word = _ue8m0_word(exponent)
+    row = token * 32 + head
+    tl.store(
+        V + row[:, None] * 64 + tl.arange(0, 64)[None, :],
+        tl.where(live[:, None], packed, 0),
+    )
+    tl.store(S + row, tl.where(live, word, 0))
+    weight = tl.load(W + token * W0 + head * W1, live, 0.0).to(tl.float32)
+    weight = (weight * WEIGHT_SCALE).to(W.dtype.element_ty).to(tl.float32)
+    tl.store(F + row, weight)
+
+
+# Heads a program of the folded RoPE and pack (TOKENSPEED_DSV41_QPACK_HEADS).
+_QPACK_HEADS = int(os.environ.get("TOKENSPEED_DSV41_QPACK_HEADS", "16"))
+
+
+def rope_pack_index_q(q, positions, cos_sin_cache, weights, weight_scale):
+    """The gfx950 scorer's packed index queries straight from the projections:
+    ``rope_weights_inplace`` then ``_pack_index_q`` in one launch, bit for bit
+    (PreparedIndexQuery of uint8 [T, 32, 64] codes and int32 [T, 32] scales;
+    FP32 [T, 32] folded weights), q and weights left as they are.
+
+    Args:
+        q: BF16 [tokens, heads, 128] pre-RoPE queries, unit inner stride, 1..32
+            heads; its last ``cos_sin_cache.shape[1]`` dims rotate (pairs
+            interleaved).
+        positions: Int32/int64 [tokens]; negative positions use row 0.
+        cos_sin_cache: FP32 [max_positions, rotary_dim], cosine then sine.
+        weights: BF16 [tokens, heads] unscaled head weights.
+        weight_scale: The FP32 scale, applied before the BF16 rounding.
+    """
+    tokens, heads, dim = q.shape
+    rotary = int(cos_sin_cache.shape[1])
+    if (
+        dim != 128
+        or not 1 <= heads <= 32
+        or q.stride(2) != 1
+        or weights.shape != (tokens, heads)
+        or cos_sin_cache.dtype != torch.float32
+        or cos_sin_cache.stride(1) != 1
+        or rotary % 2
+        or not 0 < rotary <= 128
+    ):
+        raise ValueError("rope_pack_index_q needs [T, 1..32, 128] queries")
+    values = torch.empty((tokens, 32, 64), dtype=torch.uint8, device=q.device)
+    scales = torch.empty((tokens, 32), dtype=torch.int32, device=q.device)
+    folded = torch.empty((tokens, 32), dtype=torch.float32, device=q.device)
+    if tokens:
+        block = min(32, _QPACK_HEADS)
+        _rope_pack_index_queries[(tokens, triton.cdiv(32, block))](
+            q,
+            positions,
+            cos_sin_cache,
+            weights,
+            values,
+            scales,
+            folded,
+            q.stride(0),
+            q.stride(1),
+            *weights.stride(),
+            positions.stride(0),
+            cos_sin_cache.stride(0),
+            float(weight_scale),
+            heads,
+            rotary,
+            int(cos_sin_cache.shape[0]),
+            block,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return PreparedIndexQuery(values, scales), folded
+
+
+def _prepared_index_q(index_q, weights, zero=None):
+    """The scorer's (values, scales, folded weights) of a PreparedIndexQuery
+    (rope_pack_index_q's), or of BF16 queries packed here; ``zero`` as
+    _pack_index_q's."""
+    if not isinstance(index_q, PreparedIndexQuery):
+        q, w, _shards = _index_gather_heads(index_q, weights, None)
+        return _pack_index_q(q, w, zero)
+    if zero is not None:
+        zero.zero_()
+    folded = weights if weights.dtype == torch.float32 else weights.float()
+    return index_q.data, index_q.scales, folded.contiguous()
+
+
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
     if candidate_blocks is None:
         return columns
@@ -396,9 +535,11 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    # Pack every query once; the pack also zeroes unused block lengths.
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    # Pack every query once (unless the query RoPE packed them); the pack
+    # also zeroes unused block lengths.
+    values, scales, folded = _prepared_index_q(
+        index_q, weights, None if make_blocks else block_lens
+    )
     # Every tile has the same width, so one logits buffer serves them all; a
     # short final tile scores into its leading rows.
     width = need
@@ -632,9 +773,10 @@ def run_dsv41_csa2_index_topk_two_level(
     cache_2d = index_cache.flatten(1)
     if cache_2d.stride(1) != 1 or cache_2d.stride(0) % 16:
         cache_2d = cache_2d.contiguous()
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
     make_blocks = bool(candidate_topk)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    values, scales, folded = _prepared_index_q(
+        index_q, weights, None if make_blocks else block_lens
+    )
     visible = visible_lens.to(torch.int32).contiguous()
     table = page_table if page_table.stride(1) == 1 else page_table.contiguous()
     if candidate_blocks is not None:
@@ -674,7 +816,9 @@ def run_dsv41_csa2_index_topk_two_level(
         )
         shared = table.stride(0) == 0
         tokens_buf = (
-            torch.empty((min(tile, tokens), width), dtype=torch.float32, device=values.device)
+            torch.empty(
+                (min(tile, tokens), width), dtype=torch.float32, device=values.device
+            )
             if short
             else None
         )

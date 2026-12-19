@@ -91,6 +91,7 @@ __all__ = [
     "index_key_norm_rope",
     "index_key_norm_rope_scatter",
     "index_query_rope_weights",
+    "rope_index_query",
     "index_query_rope_quant",
     "dense_prefill",
     "selected_attention",
@@ -1596,6 +1597,64 @@ def rope_weights_inplace(
     )
     kernel(values, positions, cos_sin_cache, weights, weight_scale)
     return values, weights
+
+
+def rope_index_query(
+    values: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    weights: torch.Tensor,
+    weight_scale: float,
+) -> tuple[torch.Tensor | PreparedIndexQuery, torch.Tensor]:
+    """Rotate index queries and scale their head weights for index_topk.
+
+    On CDNA4 (gfx950), with TOKENSPEED_DSV41_INDEX_QPACK unset or 1, BF16
+    queries of 128 dims and 1..32 heads with unit inner stride and BF16
+    weights take one launch that also packs them as the gfx950 scorer reads
+    them: (PreparedIndexQuery, FP32 [tokens, 32] folded weights), bit for bit
+    what ``rope_weights_inplace`` followed by the scorer's own pack gives,
+    ``values`` and ``weights`` left unchanged. Otherwise (and with
+    TOKENSPEED_DSV41_INDEX_QPACK=0) this is ``rope_weights_inplace``.
+
+    Args: as ``rope_weights_inplace``'s (without ``solution``).
+
+    Returns:
+        (PreparedIndexQuery, FP32 weights), or (values, weights) rotated and
+        scaled in place.
+    """
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        _index_qpack_enabled()
+        and values.is_cuda
+        and current_platform().is_cdna4
+        and values.ndim == 3
+        and values.dtype == torch.bfloat16
+        and weights.dtype == torch.bfloat16
+        and values.shape[2] == 128
+        and 1 <= values.shape[1] <= 32
+        and values.stride(2) == 1
+        and weights.shape == values.shape[:2]
+        and cos_sin_cache.dtype == torch.float32
+        and cos_sin_cache.ndim == 2
+        and cos_sin_cache.stride(1) == 1
+    ):
+        from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+            rope_pack_index_q,
+        )
+
+        return rope_pack_index_q(
+            values, positions, cos_sin_cache, weights, weight_scale
+        )
+    return rope_weights_inplace(
+        values, positions, cos_sin_cache, weights, weight_scale, None
+    )
+
+
+def _index_qpack_enabled() -> bool:
+    import os
+
+    return os.environ.get("TOKENSPEED_DSV41_INDEX_QPACK", "1") != "0"
 
 
 def rope_pad_query(

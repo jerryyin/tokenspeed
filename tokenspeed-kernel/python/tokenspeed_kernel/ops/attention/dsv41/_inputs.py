@@ -115,3 +115,13 @@ class PreparedIndexQuery:
 
     def __getitem__(self, rows) -> PreparedIndexQuery:
         return PreparedIndexQuery(self.data[rows], self.scales[rows])
+
+    @property
+    def shape(self) -> torch.Size:
+        """The codes' shape: rows first, as a query tensor's."""
+        return self.data.shape
+
+    def record_stream(self, stream) -> None:
+        """Record both tensors' use on ``stream``, as a query tensor's."""
+        self.data.record_stream(stream)
+        self.scales.record_stream(stream)

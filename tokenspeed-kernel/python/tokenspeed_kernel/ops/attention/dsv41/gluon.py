@@ -68,6 +68,8 @@ if current_platform().is_amd:
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
+        # rope_index_query's packed queries and FP32 weights.
+        "supports_prepared_index_query": frozenset({True}),
     }
 
     @register_kernel(

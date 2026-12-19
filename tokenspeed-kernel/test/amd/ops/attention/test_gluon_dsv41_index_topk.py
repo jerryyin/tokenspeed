@@ -788,3 +788,91 @@ def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, 
     )
     for name, want in expected.items():
         assert torch.equal(actual[name].view(torch.uint8), want.view(torch.uint8)), name
+
+
+def _rope_then_pack(q, positions, table, weights, scale):
+    """The served sequence: the query RoPE and weight scaling in place, then
+    the scorer's own pack of the rotated queries."""
+    q, weights = q.clone(), weights.clone()
+    dsv41.rope_weights_inplace(q, positions, table, weights, scale, None)
+    return gluon_indexer._pack_index_q(q, weights)
+
+
+# Rows past 128 at 32 heads take the weight scaling as a tensor op; at or
+# below it inside the RoPE launch: both roundings are the folded launch's.
+@pytest.mark.parametrize(
+    ("rows", "heads", "strided"),
+    [(1, 32, False), (6, 32, True), (128, 32, False), (129, 32, True),
+     (3000, 32, False), (77, 4, True)],
+)  # fmt: skip
+def test_rope_index_query_is_rope_then_pack(device, monkeypatch, rows, heads, strided):
+    """rope_index_query's one launch writes exactly the codes, scales and
+    FP32 weights the scorer reads after rope_weights_inplace and its own
+    pack (negative positions included), and leaves its inputs unchanged;
+    TOKENSPEED_DSV41_INDEX_QPACK=0 keeps the in-place RoPE."""
+    if not current_platform().is_cdna4:
+        pytest.skip("the gfx950 scorer's packed queries")
+    torch.manual_seed(rows + heads)
+    storage = torch.randn(rows, heads * 2, 128, dtype=torch.bfloat16, device=device)
+    ws = torch.randn(rows, heads * 2, dtype=torch.bfloat16, device=device)
+    q = storage[:, ::2] if strided else storage[:, :heads].contiguous()
+    w = ws[:, ::2] if strided else ws[:, :heads].contiguous()
+    table = torch.randn(4096, 64, dtype=torch.float32, device=device)
+    positions = torch.randint(-2, 4096, (rows,), device=device)
+    scale = 128**-0.5 * 32**-0.5
+    q_before, w_before = q.clone(), w.clone()
+    expected = _rope_then_pack(q, positions, table, w, scale)
+    prepared, folded = dsv41.rope_index_query(q, positions, table, w, scale)
+    assert isinstance(prepared, dsv41.PreparedIndexQuery)
+    assert torch.equal(prepared.data, expected[0])
+    assert torch.equal(prepared.scales, expected[1])
+    assert torch.equal(folded.view(torch.int32), expected[2].view(torch.int32))
+    assert torch.equal(q, q_before) and torch.equal(w, w_before)
+    assert prepared.shape == prepared.data.shape and prepared[:1].shape[0] == 1
+    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_QPACK", "0")
+    rotated, scaled = dsv41.rope_index_query(q, positions, table, w, scale)
+    assert rotated is q and scaled is w
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 16])
+def test_index_topk_takes_rope_index_query(device, require, candidate_topk):
+    """index_topk on the gfx950 scorer selects the same rows (and candidate
+    blocks) from rope_index_query's packed queries as from the rotated BF16
+    queries, and zeroes the block lengths a call without candidates."""
+    if not current_platform().is_cdna4:
+        pytest.skip("the gfx950 scorer's packed queries")
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    torch.manual_seed(5 + candidate_topk)
+    pages, rows = 9, 96
+    keys = torch.randn((pages * 64, 128), dtype=torch.bfloat16, device=device)
+    cache = torch.zeros((pages, 64, 68), dtype=torch.uint8, device=device)
+    dsv41.cache_scatter(keys, cache, torch.arange(pages * 64, device=device), "index")
+    q = torch.randn((rows, 32, 128), dtype=torch.bfloat16, device=device)
+    w = torch.randn((rows, 32), dtype=torch.bfloat16, device=device)
+    positions = torch.arange(pages * 64 * 2 - rows, pages * 64 * 2, device=device)
+    table_rows = torch.randn(pages * 64 * 2, 64, dtype=torch.float32, device=device)
+    table = torch.arange(pages, dtype=torch.int32, device=device)[None].expand(rows, -1)
+    visible = ((positions + 1) // 2).to(torch.int32)
+    scale = 128**-0.5 * 32**-0.5
+
+    def call(index_q, weights):
+        out = (
+            torch.empty((rows, 8), dtype=torch.int32, device=device),
+            torch.full((rows,), 7, dtype=torch.int32, device=device),
+            torch.empty((rows, candidate_topk), dtype=torch.int32, device=device),
+            torch.full((rows,), 7, dtype=torch.int32, device=device),
+        )
+        return dsv41.index_topk(
+            index_q, weights, cache, table, visible, None, 8, candidate_topk, 8,
+            256, 256, None, out, solution="gluon",
+        )  # fmt: skip
+
+    rotated, scaled = q.clone(), w.clone()
+    dsv41.rope_weights_inplace(rotated, positions, table_rows, scaled, scale, None)
+    expected = call(rotated, scaled)
+    prepared, folded = dsv41.rope_index_query(q, positions, table_rows, w, scale)
+    actual = call(prepared, folded)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+    if not candidate_topk:
+        assert torch.all(actual[3] == 0)

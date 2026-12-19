@@ -80,10 +80,10 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     allocate_fp8_output,
     index_query_rope_weights,
     prepare_fused_decode_weights,
+    rope_index_query,
     rope_inplace,
     rope_pad_query,
     rope_quantize_fp8_grouped,
-    rope_weights_inplace,
 )
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
@@ -1567,8 +1567,9 @@ class DeepseekV41Indexer(nn.Module):
             )
         if q.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5):
             rotary._prepare_cache(q.device)
-            return rope_weights_inplace(
-                q, positions, rotary.cos_sin_cache, weights, self.scale, None
+            # On gfx950 the same launch packs the queries for the scorer.
+            return rope_index_query(
+                q, positions, rotary.cos_sin_cache, weights, self.scale
             )
         return rotary.apply_owned(q, positions, False), weights * self.scale
 

@@ -2401,6 +2401,12 @@ model-fixed selection capacities retain the existing launch policy.
   replicated shard, with FP32 head weights. The index cache uses 64-row,
   page-planar pages of 68-byte MXFP4 rows. Sharded heads, wider head counts
   and 132-byte FP8 index rows use portable Triton.
+- A call packs its rotated BF16 queries into the scorer's 32-head MXFP4 planes
+  (`_pack_index_q`), or takes them packed: on gfx950 the V4.1 model's query
+  RoPE (`dsv41.rope_index_query`, `TOKENSPEED_DSV41_INDEX_QPACK`, on by
+  default) writes a `PreparedIndexQuery` and FP32 weights in the same launch
+  (`rope_pack_index_q`), bit for bit the RoPE and the pack, and the call only
+  zeroes the block lengths the pack zeroed.
 - Column `c` of a query's logits is logical row `c`, or
   `candidates[q, c // 8] * 8 + c % 8` when candidate blocks are given. Its
   logit is `sum_h w_h * relu(q_h . k_c)`; columns past the visible length,
