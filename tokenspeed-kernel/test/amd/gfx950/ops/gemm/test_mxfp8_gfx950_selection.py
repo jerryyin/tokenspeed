@@ -126,12 +126,10 @@ def _expected(name: str, m: int):
         return None
     small = (128, 256)
     table = {
-        "wq_a_wkv": [(513, 768, small + (5,)), (769, 1024, small + (4,))],
         "wq_b": [(513, 768, small + (1,))],
         "wo_b": [
             (257, 384, small + (4,)),
             (385, 512, small + (3,)),
-            (513, 768, small + (2,)),
             (769, 1024, small + (1,)),
         ],
         "idx_wq_b": [(513, 1024, (128, 64, 1))],
@@ -143,7 +141,7 @@ def _expected(name: str, m: int):
             (897, 1024, small + (1,)),
         ],
         "shared_down": [(513, 1024, small + (1,))],
-        "dspark_context_wkv": [(513, 640, (128, 64, 2)), (641, 1024, small + (5,))],
+        "dspark_context_wkv": [(513, 640, (128, 64, 2)), (641, 768, small + (5,))],
         "engram_wkv": [(513, 640, small + (1,))],
         "dspark_main_proj": [(257, 384, small + (4,)), (385, 512, small + (3,))],
     }.get(name, [])
@@ -192,6 +190,28 @@ def test_dsv41_dep8_selection_is_pinned_at_the_served_rows():
                     (1536, 5120),
                 )
                 assert m <= 512 or (n, k) in ((1792, 5120), (1536, 5120))
+
+
+def test_every_native_tuned_row_is_one_mm_serves_with_the_large_tile():
+    """No _NATIVE_TUNED_CONFIGS row is shadowed: at every row of every range
+    the selection (row-major weight) takes the large-tile kernel, so the entry
+    is the launch mm makes there. The decode kernel's buckets win by registry
+    priority where they cover a shape (wq_a_wkv at 1-1,024 rows, wo_b at
+    513-768, DSpark context_wkv at 769-1,024), and the table lists none of
+    those rows. A preshuffled weight's own decode buckets
+    (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE) cover more rows of some ranges; the
+    entries serve its row-major weight there."""
+    for (n, k), ranges in mm._NATIVE_TUNED_CONFIGS.items():
+        for first, last, config in ranges:
+            for m in range(first, last + 1):
+                assert _selection(m, n, k) == ("large", tuple(config)), (n, k, m)
+    assert (1792, 5120) not in mm._NATIVE_TUNED_CONFIGS
+    for m in (513, 768, 769, 1024):
+        assert _selection(m, 1792, 5120)[0] == "decode"
+    for m in (513, 600, 768):
+        assert _selection(m, 5120, 8192)[0] == "decode"
+    for m in (769, 1024):
+        assert _selection(m, 1536, 5120)[0] == "decode"
 
 
 def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
