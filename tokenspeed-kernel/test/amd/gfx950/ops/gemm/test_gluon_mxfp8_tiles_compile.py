@@ -29,6 +29,7 @@ the GPU test's (test_gluon_mxfp8_gfx950.py), at its shapes.
 from __future__ import annotations
 
 import importlib
+import re
 
 import pytest
 import torch
@@ -336,6 +337,50 @@ def test_decode_scale_chunks_compile_beside_direct_b(
     assert compiled.metadata.shared <= decode._LDS_BYTES
     amdgcn = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
+
+
+def _inner_loops(amdgcn):
+    """Each innermost loop's instruction lines (``_instructions``): from its
+    header label to the branch back to it."""
+    loops = []
+    for label in re.findall(
+        r"^(\.LBB\d+_\d+):\s*; =>This Inner Loop Header", amdgcn, flags=re.M
+    ):
+        body = amdgcn.split(f"\n{label}:", 1)[1]
+        loops.append(_instructions(body.split(f"s_cbranch_scc1 {label}\n", 1)[0]))
+    return loops
+
+
+@pytest.mark.parametrize(
+    "m,n,k,config,tiles",
+    [
+        # wo_b's 1x4 tile: a 3-slot ring and 8-tile chunks unroll by 24.
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 24),
+        # A 3-buffer tile (2-slot ring) with 8-tile chunks unrolls by 8.
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 3, 1, 8), 8),
+    ],
+)
+def test_direct_b_reads_a_tile_before_its_copies(monkeypatch, m, n, k, config, tiles):
+    # B straight to registers runs aiter's step order: all of a tile's A and
+    # scale reads issue before the stage's copies, so the K loop waits on LDS
+    # reads about twice a tile (the copies-first order read two A fragments
+    # at a time ahead of their MFMAs: about ten waits a tile), and keeps one
+    # workgroup barrier a tile plus one a scale chunk.
+    if not decode._PRESHUFFLED_DIRECT_B:
+        pytest.skip("TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0 keeps B in LDS")
+    compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=True)
+    assert _value(kwargs["DIRECT_B"]) and _value(kwargs["SCALE_CHUNK"]) == 8
+    (loop,) = [
+        lines
+        for lines in _inner_loops(compiled.asm["amdgcn"])
+        if any(line.startswith("v_mfma_scale") for line in lines)
+    ]
+    assert sum(line.startswith("v_mfma_scale") for line in loop) == tiles * 16
+    lgkm_waits = sum(
+        line.startswith("s_waitcnt") and "lgkmcnt" in line for line in loop
+    )
+    assert lgkm_waits <= 3 * tiles
+    assert sum(line == "s_barrier" for line in loop) == tiles + tiles // 8
 
 
 @pytest.mark.parametrize("n,k,config", sorted(decode._PER_STAGE_SCALE_CONFIGS))

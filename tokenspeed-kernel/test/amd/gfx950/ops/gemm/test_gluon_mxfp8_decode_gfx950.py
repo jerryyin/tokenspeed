@@ -419,6 +419,44 @@ def test_scale_chunks_with_preshuffled_b(
     assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))
 
 
+# B straight to registers in aiter's step order (``_direct_b_step``: the
+# tile's LDS reads, then the copies, then the MFMAs) on the one-wave-row
+# tiles of the DEP8 decode sweep at served rows of each dense shape: 8-, 4-
+# and 2-tile scale chunks and per-stage scales, 3- and 4-slot register rings,
+# split K and ragged rows.
+_DIRECT_B_SERVED_CASES = [
+    (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8)),
+    (768, 5120, 8192, (128, 128, 128, 1, 4, 3, 1, 8)),
+    (513, 5120, 8192, (128, 256, 128, 1, 4, 3, 1, 8)),
+    (640, 5120, 8192, (128, 128, 128, 1, 4, 4, 2, 8)),
+    (592, 1792, 5120, (128, 64, 128, 1, 4, 4, 1, 8)),
+    (451, 1792, 5120, (64, 128, 128, 1, 4, 4, 1, 8)),
+    (704, 4608, 5120, (128, 128, 128, 1, 4, 4, 1, 8)),
+    (592, 5120, 2304, (128, 128, 128, 1, 4, 3, 1, 8)),
+    (600, 32768, 1280, (128, 128, 128, 1, 4, 3, 1, 8)),
+    (385, 4096, 1280, (128, 64, 128, 1, 4, 4, 1, 8)),
+    (700, 1536, 5120, (64, 128, 128, 1, 4, 4, 1, 8)),
+]
+
+
+@pytest.mark.parametrize("per_stage", [False, True])
+@pytest.mark.parametrize("m,n,k,config", _DIRECT_B_SERVED_CASES)
+def test_direct_b_steps_are_bitwise_the_row_major_weight(
+    m: int, n: int, k: int, config, per_stage: bool, monkeypatch
+) -> None:
+    # The reads-first step feeds the same bytes and scales to the same MFMAs
+    # in the same order as B through LDS from the row-major weight.
+    assert decode._PRESHUFFLED_DIRECT_B
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    expected = _run_config(a, b, a_scales, b_scales, config)
+    if per_stage:
+        monkeypatch.setattr(decode, "_scale_chunk", lambda *args: 1)
+    pre = preshuffle_mxfp8_weight_gfx950(b)
+    actual = _run_config(a, pre, a_scales, b_scales, config, b_preshuffled=True)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_preshuffled_public_launch_and_contract() -> None:
     torch.manual_seed(0)
     m, n, k = 384, 1792, 5120

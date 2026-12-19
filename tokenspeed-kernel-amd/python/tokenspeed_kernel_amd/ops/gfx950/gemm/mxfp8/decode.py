@@ -593,7 +593,39 @@ def _pipeline_step(
 
     With ``SCALE_CHUNK`` > 1 the scales come from chunk slot ``slot`` (tile
     ``j`` of its chunk) and ``ISSUE_CHUNK`` first copies the next chunk into
-    the other slot, as ``_chunked_step`` does for B through LDS."""
+    the other slot, as ``_chunked_step`` does for B through LDS.
+
+    With ``B_DIRECT`` the step runs aiter's ``bmm_a8w8_mxscale`` order
+    instead (``_direct_b_step``): tile ``t``'s LDS reads first, then the
+    copies, then the MFMAs."""
+    if B_DIRECT:
+        return _direct_b_step(
+            t,
+            stage,
+            acc,
+            smem_a,
+            smem_as,
+            smem_bs,
+            a_ptr,
+            b_ptr,
+            a_scales_ptr,
+            b_scales_ptr,
+            a_offsets,
+            as_copy,
+            bs_copy,
+            b_reg_offsets,
+            a_row_mask,
+            B_KSTEP,
+            dot_a,
+            scale_a,
+            scale_b,
+            BLOCK_K,
+            NUM_BUFFERS,
+            SCALE_CHUNK,
+            j,
+            slot,
+            ISSUE_CHUNK,
+        )
     SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
     a_s, b_s, b_v = stage
@@ -685,6 +717,111 @@ def _pipeline_step(
         a_n, b_n, _ = nxt
         nxt = (a_n, b_n, _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP))
     return acc, nxt
+
+
+@gluon.jit
+def _direct_b_step(
+    t,
+    stage,
+    acc,
+    smem_a,
+    smem_as,
+    smem_bs,
+    a_ptr,
+    b_ptr,
+    a_scales_ptr,
+    b_scales_ptr,
+    a_offsets,
+    as_copy,
+    bs_copy,
+    b_reg_offsets,
+    a_row_mask,
+    B_KSTEP: gl.constexpr,
+    dot_a: gl.constexpr,
+    scale_a: gl.constexpr,
+    scale_b: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    SCALE_CHUNK: gl.constexpr,
+    j: gl.constexpr,
+    slot,
+    ISSUE_CHUNK: gl.constexpr,
+):
+    """One steady-state step with B straight to registers, in aiter's
+    ``bmm_a8w8_mxscale`` order: wait for K tile ``t`` (and the workgroup
+    barrier that publishes its A stage), at a chunk's first tile copy the
+    next scale chunk, read all of tile ``t``'s A values and both operands'
+    scales out of LDS, then issue stage ``t + NUM_BUFFERS - 1``'s A copy,
+    then run the tile's MFMAs, then load the issued tile's B into the
+    registers the MFMAs freed (``stage``'s ring slot).
+
+    Reading before copying keeps every LDS read of the tile in one burst
+    whose latency the copies' issue covers, where the copies-first order
+    left the compiler reading two A fragments at a time just ahead of their
+    MFMAs (an exposed LDS round trip every two MFMAs, ``lgkmcnt`` waits),
+    and it keeps a chunk's extra barrier (the slot copy against the reads)
+    off any LDS read in flight. The stage the A copy overwrites, and the
+    scale slot the chunk copy overwrites, were last read in step ``t - 1``,
+    before this step's barrier. The MFMA operands, their
+    scales and order are those of ``_mma_tile``: results are bitwise."""
+    SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
+    async_copy.wait_group(NUM_BUFFERS - 2)
+    _, _, b_v = stage
+    issue = t + NUM_BUFFERS - 1
+    if SCALE_CHUNK > 1:
+        buf_as = smem_as.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
+        buf_bs = smem_bs.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
+    else:
+        buf_as = smem_as.index(t % NUM_BUFFERS)
+        buf_bs = smem_bs.index(t % NUM_BUFFERS)
+    if ISSUE_CHUNK:
+        # Before the reads: the shared-memory analysis cannot tell the two
+        # chunk slots apart (the slot is a runtime index), so it orders this
+        # copy against the reads with a workgroup barrier; here, right after
+        # the step's own barrier, no LDS read is in flight for it to drain
+        # (after the reads it would wait for all of them, lgkmcnt(0)).
+        _issue_scale_chunk(
+            smem_as.index(1 - slot),
+            smem_bs.index(1 - slot),
+            a_scales_ptr,
+            b_scales_ptr,
+            as_copy,
+            bs_copy,
+            (t + SCALE_CHUNK) * SCALE_GROUPS,
+        )
+    # Scales first: the first MFMA needs them and its first A fragment, and
+    # LDS reads retire in order.
+    a_s = buf_as.load(scale_a)
+    b_s = buf_bs.load(scale_b)
+    a_v = smem_a.index(t % NUM_BUFFERS).load(dot_a)
+    # Keep the reads ahead of the copies (aiter: "an LDS read issued after an
+    # in-flight copy" is ordered behind it).
+    gl.amd.hint.sched_barrier()
+    if SCALE_CHUNK == 1:
+        async_copy.buffer_load_to_shared(
+            smem_as.index(issue % NUM_BUFFERS),
+            a_scales_ptr,
+            as_copy + issue * SCALE_GROUPS,
+        )
+        async_copy.buffer_load_to_shared(
+            smem_bs.index(issue % NUM_BUFFERS),
+            b_scales_ptr,
+            bs_copy + issue * SCALE_GROUPS,
+        )
+    async_copy.buffer_load_to_shared(
+        smem_a.index(issue % NUM_BUFFERS),
+        a_ptr + issue * BLOCK_K,
+        a_offsets,
+        mask=a_row_mask,
+    )
+    async_copy.commit_group()
+    # Keep the copies ahead of the MFMAs.
+    gl.amd.hint.sched_barrier()
+    acc = cdna4.mfma_scaled(a_v, a_s, "e4m3", b_v, b_s, "e4m3", acc)
+    # After the MFMAs that read this slot's registers, so the load writes them
+    # in place (no copy, no wait for loads in flight).
+    b_n = _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP)
+    return acc, (0, 0, b_n)
 
 
 @gluon.constexpr_function
