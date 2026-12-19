@@ -195,6 +195,92 @@
         "max_regression_absolute_us": 20.0
       },
       "measurement_blocks": 20
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/attention-mix",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 592, 768, 2048, 4096, 8192, 16384, 22408, 32768],
+          "consumer": "attention",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "timing_mode": "eager",
+        "seed": 7511
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/ffn-mix",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 592, 768, 2048, 4096, 8192, 16384, 22408, 32768],
+          "consumer": "ffn",
+          "repeats": 1,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "timing_mode": "eager",
+        "seed": 7512
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/attention-fused-input-mix",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 592, 768, 2048, 4096, 8192, 16384, 22408, 32768],
+          "consumer": "attention",
+          "repeats": 1,
+          "fused_input": true,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "timing_mode": "eager",
+        "seed": 7511
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8.mhc_seam/ffn-fused-input-mix",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "residual",
+        "mode": "mhc_seam",
+        "parameters": {
+          "tokens": [450, 592, 768, 2048, 4096, 8192, 16384, 22408, 32768],
+          "consumer": "ffn",
+          "repeats": 1,
+          "fused_input": true,
+          "validation": {"runs": 1}
+        },
+        "cold_cache": true,
+        "timing_mode": "eager",
+        "seed": 7512
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
     }
   ]
 }
