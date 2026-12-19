@@ -40,6 +40,8 @@ from tokenspeed_kernel.benchmark.harness import (
 )
 
 _REVISION = "a" * 40
+# The AMD suites (benchmarks/amd) of this tree.
+_AMD_SUITES = Path(__file__).parents[2] / "benchmarks" / "amd"
 _ENVIRONMENT = {
     "vendor": "amd",
     "arch": "9.5",
@@ -171,13 +173,7 @@ def test_gfx950_dsv41_dense_tiles_suite_sweeps_the_decode_rows():
     257-1,024 on a 16-row grid (with 513 and 769), the served selection beside
     each forced UE8M0 large-tile candidate (large_tile_config), cold cache and
     validated."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-dense-tiles.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-dense-tiles.json")
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-dense-tiles"
     rows = sorted({257, 513, 769} | set(range(272, 1025, 16)))
@@ -220,13 +216,7 @@ def test_gfx950_dsv41_mix_tiles_suite_sweeps_the_mix_rows():
     pass's rows (8,192, 16,384, 22,408 and 32,768 a GPU), timed eager as the
     Mix pass runs, the served selection beside each forced UE8M0 large tile
     other than 256x256 (large_tile_config), cold cache and validated."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-mix-tiles.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-mix-tiles.json")
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-mix-tiles"
     rows = [8192, 16384, 22408, 32768]
@@ -272,13 +262,7 @@ def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
     forced decode-kernel candidates (decode_config) for the shapes the decode
     kernel may serve there; the decode kernel's TP4 shapes' served selection
     at 1-512 rows; cold cache and validated."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-decode-tiles.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-decode-tiles.json")
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-decode-tiles"
     high = sorted({257, 513, 769} | set(range(272, 1025, 16)))
@@ -341,13 +325,7 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     the 2,048-4,096 edge), four-kernel and fused, timed eager as the Mix pass
     runs; and the fused seams at 8,192-16,384 rows, where the fused kernel's
     non-temporal accesses start to pay (TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS)."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-mhc-seam.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-mhc-seam.json")
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-mhc-seam"
     by_id = {case.id: case.request for case in suite.cases}
@@ -450,12 +428,7 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
 def test_gfx950_dsv41_hipblaslt_suite_covers_the_blas_gemms_at_served_rows():
     """DEP8's hipBLASLt GEMMs at decode rows 6 x {64, 75, 84, 100} (the draft
     head 5 x) and the Mix pass's mean and largest prompt rows, cold."""
-    suite = load_suite(
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-hipblaslt.json"
-    )
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-hipblaslt.json")
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-hipblaslt"
     decode, mix, draft = [384, 450, 504, 600], [22408, 31083], [320, 375, 420, 500]
     rows: dict[tuple, list[int]] = {}
@@ -866,10 +839,7 @@ def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
     """wo_a at DEP8: 8 groups of K 4,096 -> N 1,024 at the decode rows (6 a request
     at 64-100 requests) in graph replay and the Mix rows in graph replay and
     eagerly, in every form, with the wo_b input quantize, and the quantizes alone."""
-    suite_path = (
-        Path(__file__).parents[2] / "benchmarks" / "amd" / "gfx950-dsv41-dep8-wo-a.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a.json")
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a"
     projections = [
@@ -926,13 +896,7 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
     """The FP8 grouped wo_a's tile sweep: eleven decode-kernel tiles (three on
     eight waves) forced at the decode rows, quantized output, each a distinct
     tile that fits LDS."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-wo-a-fp8-sweep.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a-fp8-sweep.json")
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-sweep"
     assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
     tiles = {tuple(c.request.parameters["decode_config"]) for c in suite.cases}
@@ -951,13 +915,7 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_buckets_cover_every_decode_bucket():
     the table's own selection (no forced tile), as the model calls it."""
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
 
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-wo-a-fp8-buckets.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a-fp8-buckets.json")
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-buckets"
     assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
     rows = {c.request.parameters["M"] for c in suite.cases}
@@ -981,13 +939,7 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
     (out_group32), one case each at the DEP8 decode rows (graph replay) and
     the Mix rows (eager, with graph-replay twins of the GEMM sequences for
     their kernels' times), so a case filter can pick one row."""
-    suite_path = (
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-wo-a-fuse.json"
-    )
-    suite = load_suite(suite_path)
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a-fuse.json")
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fuse"
     seen = set()
     swept = {}
