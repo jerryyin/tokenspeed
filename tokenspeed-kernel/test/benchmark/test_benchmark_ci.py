@@ -339,7 +339,8 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     (``fused_input``), and the fused layer sequence in graph replay; and
     both seams at a Mix pass's rows a GPU (8,192-32,768, with 450-768 and
     the 2,048-4,096 edge), four-kernel and fused, timed eager as the Mix pass
-    runs."""
+    runs; and the fused seams at 8,192-16,384 rows, where the fused kernel's
+    non-temporal accesses start to pay (TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS)."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -350,7 +351,7 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-mhc-seam"
     by_id = {case.id: case.request for case in suite.cases}
-    assert len(by_id) == 100
+    assert len(by_id) == 110
     for consumer in ("attention", "ffn"):
         rows = sorted(
             request.parameters["tokens"]
@@ -408,6 +409,23 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
             )
             assert all(r.cold_cache for r in requests)
             assert {r.timing_mode for r in requests} == {"eager"}
+        edge = [
+            request
+            for case_id, request in by_id.items()
+            if case_id.startswith(
+                f"dsv41_flash.dep8.mhc_seam/{consumer}-fused-input-edge_"
+            )
+        ]
+        assert sorted(r.parameters["tokens"] for r in edge) == [
+            8192,
+            10240,
+            12288,
+            14336,
+            16384,
+        ]
+        assert all(r.parameters["fused_input"] is True for r in edge)
+        assert all(r.cold_cache for r in edge)
+        assert {r.timing_mode for r in edge} == {"eager"}
     fused_layers = [
         request
         for case_id, request in by_id.items()
