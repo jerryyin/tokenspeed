@@ -34,7 +34,6 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.workspace import capture_session
-from torch.profiler import ProfilerActivity, profile
 
 amd_mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
 midm = importlib.import_module(
@@ -134,15 +133,50 @@ def test_band_rows_match_launching_each_part_alone(m, n, k, rows):
     )
 
 
-def launched(fn) -> list[str]:
+# Every gfx950 GEMM kernel the FP8 block-scale dispatch can launch, by the
+# module whose launcher names it.
+_GEMM_KERNELS = (
+    ("mm", "gluon_mm_mxfp8_gfx950"),
+    ("mm", "gluon_mm_mxfp8_reduce_gfx950"),
+    ("psh_tile", "gluon_mm_mxfp8_psh_gfx950"),
+    ("decode", "gluon_mm_mxfp8_decode_gfx950"),
+    ("blockscale_decode", "gluon_mm_fp8_blockscale_decode_gfx950"),
+    ("blockscale_midm", "gluon_mm_fp8_blockscale_midm_gfx950"),
+)
+
+
+class _CountedKernel:
+    """A JIT kernel whose launches (``kernel[grid](...)``) are recorded by
+    name and then run."""
+
+    def __init__(self, kernel, name: str, record: list[str]):
+        self._kernel, self._name, self._record = kernel, name, record
+
+    def __getitem__(self, grid):
+        self._record.append(self._name)
+        return self._kernel[grid]
+
+
+def launched(fn, monkeypatch) -> list[str]:
+    """The gfx950 GEMM kernels ``fn`` launches, in order, after a first call
+    (compiles). Counted at the launch, not read from a torch profiler window:
+    on ROCm such a window came back without the 8192 x 6144 x 4096 case's
+    one GEMM event in 3-4 of 37 runs, while the dispatch itself never
+    varied."""
     fn()
     torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        fn()
-        torch.cuda.synchronize()
-    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-    # HIP reports kernel descriptor symbols (``<kernel>.kd``).
-    return [name.removesuffix(".kd") for name in names if name.startswith("gluon_mm_")]
+    names: list[str] = []
+    for module, name in _GEMM_KERNELS:
+        owner = importlib.import_module(
+            f"tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.{module}"
+        )
+        monkeypatch.setattr(
+            owner, name, _CountedKernel(getattr(owner, name), name, names)
+        )
+    fn()
+    torch.cuda.synchronize()
+    monkeypatch.undo()
+    return names
 
 
 GENERAL = "gluon_mm_mxfp8_gfx950"
@@ -161,10 +195,10 @@ MIDM = "gluon_mm_fp8_blockscale_midm_gfx950"
         (8192, 6144, 4096, [GENERAL]),
     ],
 )
-def test_mm_selects_the_tuned_large_m_launches(m, n, k, kernels):
+def test_mm_selects_the_tuned_large_m_launches(m, n, k, kernels, monkeypatch):
     codes, scales, w, sw = operands(m, n, k)
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    assert launched(lambda: run(codes, w, scales, sw, out=out)) == kernels
+    assert launched(lambda: run(codes, w, scales, sw, out=out), monkeypatch) == kernels
 
 
 @pytest.mark.parametrize(
