@@ -709,6 +709,19 @@ quadrant holds every column four times: four times the LDS reads, and the
 two waves of the first N warp column issue all real stores (the copies'
 offsets are out of bounds), 64 store instructions a wave instead of 16.
 
+A preshuffled weight (`b_preshuffled`) at the rows of `_PSH_TILE_ROWS` runs
+`gluon_mm_mxfp8_psh_gfx950` (`psh_tile.py`) instead: a `128 x 256` tile on
+four waves, each wave all 128 rows of its 64 columns, with B loaded from the
+preshuffled weight straight into the MFMA operand registers (a ring of two K
+tiles) and only A and the scales in LDS (three stages, 54,496 bytes), 238
+VGPRs. Two workgroups then share a CU (two waves a SIMD), so one tile's
+prologue and epilogue run beside the other's MFMAs: at short K (1,280, ten K
+tiles) the `256 x 256` tile, one workgroup a CU, leaves them exposed. The
+MFMAs are the `256 x 256` tile's (`32 x 32 x 64`, K in order), so the output
+is bitwise its output (`MXFP8_PSH_TILE = False` keeps the `256 x 256` tile).
+It needs `M >= 128`, `N` a multiple of 256, `K` a multiple of 256 and
+dword-aligned scale rows; elsewhere the `256 x 256` tile serves.
+
 Ragged shapes keep the hot loop free of masks:
 
 - The last M or N tile is shifted back to end at the last row or column. It

@@ -64,6 +64,11 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.preshuffle import (
     preshuffled_offsets,
     supports_preshuffled_mxfp8_weight,
 )
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.psh_tile import (
+    launch_gluon_mm_mxfp8_psh_gfx950,
+    psh_tile_operands_aligned,
+    supports_psh_tile_shape,
+)
 
 cdna4 = gl.amd.cdna4
 async_copy = cdna4.async_copy
@@ -104,6 +109,10 @@ MXFP8_DESC_WALK = True
 # (QUADRANT_STORE in gluon_mm_mxfp8_gfx950); False keeps the [WARPS_M,
 # WARPS_N] store layout (bitwise equal).
 MXFP8_QUADRANT_STORE = True
+# A preshuffled weight at the rows of _PSH_TILE_ROWS runs the four-wave
+# 128x256 tile of psh_tile.py (two workgroups a CU); False keeps the 256x256
+# tile there (bitwise equal).
+MXFP8_PSH_TILE = True
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
@@ -2657,6 +2666,34 @@ def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
     return _NativeLaunchConfig(MXFP8_BLOCK_M, MXFP8_BLOCK_N, _mxfp8_num_splits(m, n, k))
 
 
+# Rows (inclusive) where a preshuffled weight runs the four-wave 128x256
+# tile (psh_tile.py) instead of the 256x256 tile, keyed by (N, K): DeepSeek
+# V4.1 Flash's DEP8 dense projections at Mix-pass rows.
+_PSH_TILE_ROWS: dict[tuple[int, int], tuple[int, int]] = {
+    (1792, 5120): (8192, 32768),
+    (32768, 1280): (8192, 32768),
+    (5120, 8192): (8192, 32768),
+    (4096, 1280): (8192, 32768),
+    (25600, 6144): (8192, 32768),
+    (4608, 5120): (8192, 32768),
+    (5120, 2304): (8192, 32768),
+    (1536, 5120): (8192, 32768),
+    (5120, 15360): (8192, 32768),
+}
+
+
+def psh_tile_selected(m: int, n: int, k: int) -> bool:
+    """Whether a preshuffled ``[n, k]`` weight at ``m`` rows runs the
+    four-wave 128x256 tile (``_PSH_TILE_ROWS``, ``MXFP8_PSH_TILE``)."""
+    rows = _PSH_TILE_ROWS.get((n, k))
+    return (
+        MXFP8_PSH_TILE
+        and rows is not None
+        and rows[0] <= m <= rows[1]
+        and supports_psh_tile_shape(m, n, k)
+    )
+
+
 def _validate_scale(name: str, scale: torch.Tensor, rows: int, k: int) -> None:
     expected = (rows, k // MXFP8_SCALE_GROUP)
     if scale.dtype != torch.uint8 or tuple(scale.shape) != expected:
@@ -2929,6 +2966,18 @@ def launch_gluon_mm_mxfp8_gfx950(
                 "gfx950 MXFP8 out must have matching shape/device/dtype and "
                 "unit inner stride"
             )
+
+    if (
+        b_preshuffled
+        and psh_tile_selected(m, n, k)
+        and psh_tile_operands_aligned(A_scales, B_scales)
+        and A.stride(0) % 16 == 0
+        and A.data_ptr() % 16 == 0
+    ):
+        launch_gluon_mm_mxfp8_psh_gfx950(A, B, A_scales, B_scales, output)
+        if alpha is not None:
+            output.mul_(alpha.to(device=output.device, dtype=output.dtype))
+        return output
 
     config = (
         _fp32_launch_config(m, n, k) if fp32_scales else _native_launch_config(m, n, k)
