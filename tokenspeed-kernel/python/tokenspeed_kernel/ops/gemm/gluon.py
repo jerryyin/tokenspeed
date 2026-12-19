@@ -1252,10 +1252,25 @@ if platform.is_amd:
             m, n, k
         )
 
-    def _is_mxfp8_decode_problem(m: int, n: int, k: int) -> bool:
+    def _is_mxfp8_decode_problem(
+        m: int, n: int, k: int, b_preshuffled: bool = False
+    ) -> bool:
+        # A preshuffled weight also takes the decode kernel's buckets of its
+        # own (decode._PRESHUFFLED_DECODE_CONFIGS); there both kernels accept
+        # the problem and the decode kernel's priority wins.
+        if b_preshuffled and _supports_mxfp8_decode_problem(m, n, k, True):
+            return not (m > 64 and n * k >= 1 << 26)
         return _supports_mxfp8_decode_problem(
             m, n, k
         ) and not _prefers_mxfp8_large_tiles(m, n, k)
+
+    def _mxfp8_decode_problem_filter(traits) -> bool:
+        m, n, k = traits.get("m"), traits.get("n"), traits.get("k")
+        if not all(isinstance(dim, int) for dim in (m, n, k)):
+            return False
+        return _is_mxfp8_decode_problem(
+            m, n, k, bool(traits.get("b_preshuffled", False))
+        )
 
     def _is_fp32_blockscale_problem(m: int, n: int, k: int) -> bool:
         return _supports_mxfp8_gemm_shape(
@@ -1382,7 +1397,9 @@ if platform.is_amd:
         signatures=_MXFP8_SIGNATURES,
         priority=Priority.SPECIALIZED + 1,
         traits={
-            "mnk_problem_filter": frozenset({_is_mxfp8_decode_problem}),
+            # The rows it serves depend on the weight's layout (b_preshuffled),
+            # which an (m, n, k) filter cannot see.
+            "problem_filter": frozenset({_mxfp8_decode_problem_filter}),
             "a_inner_stride_one": frozenset({True}),
             "a_scales_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
@@ -1411,7 +1428,11 @@ if platform.is_amd:
             raise ValueError("gfx950 MXFP8 decode GEMM requires block_size")
         counters = zeroed_state(
             _mm_mxfp8_decode_counters(
-                A.shape[0], B.shape[0], A.shape[1], fp32_scales=False
+                A.shape[0],
+                B.shape[0],
+                A.shape[1],
+                fp32_scales=False,
+                b_preshuffled=_is_mxfp8_preshuffled(B),
             ),
             dtype=torch.int32,
             device=A.device,

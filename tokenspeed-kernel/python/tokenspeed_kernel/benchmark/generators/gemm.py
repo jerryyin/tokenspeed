@@ -743,11 +743,32 @@ def _mxfp8_config_alias(
     if name == "decode_config":
         bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
         entries = [(decode_table, (N, K), {**served, bucket: config})]
+        # The preshuffled weight's own entries take precedence: the forced
+        # config replaces its bucket there too.
+        preshuffled_table = getattr(decode, "_PRESHUFFLED_DECODE_CONFIGS", None)
+        if preshuffled_table is not None and (N, K) in preshuffled_table:
+            entries.append(
+                (
+                    preshuffled_table,
+                    (N, K),
+                    {**preshuffled_table[(N, K)], bucket: config},
+                )
+            )
     else:
         entries = [
             (decode_table, (N, K), {b: c for b, c in served.items() if b <= 256}),
             (native_table, (N, K), ((M, M, mxfp8_mm._NativeLaunchConfig(*config)),)),
         ]
+        # A preshuffled weight's own decode buckets would take the rows too.
+        preshuffled_table = getattr(decode, "_PRESHUFFLED_DECODE_CONFIGS", None)
+        if preshuffled_table is not None and (N, K) in preshuffled_table:
+            entries.append(
+                (
+                    preshuffled_table,
+                    (N, K),
+                    {b: c for b, c in preshuffled_table[(N, K)].items() if b <= 256},
+                )
+            )
     with _table_entries(entries):
         yield
 

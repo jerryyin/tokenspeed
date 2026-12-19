@@ -2134,6 +2134,38 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     },
 }
 
+# The (16, 16)-preshuffled weight's own entries (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE),
+# which take precedence over _DECODE_CONFIGS for it and add buckets above 256
+# rows for it alone (supports_gluon_mm_mxfp8_decode_gfx950's b_preshuffled):
+# one-wave-row tiles, whose B loads straight into registers (DIRECT_B,
+# _direct_b_step). Each is the DEP8 decode-tile sweep's pick on MI355X (HIP
+# graph replay, 256 MiB clear, 3 repetitions; gfx950-dsv41-dep8-decode-tiles
+# with the preshuffled weight): faster than the preshuffled weight's served
+# selection at every row of its bucket, by at least 0.5 us with disjoint
+# repetitions. One K split everywhere (no arrival counters).
+_PRESHUFFLED_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
+    # wo_b: 513-768 (1.2-5.8 us a launch).
+    (5120, 8192): {768: (128, 128, 128, 1, 4, 4, 1, 8)},
+    # wq_a_wkv: 769-1,024 (1.0-2.0 us).
+    (1792, 5120): {1024: (64, 128, 128, 1, 4, 4, 1, 8)},
+    # The shared expert's gate_up: 257-512 (4.9-12.1 us), 513-768 (1.7-7.4
+    # us), over the large tile.
+    (4608, 5120): {
+        512: (64, 128, 128, 1, 4, 4, 1, 8),
+        768: (128, 128, 128, 1, 4, 4, 1, 8),
+    },
+    # The shared expert's down: 513-768 (4.1-6.2 us), over the large tile.
+    (5120, 2304): {768: (128, 128, 128, 1, 4, 3, 1, 8)},
+    # The indexer's wq_b: 513-1,024 (1.0-1.9 us), over the large tile's
+    # 128x64 tile.
+    (4096, 1280): {
+        768: (128, 128, 128, 1, 4, 3, 1, 8),
+        1024: (128, 128, 128, 1, 4, 3, 1, 8),
+    },
+    # DSpark context_wkv: 769-1,024 (1.4-2.6 us).
+    (1536, 5120): {1024: (64, 128, 128, 1, 4, 4, 1, 8)},
+}
+
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay
 # with cold weights, at the row counts no other FP32 kernel serves faster.
@@ -2181,9 +2213,16 @@ def _heuristic_config(M: int, N: int, K: int, bucket: int) -> _Config:
     return (block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, 8)
 
 
-def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
+def _choose_config(
+    M: int, N: int, K: int, fp32_scales: bool, b_preshuffled: bool = False
+) -> _Config:
+    """The config of the smallest bucket covering ``M``: the FP32 contract's
+    own, then (``b_preshuffled``) the preshuffled weight's, then the tuned
+    table's, else the heuristic tile."""
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
     tuned = (_FP32_DECODE_CONFIGS if fp32_scales else {}).get((N, K), {}).get(bucket)
+    if tuned is None and b_preshuffled:
+        tuned = _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {}).get(bucket)
     if tuned is None:
         tuned = _DECODE_CONFIGS.get((N, K), {}).get(bucket)
     if tuned is not None:
@@ -2192,31 +2231,39 @@ def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
 
 
 def gluon_mm_mxfp8_decode_num_counters_gfx950(
-    m: int, n: int, k: int, *, fp32_scales: bool
+    m: int, n: int, k: int, *, fp32_scales: bool, b_preshuffled: bool = False
 ) -> int:
     """Split-K arrival counters a decode MXFP8 launch needs; 0 without split-K.
 
     ``fp32_scales`` is whether the launch takes FP32 K128 block scales (the
-    contract has its own measured configurations) rather than UE8M0 ones.
+    contract has its own measured configurations) rather than UE8M0 ones;
+    ``b_preshuffled`` whether B is the preshuffled weight (its own configs).
     """
-    block_m, block_n, *_, split_k, _ = _choose_config(m, n, k, fp32_scales)
+    block_m, block_n, *_, split_k, _ = _choose_config(
+        m, n, k, fp32_scales, b_preshuffled
+    )
     if split_k == 1:
         return 0
     return triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
 
 
-def supports_gluon_mm_mxfp8_decode_gfx950(m: int, n: int, k: int) -> bool:
+def supports_gluon_mm_mxfp8_decode_gfx950(
+    m: int, n: int, k: int, b_preshuffled: bool = False
+) -> bool:
     """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem.
 
     Up to 256 rows every shape; above, only an ``(n, k)`` with a tuned config
-    for the bucket covering ``m``.
+    for the bucket covering ``m`` (with ``b_preshuffled``, a preshuffled
+    weight's own config too, ``_PRESHUFFLED_DECODE_CONFIGS``).
     """
+    if not 1 <= m <= MAX_M:
+        return False
+    bucket = next(bound for bound in DECODE_M_BUCKETS if m <= bound)
     return (
-        1 <= m <= MAX_M
-        and (
+        (
             m <= 256
-            or next(bound for bound in DECODE_M_BUCKETS if m <= bound)
-            in _DECODE_CONFIGS.get((n, k), {})
+            or bucket in _DECODE_CONFIGS.get((n, k), {})
+            or (b_preshuffled and bucket in _PRESHUFFLED_DECODE_CONFIGS.get((n, k), {}))
         )
         and n >= 16
         and k >= 128
@@ -2298,7 +2345,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     N, b_k = B.shape
     if b_k != K:
         raise ValueError(f"gfx950 MXFP8 decode GEMM K mismatch: A={K}, B={b_k}")
-    if not supports_gluon_mm_mxfp8_decode_gfx950(M, N, K):
+    if not supports_gluon_mm_mxfp8_decode_gfx950(M, N, K, b_preshuffled):
         raise ValueError(f"gfx950 MXFP8 decode GEMM does not cover M={M}, N={N}, K={K}")
     for name, tensor in (("A", A), ("B", B)):
         if (
@@ -2358,7 +2405,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
         A_scales,
         B_scales,
         output,
-        _choose_config(M, N, K, fp32_scales),
+        _choose_config(M, N, K, fp32_scales, b_preshuffled),
         counters,
         b_preshuffled=b_preshuffled,
     )

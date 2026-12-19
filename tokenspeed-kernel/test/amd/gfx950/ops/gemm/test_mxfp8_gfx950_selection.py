@@ -234,3 +234,70 @@ def test_large_weights_keep_the_decode_kernel_through_its_64_row_bucket(name):
         assert _selection(m, n, k) == ("decode", decode._DECODE_CONFIGS[(n, k)][64])
     for m in (65, 96, 256):
         assert _selection(m, n, k)[0] == "large"
+
+
+# The preshuffled weight's own decode entries (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE):
+# the DEP8 decode-tile sweep's picks, B straight to registers.
+_PRESHUFFLED_PICKS = {
+    "wo_b": {768: (128, 128, 128, 1, 4, 4, 1, 8)},
+    "wq_a_wkv": {1024: (64, 128, 128, 1, 4, 4, 1, 8)},
+    "shared_gate_up": {
+        512: (64, 128, 128, 1, 4, 4, 1, 8),
+        768: (128, 128, 128, 1, 4, 4, 1, 8),
+    },
+    "shared_down": {768: (128, 128, 128, 1, 4, 3, 1, 8)},
+    "idx_wq_b": {
+        768: (128, 128, 128, 1, 4, 3, 1, 8),
+        1024: (128, 128, 128, 1, 4, 3, 1, 8),
+    },
+    "dspark_context_wkv": {1024: (64, 128, 128, 1, 4, 4, 1, 8)},
+}
+
+
+def test_preshuffled_decode_entries_are_the_picks_and_take_b_in_registers():
+    table = decode._PRESHUFFLED_DECODE_CONFIGS
+    assert table == {
+        _DSV41_DEP8[name]: picks for name, picks in _PRESHUFFLED_PICKS.items()
+    }
+    for (n, k), buckets in table.items():
+        for bucket, config in buckets.items():
+            block_m, block_n, block_k, warps_m, warps_n, _, split_k, _ = config
+            assert bucket in decode.DECODE_M_BUCKETS and bucket > 256
+            # One wave row with both scale tiles staged (whole waves of dwords):
+            # the kernel's DIRECT_B conditions on an aligned weight.
+            assert warps_m == 1 and warps_m * warps_n >= 2
+            assert block_m * (block_k // 32) >= 256 and block_n * (block_k // 32) >= 256
+            assert k % block_k == 0 and split_k == 1
+            m = bucket * 3 // 4 + 1  # inside the bucket, above the one below
+            assert decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k, True)
+            assert decode._choose_config(m, n, k, False, True) == config
+            assert (
+                decode.gluon_mm_mxfp8_decode_num_counters_gfx950(
+                    m, n, k, fp32_scales=False, b_preshuffled=True
+                )
+                == 0
+            )
+
+
+def _selection_preshuffled(m: int, n: int, k: int):
+    # The registry's rule for a preshuffled weight (ops/gemm/gluon.py
+    # _is_mxfp8_decode_problem with b_preshuffled): its own buckets as well.
+    if decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k, True) and not (
+        m > 64 and n * k >= 1 << 26
+    ):
+        return "decode", decode._choose_config(m, n, k, False, True)
+    return "large", tuple(mm._native_launch_config(m, n, k))
+
+
+def test_dsv41_dep8_preshuffled_selection_differs_only_at_the_picks():
+    for name, (n, k) in _DSV41_DEP8.items():
+        picks = _PRESHUFFLED_PICKS.get(name, {})
+        for m in range(1, 1100):
+            bucket = next((b for b in decode.DECODE_M_BUCKETS if m <= b), None)
+            if bucket in picks and m > {512: 256, 768: 512, 1024: 768}[bucket]:
+                assert _selection_preshuffled(m, n, k) == ("decode", picks[bucket])
+            else:
+                assert _selection_preshuffled(m, n, k) == _selection(m, n, k), (name, m)
+    # The row-major weight's selection does not see them.
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(600, 4608, 5120)
+    assert _selection(600, 4608, 5120)[0] == "large"

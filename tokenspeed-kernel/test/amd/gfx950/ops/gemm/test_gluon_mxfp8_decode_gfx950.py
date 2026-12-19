@@ -461,6 +461,58 @@ def test_direct_b_steps_are_bitwise_the_row_major_weight(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (n_k_bucket[2] * 3 // 4 + 1, *n_k_bucket[:2])
+        for n_k_bucket in sorted(
+            (n, k, bucket)
+            for (n, k), buckets in decode._PRESHUFFLED_DECODE_CONFIGS.items()
+            for bucket in buckets
+        )
+    ],
+)
+def test_preshuffled_entries_public_launch_is_bitwise_the_row_major_weight(
+    m: int, n: int, k: int
+) -> None:
+    # The preshuffled weight's own bucket (B straight to registers, no split
+    # counters) through the public launcher, bitwise the row-major weight's
+    # output from its own selection (the large-tile kernel's rows aside, the
+    # row-major reference runs the same tile through decode._launch).
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    config = decode._choose_config(m, n, k, False, True)
+    assert config in decode._PRESHUFFLED_DECODE_CONFIGS[(n, k)].values()
+    counters = zeroed_state(
+        max(
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=False, b_preshuffled=True
+            ),
+            1,
+        ),
+        dtype=torch.int32,
+        device=a.device,
+    )
+    pre = preshuffle_mxfp8_weight_gfx950(b)
+    actual = launch_gluon_mm_mxfp8_decode_gfx950(
+        a,
+        pre,
+        a_scales,
+        b_scales,
+        torch.bfloat16,
+        alpha=None,
+        block_size=[1, 32],
+        counters=counters,
+        out=None,
+        b_preshuffled=True,
+    )
+    expected = _run_config(a, b, a_scales, b_scales, config)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+
+
 def test_preshuffled_public_launch_and_contract() -> None:
     torch.manual_seed(0)
     m, n, k = 384, 1792, 5120
