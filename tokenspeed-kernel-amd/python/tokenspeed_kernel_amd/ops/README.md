@@ -2574,7 +2574,9 @@ picks in block order, so no sort is needed.
 `TOKENSPEED_DSV41_TWO_LEVEL_SHORT` keys, 16,384 by default and at most 8,192
 for the candidate source, their token logits), then one fused select a row (`indexer_two_level.py`) keeps a bucketed
 superset of the best blocks, rescores their rows with the walk's arithmetic and
-selects the top rows exactly. Consumer layers score their candidate blocks
+selects the top rows exactly (8 waves a row for a prefill window's rows, whose
+history is long and whose rows fill the GPU; 16 for decode and verify rows;
+`two_level_warps`). Consumer layers score their candidate blocks
 with cand32 and select with the row selector above. Prefill windows can use
 the prefill32 scorer and the two-level selection too. Forcing switches:
 `TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),

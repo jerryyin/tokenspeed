@@ -74,6 +74,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
 
 __all__ = [
     "two_level_short_keys",
+    "two_level_warps",
     "walk_writes_order",
     "dsv41_index_two_level_select_gfx950",
     "gluon_dsv41_index_row_order_gfx950",
@@ -81,6 +82,13 @@ __all__ = [
 ]
 
 _WARPS = 16
+# Waves a workgroup for a prefill window's rows (a shared page-table row):
+# with 8 the two-level call (walk + select) timed 7-20 % faster than with 16
+# over the DEP8 prefill windows' shapes on the two-level route (2,048 and
+# 8,192 rows at 33K-262K history tokens, ratio 2 and the candidate source;
+# r3-idx), where every row is long and the rows fill the GPU many times
+# over. Decode and verify calls keep _WARPS.
+_PREFILL_WARPS = 8
 _BLOCK_E = 8  # block maxima a thread holds: 8 x 64 x 16 = 8192 blocks resident
 _KB = 1024  # most blocks rescored (LDS scores: 8 x _KB FP32)
 _SUPERSET = 768  # most blocks of a bucketed superset before an exact block select
@@ -1005,6 +1013,13 @@ def walk_writes_order(rows: int, shared_table: bool) -> bool:
     )
 
 
+def two_level_warps(table) -> int:
+    """Waves a workgroup of the fused select: _PREFILL_WARPS for a prefill
+    window (one request's rows sharing a page-table row, stride 0), else
+    _WARPS. TOKENSPEED_TWO_LEVEL_WARPS overrides both (tuning)."""
+    return _PREFILL_WARPS if table.dim() == 2 and table.stride(0) == 0 else _WARPS
+
+
 def dsv41_index_two_level_select_gfx950(
     values,
     scales,
@@ -1083,7 +1098,7 @@ def dsv41_index_two_level_select_gfx950(
     else:
         order = torch.arange(rows, dtype=torch.int32, device=values.device)
     # Tuning override: waves a workgroup.
-    warps = int(os.environ.get("TOKENSPEED_TWO_LEVEL_WARPS", _WARPS))
+    warps = int(os.environ.get("TOKENSPEED_TWO_LEVEL_WARPS", two_level_warps(table)))
     gluon_dsv41_index_two_level_gfx950[(rows,)](
         values,
         scales.view(torch.uint8),
