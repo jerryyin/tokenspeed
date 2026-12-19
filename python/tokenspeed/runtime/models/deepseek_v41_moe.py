@@ -386,8 +386,7 @@ def shared_expert_serial_enabled() -> bool:
     By default Petit forks the shared expert onto the auxiliary stream before
     the routed experts (``overlaps_shared_experts``), so its GEMMs overlap
     Petit's EP wait, but its split-K reduce can queue behind the persistent
-    combine (round 1 of the dep8 token-time campaign: 337.9 us beside it
-    against 8.2 us alone). This switch tests the serial order; the sum is the
+    combine. This switch tests the serial order; the sum is the
     same (routed + shared, the same kernels on the same inputs). With
     ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the router stays on main before
     Petit and nothing forks. Other MoE backends are unchanged."""
@@ -417,39 +416,17 @@ def shared_join_main_enabled() -> bool:
     expert continues the top-k's queue and reaches the add first, so Petit
     starts each layer on another queue behind the top-k's completion signal,
     and the add and the rest of the layer replay back on the shared
-    expert's queue behind the combine's completion signal (the dep8
-    token-time campaign, round 2: 13.56 us after each ``MegaMoECombine`` in
-    93 % of a decode pass's layer launches). Forked before the router, the
-    fork point's first successor is the router on main: the router, Petit,
-    the combine and the add stay on one queue, and the add waits only on the
-    shared expert's completion signal; the shared expert starts on the other
-    queue while the router runs, still ahead of Petit's persistent launch.
+    expert's queue behind the combine's completion signal. Forked before the
+    router, the fork point's first successor is the router on main: the
+    router, Petit, the combine and the add stay on one queue, and the add
+    waits only on the shared expert's completion signal; the shared expert
+    starts on the other queue while the router runs, still ahead of Petit's
+    persistent launch.
 
-    Measured with the toolkit's ``petit_layer.py`` (``--shared-expert
-    fork-before-router`` against ``fork --router-standin``: DeepSeek V4.1
-    Flash's MXFP8 shared expert and a router stand-in beside 40 Petit calls
-    a graph replay, 451 rows a GPU, EP8 on eight MI355X): Petit followed the
-    router in its graph segment with no gap (14.8 us from the top-k's end on
-    another queue before), the add resumed on the combine's queue 6.4 us
-    after it (11.2 us on the shared expert's queue before), and a call took
-    0.3525 against 0.3731 ms (median of 9 repetitions each, ranges
-    disjoint), every replay's sum equal to one stream's bit for bit. Issuing
-    the branch after Petit instead (the router before the fork) also moves
-    the add to Petit's queue, but Petit's persistent launch then takes the
-    GPU before the shared expert's first kernel: the add waited 37.6 us and
-    a call took 0.3349 against 0.3260 ms (both without the router stand-in).
-
-    On by default since a served same-lease pair measured it (the dep8
-    token-time campaign, round 3, r3-pair: DEP8 C=1024 AgentX, the switch
-    alone on one build): the decode-only pass -0.432 ms time-binned at equal
-    rows (largest rank 81.8 against 81.9 requests), by request bin -0.349 ms
-    at 85-128 requests, -0.212 at 77-84 and -0.036 at 17-48 (inside that
-    bin's spread), the Mix pass unchanged (+1.97 ms, inside its 3.06 ms
-    repeat RMS), and two hours at 20.738 ms per output token against
-    20.741 without it; no worse at any point it acts on. Ignored with
-    ``TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1`` (nothing forks); with
-    ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the order is this one whatever
-    the switch. Other MoE backends are unchanged."""
+    On by default: served at DEP8 it was no worse at any point it acts on.
+    Ignored with ``TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1`` (nothing forks);
+    with ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1`` the order is this one
+    whatever the switch. Other MoE backends are unchanged."""
     return os.environ.get(SHARED_JOIN_MAIN_ENV) != "0"
 
 
@@ -484,19 +461,17 @@ def router_remap_launch_enabled() -> bool:
     """Whether ``TOKENSPEED_DSV41_ROUTER_REMAP_LAUNCH=1`` (off unless set to
     "1"; read when a layer is built) keeps a replicated Gluon Petit layer's
     per-route replica choice in its own launch after the router's top-k
-    (``dispatch_topk_ids_hashed``, ``_dispatch_topk_ids_hashed_kernel``), as
-    before the dep8 token-time campaign's round 3.
+    (``dispatch_topk_ids_hashed``, ``_dispatch_topk_ids_hashed_kernel``), the
+    earlier form.
 
     By default the top-k writes the replica slots itself (``moe_topk``'s
     ``route_remap`` with the layer's ``petit_replica_dispatch`` tables and
     salt: ``hashed_replica_slots`` in its epilogue), the same slots bit for
-    bit, one launch fewer between the router and Petit: in the dep8
-    token-time campaign's traced DEP8 pass (r2-trace) the separate launch
-    took 6.5 us at decode rows (40 a pass, 0.262 ms; vLLM's own
-    ``_remap_kernel`` 5.0 us, 0.196 ms) and 8.9 us at Mix rows (0.355 ms a
-    Mix pass). The fork order is the switches' (the shared expert's fork
-    before the router by default, ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN``;
-    after it with ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0`` unless
+    bit, one launch fewer between the router and Petit (vLLM remaps in its
+    own ``_remap_kernel``). The fork order is the switches' (the shared
+    expert's fork before the router by default,
+    ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN``; after it with
+    ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=0`` unless
     ``TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1``)."""
     return os.environ.get(ROUTER_REMAP_LAUNCH_ENV, "0") == "1"
 

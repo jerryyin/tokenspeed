@@ -22,7 +22,7 @@
 ``TOKENSPEED_DSV41_WO_A_FP8`` (on by default, ``=0`` off;
 ``gemm/mxfp8/grouped.py``).
 
-Without a device (the toolkit's ``run_cpu_tests.sh``): the tile table at every
+Without a device (a gfx950 platform stand-in): the tile table at every
 served row, the scale preparation, the operand checks, the registry's
 selection with and without the switch, the torch reference the device tests
 compare against, and that every served launch compiles for gfx950 without
@@ -79,7 +79,7 @@ LDS_BYTES = 160 * 1024
 # exactly dequantized FP32 product rounded once to BF16, cos >= 0.99999 and
 # rel L2 <= 1e-3; the quantized output, dequantized, rel L2 <= 5e-3 against
 # the reference's quantization. vLLM's kernel measured 2.2e-4 and 0.0266
-# against the BF16-input reference (round 2's r2-woa, section 4).
+# against the BF16-input reference.
 REL_L2_MAX = 1e-3
 COS_MIN = 0.99999
 QUANT_REL_L2_MAX = 5e-3
@@ -568,8 +568,8 @@ def test_registered_projections_replay_in_a_graph(switch, m):
 @requires_gpu
 def test_fp8_input_error_against_the_bf16_input_reference_is_vllms():
     """The FP8 path's error against BF16 wo_a on the same weight comes from
-    rounding wo_a's input (round 2's r2-woa: rel L2 0.0268 at BF16 output for
-    vLLM's kernel); reported, bounded loosely."""
+    rounding wo_a's input (rel L2 0.0268 at BF16 output for vLLM's kernel);
+    reported, bounded loosely."""
     from tokenspeed_kernel.ops.quantization import quantize_fp8
 
     m = 450

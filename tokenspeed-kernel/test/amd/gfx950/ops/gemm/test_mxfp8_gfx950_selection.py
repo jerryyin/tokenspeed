@@ -112,7 +112,7 @@ _DSV41_DEP8 = {
 }
 _DOWN_DECODE_512 = (128, 64, 128, 2, 1, 3, 1, 8)
 _CONTEXT_DECODE_512 = (128, 64, 256, 2, 1, 3, 2, 8)
-# The decode kernel's buckets the scale-chunk sweep picked (r3-mxfp8): wq_a_wkv
+# The decode kernel's buckets the scale-chunk sweep picked: wq_a_wkv
 # 513-1,024 and context_wkv 769-1,024 on 128x64x128 2x2, wo_b 513-768 on
 # 128x128x128 2x4.
 _DECODE_2X2_128X64 = (128, 64, 128, 2, 2, 4, 1, 8)

@@ -1824,8 +1824,8 @@ def dsv41_mxfp8_preshuffle_mode() -> str:
     (``TOKENSPEED_DSV41_MXFP8_PRESHUFFLE``), read when a layer's weights are
     prepared: ``"all"`` (``1``) every projection; ``"wo_a"`` (unset, the
     default) the FP8 wo_a only, which ``TOKENSPEED_DSV41_WO_A_FP8`` serves
-    (no worse preshuffled at any decode row measured: r2-preshuffle); ``"none"``
-    (``0``) no weight. The kernel benchmarks prepare their weights the same way."""
+    (no worse preshuffled at any decode row measured); ``"none"`` (``0``) no
+    weight. The kernel benchmarks prepare their weights the same way."""
     import os
 
     value = os.environ.get(DSV41_MXFP8_PRESHUFFLE_ENV)

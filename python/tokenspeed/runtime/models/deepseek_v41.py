@@ -3708,8 +3708,7 @@ def mhc_post_apply_pre_enabled() -> bool:
     rows: on unless ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE=0`` (read when a
     layer is built). Every output is bit for bit the two kernels'; the mixes
     stay on the HC stream fork, as before. On by default because one seam
-    was faster at every decode row measured, 6-1,024, both consumers
-    (dep8 token-time campaign, r3-mhc).
+    was faster at every decode row measured, 6-1,024, both consumers.
     """
     return os.environ.get(MHC_POST_APPLY_PRE_ENV) != "0"
 
@@ -3726,8 +3725,7 @@ def mhc_post_apply_pre_mix_enabled() -> bool:
     (read when a layer is built); it acts only with the main switch on.
     Every output is bit for bit the two kernels'. On by default because the
     eager seam with its mixes was faster at every row measured, 450-32,768,
-    both consumers (0.73-0.92 of the four kernels; dep8 token-time
-    campaign, r3-mhc2).
+    both consumers.
     """
     return os.environ.get(MHC_POST_APPLY_PRE_MIX_ENV) != "0"
 

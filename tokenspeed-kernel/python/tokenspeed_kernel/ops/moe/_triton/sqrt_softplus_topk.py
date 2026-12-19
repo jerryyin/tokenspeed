@@ -31,14 +31,11 @@ from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
 # One 64-lane wave a token. Each selected expert is a max, a min and a sum
 # over the token's experts (and a renormalizing sum over the top-k): on one
 # wave every reduction combines in registers across lanes; on four (the
-# launch until the dep8 token-time campaign's round 3) each crossed the
-# waves through LDS with a barrier, 19 a token, and the launch took 8.0 us
-# at about 425 decode rows and 113.6 us at about 20,600 Mix rows in a traced
-# DEP8 pass against vLLM's one-wave top-6 (5.2 us) and topkGatingSoftplusSqrt
-# (51 us). The values combined do not change: max and min are exact, the
-# per-rank sum adds one nonzero score to zeros, and the BLOCK_K-lane
-# renormalizing sum lies within one wave at any count, so the ids and
-# weights are the same bits.
+# earlier launch) each crossed the waves through LDS with a barrier, 19 a
+# token (vLLM's top-6 also runs one wave a token). The values combined do
+# not change: max and min are exact, the per-rank sum adds one nonzero score
+# to zeros, and the BLOCK_K-lane renormalizing sum lies within one wave at
+# any count, so the ids and weights are the same bits.
 TOPK_NUM_WARPS = 1
 # The issue priority (AMD s_setprio, 0-3) a token's wave runs at; 0 is the
 # hardware's default. A decode layer forks the shared expert onto another
@@ -47,12 +44,9 @@ TOPK_NUM_WARPS = 1
 # wait behind its waves for issue slots. A higher priority issues the top-k's
 # instructions first; the values computed do not change.
 # TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY=N (0-3; unset: 0) sets it, opt-in:
-# beside that GEMM in a 40-layer two-stream graph (the dep8 token-time
-# campaign's r3-router-miss, gfx950, rocprofv3 p50, median of 3 repetitions)
-# priority 3 took the one-wave top-k with the 416-slot remap from 13.24,
-# 14.68, 12.92 and 13.12 us to 11.68, 12.44, 11.48 and 11.12 us at 384, 470,
-# 592 and 768 rows, the GEMM unchanged (25.36-38.12 against 25.44-37.92 us),
-# alone level (6.00-6.16 against 5.96-6.16 us); Mix rows were not measured.
+# beside that GEMM in a 40-layer two-stream graph priority 3 shortened the
+# one-wave top-k at DEP8 decode rows and left the GEMM unchanged, the top-k
+# alone level; Mix rows were not measured.
 TOPK_PRIORITY_ENV = "TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY"
 
 

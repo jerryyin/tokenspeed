@@ -835,7 +835,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     amd_kernels' and aiter's MXFP8 GEMMs do). It applies only to a
     preshuffled B: from a row-major weight the operand layout's 16-byte loads
     cover half of each of 16 rows' 128-byte lines (measured slower than B
-    through LDS, r2-mxfp8-sched).
+    through LDS).
 
     ``B_PRESHUFFLED``: B is the (16, 16)-preshuffled weight
     (``preshuffle.py``; rows ``stride_bn`` = K bytes apart). Its K tiles
@@ -929,7 +929,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     # One dword a lane: each operand's scale tile must cover a whole wave
     # (64 dwords), and both stage or neither, on two waves or more: staging
     # one operand alone (or on one wave) keeps the byte loads in the loop and
-    # adds the LDS round trip, measured slower on MI355X (r2-mxfp8-sched).
+    # adds the LDS round trip, measured slower on MI355X.
     LDS_STAGE: gl.constexpr = (
         LDS_SCALES
         and NUM_WARPS >= 2
@@ -1668,11 +1668,11 @@ if _MAX_SCALE_CHUNK not in (0, 1, 2, 4, 8):
 _LDS_BYTES = 160 * 1024
 
 
-# (N, K, config) launches that keep one K tile's scales a stage: at each, a
-# DEP8 or TP4 row measured slower with chunks in both leases of
-# dsv41-mi355-dep8-token-time r3-mxfp8 (shared down 400 rows, DSpark
-# context_wkv 96, TP4 5120 x 2048 448), or no row faster (wq_a_wkv 257-512:
-# 0 lower, 3 higher of 34 points). Their code is the per-stage copies'.
+# (N, K, config) launches that keep one K tile's scales a stage (the one
+# exception to _scale_chunk): at each, a DEP8 or TP4 row measured slower
+# with chunks in two leases (shared down, DSpark context_wkv, TP4 5120 x
+# 2048), or no row faster (wq_a_wkv 257-512). Their code is the per-stage
+# copies'.
 _PER_STAGE_SCALE_CONFIGS = frozenset(
     {
         (1792, 5120, (128, 64, 256, 2, 1, 2, 2, 8)),
@@ -1856,6 +1856,24 @@ _Config = tuple[int, int, int, int, int, int, int, int]
 # kernel from 64 rows on. Only shapes with a 512 bucket, where this kernel beat
 # the large-tile one at 384 rows, take it above 256 rows.
 # Other shapes use _heuristic_config.
+#
+# DSV41_DEP8_DECODE_BUCKETS: DeepSeek V4.1 Flash at DEP8, whose decode pass
+# pads its rows to 257-1,024 (mostly 513-768), adds the entries marked so:
+# the 512 bucket of the shared expert down (5120, 2304) and of the DSpark
+# context_wkv (1536, 5120: a 128x64x256 tile on two waves, split 2, its
+# scales staged through LDS, faster than the 32x64x128 one-wave tile at
+# every row of the bucket in two leases of the decode-tile sweep,
+# gfx950-dsv41-dep8-decode-tiles.json); with the UE8M0 scales copied in
+# chunks of K tiles (SCALE_CHUNK), wq_a_wkv's 768 and 1,024 buckets and
+# DSpark context_wkv's 1,024 bucket on a 128x64x128 tile of 2x2 waves, and
+# wo_b's 768 bucket on a 128x128x128 tile of 2x4 waves. Each was swept
+# against the UE8M0 large-tile alternatives on MI355X under HIP graph replay
+# after the benchmark's 256 MiB cache clear and is faster than the
+# large-tile kernel (and its smaller tiles, mm._NATIVE_TUNED_CONFIGS) at
+# every row measured in its bucket, by at least 0.5 us with disjoint
+# repetitions for the chunked ones. The indexer wq_b's 768 and 1,024
+# buckets gave way to the large-tile kernel's 128x64 tile
+# (mm._NATIVE_TUNED_CONFIGS), faster at every row of both buckets.
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (8192, 1280): {
         16: (16, 32, 256, 1, 2, 6, 1, 8),
@@ -1896,7 +1914,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         128: (64, 32, 256, 2, 1, 6, 2, 8),
         256: (128, 32, 128, 2, 1, 4, 2, 8),
         512: (128, 64, 256, 2, 1, 2, 2, 8),
-        # DSV41_DEP8_DECODE_BUCKETS (wq_a_wkv at DEP8, scale chunks).
+        # DSV41_DEP8_DECODE_BUCKETS (wq_a_wkv, scale chunks).
         768: (128, 64, 128, 2, 2, 4, 1, 8),
         1024: (128, 64, 128, 2, 2, 4, 1, 8),
     },
@@ -1908,8 +1926,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         256: (64, 64, 256, 2, 2, 4, 1, 8),
         512: (128, 64, 256, 4, 1, 3, 1, 8),
     },
-    # DEP8 shared expert down (DSV41_DEP8_DECODE_BUCKETS, below): only the
-    # 512 bucket; up to 256 rows the heuristic configs as before.
+    # Shared expert down (DSV41_DEP8_DECODE_BUCKETS): only the 512 bucket;
+    # up to 256 rows the heuristic configs.
     (5120, 2304): {
         512: (128, 64, 128, 2, 1, 3, 1, 8),
     },
@@ -1919,11 +1937,11 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         64: (32, 32, 256, 1, 2, 3, 5, 8),
         128: (64, 32, 256, 2, 1, 3, 5, 8),
         256: (32, 64, 128, 1, 1, 4, 2, 8),
-        # DSV41_DEP8_DECODE_BUCKETS (DSpark context_wkv at DEP8).
+        # DSV41_DEP8_DECODE_BUCKETS (DSpark context_wkv).
         512: (128, 64, 256, 2, 1, 3, 2, 8),
         1024: (128, 64, 128, 2, 2, 4, 1, 8),
     },
-    # DSV41_DEP8_DECODE_BUCKETS: wo_b at DEP8, 513-768 rows only.
+    # DSV41_DEP8_DECODE_BUCKETS: wo_b, 513-768 rows only.
     (5120, 8192): {
         768: (128, 128, 128, 2, 4, 4, 1, 8),
     },
@@ -1938,25 +1956,6 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         64: (64, 128, 256, 1, 2, 3, 5, 8),
     },
 }
-
-# DSV41_DEP8_DECODE_BUCKETS: the 512 bucket of the shared expert down
-# (5120, 2304) and of the DSpark context_wkv (1536, 5120: a 128x64x256 tile
-# on two waves, split 2, with its scales staged through LDS; the decode-tile
-# sweep, gfx950-dsv41-dep8-decode-tiles.json, found it faster than the
-# 32x64x128 one-wave tile at every row of the bucket in two leases), for
-# DeepSeek V4.1 Flash at DEP8, whose decode pass pads its
-# rows to 257-1,024 (mostly 513-768). Swept with the UE8M0 large-tile
-# alternatives on MI355X under HIP graph replay after the benchmark's 256 MiB
-# cache clear; it is faster than the large-tile kernel (and its smaller tiles,
-# mm._NATIVE_TUNED_CONFIGS) at every row measured in its bucket. The indexer
-# wq_b's 768 and 1,024 buckets gave way to the large-tile kernel's 128x64
-# tile (mm._NATIVE_TUNED_CONFIGS), faster at every row of both buckets.
-# With the UE8M0 scales copied in chunks of K tiles (SCALE_CHUNK) the same
-# sweep picked (decode_floor.py --gemm-pick: faster than the served
-# large-tile kernel at every row of the bucket, disjoint repetitions, by at
-# least 0.5 us) wq_a_wkv's 768 and 1,024 buckets and DSpark context_wkv's
-# 1,024 bucket on a 128x64x128 tile of 2x2 waves, and wo_b's 768 bucket on
-# a 128x128x128 tile of 2x4 waves (dsv41-mi355-dep8-token-time r3-mxfp8).
 
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay

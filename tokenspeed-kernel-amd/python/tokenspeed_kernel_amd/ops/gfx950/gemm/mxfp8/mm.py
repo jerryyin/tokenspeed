@@ -2638,10 +2638,9 @@ _NATIVE_TUNED_CONFIGS: dict[
 # runs right after Stage12, beside MegaMoECombine, and the layer's add waits
 # for both. Its 128x64 (513-640 rows, 400 workgroups) and 128x128 (641-768,
 # 240) tiles beat 128x256 (100-120 workgroups) alone, but spread over every
-# CU beside the combine they lengthen the layer: the toolkit's petit_layer.py
-# (EP8, dsv41_flash_r32 on the served placement, the shared expert forked)
-# measured a call 6-11 us longer at 592, 690 and 768 rows (request
-# r3-regress). The down projection keeps a grid of at most half the CUs.
+# CU beside the combine they lengthen the layer (a Petit layer call at EP8 on
+# the served placement with the shared expert forked measured longer at
+# 592-768 rows). The down projection keeps a grid of at most half the CUs.
 SHARED_DOWN_SHAPE = (5120, 2304)
 SHARED_DOWN_MAX_WORKGROUPS = 128
 
