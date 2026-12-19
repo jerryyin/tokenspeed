@@ -1990,7 +1990,7 @@ _Config = tuple[int, int, int, int, int, int, int, int]
 # rotating buffers), keyed by (N, K) and then by M bucket (measured at
 # M = 6, 24, 48, 96, 192, 384). The 2**26-element weights (25600x6144,
 # 5120x15360) keep no 128/256 buckets: mm() routes them to the large-tile
-# kernel from 64 rows on. Only shapes with a 512 bucket, where this kernel beat
+# kernel above 64 rows. Only shapes with a 512 bucket, where this kernel beat
 # the large-tile one at 384 rows, take it above 256 rows.
 # Other shapes use _heuristic_config.
 #

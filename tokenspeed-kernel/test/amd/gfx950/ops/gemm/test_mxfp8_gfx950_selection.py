@@ -164,9 +164,9 @@ def _expected(name: str, m: int):
 def _selection(m: int, n: int, k: int):
     # The registry's rule (ops/gemm/gluon.py _is_mxfp8_decode_problem): the
     # decode kernel where it covers the problem, except 2**26-element weights
-    # from 64 rows.
+    # above its 64-row bucket.
     if decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k) and not (
-        m >= 64 and n * k >= 1 << 26
+        m > 64 and n * k >= 1 << 26
     ):
         return "decode", decode._choose_config(m, n, k, False)
     return "large", tuple(mm._native_launch_config(m, n, k))
@@ -219,3 +219,18 @@ def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit():
         workgroups = -(-m // config.block_m) * -(-n // config.block_n) * config.splits
         if m <= 768:
             assert workgroups <= mm.SHARED_DOWN_MAX_WORKGROUPS, (m, workgroups)
+
+
+@pytest.mark.parametrize("name", ["engram_wkv", "dspark_main_proj"])
+def test_large_weights_keep_the_decode_kernel_through_its_64_row_bucket(name):
+    """The 2**26-element weights run the decode kernel's 64-row bucket at 33-64
+    rows and the large-tile kernel from 65: at exactly 64 rows a tie between
+    the large-tile filter (from 64) and the skinny kernel's (to 64) ran the
+    skinny kernel, 241.5 / 187.6 us against 66.0 / 45.6 at 48 rows
+    (r3-mixk-promote)."""
+    n, k = _DSV41_DEP8[name]
+    assert n * k >= 1 << 26
+    for m in (33, 48, 63, 64):
+        assert _selection(m, n, k) == ("decode", decode._DECODE_CONFIGS[(n, k)][64])
+    for m in (65, 96, 256):
+        assert _selection(m, n, k)[0] == "large"
