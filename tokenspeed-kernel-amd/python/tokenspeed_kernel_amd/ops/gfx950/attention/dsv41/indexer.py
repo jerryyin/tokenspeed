@@ -1023,6 +1023,27 @@ def dsv41_index_logits_gfx950(
 # Radix-select digit split of the 32-bit order key: 11 + 11 + 10 bits.
 _SELECT_RADIX_BITS = 11
 _SELECT_WARPS = 16
+# Many rows of at most 64K columns (prefill windows, candidate consumers of 48+
+# requests): 8 waves a row (twice the LDS region a wave, so the same 8,192
+# collected keys a row) timed 6-35 % faster than 16 at 288-8,192 rows of
+# 12K-37K columns and at 288-960 consumer rows of 16,384 candidates, and 0-9 %
+# slower below 288 rows or on capacity-wide decode rows (r3-idx), which keep 16.
+_SELECT_BATCH_WARPS = 8
+_SELECT_BATCH_ROWS = 288
+_SELECT_BATCH_WIDTH = 65536
+
+
+def select_warps(queries: int, width: int, chunks: int = 1) -> int:
+    """Waves a workgroup of the row select: _SELECT_BATCH_WARPS for an unsplit
+    call of at least _SELECT_BATCH_ROWS rows at most _SELECT_BATCH_WIDTH
+    columns wide, else _SELECT_WARPS."""
+    if (
+        chunks == 1
+        and int(queries) >= _SELECT_BATCH_ROWS
+        and int(width) <= _SELECT_BATCH_WIDTH
+    ):
+        return _SELECT_BATCH_WARPS
+    return _SELECT_WARPS
 
 
 def _select_launch_metadata(grid, kernel, args):
@@ -1692,6 +1713,7 @@ def _launch_select(
     chunk_width,
 ):
     queries, width = logits.shape
+    warps = select_warps(queries, width, chunks)
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
@@ -1715,11 +1737,11 @@ def _launch_select(
         HAS_IDS=ids is not None,
         SPLIT=chunks > 1,
         RADIX_BITS=_SELECT_RADIX_BITS,
-        NUM_WARPS=_SELECT_WARPS,
-        REGION=512,
+        NUM_WARPS=warps,
+        REGION=512 * _SELECT_WARPS // warps,
         SEGMENT=256,
         VEC=width % 4 == 0,
-        num_warps=_SELECT_WARPS,
+        num_warps=warps,
     )
 
 

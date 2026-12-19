@@ -2465,7 +2465,9 @@ keys.
   page and key loads are issued once per CTA.
 
 The gfx950 selector runs one 16-warp workgroup per query in a single launch
-and reads the row twice:
+(8 warps, each with twice the LDS region, for an unsplit call of 288+ rows at
+most 64K columns wide: prefill windows and the consumers of 48+ requests;
+`select_warps`) and reads the row twice:
 
 1. A histogram of the top 11 key bits finds the pivot digit of the K-th
    largest logit.

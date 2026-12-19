@@ -102,6 +102,11 @@ def _select(fn, logits, candidates, topk, live_widths=None):
         (6, 151000, 512, None),
         (6, 302000, 512, "shuffled"),
         (24, 302000, 512, "shuffled"),
+        # 288+ rows of at most 64K columns: the gfx950 select's 8-wave rows
+        # (prefill windows, candidate consumers of 48+ requests).
+        (288, 16384, 512, "shuffled"),
+        (600, 36864, 512, None),
+        (1024, 12288, MAX_TOPK, "ordered"),
     ],
 )
 def test_select_matches_torch(queries, width, topk, candidates):
@@ -114,6 +119,32 @@ def test_select_matches_torch(queries, width, topk, candidates):
     )
     rows, lens = _select(launch_select, logits, blocks, topk)
     ref_rows, ref_lens = _select(select_rows_torch, logits, blocks, topk)
+    assert torch.equal(lens, ref_lens)
+    assert torch.equal(rows, ref_rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 select's wave count")
+def test_select_waves_follow_rows_and_width():
+    """8 waves a row for an unsplit call of 288+ rows at most 64K columns
+    wide, 16 for fewer rows, wider (capacity) rows and split calls."""
+    w = gfx950_indexer.select_warps
+    assert w(288, 65536) == w(8192, 12288) == gfx950_indexer._SELECT_BATCH_WARPS == 8
+    assert w(287, 16384) == w(4096, 65537) == w(288, 16384, 2) == 16
+    assert w(1, 64) == gfx950_indexer._SELECT_WARPS
+
+
+@pytest.mark.parametrize("queries", [287, 288])
+def test_select_batch_live_widths_match_torch(queries):
+    """A prefill window's tile at both wave counts: rows bounded by live
+    widths (growing with the row) select exactly torch's rows."""
+    generator = torch.Generator(device=DEVICE).manual_seed(queries)
+    width = 20480
+    logits = torch.randn(queries, width, device=DEVICE, generator=generator)
+    visible = torch.linspace(width // 2, width, queries, device=DEVICE).to(torch.int32)
+    columns = torch.arange(width, device=DEVICE)
+    logits = logits.masked_fill(columns[None] >= visible[:, None], -torch.inf)
+    rows, lens = _select(launch_select, logits, None, 512, live_widths=visible)
+    ref_rows, ref_lens = _select(select_rows_torch, logits, None, 512)
     assert torch.equal(lens, ref_lens)
     assert torch.equal(rows, ref_rows)
 
