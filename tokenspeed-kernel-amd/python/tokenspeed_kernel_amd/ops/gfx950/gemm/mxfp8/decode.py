@@ -585,6 +585,7 @@ def _pipeline_step(
     slot=0,
     ISSUE_CHUNK: gl.constexpr = False,
     B_EARLY: gl.constexpr = False,
+    STEP_FENCE: gl.constexpr = False,
 ):
     """One steady-state step: wait for K tile ``t`` (its registers in
     ``stage``), issue tile ``t + NUM_BUFFERS - 1``, accumulate tile ``t``
@@ -627,6 +628,7 @@ def _pipeline_step(
             slot,
             ISSUE_CHUNK,
             B_EARLY,
+            STEP_FENCE,
         )
     SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
@@ -749,6 +751,7 @@ def _direct_b_step(
     slot,
     ISSUE_CHUNK: gl.constexpr,
     B_EARLY: gl.constexpr = False,
+    STEP_FENCE: gl.constexpr = False,
 ):
     """One steady-state step with B straight to registers, in aiter's
     ``bmm_a8w8_mxscale`` order: wait for K tile ``t`` (and the workgroup
@@ -771,7 +774,11 @@ def _direct_b_step(
     With ``B_EARLY`` the issued tile's B loads first, right after the wait,
     into a ring slot of its own (the register ring has one slot more than
     the stages in flight, aiter's ``b_ahead + 1`` sets): ``stage`` is then
-    tile ``t``'s slot and the returned stage the issued tile's."""
+    tile ``t``'s slot and the returned stage the issued tile's.
+
+    ``STEP_FENCE`` ends the step with a scheduling barrier too, as aiter's
+    steps end: the next step's wait, workgroup barrier and LDS reads stay
+    after this step's MFMAs instead of being interleaved with them."""
     SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
     _, _, b_v = stage
@@ -832,6 +839,8 @@ def _direct_b_step(
         # After the MFMAs that read this slot's registers, so the load writes
         # them in place (no copy, no wait for loads in flight).
         b_n = _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP)
+    if STEP_FENCE:
+        gl.amd.hint.sched_barrier()
     return acc, (0, 0, b_n)
 
 
@@ -936,6 +945,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     B_PRESHUFFLED: gl.constexpr = False,
     SCALE_CHUNK: gl.constexpr = 1,
     B_EARLY: gl.constexpr = False,
+    STEP_FENCE: gl.constexpr = False,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -1015,7 +1025,8 @@ def gluon_mm_mxfp8_decode_gfx950(
     loads the tile it issues into the free slot before its LDS reads rather
     than into its own slot after its MFMAs (aiter's ``b_ahead + 1`` register
     sets); the steady loop unrolls by lcm(ring, chunk) and the MFMAs are
-    unchanged (bitwise).
+    unchanged (bitwise). ``STEP_FENCE`` (with ``B_DIRECT``): each steady step
+    ends with a scheduling barrier (``_direct_b_step``), bitwise too.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
@@ -1365,6 +1376,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                     (base // CHUNK + j // CHUNK) % 2,
                     j % CHUNK == 0,
                     EARLY,
+                    STEP_FENCE,
                 )
                 scales = (
                     scales[: (j + RING) % SLOTS]
@@ -1422,6 +1434,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                 (UNROLL_MAIN + j) // CHUNK % 2,
                 j % CHUNK == 0 and UNROLL_MAIN + j + CHUNK < TILES_PER_SPLIT,
                 EARLY,
+                STEP_FENCE,
             )
             scales = (
                 scales[: (j + RING) % SLOTS] + (nxt,) + scales[(j + RING) % SLOTS + 1 :]
@@ -1905,6 +1918,9 @@ _PRESHUFFLED_DIRECT_B = (
 # one slot deeper (B_EARLY, aiter's b_ahead + 1 sets), where B goes straight
 # to registers beside scale chunks; read once. Opt-in ("1").
 _DIRECT_B_EARLY = os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_EARLY", "0") == "1"
+# A scheduling barrier at the end of each direct-B step (STEP_FENCE); read
+# once. Opt-in ("1").
+_DIRECT_B_STEP_FENCE = os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_FENCE", "0") == "1"
 
 
 def _direct_b(config, b_preshuffled: bool) -> bool:
@@ -2013,6 +2029,7 @@ def _launch(
             else _scale_chunk(config, K, lds_scales, b_in_lds)
         ),
         **({"B_EARLY": True} if direct_b and _DIRECT_B_EARLY else {}),
+        **({"STEP_FENCE": True} if direct_b and _DIRECT_B_STEP_FENCE else {}),
         **extern_compile_options(),
     )
     return C
