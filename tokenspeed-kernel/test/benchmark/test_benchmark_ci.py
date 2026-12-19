@@ -260,7 +260,8 @@ def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
     """The DEP8 dense GEMMs' served selection at the decode kernel's rows
     (1-256 by bucket, then 257-1,024 on the dense-tile grid) and, at 257-1,024,
     forced decode-kernel candidates (decode_config) for the shapes the decode
-    kernel may serve there; the decode kernel's TP4 shapes' served selection
+    kernel may serve there (one-wave-row 128x64 and 64x128 tiles among them,
+    B straight to registers with a preshuffled weight); the decode kernel's TP4 shapes' served selection
     at 1-512 rows; cold cache and validated."""
     suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-decode-tiles.json")
 
@@ -268,13 +269,13 @@ def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
     high = sorted({257, 513, 769} | set(range(272, 1025, 16)))
     low = [1, 6, 12, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256]
     shapes = {
-        "wq_a_wkv": (1792, 5120, 13),
-        "wq_b": (32768, 1280, 10),
-        "wo_b": (5120, 8192, 13),
-        "idx_wq_b": (4096, 1280, 13),
-        "shared_gate_up": (4608, 5120, 13),
-        "shared_down": (5120, 2304, 13),
-        "dspark_context_wkv": (1536, 5120, 13),
+        "wq_a_wkv": (1792, 5120, 15),
+        "wq_b": (32768, 1280, 12),
+        "wo_b": (5120, 8192, 15),
+        "idx_wq_b": (4096, 1280, 15),
+        "shared_gate_up": (4608, 5120, 15),
+        "shared_down": (5120, 2304, 15),
+        "dspark_context_wkv": (1536, 5120, 15),
         "engram_wkv": (25600, 6144, 0),
         "dspark_main_proj": (5120, 15360, 0),
     }
