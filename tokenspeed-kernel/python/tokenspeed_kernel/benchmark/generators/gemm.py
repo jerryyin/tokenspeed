@@ -611,16 +611,28 @@ def _mxfp8_decode_configs_alias(
             BenchmarkStatus.INVALID_CASE,
             f"decode_configs_from {list(source)} has no tuned decode configs",
         )
+    with _table_entries([(table, (N, K), table[source])]):
+        yield
+
+
+@contextlib.contextmanager
+def _table_entries(entries) -> Iterator[None]:
+    """Set ``table[key] = value`` for each ``(table, key, value)`` of
+    ``entries`` while the block runs, then give each key back its served
+    entry (or none, where it had none): the forced-config aliases' install
+    and restore."""
     missing = object()
-    saved = table.get((N, K), missing)
-    table[(N, K)] = table[source]
+    saved = [(table, key, table.get(key, missing)) for table, key, _ in entries]
+    for table, key, value in entries:
+        table[key] = value
     try:
         yield
     finally:
-        if saved is missing:
-            del table[(N, K)]
-        else:
-            table[(N, K)] = saved
+        for table, key, old in saved:
+            if old is missing:
+                table.pop(key, None)
+            else:
+                table[key] = old
 
 
 def _parse_int_list(value: object, name: str, length: int) -> tuple[int, ...]:
@@ -725,29 +737,19 @@ def _mxfp8_config_alias(
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
 
     name, config = forced
-    missing = object()
     decode_table = decode._DECODE_CONFIGS
     native_table = mxfp8_mm._NATIVE_TUNED_CONFIGS
-    saved_decode = decode_table.get((N, K), missing)
-    saved_native = native_table.get((N, K), missing)
-    served = {} if saved_decode is missing else dict(saved_decode)
+    served = dict(decode_table.get((N, K), {}))
     if name == "decode_config":
         bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
-        decode_table[(N, K)] = {**served, bucket: config}
+        entries = [(decode_table, (N, K), {**served, bucket: config})]
     else:
-        decode_table[(N, K)] = {b: c for b, c in served.items() if b <= 256}
-        native_table[(N, K)] = ((M, M, mxfp8_mm._NativeLaunchConfig(*config)),)
-    try:
+        entries = [
+            (decode_table, (N, K), {b: c for b, c in served.items() if b <= 256}),
+            (native_table, (N, K), ((M, M, mxfp8_mm._NativeLaunchConfig(*config)),)),
+        ]
+    with _table_entries(entries):
         yield
-    finally:
-        for table, saved in (
-            (decode_table, saved_decode),
-            (native_table, saved_native),
-        ):
-            if saved is missing:
-                table.pop((N, K), None)
-            else:
-                table[(N, K)] = saved
 
 
 def prepare_mxfp8_mm(
@@ -1887,19 +1889,11 @@ def _grouped_mxfp8_config_alias(
     tables = [grouped._GROUPED_DECODE_CONFIGS]
     tables += [getattr(grouped, "_GROUPED_PRESHUFFLED_DECODE_CONFIGS", {})]
     key = (groups, N, K)
-    missing = object()
-    saved = [table.get(key, missing) for table in tables]
     bucket = grouped._bucket(M)
-    for table, old in zip(tables, saved):
-        table[key] = {**({} if old is missing else old), bucket: forced}
-    try:
+    with _table_entries(
+        [(table, key, {**table.get(key, {}), bucket: forced}) for table in tables]
+    ):
         yield
-    finally:
-        for table, old in zip(tables, saved):
-            if old is missing:
-                table.pop(key, None)
-            else:
-                table[key] = old
 
 
 _GROUPED_PROJECTION_FORMS = ("registered", "copy", "direct")
