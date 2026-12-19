@@ -948,23 +948,32 @@ def _mhc_post_apply_pre_part(
     HIDDEN_SIZE: gl.constexpr,
     PART: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    CACHE: gl.constexpr = "",
 ):
     # Columns [offset, offset + PART) of one token: post's FP32 chain per
     # element (post * x, then one FMA per input stream 0..3; comb indexed
     # [input stream, output stream]), rounded to BF16 and stored, and
     # apply-pre's collapse of those BF16 values in stream order (acc +=
     # pre_j * stream_j, each product rounded, then added). Returns acc.
+    # CACHE is the loads' and stream stores' cache modifier (".cs":
+    # non-temporal, as gluon_mhc_post_gfx950 streams large calls).
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
     hidden = offset + gl.arange(0, PART, layout=layout)
     mask = hidden < HIDDEN_SIZE
-    x = cdna4.buffer_load(hidden_states, token * HIDDEN_SIZE + hidden, mask=mask).to(
+    x = cdna4.buffer_load(
+        hidden_states, token * HIDDEN_SIZE + hidden, mask=mask, cache=CACHE
+    ).to(gl.float32)
+    base = token * (4 * HIDDEN_SIZE) + hidden
+    r0 = cdna4.buffer_load(residual, base, mask=mask, cache=CACHE).to(gl.float32)
+    r1 = cdna4.buffer_load(residual, base + HIDDEN_SIZE, mask=mask, cache=CACHE).to(
         gl.float32
     )
-    base = token * (4 * HIDDEN_SIZE) + hidden
-    r0 = cdna4.buffer_load(residual, base, mask=mask).to(gl.float32)
-    r1 = cdna4.buffer_load(residual, base + HIDDEN_SIZE, mask=mask).to(gl.float32)
-    r2 = cdna4.buffer_load(residual, base + 2 * HIDDEN_SIZE, mask=mask).to(gl.float32)
-    r3 = cdna4.buffer_load(residual, base + 3 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r2 = cdna4.buffer_load(residual, base + 2 * HIDDEN_SIZE, mask=mask, cache=CACHE).to(
+        gl.float32
+    )
+    r3 = cdna4.buffer_load(residual, base + 3 * HIDDEN_SIZE, mask=mask, cache=CACHE).to(
+        gl.float32
+    )
     acc = gl.zeros([PART], gl.float32, layout=layout)
     out0 = p0 * x
     out0 = gl.fma(c0, r0, out0)
@@ -972,7 +981,7 @@ def _mhc_post_apply_pre_part(
     out0 = gl.fma(c8, r2, out0)
     out0 = gl.fma(c12, r3, out0)
     stream0 = out0.to(gl.bfloat16)
-    cdna4.buffer_store(stream0, new_residual, base, mask=mask)
+    cdna4.buffer_store(stream0, new_residual, base, mask=mask, cache=CACHE)
     acc += q0 * stream0.to(gl.float32)
     out1 = p1 * x
     out1 = gl.fma(c1, r0, out1)
@@ -980,7 +989,9 @@ def _mhc_post_apply_pre_part(
     out1 = gl.fma(c9, r2, out1)
     out1 = gl.fma(c13, r3, out1)
     stream1 = out1.to(gl.bfloat16)
-    cdna4.buffer_store(stream1, new_residual, base + HIDDEN_SIZE, mask=mask)
+    cdna4.buffer_store(
+        stream1, new_residual, base + HIDDEN_SIZE, mask=mask, cache=CACHE
+    )
     acc += q1 * stream1.to(gl.float32)
     out2 = p2 * x
     out2 = gl.fma(c2, r0, out2)
@@ -988,7 +999,9 @@ def _mhc_post_apply_pre_part(
     out2 = gl.fma(c10, r2, out2)
     out2 = gl.fma(c14, r3, out2)
     stream2 = out2.to(gl.bfloat16)
-    cdna4.buffer_store(stream2, new_residual, base + 2 * HIDDEN_SIZE, mask=mask)
+    cdna4.buffer_store(
+        stream2, new_residual, base + 2 * HIDDEN_SIZE, mask=mask, cache=CACHE
+    )
     acc += q2 * stream2.to(gl.float32)
     out3 = p3 * x
     out3 = gl.fma(c3, r0, out3)
@@ -996,7 +1009,9 @@ def _mhc_post_apply_pre_part(
     out3 = gl.fma(c11, r2, out3)
     out3 = gl.fma(c15, r3, out3)
     stream3 = out3.to(gl.bfloat16)
-    cdna4.buffer_store(stream3, new_residual, base + 3 * HIDDEN_SIZE, mask=mask)
+    cdna4.buffer_store(
+        stream3, new_residual, base + 3 * HIDDEN_SIZE, mask=mask, cache=CACHE
+    )
     acc += q3 * stream3.to(gl.float32)
     return acc
 
@@ -1006,6 +1021,15 @@ def _mhc_post_apply_pre_part(
 # switch: both are bit for bit the two kernels').
 _POST_APPLY_PRE_HALVES = (
     os.environ.get("TOKENSPEED_MHC_POST_APPLY_PRE_HALVES", "1") == "1"
+)
+# Above this many tokens the fused post and apply-pre reads the layer output
+# and the streams and writes the new streams non-temporally (STREAM), as
+# gluon_mhc_post_gfx950 does above _POST_STREAM_TOKENS (the default); read at
+# import (a benchmark switch: the cache modifiers leave every bit unchanged).
+_POST_APPLY_PRE_STREAM_TOKENS = int(
+    os.environ.get(
+        "TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS", str(_POST_STREAM_TOKENS)
+    )
 )
 
 
@@ -1045,6 +1069,7 @@ def gluon_mhc_post_apply_pre_gfx950(
     QUANT: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HALVES: gl.constexpr = False,
+    STREAM: gl.constexpr = False,
 ):
     # gluon_mhc_post_gfx950 then gluon_mhc_apply_pre_gfx950 (NORM) in one
     # launch: one token per CTA, in apply-pre's layout. Every output bit is
@@ -1052,7 +1077,11 @@ def gluon_mhc_post_apply_pre_gfx950(
     # BF16 and stored; the collapse sums those BF16 values in stream order
     # (_mhc_post_apply_pre_part), and the RMSNorm's variance reduces in
     # apply-pre's layout (same BLOCK_H and warps, so the same per-lane, lane
-    # and warp sum tree); the codes are apply-pre's quantizer.
+    # and warp sum tree); the codes are apply-pre's quantizer. STREAM reads
+    # the layer output and streams and writes the new streams non-temporally,
+    # as gluon_mhc_post_gfx950 does above _POST_STREAM_TOKENS (cache
+    # modifiers only: the same arithmetic, so the same bits).
+    cache: gl.constexpr = ".cs" if STREAM else ""
     token = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
     hidden = gl.arange(0, BLOCK_H, layout=layout)
@@ -1119,6 +1148,7 @@ def gluon_mhc_post_apply_pre_gfx950(
             HIDDEN_SIZE,
             BLOCK_H // 2,
             NUM_WARPS,
+            cache,
         )
         acc_hi = _mhc_post_apply_pre_part(
             hidden_states,
@@ -1153,6 +1183,7 @@ def gluon_mhc_post_apply_pre_gfx950(
             HIDDEN_SIZE,
             BLOCK_H // 2,
             NUM_WARPS,
+            cache,
         )
         acc = gl.convert_layout(
             gl.reshape(gl.permute(gl.join(acc_lo, acc_hi), (1, 0)), [BLOCK_H]),
@@ -1193,6 +1224,7 @@ def gluon_mhc_post_apply_pre_gfx950(
             HIDDEN_SIZE,
             BLOCK_H,
             NUM_WARPS,
+            cache,
         )
     # From here on gluon_mhc_apply_pre_gfx950's NORM path, line for line.
     values = acc.to(gl.bfloat16)
@@ -1232,6 +1264,7 @@ def launch_gluon_mhc_post_apply_pre_gfx950(
     norm_eps: float,
     quantize: bool,
     halves: bool | None = None,
+    stream: bool | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """``launch_gluon_mhc_post_gfx950`` then ``launch_gluon_mhc_apply_pre_gfx950``
     with RMSNorm, in one launch and bit for bit.
@@ -1251,6 +1284,11 @@ def launch_gluon_mhc_post_apply_pre_gfx950(
             a token) or in one pass; ``None`` takes ``_POST_APPLY_PRE_HALVES``
             (``TOKENSPEED_MHC_POST_APPLY_PRE_HALVES``). Both are bit for bit
             the two kernels'.
+        stream: Read the layer output and streams and write the new streams
+            non-temporally (Mix-pass rows); ``None`` streams above
+            ``_POST_APPLY_PRE_STREAM_TOKENS`` tokens
+            (``TOKENSPEED_MHC_POST_APPLY_PRE_STREAM_TOKENS``, default 2,048,
+            as ``launch_gluon_mhc_post_gfx950``). The same bits either way.
 
     Returns:
         The new BF16 streams shaped like ``residual`` and the BF16 layer input
@@ -1300,6 +1338,9 @@ def launch_gluon_mhc_post_apply_pre_gfx950(
             QUANT=quantize,
             NUM_WARPS=4,
             HALVES=_POST_APPLY_PRE_HALVES if halves is None else halves,
+            STREAM=(
+                num_tokens > _POST_APPLY_PRE_STREAM_TOKENS if stream is None else stream
+            ),
             num_warps=4,
             # As both kernels: the post chain's explicit FMAs, and the
             # normalized collapse contracted to FMA (apply-pre's NORM).

@@ -42,6 +42,9 @@ SINKHORN_ITERS = 20
 # DEP8 decode rows (6 x 64, 75, 84, 100), 592 and 768, block edges, and one
 # token; 1,024 is the switch's limit.
 ROWS = [1, 6, 63, 64, 65, 384, 450, 504, 592, 600, 768, 1024]
+# Mix-pass rows a GPU (DEP8: 8,192-32,768 prompt tokens; 22,408 the served
+# mean), the post kernel's streaming edge (2,048 / 2,049) and 1,025.
+MIX_ROWS = [1025, 2048, 2049, 8192, 22408, 32768]
 
 
 def _seam_args(tokens: int, seed: int) -> dict[str, torch.Tensor]:
@@ -83,10 +86,12 @@ def _four_kernels(a: dict[str, torch.Tensor], quantize: bool) -> tuple:
     return (streams, *layer_input, *mixes)
 
 
-def _fused(a: dict[str, torch.Tensor], quantize: bool, halves=None) -> tuple:
-    """The registered op (``halves`` None: the module's default variant), or
-    the launcher with the variant named."""
-    if halves is None:
+def _fused(
+    a: dict[str, torch.Tensor], quantize: bool, halves=None, stream=None
+) -> tuple:
+    """The registered op (``halves`` and ``stream`` None: the module's
+    default variant), or the launcher with the variant named."""
+    if halves is None and stream is None:
         out = try_mhc_post_apply_pre(
             a["hidden_states"],
             a["residual"],
@@ -108,6 +113,7 @@ def _fused(a: dict[str, torch.Tensor], quantize: bool, halves=None) -> tuple:
             RMS_EPS,
             quantize,
             halves=halves,
+            stream=stream,
         )
     assert out is not None, "no kernel serves mhc_post_apply_pre on gfx950"
     mixes = mhc.launch_gluon_mhc_mixes_gfx950(
@@ -139,6 +145,36 @@ def test_fused_post_apply_pre_matches_four_kernels_bitwise(tokens, quantize, hal
     args = _seam_args(tokens, seed=1000 + tokens)
     expected = _four_kernels(args, quantize)
     _assert_bitwise(_fused(args, quantize, halves), expected)
+
+
+# The registered op (streaming above 2,048 rows), and the launcher with the
+# non-temporal accesses forced on and off; each the default halves form.
+STREAMS = [(None, None), (None, True), (None, False)]
+STREAM_IDS = ["op", "stream", "cached"]
+
+
+@pytest.mark.parametrize("halves,stream", STREAMS, ids=STREAM_IDS)
+@pytest.mark.parametrize("quantize", [True, False], ids=["attention", "ffn"])
+@pytest.mark.parametrize("tokens", MIX_ROWS)
+def test_fused_post_apply_pre_matches_four_kernels_bitwise_at_mix_rows(
+    tokens, quantize, halves, stream
+):
+    # Above 2,048 rows the four-kernel post streams (flat grid, non-temporal
+    # accesses); the mixes take their large-batch tiles and split counts.
+    args = _seam_args(tokens, seed=2000 + tokens)
+    expected = _four_kernels(args, quantize)
+    _assert_bitwise(_fused(args, quantize, halves, stream), expected)
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "cached"])
+@pytest.mark.parametrize("quantize", [True, False], ids=["attention", "ffn"])
+@pytest.mark.parametrize("tokens", [1, 450, 1024])
+def test_fused_post_apply_pre_stream_is_bitwise_at_decode_rows(
+    tokens, quantize, stream
+):
+    args = _seam_args(tokens, seed=3000 + tokens)
+    expected = _four_kernels(args, quantize)
+    _assert_bitwise(_fused(args, quantize, True, stream), expected)
 
 
 @pytest.mark.parametrize("halves", VARIANTS, ids=VARIANT_IDS)
@@ -204,3 +240,30 @@ def test_no_recompile_across_decode_rows():
         for tokens in (2, 6, 63, 384, 450, 504, 592, 600, 768, 1024):
             for halves in (True, False):
                 run(tokens, halves)
+
+
+def test_no_recompile_across_mix_rows():
+    """One specialization a (quantize, stream) pair over the Mix rows."""
+    args = _seam_args(32768, seed=6)
+
+    def run(tokens: int) -> None:
+        sliced = {
+            name: (t[:tokens] if t.dim() > 1 and t.shape[0] == 32768 else t)
+            for name, t in args.items()
+        }
+        for quantize in (True, False):
+            mhc.launch_gluon_mhc_post_apply_pre_gfx950(
+                sliced["hidden_states"],
+                sliced["residual"],
+                sliced["post"],
+                sliced["comb"],
+                sliced["pre"],
+                sliced["norm_weight"],
+                RMS_EPS,
+                quantize,
+            )
+
+    run(2049)
+    with assert_no_triton_compile(mhc.gluon_mhc_post_apply_pre_gfx950):
+        for tokens in (4096, 8192, 16384, 22408, 32768):
+            run(tokens)
