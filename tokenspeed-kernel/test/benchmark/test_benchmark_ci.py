@@ -336,7 +336,10 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     prompt tokens, and a 2,000-launch layer sequence in graph replay and eager;
     the decode rows with 592 and 768 (and 6-336 and 1,024, the switch's other
     decode rows), four-kernel and with post and apply-pre fused
-    (``fused_input``), and the fused layer sequence in graph replay."""
+    (``fused_input``), and the fused layer sequence in graph replay; and
+    both seams at a Mix pass's rows a GPU (8,192-32,768, with 450-768 and
+    the 2,048-4,096 edge), four-kernel and fused, timed eager as the Mix pass
+    runs."""
     suite_path = (
         Path(__file__).parents[2]
         / "benchmarks"
@@ -347,7 +350,7 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
 
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-mhc-seam"
     by_id = {case.id: case.request for case in suite.cases}
-    assert len(by_id) == 64
+    assert len(by_id) == 100
     for consumer in ("attention", "ffn"):
         rows = sorted(
             request.parameters["tokens"]
@@ -381,6 +384,30 @@ def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
                 r.parameters.get("fused_input", False) is fused for r in requests
             )
             assert all(r.cold_cache for r in requests)
+        for variant, fused in (("mix", False), ("fused-input-mix", True)):
+            requests = [
+                request
+                for case_id, request in by_id.items()
+                if case_id.startswith(
+                    f"dsv41_flash.dep8.mhc_seam/{consumer}-{variant}_"
+                )
+            ]
+            assert sorted(r.parameters["tokens"] for r in requests) == [
+                450,
+                592,
+                768,
+                2048,
+                4096,
+                8192,
+                16384,
+                22408,
+                32768,
+            ]
+            assert all(
+                r.parameters.get("fused_input", False) is fused for r in requests
+            )
+            assert all(r.cold_cache for r in requests)
+            assert {r.timing_mode for r in requests} == {"eager"}
     fused_layers = [
         request
         for case_id, request in by_id.items()
