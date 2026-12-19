@@ -439,14 +439,18 @@ _DIRECT_B_SERVED_CASES = [
 ]
 
 
+@pytest.mark.parametrize("early", [False, True])
 @pytest.mark.parametrize("per_stage", [False, True])
 @pytest.mark.parametrize("m,n,k,config", _DIRECT_B_SERVED_CASES)
 def test_direct_b_steps_are_bitwise_the_row_major_weight(
-    m: int, n: int, k: int, config, per_stage: bool, monkeypatch
+    m: int, n: int, k: int, config, per_stage: bool, early: bool, monkeypatch
 ) -> None:
     # The reads-first step feeds the same bytes and scales to the same MFMAs
-    # in the same order as B through LDS from the row-major weight.
+    # in the same order as B through LDS from the row-major weight, with B
+    # loaded after the MFMAs into its own ring slot or (early, a ring one
+    # slot deeper; chunked scales only) before the reads.
     assert decode._PRESHUFFLED_DIRECT_B
+    monkeypatch.setattr(decode, "_DIRECT_B_EARLY", early)
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _operands(m, n, k)
     expected = _run_config(a, b, a_scales, b_scales, config)

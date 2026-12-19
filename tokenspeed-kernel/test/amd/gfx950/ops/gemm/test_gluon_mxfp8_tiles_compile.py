@@ -352,15 +352,21 @@ def _inner_loops(amdgcn):
 
 
 @pytest.mark.parametrize(
-    "m,n,k,config,tiles",
+    "m,n,k,config,early,tiles",
     [
-        # wo_b's 1x4 tile: a 3-slot ring and 8-tile chunks unroll by 24.
-        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 24),
-        # A 3-buffer tile (2-slot ring) with 8-tile chunks unrolls by 8.
-        (592, 5120, 8192, (128, 128, 128, 1, 4, 3, 1, 8), 8),
+        # wo_b's 1x4 tile: a 3-slot ring and 8-tile chunks unroll by 24; with
+        # B loaded early, a 4-slot ring by 8.
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), False, 24),
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), True, 8),
+        # A 3-buffer tile (2-slot ring) with 8-tile chunks unrolls by 8; early,
+        # a 3-slot ring by 24.
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 3, 1, 8), False, 8),
+        (592, 5120, 8192, (128, 128, 128, 1, 4, 3, 1, 8), True, 24),
     ],
 )
-def test_direct_b_reads_a_tile_before_its_copies(monkeypatch, m, n, k, config, tiles):
+def test_direct_b_reads_a_tile_before_its_copies(
+    monkeypatch, m, n, k, config, early, tiles
+):
     # B straight to registers runs aiter's step order: all of a tile's A and
     # scale reads issue before the stage's copies, so the K loop waits on LDS
     # reads about twice a tile (the copies-first order read two A fragments
@@ -368,8 +374,10 @@ def test_direct_b_reads_a_tile_before_its_copies(monkeypatch, m, n, k, config, t
     # workgroup barrier a tile plus one a scale chunk.
     if not decode._PRESHUFFLED_DIRECT_B:
         pytest.skip("TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0 keeps B in LDS")
+    monkeypatch.setattr(decode, "_DIRECT_B_EARLY", early)
     compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config, b_preshuffled=True)
     assert _value(kwargs["DIRECT_B"]) and _value(kwargs["SCALE_CHUNK"]) == 8
+    assert _value(kwargs.get("B_EARLY", False)) == early
     (loop,) = [
         lines
         for lines in _inner_loops(compiled.asm["amdgcn"])

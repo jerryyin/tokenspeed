@@ -584,6 +584,7 @@ def _pipeline_step(
     j: gl.constexpr = 0,
     slot=0,
     ISSUE_CHUNK: gl.constexpr = False,
+    B_EARLY: gl.constexpr = False,
 ):
     """One steady-state step: wait for K tile ``t`` (its registers in
     ``stage``), issue tile ``t + NUM_BUFFERS - 1``, accumulate tile ``t``
@@ -625,6 +626,7 @@ def _pipeline_step(
             j,
             slot,
             ISSUE_CHUNK,
+            B_EARLY,
         )
     SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
@@ -746,6 +748,7 @@ def _direct_b_step(
     j: gl.constexpr,
     slot,
     ISSUE_CHUNK: gl.constexpr,
+    B_EARLY: gl.constexpr = False,
 ):
     """One steady-state step with B straight to registers, in aiter's
     ``bmm_a8w8_mxscale`` order: wait for K tile ``t`` (and the workgroup
@@ -762,12 +765,19 @@ def _direct_b_step(
     and it keeps a chunk's extra barrier (the slot copy against the reads)
     off any LDS read in flight. The stage the A copy overwrites, and the
     scale slot the chunk copy overwrites, were last read in step ``t - 1``,
-    before this step's barrier. The MFMA operands, their
-    scales and order are those of ``_mma_tile``: results are bitwise."""
+    before this step's barrier. The MFMA operands, their scales and order are
+    those of ``_mma_tile``: results are bitwise.
+
+    With ``B_EARLY`` the issued tile's B loads first, right after the wait,
+    into a ring slot of its own (the register ring has one slot more than
+    the stages in flight, aiter's ``b_ahead + 1`` sets): ``stage`` is then
+    tile ``t``'s slot and the returned stage the issued tile's."""
     SCALE_GROUPS: gl.constexpr = BLOCK_K // SCALE_GROUP
     async_copy.wait_group(NUM_BUFFERS - 2)
     _, _, b_v = stage
     issue = t + NUM_BUFFERS - 1
+    if B_EARLY:
+        b_n = _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP)
     if SCALE_CHUNK > 1:
         buf_as = smem_as.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
         buf_bs = smem_bs.index(slot).slice(j * SCALE_GROUPS, SCALE_GROUPS, dim=1)
@@ -818,9 +828,10 @@ def _direct_b_step(
     # Keep the copies ahead of the MFMAs.
     gl.amd.hint.sched_barrier()
     acc = cdna4.mfma_scaled(a_v, a_s, "e4m3", b_v, b_s, "e4m3", acc)
-    # After the MFMAs that read this slot's registers, so the load writes them
-    # in place (no copy, no wait for loads in flight).
-    b_n = _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP)
+    if not B_EARLY:
+        # After the MFMAs that read this slot's registers, so the load writes
+        # them in place (no copy, no wait for loads in flight).
+        b_n = _load_b(b_ptr, issue * BLOCK_K, b_reg_offsets, B_KSTEP)
     return acc, (0, 0, b_n)
 
 
@@ -924,6 +935,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     DIRECT_B: gl.constexpr = False,
     B_PRESHUFFLED: gl.constexpr = False,
     SCALE_CHUNK: gl.constexpr = 1,
+    B_EARLY: gl.constexpr = False,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -997,6 +1009,13 @@ def gluon_mm_mxfp8_decode_gfx950(
     of the per-stage copies. Needs ``K_TILES / SPLIT_K`` a multiple of
     ``SCALE_CHUNK`` and ``SCALE_CHUNK >= NUM_BUFFERS - 1`` (the launcher
     checks, ``_scale_chunk``).
+
+    ``B_EARLY`` (with ``B_DIRECT`` and ``SCALE_CHUNK`` > 1): the register
+    ring of B holds one tile more than the stages in flight, and each step
+    loads the tile it issues into the free slot before its LDS reads rather
+    than into its own slot after its MFMAs (aiter's ``b_ahead + 1`` register
+    sets); the steady loop unrolls by lcm(ring, chunk) and the MFMAs are
+    unchanged (bitwise).
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
@@ -1281,18 +1300,24 @@ def gluon_mm_mxfp8_decode_gfx950(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
     STEADY: gl.constexpr = TILES_PER_SPLIT - (NUM_BUFFERS - 1)
     RING: gl.constexpr = NUM_BUFFERS - 1
+    # B's register slots: one more with B_EARLY (the issued tile's own).
+    EARLY: gl.constexpr = B_EARLY and B_DIRECT and CHUNK > 1
+    SLOTS: gl.constexpr = RING + 1 if EARLY else RING
+    if EARLY:
+        # Slot RING's first load comes in step 0; until then it holds a copy.
+        scales = scales + (scales[0],)
     if B_DIRECT and CHUNK > 1:
         # Both rings at once: unrolled by UNROLL = lcm(RING, CHUNK), tile
         # base + j reads register slot j % RING and scale chunk slot
         # (base / CHUNK + j / CHUNK) % 2, and each chunk's first step copies
         # the next chunk (every chunk after one of these starts below STEADY).
-        UNROLL: gl.constexpr = _lcm(RING, CHUNK)
+        UNROLL: gl.constexpr = _lcm(SLOTS, CHUNK)
         UNROLL_MAIN: gl.constexpr = STEADY - STEADY % UNROLL
         for base in range(0, UNROLL_MAIN, UNROLL):
             for j in gl.static_range(UNROLL):
                 acc, nxt = _pipeline_step(
                     base + j,
-                    scales[j % RING],
+                    scales[j % SLOTS],
                     acc,
                     smem_a,
                     smem_b,
@@ -1339,12 +1364,17 @@ def gluon_mm_mxfp8_decode_gfx950(
                     j % CHUNK,
                     (base // CHUNK + j // CHUNK) % 2,
                     j % CHUNK == 0,
+                    EARLY,
                 )
-                scales = scales[: j % RING] + (nxt,) + scales[j % RING + 1 :]
+                scales = (
+                    scales[: (j + RING) % SLOTS]
+                    + (nxt,)
+                    + scales[(j + RING) % SLOTS + 1 :]
+                )
         for j in gl.static_range(STEADY % UNROLL):
             acc, nxt = _pipeline_step(
                 UNROLL_MAIN + j,
-                scales[j % RING],
+                scales[j % SLOTS],
                 acc,
                 smem_a,
                 smem_b,
@@ -1391,8 +1421,11 @@ def gluon_mm_mxfp8_decode_gfx950(
                 j % CHUNK,
                 (UNROLL_MAIN + j) // CHUNK % 2,
                 j % CHUNK == 0 and UNROLL_MAIN + j + CHUNK < TILES_PER_SPLIT,
+                EARLY,
             )
-            scales = scales[: j % RING] + (nxt,) + scales[j % RING + 1 :]
+            scales = (
+                scales[: (j + RING) % SLOTS] + (nxt,) + scales[(j + RING) % SLOTS + 1 :]
+            )
     elif B_DIRECT:
         # Tile t's registers live in ring slot t % RING. Unrolling the steady
         # state by RING keeps every slot in place: rotating a tuple would copy
@@ -1667,7 +1700,7 @@ def gluon_mm_mxfp8_decode_gfx950(
         t = STEADY + e
         async_copy.wait_group(NUM_BUFFERS - 2 - e)
         if B_DIRECT:
-            a_s, b_s, b_v = scales[(STEADY + e) % RING]
+            a_s, b_s, b_v = scales[(STEADY + e) % SLOTS]
         else:
             a_s, b_s = scales[e]
             b_v = 0
@@ -1868,6 +1901,12 @@ _PRESHUFFLED_DIRECT_B = (
 )
 
 
+# B of the issued tile loaded before a step's LDS reads, into a register ring
+# one slot deeper (B_EARLY, aiter's b_ahead + 1 sets), where B goes straight
+# to registers beside scale chunks; read once. Opt-in ("1").
+_DIRECT_B_EARLY = os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_EARLY", "0") == "1"
+
+
 def _direct_b(config, b_preshuffled: bool) -> bool:
     """Whether a launch may load B straight to registers (``DIRECT_B``): a
     preshuffled B (``TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B``, default on); the
@@ -1973,6 +2012,7 @@ def _launch(
             if (N, K, tuple(config)) in _PER_STAGE_SCALE_CONFIGS
             else _scale_chunk(config, K, lds_scales, b_in_lds)
         ),
+        **({"B_EARLY": True} if direct_b and _DIRECT_B_EARLY else {}),
         **extern_compile_options(),
     )
     return C
