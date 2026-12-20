@@ -133,7 +133,9 @@ def test_two_level_compiles_without_spills(emit, tiles, warps, e, short):
     )
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
     assert facts["spills"] == 0 and facts["scratch"] == 0
-    print(f"two_level emit={emit} tiles={tiles} warps={warps} E={e} short={short}: {facts}")
+    print(
+        f"two_level emit={emit} tiles={tiles} warps={warps} E={e} short={short}: {facts}"
+    )
 
 
 def test_row_order_compiles():
@@ -204,13 +206,21 @@ def _walk_logits(x):
 
     rows = x["values"].shape[0]
     blocks = x["page_table"].shape[1] * 8
-    cand = torch.arange(blocks, dtype=torch.int32, device="cuda")[None, :].expand(
-        rows, blocks
-    ).contiguous()
+    cand = (
+        torch.arange(blocks, dtype=torch.int32, device="cuda")[None, :]
+        .expand(rows, blocks)
+        .contiguous()
+    )
     logits = torch.empty((rows, blocks * 8), dtype=torch.float32, device="cuda")
     dsv41_index_cand32_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], cand, logits,
+        x["values"],
+        x["scales"],
+        x["folded"],
+        x["cache_2d"],
+        x["page_table"],
+        x["visible"],
+        cand,
+        logits,
     )
     return logits
 
@@ -227,15 +237,24 @@ def _run_fused(x, candidates=0, short=0, walk_order=False):
         (rows, x["page_table"].shape[1] * 8), float("nan"), device="cuda"
     )
     width = min(short, x["page_table"].shape[1] * 64)
-    tokens = (
-        torch.full((rows, width), float("nan"), device="cuda") if short else None
-    )
+    tokens = torch.full((rows, width), float("nan"), device="cuda") if short else None
     order = (
-        torch.full((rows,), -1, dtype=torch.int32, device="cuda") if walk_order else None
+        torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+        if walk_order
+        else None
     )
     walk.dsv41_index_walk32_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], block_max, _NEXT_N, tokens=tokens, order=order, short_keys=short,
+        x["values"],
+        x["scales"],
+        x["folded"],
+        x["cache_2d"],
+        x["page_table"],
+        x["visible"],
+        block_max,
+        _NEXT_N,
+        tokens=tokens,
+        order=order,
+        short_keys=short,
     )
     row_out = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
     row_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
@@ -244,9 +263,21 @@ def _run_fused(x, candidates=0, short=0, walk_order=False):
         cand_out = torch.full((rows, candidates), -7, dtype=torch.int32, device="cuda")
         cand_lens = torch.full((rows,), -7, dtype=torch.int32, device="cuda")
     m.dsv41_index_two_level_select_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], block_max, row_out, row_lens, cand_out, cand_lens, candidates,
-        tokens=tokens, order=order, short_keys=short,
+        x["values"],
+        x["scales"],
+        x["folded"],
+        x["cache_2d"],
+        x["page_table"],
+        x["visible"],
+        block_max,
+        row_out,
+        row_lens,
+        cand_out,
+        cand_lens,
+        candidates,
+        tokens=tokens,
+        order=order,
+        short_keys=short,
     )
     return block_max, row_out, row_lens, cand_out, cand_lens
 
@@ -335,10 +366,27 @@ def test_fused_select_is_exact_at_eight_waves(ratio, shape, monkeypatch):
 # chunk and the candidate source's limit; 16,384 = two streamed chunks, the
 # largest SHORT), as contexts: ratio 2 sees (position + 1) // 2 keys.
 _SHORT_EDGES = {
-    2: [6, 7, 200, 1020, 1024, 1026, 1030, 2000, 16380, 16384, 16386, 16390,
-        24000, 32762, 32768, 32770, 32776, 40000],
-    1: [6, 9, 509, 512, 515, 1000, 8190, 8192, 8195, 8200, 16380, 16384, 16390,
-        30000],
+    2: [
+        6,
+        7,
+        200,
+        1020,
+        1024,
+        1026,
+        1030,
+        2000,
+        16380,
+        16384,
+        16386,
+        16390,
+        24000,
+        32762,
+        32768,
+        32770,
+        32776,
+        40000,
+    ],
+    1: [6, 9, 509, 512, 515, 1000, 8190, 8192, 8195, 8200, 16380, 16384, 16390, 30000],
 }
 
 
@@ -353,7 +401,9 @@ def test_short_rows_select_exact(ratio, walk_order, short):
     limit take the block path in the same launch."""
     _gpu()
     w = _walk_tests()
-    x = w.make_inputs(_SHORT_EDGES[ratio], ratio, "full" if ratio == 2 else "full_candidates")
+    x = w.make_inputs(
+        _SHORT_EDGES[ratio], ratio, "full" if ratio == 2 else "full_candidates"
+    )
     cands = 0 if ratio == 2 else 2048
     stats = check_fused_exact(x, cands, short=short, walk_order=walk_order)
     short_out = _run_fused(x, cands, short=short, walk_order=walk_order)[1:]
@@ -366,7 +416,11 @@ def test_short_rows_select_exact(ratio, walk_order, short):
     stats["short_rows"] = int((vis <= limit).sum())
     stats["streamed_rows"] = int(((vis > 8192) & (vis <= limit)).sum())
     stats["all_live_rows"] = int((vis <= 512).sum())
-    print(f"short {short} ratio {ratio} walk_order={walk_order}:", stats, "short == block path")
+    print(
+        f"short {short} ratio {ratio} walk_order={walk_order}:",
+        stats,
+        "short == block path",
+    )
 
 
 @pytest.mark.parametrize("rows", [6, 12, 96, 540, 960, 3000])
@@ -383,10 +437,19 @@ def test_walk_row_order_is_longest_first(rows):
     x = w.make_inputs(contexts, 2, "full")
     n = x["values"].shape[0]
     order = torch.full((n,), -1, dtype=torch.int32, device="cuda")
-    block_max = torch.full((n, x["page_table"].shape[1] * 8), float("nan"), device="cuda")
+    block_max = torch.full(
+        (n, x["page_table"].shape[1] * 8), float("nan"), device="cuda"
+    )
     walk.dsv41_index_walk32_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], block_max, _NEXT_N, order=order,
+        x["values"],
+        x["scales"],
+        x["folded"],
+        x["cache_2d"],
+        x["page_table"],
+        x["visible"],
+        block_max,
+        _NEXT_N,
+        order=order,
     )
     capacity = x["page_table"].shape[1] * 64
     key = x["visible"].long().clamp(0, capacity)
@@ -406,7 +469,9 @@ def test_row_order_is_longest_first(rows):
     _gpu()
     m = _mod()
     g = torch.Generator(device="cuda").manual_seed(rows)
-    visible = torch.randint(0, 2000, (rows,), device="cuda", generator=g, dtype=torch.int32)
+    visible = torch.randint(
+        0, 2000, (rows,), device="cuda", generator=g, dtype=torch.int32
+    )
     visible[::5] = 77  # ties
     visible[3::11] = 1999  # ties at the top
     visible[4::13] = 5000  # past the capacity: ranks as 4096
@@ -435,8 +500,11 @@ def test_caller_route_matches_two_level(monkeypatch):
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
     w = _walk_tests()
-    for ratio, cands, selection in ((2, 0, "full"), (1, 2048, "full_candidates"),
-                                    (1, 0, "reindex")):
+    for ratio, cands, selection in (
+        (2, 0, "full"),
+        (1, 2048, "full_candidates"),
+        (1, 0, "reindex"),
+    ):
         x = w.make_inputs(_SMALL, ratio, selection)
         res = {}
         for env in ("0", "1"):
@@ -449,9 +517,20 @@ def test_caller_route_matches_two_level(monkeypatch):
                 torch.empty((rows,), dtype=torch.int32, device="cuda"),
             )
             gi.run_dsv41_csa2_index_topk(
-                x["index_q"], x["weights"], x["index_cache"], x["page_table"],
-                x["visible"], x["candidate_blocks"], 512, cands, 8, 256, 256,
-                None, out, None,
+                x["index_q"],
+                x["weights"],
+                x["index_cache"],
+                x["page_table"],
+                x["visible"],
+                x["candidate_blocks"],
+                512,
+                cands,
+                8,
+                256,
+                256,
+                None,
+                out,
+                None,
                 launch_logits=gi.launch_gfx950_logits,
                 select_rows=gi.select_rows_gfx950,
                 select_blocks=gi.select_blocks_gfx950,
@@ -461,9 +540,20 @@ def test_caller_route_matches_two_level(monkeypatch):
         two = [t.clone() for t in res["1"]]
         out = tuple(torch.empty_like(t) for t in two)
         gi.run_dsv41_csa2_index_topk_two_level(
-            x["index_q"], x["weights"], x["index_cache"], x["page_table"],
-            x["visible"], x["candidate_blocks"], 512, cands, 8, 256, 256,
-            None, out, None,
+            x["index_q"],
+            x["weights"],
+            x["index_cache"],
+            x["page_table"],
+            x["visible"],
+            x["candidate_blocks"],
+            512,
+            cands,
+            8,
+            256,
+            256,
+            None,
+            out,
+            None,
         )
         for a, b in zip(two, out):
             assert torch.equal(a, b)
@@ -492,6 +582,10 @@ def test_served_short_rows_select_exact(ratio):
     _gpu()
     w = _walk_tests()
     x = w.make_inputs(_served(), ratio, "full" if ratio == 2 else "full_candidates")
-    stats = check_fused_exact(x, 0 if ratio == 2 else 2048, short=16384, walk_order=True)
-    stats["short_rows"] = int((x["visible"].long() <= (16384 if ratio == 2 else 8192)).sum())
+    stats = check_fused_exact(
+        x, 0 if ratio == 2 else 2048, short=16384, walk_order=True
+    )
+    stats["short_rows"] = int(
+        (x["visible"].long() <= (16384 if ratio == 2 else 8192)).sum()
+    )
     print(f"served short ratio {ratio}:", stats)
