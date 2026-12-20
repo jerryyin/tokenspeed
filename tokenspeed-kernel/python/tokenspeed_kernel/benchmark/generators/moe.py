@@ -813,6 +813,8 @@ _IMPLEMENTED_BESIDE = frozenset({"none", "shared_gate_up"})
 # before the fork, so the side GEMM starts with the gate GEMM) or
 # "after_topk" (on the side stream at the fork, and the GEMM then waits for
 # the router's top-k: nothing of the shared expert's GEMM beside the top-k).
+# The bench builds "main" and "after_topk" itself: the model serves only
+# "side" (no TOKENSPEED_DSV41_SHARED_QUANT_MAIN or _SHARED_AFTER_TOPK switch).
 _IMPLEMENTED_SHARED_QUANTIZE = frozenset({"none", "side", "main", "after_topk"})
 
 
