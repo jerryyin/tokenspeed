@@ -919,6 +919,11 @@ Off switches (each read once at import; unset keeps today's path):
   down's 512 bucket go) and the large-tile kernel's `_NATIVE_TUNED_CONFIGS`,
   so rows above 512 (above 256 without a 512 bucket) take the `256 x 256`
   tile with the cost model's splits, the selection before those tables.
+- `TOKENSPEED_MXFP8_DECODE_LDS_SCALES=0` keeps every launch's UE8M0 scales
+  in registers, loaded beside each K tile's values (`_lds_scales` False, the
+  kernel's path before it staged them through LDS): the scale chunks
+  (`TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`) and B straight to registers need
+  the staged scales, so a preshuffled weight then loads B through LDS.
 
 ### gfx950 FP8 block-scale decode projection
 

@@ -1541,16 +1541,25 @@ def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+# UE8M0 scales staged through LDS (``LDS_SCALES``) where a launch allows it;
+# read once. "0" keeps every launch's scales in registers, loaded beside each
+# K tile's values (the kernel's path before LDS_SCALES; scale chunks and B
+# straight to registers need the staged scales, so they go too).
+_DECODE_LDS_SCALES = os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "1") != "0"
+
+
 def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
     """Whether a launch stages its UE8M0 scales through LDS (``LDS_SCALES``).
 
     Native UE8M0 scales whose K walk has no tail and whose scale rows, group
     stride and bases are dword-aligned (the direct-to-LDS copy moves one
-    dword a lane); the FP32 block-scale contract keeps its register loads.
+    dword a lane); the FP32 block-scale contract keeps its register loads,
+    and so does every launch with ``TOKENSPEED_MXFP8_DECODE_LDS_SCALES=0``.
     """
     block_k = config[2]
     return (
-        A_scales.dtype == torch.uint8
+        _DECODE_LDS_SCALES
+        and A_scales.dtype == torch.uint8
         and K % block_k == 0
         and all(
             scale.stride(0) % 4 == 0 and scale.data_ptr() % 4 == 0

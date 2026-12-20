@@ -23,8 +23,10 @@
 from __future__ import annotations
 
 import importlib
+import os
 
 import pytest
+import torch
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -345,3 +347,22 @@ def test_dsv41_dep8_tables_off_select_as_before_them(monkeypatch):
     assert decode._without_dsv41_dep8_decode_buckets(decode._DECODE_CONFIGS) == (
         decode._DECODE_CONFIGS
     )
+
+
+def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
+    """TOKENSPEED_MXFP8_DECODE_LDS_SCALES (read once at import, on unless
+    "0"): on, a UE8M0 launch with no K tail and dword-aligned scales stages
+    them through LDS; off, none does (LDS_SCALES False: register scales, so
+    one K tile's scales a stage and no B straight to registers)."""
+    assert decode._DECODE_LDS_SCALES == (
+        os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "1") != "0"
+    )
+    n, k = 1792, 5120
+    config = decode._DECODE_CONFIGS[(n, k)][512]
+    a_scales = torch.zeros((600, k // 32), dtype=torch.uint8)
+    b_scales = torch.zeros((n, k // 32), dtype=torch.uint8)
+    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
+    assert decode._lds_scales(config, k, a_scales, b_scales, 0)
+    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", False)
+    assert not decode._lds_scales(config, k, a_scales, b_scales, 0)
+    assert decode._scale_chunk(config, k, False) == 1
