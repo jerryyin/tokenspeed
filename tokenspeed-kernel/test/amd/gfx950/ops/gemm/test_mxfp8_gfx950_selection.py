@@ -366,3 +366,22 @@ def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
     monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", False)
     assert not decode._lds_scales(config, k, a_scales, b_scales, 0)
     assert decode._scale_chunk(config, k, False) == 1
+
+
+@pytest.mark.parametrize(
+    "name,flag",
+    [
+        ("TOKENSPEED_MXFP8_DESC_WALK", "MXFP8_DESC_WALK"),
+        ("TOKENSPEED_MXFP8_QUADRANT_STORE", "MXFP8_QUADRANT_STORE"),
+    ],
+)
+def test_large_tile_walk_and_store_switches_read_the_environment(name, flag):
+    """The 256x256 tile's descriptor K walk and quadrant stores are on unless
+    their switch is "0" (read once at import); off, the launcher passes
+    DESC_WALK_ALLOWED / QUADRANT_STORE_ALLOWED False, the base-pointer walk
+    and the [WARPS_M, WARPS_N] store layout
+    (test_gluon_mxfp8_tiles_compile.py compiles both forms)."""
+    assert mm._mxfp8_switch(name, {})
+    assert mm._mxfp8_switch(name, {name: "1"})
+    assert not mm._mxfp8_switch(name, {name: "0"})
+    assert getattr(mm, flag) == (os.environ.get(name, "1") != "0")

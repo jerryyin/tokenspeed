@@ -925,6 +925,12 @@ Off switches (each read once at import; unset keeps today's path):
   (`TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`) and B straight to registers need
   the staged scales, so a preshuffled weight then loads B through LDS.
 
+The large-tile MXFP8 GEMM above reads two off switches the same way
+(`mm.py`): `TOKENSPEED_MXFP8_DESC_WALK=0` (`MXFP8_DESC_WALK = False`) keeps
+the `256 x 256` tile's base-pointer K walk and
+`TOKENSPEED_MXFP8_QUADRANT_STORE=0` (`MXFP8_QUADRANT_STORE = False`) its
+`[WARPS_M, WARPS_N]` store layout.
+
 ### gfx950 FP8 block-scale decode projection
 
 `gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale

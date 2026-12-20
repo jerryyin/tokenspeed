@@ -37,6 +37,7 @@ See the ops README for the contract and routing.
 
 from __future__ import annotations
 
+import os
 from typing import Callable, NamedTuple
 
 import torch
@@ -93,13 +94,23 @@ MXFP8_REDUCE_US = 5.0
 MXFP8_REDUCE_BLOCK_M = 16
 MXFP8_REDUCE_BLOCK_N = 256
 MXFP8_K_UNROLL = 2 * MXFP8_BLOCK_K
+
+
+def _mxfp8_switch(name: str, environ=os.environ) -> bool:
+    """A default-on switch of this module, read once at import: on unless
+    ``name`` is "0"."""
+    return environ.get(name, "1") != "0"
+
+
 # The 256x256 UE8M0 tile walks K through buffer descriptors (DESC_WALK in
-# gluon_mm_mxfp8_gfx950); False keeps its base-pointer walk (bitwise equal).
-MXFP8_DESC_WALK = True
+# gluon_mm_mxfp8_gfx950); False (TOKENSPEED_MXFP8_DESC_WALK=0) keeps its
+# base-pointer walk (bitwise equal).
+MXFP8_DESC_WALK = _mxfp8_switch("TOKENSPEED_MXFP8_DESC_WALK")
 # The 256x256 UE8M0 tile stores each output quadrant from all eight waves
-# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950); False keeps the [WARPS_M,
-# WARPS_N] store layout (bitwise equal).
-MXFP8_QUADRANT_STORE = True
+# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950); False
+# (TOKENSPEED_MXFP8_QUADRANT_STORE=0) keeps the [WARPS_M, WARPS_N] store
+# layout (bitwise equal).
+MXFP8_QUADRANT_STORE = _mxfp8_switch("TOKENSPEED_MXFP8_QUADRANT_STORE")
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
