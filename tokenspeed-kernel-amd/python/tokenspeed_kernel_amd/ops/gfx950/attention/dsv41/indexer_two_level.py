@@ -55,11 +55,11 @@ import os
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route import (
-    two_level_short_keys,
-)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     _select_order_key,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route import (
+    two_level_short_keys,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
     _HEADS,
@@ -100,7 +100,9 @@ _ORDER_WARPS = 4
 # from the walk's token logits (TOKENSPEED_DSV41_TWO_LEVEL_SHORT).
 # Most keys of a short row: two of the select's 8 * _KB-key chunks.
 _SHORT_MAX = 16 * _KB
-assert indexer_route.SHORT_MAX == _SHORT_MAX and indexer_route.SOURCE_SHORT_MAX == 8 * _KB
+assert (
+    indexer_route.SHORT_MAX == _SHORT_MAX and indexer_route.SOURCE_SHORT_MAX == 8 * _KB
+)
 
 
 # ------------------------------------------------------------ select pieces
@@ -252,7 +254,11 @@ def _tl_find(hist_smem, take, d, LBIN: gl.constexpr):
     # or above it, cab the count above bs, at_or_above[bs] - cab in bs.
     ge = at_or_above >= rem
     n_ge, at_bs, cab = gl.reduce(
-        (ge.to(gl.int32), gl.where(ge, at_or_above, 2147483647), gl.where(ge, 0, at_or_above)),
+        (
+            ge.to(gl.int32),
+            gl.where(ge, at_or_above, 2147483647),
+            gl.where(ge, 0, at_or_above),
+        ),
         0,
         _tl_find_combine,
     )
@@ -318,7 +324,9 @@ def _tl_resolve(
                 )
                 n_in += gl.sum(h, 0)
             gl.barrier()
-            LT: gl.constexpr = gl.BlockedLayout([1, 16], [64, 1], [gl.num_warps(), 1], [1, 0])
+            LT: gl.constexpr = gl.BlockedLayout(
+                [1, 16], [64, 1], [gl.num_warps(), 1], [1, 0]
+            )
             LR: gl.constexpr = gl.SliceLayout(1, LT)
             LC: gl.constexpr = gl.SliceLayout(0, LT)
             SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
@@ -397,7 +405,9 @@ def _tl_resolve(
 
 
 @gluon.jit
-def _tl_pick(v, col, lo, inv, bs, threshold, need, exclude, n_above, n_ties, BINS: gl.constexpr):
+def _tl_pick(
+    v, col, lo, inv, bs, threshold, need, exclude, n_above, n_ties, BINS: gl.constexpr
+):
     """Which of a chunk's values are selected and their output slots (column
     order), and the running counts after the chunk."""
     live = (v > -float("inf")) & (col != exclude)
@@ -437,8 +447,23 @@ def _tl_select(
     d = gl.arange(0, BINS, layout=LBIN)
     bs, cab, mc, rem = _tl_find(hist_smem, take, d, LBIN)
     threshold, ties = _tl_resolve(
-        row, width, v0, lo, inv, bs, rem - cab, mc, -1, hist_smem, key_smem,
-        L, LBIN, CH, BINS, CAPM, RESIDENT,
+        row,
+        width,
+        v0,
+        lo,
+        inv,
+        bs,
+        rem - cab,
+        mc,
+        -1,
+        hist_smem,
+        key_smem,
+        L,
+        LBIN,
+        CH,
+        BINS,
+        CAPM,
+        RESIDENT,
     )
     return lo, inv, bs, threshold, ties, rem
 
@@ -496,7 +521,8 @@ def _tl_blocks_stage(
         gl.barrier()
         hist_smem.atomic_scatter_add(
             gl.full([CH], -1, gl.int32, layout=L),
-            gl.full([CH], 0, gl.int32, layout=L) + _tl_bucket(gl.where(pin, last, lo), lo, inv, BINS),
+            gl.full([CH], 0, gl.int32, layout=L)
+            + _tl_bucket(gl.where(pin, last, lo), lo, inv, BINS),
             axis=0,
             mask=(lane == 0) & pin,
         )
@@ -506,12 +532,42 @@ def _tl_blocks_stage(
         )
         need2 = rem2 - cab2
         t2, ties2 = _tl_resolve(
-            bm, nb, v0, lo, inv, bs2, need2, mc2, newest, hist_smem, key_smem,
-            L, LBIN, CH, BINS, CAPM, RESIDENT,
+            bm,
+            nb,
+            v0,
+            lo,
+            inv,
+            bs2,
+            need2,
+            mc2,
+            newest,
+            hist_smem,
+            key_smem,
+            L,
+            LBIN,
+            CH,
+            BINS,
+            CAPM,
+            RESIDENT,
         )
     threshold, ties = _tl_resolve(
-        bm, nb, v0, lo, inv, bs, need, mc, -1, hist_smem, key_smem,
-        L, LBIN, CH, BINS, CAPM, RESIDENT,
+        bm,
+        nb,
+        v0,
+        lo,
+        inv,
+        bs,
+        need,
+        mc,
+        -1,
+        hist_smem,
+        key_smem,
+        L,
+        LBIN,
+        CH,
+        BINS,
+        CAPM,
+        RESIDENT,
     )
     n_above = 0
     n_ties = 0
@@ -587,7 +643,9 @@ def _tl_tile_keys(
         other=0,
     )
     es = t0 + gl.arange(0, TILE, layout=gl.SliceLayout(1, b_scale_layout))
-    page_s, slot_s, live_s = _tl_tile_rows(blk_smem, pg_smem, es, nsel, vis, num_pages, KB)
+    page_s, slot_s, live_s = _tl_tile_rows(
+        blk_smem, pg_smem, es, nsel, vis, num_pages, KB
+    )
     groups = gl.arange(0, _SCALES, layout=gl.SliceLayout(0, b_scale_layout))[None, :]
     scales = gl.load(
         cache
@@ -637,16 +695,16 @@ def _tl_short_row(
         LB: gl.constexpr = gl.BlockedLayout(
             [TB // (64 * gl.num_warps())], [64], [gl.num_warps()], [0]
         )
-        bmax = gl.convert_layout(
-            gl.reduce(gl.reshape(v0, [TB, 8]), 1, _tl_max_nan), LB
-        )
+        bmax = gl.convert_layout(gl.reduce(gl.reshape(v0, [TB, 8]), 1, _tl_max_nan), LB)
         bid = gl.arange(0, TB, layout=LB)
         nb = (vis + 7) // 8
         newest = nb - 1
         live_b = (bid < nb) & (bmax > -float("inf"))
-        pin = (nb > 0) & (cand_topk > 0) & gl.max(
-            ((bid == newest) & live_b).to(gl.int32), 0
-        ).to(gl.int1)
+        pin = (
+            (nb > 0)
+            & (cand_topk > 0)
+            & gl.max(((bid == newest) & live_b).to(gl.int32), 0).to(gl.int1)
+        )
         others = live_b & (bid != newest)
         hb = others.to(gl.int32)
         bslot = gl.cumsum(hb, 0) - hb
@@ -657,8 +715,11 @@ def _tl_short_row(
         cl = gl.arange(0, 1024, layout=LP)
         for c0 in range(0, cand_width, 1024):
             idx = c0 + cl
-            gl.store(co + idx, gl.full([1024], -1, gl.int32, layout=LP),
-                     mask=(idx >= ncand) & (idx < cand_width))
+            gl.store(
+                co + idx,
+                gl.full([1024], -1, gl.int32, layout=LP),
+                mask=(idx >= ncand) & (idx < cand_width),
+            )
     if vis <= topk:
         # Every live row is selected: no histogram.
         live = v > -float("inf")
@@ -668,8 +729,18 @@ def _tl_short_row(
         gl.store(ro + slot, col, mask=live)
     else:
         lo, inv, bs, threshold, ties, count = _tl_select(
-            trow, vis, topk, v0, hist_smem, key_smem, LT, LBIN, TCH, BINS,
-            CAPM, True,
+            trow,
+            vis,
+            topk,
+            v0,
+            hist_smem,
+            key_smem,
+            LT,
+            LBIN,
+            TCH,
+            BINS,
+            CAPM,
+            True,
         )
         take_it, slot, _a, _t = _tl_pick(
             v, col, lo, inv, bs, threshold, ties, -1, 0, 0, BINS
@@ -707,8 +778,18 @@ def _tl_short_row_wide(
         lane2 = gl.arange(0, 2 * TCH, layout=LT2)
         w0 = gl.load(trow + lane2, mask=lane2 < vis, other=-float("inf"))
         lo, inv, bs, threshold, ties, count = _tl_select(
-            trow, vis, topk, w0, hist_smem, key_smem, LT2, LBIN, 2 * TCH, BINS,
-            CAPM, True,
+            trow,
+            vis,
+            topk,
+            w0,
+            hist_smem,
+            key_smem,
+            LT2,
+            LBIN,
+            2 * TCH,
+            BINS,
+            CAPM,
+            True,
         )
         w, col2 = _tl_chunk(trow, 0, vis, lane2, w0, True)
         take2, slot2, _a2, _t2 = _tl_pick(
@@ -717,8 +798,22 @@ def _tl_short_row_wide(
         gl.store(ro + slot2, col2, mask=take2)
     else:
         count, ncand = _tl_short_row(
-            trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem, key_smem,
-            EMIT_CANDIDATES, LT, LBIN, LP, TCH, BINS, CAPM,
+            trow,
+            vis,
+            topk,
+            ro,
+            co,
+            cand_topk,
+            cand_width,
+            hist_smem,
+            key_smem,
+            EMIT_CANDIDATES,
+            LT,
+            LBIN,
+            LP,
+            TCH,
+            BINS,
+            CAPM,
         )
     return count, ncand
 
@@ -795,7 +890,9 @@ def gluon_dsv41_index_two_level_gfx950(
     LBIN: gl.constexpr = gl.BlockedLayout(
         [BINS // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
     )
-    LK: gl.constexpr = gl.BlockedLayout([KB // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0])
+    LK: gl.constexpr = gl.BlockedLayout(
+        [KB // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
     LP: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     # Longest rows first (``order``, gluon_dsv41_index_row_order_gfx950):
@@ -821,39 +918,137 @@ def gluon_dsv41_index_two_level_gfx950(
             trow = tokens + row.to(gl.int64) * tok_stride
             if SHORT > 8 * KB:
                 count, ncand = _tl_short_row_wide(
-                    trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem,
-                    key_smem, EMIT_CANDIDATES, LT, LT2, LBIN, LP, 8 * KB, BINS, CAPM,
+                    trow,
+                    vis,
+                    topk,
+                    ro,
+                    co,
+                    cand_topk,
+                    cand_width,
+                    hist_smem,
+                    key_smem,
+                    EMIT_CANDIDATES,
+                    LT,
+                    LT2,
+                    LBIN,
+                    LP,
+                    8 * KB,
+                    BINS,
+                    CAPM,
                 )
             else:
                 count, ncand = _tl_short_row(
-                    trow, vis, topk, ro, co, cand_topk, cand_width, hist_smem,
-                    key_smem, EMIT_CANDIDATES, LT, LBIN, LP, 8 * KB, BINS, CAPM,
+                    trow,
+                    vis,
+                    topk,
+                    ro,
+                    co,
+                    cand_topk,
+                    cand_width,
+                    hist_smem,
+                    key_smem,
+                    EMIT_CANDIDATES,
+                    LT,
+                    LBIN,
+                    LP,
+                    8 * KB,
+                    BINS,
+                    CAPM,
                 )
             if EMIT_CANDIDATES:
                 gl.store(cand_lens + row, ncand)
             pad = gl.arange(0, 1024, layout=LP)
             for c0 in range(0, topk, 1024):
                 idx = c0 + pad
-                gl.store(ro + idx, gl.full([1024], -1, gl.int32, layout=LP),
-                         mask=(idx >= count) & (idx < topk))
+                gl.store(
+                    ro + idx,
+                    gl.full([1024], -1, gl.int32, layout=LP),
+                    mask=(idx >= count) & (idx < topk),
+                )
             gl.store(row_lens + row, count)
         else:
             _tl_long_row(
-                q, q_scales, weights, index_k_cache, page_table, row_out,
-                row_lens, cand_lens, row, vis, nb, bm, co, table_stride,
-                out_stride, page_stride_bytes, num_pages, table_width, topk,
-                cand_width, cand_topk, hist_smem, key_smem, blk_smem, pg_smem,
-                scores_smem, EMIT_CANDIDATES, NUM_WARPS, KB, SUPERSET, TILES,
-                L, LT, LBIN, LK, LP, CH, BINS, CAPM,
+                q,
+                q_scales,
+                weights,
+                index_k_cache,
+                page_table,
+                row_out,
+                row_lens,
+                cand_lens,
+                row,
+                vis,
+                nb,
+                bm,
+                co,
+                table_stride,
+                out_stride,
+                page_stride_bytes,
+                num_pages,
+                table_width,
+                topk,
+                cand_width,
+                cand_topk,
+                hist_smem,
+                key_smem,
+                blk_smem,
+                pg_smem,
+                scores_smem,
+                EMIT_CANDIDATES,
+                NUM_WARPS,
+                KB,
+                SUPERSET,
+                TILES,
+                L,
+                LT,
+                LBIN,
+                LK,
+                LP,
+                CH,
+                BINS,
+                CAPM,
             )
     else:
         _tl_long_row(
-            q, q_scales, weights, index_k_cache, page_table, row_out,
-            row_lens, cand_lens, row, vis, nb, bm, co, table_stride,
-            out_stride, page_stride_bytes, num_pages, table_width, topk,
-            cand_width, cand_topk, hist_smem, key_smem, blk_smem, pg_smem,
-            scores_smem, EMIT_CANDIDATES, NUM_WARPS, KB, SUPERSET, TILES, L,
-            LT, LBIN, LK, LP, CH, BINS, CAPM,
+            q,
+            q_scales,
+            weights,
+            index_k_cache,
+            page_table,
+            row_out,
+            row_lens,
+            cand_lens,
+            row,
+            vis,
+            nb,
+            bm,
+            co,
+            table_stride,
+            out_stride,
+            page_stride_bytes,
+            num_pages,
+            table_width,
+            topk,
+            cand_width,
+            cand_topk,
+            hist_smem,
+            key_smem,
+            blk_smem,
+            pg_smem,
+            scores_smem,
+            EMIT_CANDIDATES,
+            NUM_WARPS,
+            KB,
+            SUPERSET,
+            TILES,
+            L,
+            LT,
+            LBIN,
+            LK,
+            LP,
+            CH,
+            BINS,
+            CAPM,
         )
 
 
@@ -903,13 +1098,43 @@ def _tl_long_row(
     # 1-2. the blocks to rescore and the candidate source's blocks.
     if nb <= CH:
         nsel, ncand, pin = _tl_blocks_stage(
-            bm, nb, topk, co, cand_topk, hist_smem, key_smem, blk_smem,
-            EMIT_CANDIDATES, L, LBIN, CH, BINS, KB, SUPERSET, CAPM, True,
+            bm,
+            nb,
+            topk,
+            co,
+            cand_topk,
+            hist_smem,
+            key_smem,
+            blk_smem,
+            EMIT_CANDIDATES,
+            L,
+            LBIN,
+            CH,
+            BINS,
+            KB,
+            SUPERSET,
+            CAPM,
+            True,
         )
     else:
         nsel, ncand, pin = _tl_blocks_stage(
-            bm, nb, topk, co, cand_topk, hist_smem, key_smem, blk_smem,
-            EMIT_CANDIDATES, L, LBIN, CH, BINS, KB, SUPERSET, CAPM, False,
+            bm,
+            nb,
+            topk,
+            co,
+            cand_topk,
+            hist_smem,
+            key_smem,
+            blk_smem,
+            EMIT_CANDIDATES,
+            L,
+            LBIN,
+            CH,
+            BINS,
+            KB,
+            SUPERSET,
+            CAPM,
+            False,
         )
     if EMIT_CANDIDATES:
         # The newest block is the row's last: appended, ids stay ascending.
@@ -918,8 +1143,11 @@ def _tl_long_row(
         cl = gl.arange(0, 1024, layout=LP)
         for c0 in range(0, cand_width, 1024):
             idx = c0 + cl
-            gl.store(co + idx, gl.full([1024], -1, gl.int32, layout=LP),
-                     mask=(idx >= ncand) & (idx < cand_width))
+            gl.store(
+                co + idx,
+                gl.full([1024], -1, gl.int32, layout=LP),
+                mask=(idx >= ncand) & (idx < cand_width),
+            )
         gl.store(cand_lens + row, ncand)
 
     # 3. rescore every row of the kept blocks with the walk's arithmetic:
@@ -944,13 +1172,33 @@ def _tl_long_row(
     )
     ntok = nsel * 8
     codes, scales = _tl_tile_keys(
-        index_k_cache, blk_smem, pg_smem, 0, nsel, vis, num_pages,
-        page_stride_bytes, TILE, KB, dot_b_layout, b_scale_layout,
+        index_k_cache,
+        blk_smem,
+        pg_smem,
+        0,
+        nsel,
+        vis,
+        num_pages,
+        page_stride_bytes,
+        TILE,
+        KB,
+        dot_b_layout,
+        b_scale_layout,
     )
     for t0 in range(0, ntok, TILE):
         next_codes, next_scales = _tl_tile_keys(
-            index_k_cache, blk_smem, pg_smem, t0 + TILE, nsel, vis, num_pages,
-            page_stride_bytes, TILE, KB, dot_b_layout, b_scale_layout,
+            index_k_cache,
+            blk_smem,
+            pg_smem,
+            t0 + TILE,
+            nsel,
+            vis,
+            num_pages,
+            page_stride_bytes,
+            TILE,
+            KB,
+            dot_b_layout,
+            b_scale_layout,
         )
         logits = walk32_logits(
             codes, scales, query, query_scales, head_weights, mfma_layout
@@ -967,8 +1215,18 @@ def _tl_long_row(
     lane = gl.arange(0, TCH, layout=LT)
     v0 = scores_smem.load(LT)
     lo, inv, bs, threshold, ties, count = _tl_select(
-        scores_smem, ntok, topk, v0, hist_smem, key_smem, LT, LBIN, TCH, BINS,
-        CAPM, True,
+        scores_smem,
+        ntok,
+        topk,
+        v0,
+        hist_smem,
+        key_smem,
+        LT,
+        LBIN,
+        TCH,
+        BINS,
+        CAPM,
+        True,
     )
     v, col = _tl_chunk(scores_smem, 0, ntok, lane, v0, True)
     take_it, slot, _a, _t = _tl_pick(
@@ -980,8 +1238,11 @@ def _tl_long_row(
     pad = gl.arange(0, 1024, layout=LP)
     for c0 in range(0, topk, 1024):
         idx = c0 + pad
-        gl.store(ro + idx, gl.full([1024], -1, gl.int32, layout=LP),
-                 mask=(idx >= count) & (idx < topk))
+        gl.store(
+            ro + idx,
+            gl.full([1024], -1, gl.int32, layout=LP),
+            mask=(idx >= count) & (idx < topk),
+        )
     gl.store(row_lens + row, count)
 
 
@@ -1082,9 +1343,11 @@ def dsv41_index_two_level_select_gfx950(
         # One request's consecutive rows (a prefill window): visible counts
         # grow with the row, so the last row first is longest first.
         order = torch.arange(rows - 1, -1, -1, dtype=torch.int32, device=values.device)
-    elif rows > 1 and rows <= _ORDER_ROWS and os.environ.get(
-        "TOKENSPEED_TWO_LEVEL_LPT", "1"
-    ) == "1":
+    elif (
+        rows > 1
+        and rows <= _ORDER_ROWS
+        and os.environ.get("TOKENSPEED_TWO_LEVEL_LPT", "1") == "1"
+    ):
         order = torch.empty((rows,), dtype=torch.int32, device=values.device)
         gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, _ORDER_BLOCK),)](
             visible,
