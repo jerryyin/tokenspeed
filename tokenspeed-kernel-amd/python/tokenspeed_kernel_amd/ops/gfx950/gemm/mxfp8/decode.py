@@ -1851,6 +1851,57 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 # 1,024 bucket on a 128x64x128 tile of 2x2 waves, and wo_b's 768 bucket on
 # a 128x128x128 tile of 2x4 waves (dsv41-mi355-dep8-token-time r3-mxfp8).
 
+# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES (read once at import): unset or any
+# value but "0" keeps the DeepSeek V4.1 DEP8 tables (the DSV41_DEP8 entries
+# above and mm._NATIVE_TUNED_CONFIGS); "0" drops them, so the decode kernel
+# and the large-tile kernel select as before them: the entries the
+# DSV41_DEP8_DECODE_BUCKETS added go, DSpark context_wkv's 512 bucket keeps
+# its one-wave 32x64x128 tile, and the large-tile kernel runs the 256x256
+# tile with the cost model's splits at every row.
+DSV41_MXFP8_DEP8_TABLES_ENV = "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
+
+
+def dsv41_mxfp8_dep8_tables_from_env(environ=os.environ) -> bool:
+    """Whether the DeepSeek V4.1 DEP8 MXFP8 tables are on
+    (``TOKENSPEED_DSV41_MXFP8_DEP8_TABLES``; on unless "0")."""
+    return environ.get(DSV41_MXFP8_DEP8_TABLES_ENV, "1") != "0"
+
+
+DSV41_MXFP8_DEP8_TABLES = dsv41_mxfp8_dep8_tables_from_env()
+
+# Each DSV41_DEP8_DECODE_BUCKETS entry of _DECODE_CONFIGS and the config its
+# bucket held before it (None: the bucket had no entry).
+_DSV41_DEP8_DECODE_PRIOR: dict[tuple[int, int], dict[int, _Config | None]] = {
+    (1792, 5120): {768: None, 1024: None},
+    (5120, 2304): {512: None},
+    (1536, 5120): {512: (32, 64, 128, 1, 1, 3, 2, 8), 1024: None},
+    (5120, 8192): {768: None},
+}
+
+
+def _without_dsv41_dep8_decode_buckets(
+    configs: dict[tuple[int, int], dict[int, _Config]],
+) -> dict[tuple[int, int], dict[int, _Config]]:
+    """``configs`` with each DSV41_DEP8_DECODE_BUCKETS entry replaced by the
+    config before it, or removed (and a shape left with no bucket removed)."""
+    table = {shape: dict(buckets) for shape, buckets in configs.items()}
+    for shape, prior in _DSV41_DEP8_DECODE_PRIOR.items():
+        buckets = table.get(shape, {})
+        for bucket, config in prior.items():
+            if config is None:
+                buckets.pop(bucket, None)
+            else:
+                buckets[bucket] = config
+        if buckets:
+            table[shape] = buckets
+        else:
+            table.pop(shape, None)
+    return table
+
+
+if not DSV41_MXFP8_DEP8_TABLES:
+    _DECODE_CONFIGS = _without_dsv41_dep8_decode_buckets(_DECODE_CONFIGS)
+
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay
 # with cold weights, at the row counts no other FP32 kernel serves faster.

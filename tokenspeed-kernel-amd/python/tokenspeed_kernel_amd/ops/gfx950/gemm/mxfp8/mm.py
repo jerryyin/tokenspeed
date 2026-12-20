@@ -55,6 +55,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
     prefers_gluon_mm_fp8_blockscale_midm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+    DSV41_MXFP8_DEP8_TABLES,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
     supports_gluon_mm_mxfp8_decode_gfx950,
@@ -2753,6 +2754,11 @@ _NATIVE_TUNED_CONFIGS: dict[
         (385, 512, _NativeLaunchConfig(128, 256, 3)),
     ),
 }
+
+# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0 (decode.DSV41_MXFP8_DEP8_TABLES) drops
+# every entry: the derived policy at every row, as before the table.
+if not DSV41_MXFP8_DEP8_TABLES:
+    _NATIVE_TUNED_CONFIGS = {}
 
 
 # SHARED_DOWN_BESIDE_PETIT_RULE: DeepSeek V4.1's shared expert runs on the

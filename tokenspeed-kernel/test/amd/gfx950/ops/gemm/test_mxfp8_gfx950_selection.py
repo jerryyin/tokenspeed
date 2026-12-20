@@ -239,3 +239,109 @@ def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit():
         workgroups = -(-m // config.block_m) * -(-n // config.block_n) * config.splits
         if m <= 768:
             assert workgroups <= mm.SHARED_DOWN_MAX_WORKGROUPS, (m, workgroups)
+
+
+# The decode table of TokenSpeed b6949c1e (before the DEP8 tables) at the DEP8
+# shapes it lists; wq_b, wo_b and the shared expert's gate_up and down had no
+# entry. main (2e9b2d76) holds the same entries at these shapes.
+# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0 restores it.
+_B6949C1E_DECODE_CONFIGS = {
+    (1792, 5120): {
+        16: (16, 16, 256, 1, 1, 4, 4, 8),
+        32: (32, 16, 256, 1, 1, 4, 4, 8),
+        64: (32, 32, 256, 2, 1, 4, 2, 8),
+        128: (64, 32, 256, 2, 1, 6, 2, 8),
+        256: (128, 32, 128, 2, 1, 4, 2, 8),
+        512: (128, 64, 256, 2, 1, 2, 2, 8),
+    },
+    (4096, 1280): {
+        16: (16, 16, 256, 1, 1, 6, 1, 8),
+        32: (16, 32, 256, 1, 2, 4, 1, 8),
+        64: (32, 32, 256, 2, 1, 4, 1, 8),
+        128: (64, 32, 256, 2, 1, 4, 1, 8),
+        256: (64, 64, 256, 2, 2, 4, 1, 8),
+        512: (128, 64, 256, 4, 1, 3, 1, 8),
+    },
+    (1536, 5120): {
+        16: (16, 32, 256, 1, 1, 6, 4, 8),
+        32: (32, 32, 256, 1, 1, 4, 5, 8),
+        64: (32, 32, 256, 1, 2, 3, 5, 8),
+        128: (64, 32, 256, 2, 1, 3, 5, 8),
+        256: (32, 64, 128, 1, 1, 4, 2, 8),
+        512: (32, 64, 128, 1, 1, 3, 2, 8),
+    },
+    (25600, 6144): {
+        16: (16, 64, 256, 1, 2, 2, 1, 8),
+        32: (32, 128, 256, 1, 1, 3, 1, 8),
+        64: (64, 128, 256, 1, 2, 3, 1, 8),
+    },
+    (5120, 15360): {
+        16: (16, 32, 256, 1, 2, 2, 4, 8),
+        32: (32, 32, 256, 1, 1, 3, 4, 8),
+        64: (64, 128, 256, 1, 2, 3, 5, 8),
+    },
+}
+
+
+def _b6949c1e_selection(m: int, n: int, k: int):
+    """The selection before the DEP8 tables: the decode kernel up to 256 rows
+    (its table's bucket, else the heuristic tile) and at 257-512 rows where
+    the table has a 512 bucket, else the 256x256 large tile with the cost
+    model's splits; the registry's 2**26-element rule as _selection's (main's:
+    the large tile from 64 rows)."""
+    table = _B6949C1E_DECODE_CONFIGS.get((n, k), {})
+    bucket = next((b for b in (16, 32, 64, 128, 256, 512) if m <= b), None)
+    if (
+        bucket is not None
+        and (m <= 256 or bucket in table)
+        and not (m >= 64 and n * k >= 1 << 26)
+    ):
+        return "decode", table.get(bucket) or decode._heuristic_config(m, n, k, bucket)
+    return "large", (256, 256, mm._mxfp8_num_splits(m, n, k))
+
+
+def test_dsv41_dep8_tables_switch_reads_the_environment():
+    """TOKENSPEED_DSV41_MXFP8_DEP8_TABLES: on unless "0", read once at import
+    by decode.py, whose flag mm.py takes; on (the default), the tables are
+    the DEP8 ones the tests above pin."""
+    env = decode.DSV41_MXFP8_DEP8_TABLES_ENV
+    assert env == "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
+    assert decode.dsv41_mxfp8_dep8_tables_from_env({})
+    assert decode.dsv41_mxfp8_dep8_tables_from_env({env: "1"})
+    assert not decode.dsv41_mxfp8_dep8_tables_from_env({env: "0"})
+    assert decode.DSV41_MXFP8_DEP8_TABLES == decode.dsv41_mxfp8_dep8_tables_from_env()
+    assert mm.DSV41_MXFP8_DEP8_TABLES is decode.DSV41_MXFP8_DEP8_TABLES
+    if decode.DSV41_MXFP8_DEP8_TABLES:
+        assert decode._DECODE_CONFIGS[(1792, 5120)][768] == _DECODE_2X2_128X64
+        assert decode._DECODE_CONFIGS[(1536, 5120)][512] == _CONTEXT_DECODE_512
+        assert decode._DECODE_CONFIGS[(5120, 2304)] == {512: _DOWN_DECODE_512}
+        assert decode._DECODE_CONFIGS[(5120, 8192)] == {768: _WO_B_DECODE_768}
+        assert len(mm._NATIVE_TUNED_CONFIGS) == 8
+    else:
+        assert mm._NATIVE_TUNED_CONFIGS == {}
+
+
+def test_dsv41_dep8_tables_off_select_as_before_them(monkeypatch):
+    """With the tables off (TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0's tables) the
+    decode table equals b6949c1e's at the DEP8 shapes and is unchanged at
+    every other, and the kernel, decode config and large tile at 1-1,099 rows
+    of each DEP8 shape are b6949c1e's."""
+    default = decode._DECODE_CONFIGS
+    monkeypatch.setattr(
+        decode,
+        "_DECODE_CONFIGS",
+        decode._without_dsv41_dep8_decode_buckets(default),
+    )
+    monkeypatch.setattr(mm, "_NATIVE_TUNED_CONFIGS", {})
+    for shape, buckets in default.items():
+        if shape not in decode._DSV41_DEP8_DECODE_PRIOR:
+            assert decode._DECODE_CONFIGS[shape] == buckets
+    for name, (n, k) in _DSV41_DEP8.items():
+        assert decode._DECODE_CONFIGS.get((n, k)) == _B6949C1E_DECODE_CONFIGS.get(
+            (n, k)
+        ), name
+        for m in range(1, 1100):
+            assert _selection(m, n, k) == _b6949c1e_selection(m, n, k), (name, m)
+    assert decode._without_dsv41_dep8_decode_buckets(decode._DECODE_CONFIGS) == (
+        decode._DECODE_CONFIGS
+    )

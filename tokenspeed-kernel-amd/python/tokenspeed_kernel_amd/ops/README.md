@@ -910,6 +910,16 @@ arrival counter, and a reduction in split order by the last arrival, so
 results are deterministic and the launch is HIP-graph safe. An XCD remap
 keeps the M tiles that share a weight tile on one XCD's L2.
 
+Off switches (each read once at import; unset keeps today's path):
+
+- `TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0` drops the DeepSeek V4.1 DEP8
+  tables of both MXFP8 kernels: the decode table's `DSV41_DEP8_DECODE_BUCKETS`
+  entries (DSpark context_wkv's 512 bucket goes back to its one-wave
+  `32 x 64 x 128` tile; the 768 and 1,024 buckets and the shared expert
+  down's 512 bucket go) and the large-tile kernel's `_NATIVE_TUNED_CONFIGS`,
+  so rows above 512 (above 256 without a 512 bucket) take the `256 x 256`
+  tile with the cost model's splits, the selection before those tables.
+
 ### gfx950 FP8 block-scale decode projection
 
 `gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale
