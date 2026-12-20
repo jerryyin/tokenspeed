@@ -452,6 +452,33 @@ def test_topk_priority_from_env() -> None:
             topk_priority_from_env({TOPK_PRIORITY_ENV: bad})
 
 
+def test_topk_num_warps_from_env() -> None:
+    """TOKENSPEED_SQRT_SOFTPLUS_TOPK_WARPS: unset or empty is 1 (one wave a
+    token, the default), 4 the four-wave launch before it, anything else
+    refused; the launcher's default is the value read at import."""
+    import inspect
+    import os
+
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        TOPK_NUM_WARPS,
+        TOPK_NUM_WARPS_ENV,
+        topk_num_warps_from_env,
+        triton_sqrt_softplus_topk,
+    )
+
+    assert TOPK_NUM_WARPS_ENV == "TOKENSPEED_SQRT_SOFTPLUS_TOPK_WARPS"
+    assert topk_num_warps_from_env({}) == 1
+    assert topk_num_warps_from_env({TOPK_NUM_WARPS_ENV: ""}) == 1
+    assert topk_num_warps_from_env({TOPK_NUM_WARPS_ENV: "1"}) == 1
+    assert topk_num_warps_from_env({TOPK_NUM_WARPS_ENV: "4"}) == 4
+    for bad in ("0", "2", "8", "four"):
+        with pytest.raises(ValueError, match=TOPK_NUM_WARPS_ENV):
+            topk_num_warps_from_env({TOPK_NUM_WARPS_ENV: bad})
+    assert TOPK_NUM_WARPS == topk_num_warps_from_env(os.environ)
+    default = inspect.signature(triton_sqrt_softplus_topk).parameters["num_warps"]
+    assert default.default == TOPK_NUM_WARPS
+
+
 def _bits(t: torch.Tensor) -> torch.Tensor:
     """A tensor's raw bits, so NaNs compare equal to the same NaN."""
     return t.view({4: torch.int32, 2: torch.int16}[t.element_size()])

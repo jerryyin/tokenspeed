@@ -36,7 +36,20 @@ from tokenspeed_kernel.ops.moe._triton.replica_hash import hashed_replica_slots
 # not change: max and min are exact, the per-rank sum adds one nonzero score
 # to zeros, and the BLOCK_K-lane renormalizing sum lies within one wave at
 # any count, so the ids and weights are the same bits.
-TOPK_NUM_WARPS = 1
+# TOKENSPEED_SQRT_SOFTPLUS_TOPK_WARPS=4 (read once at import; unset: 1)
+# launches the four-wave program instead, the launch before one wave a token.
+TOPK_NUM_WARPS_ENV = "TOKENSPEED_SQRT_SOFTPLUS_TOPK_WARPS"
+
+
+def topk_num_warps_from_env(environ=os.environ) -> int:
+    """``TOKENSPEED_SQRT_SOFTPLUS_TOPK_WARPS`` as 1 or 4 (1 unset or empty)."""
+    value = environ.get(TOPK_NUM_WARPS_ENV, "").strip() or "1"
+    if value not in ("1", "4"):
+        raise ValueError(f"{TOPK_NUM_WARPS_ENV} must be 1 or 4, got {value!r}")
+    return int(value)
+
+
+TOPK_NUM_WARPS = topk_num_warps_from_env()
 # The issue priority (AMD s_setprio, 0-3) a token's wave runs at; 0 is the
 # hardware's default. A decode layer forks the shared expert onto another
 # stream before the router (TOKENSPEED_DSV41_SHARED_JOIN_MAIN), so the top-k's
