@@ -1032,7 +1032,20 @@ _SELECT_WARPS = 16
 # collected keys a row) timed 6-35 % faster than 16 at 288-8,192 rows of
 # 12K-37K columns and at 288-960 consumer rows of 16,384 candidates, and 0-9 %
 # slower below 288 rows or on capacity-wide decode rows (r3-idx), which keep 16.
-_SELECT_BATCH_WARPS = 8
+# TOKENSPEED_DSV41_SELECT_BATCH_WARPS=16 (read once at import; unset: 8) keeps
+# 16 waves there too, every call's launch before the 8-wave one.
+_SELECT_BATCH_WARPS_ENV = "TOKENSPEED_DSV41_SELECT_BATCH_WARPS"
+
+
+def select_batch_warps_from_env(environ=os.environ) -> int:
+    """``TOKENSPEED_DSV41_SELECT_BATCH_WARPS`` as 8 or 16 (8 unset or empty)."""
+    value = environ.get(_SELECT_BATCH_WARPS_ENV, "").strip() or "8"
+    if value not in ("8", "16"):
+        raise ValueError(f"{_SELECT_BATCH_WARPS_ENV} must be 8 or 16, got {value!r}")
+    return int(value)
+
+
+_SELECT_BATCH_WARPS = select_batch_warps_from_env()
 _SELECT_BATCH_ROWS = 288
 _SELECT_BATCH_WIDTH = 65536
 

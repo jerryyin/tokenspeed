@@ -20,6 +20,8 @@
 
 """GFX950/GFX1250 CSA2 row selection matches the torch top-k selection."""
 
+import os
+
 import pytest
 import torch
 from utils import assert_no_triton_compile, is_cdna4, is_cdna5
@@ -131,6 +133,25 @@ def test_select_waves_follow_rows_and_width():
     assert w(288, 65536) == w(8192, 12288) == gfx950_indexer._SELECT_BATCH_WARPS == 8
     assert w(287, 16384) == w(4096, 65537) == w(288, 16384, 2) == 16
     assert w(1, 64) == gfx950_indexer._SELECT_WARPS
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 select's wave count")
+def test_select_batch_warps_switch_keeps_16_waves_when_off(monkeypatch):
+    """TOKENSPEED_DSV41_SELECT_BATCH_WARPS: unset or empty is 8 (the default),
+    16 keeps every call on 16 waves (REGION 512, the launch before the
+    8-wave one), anything else refused."""
+    env = "TOKENSPEED_DSV41_SELECT_BATCH_WARPS"
+    read = gfx950_indexer.select_batch_warps_from_env
+    assert read({}) == read({env: ""}) == read({env: "8"}) == 8
+    assert read({env: "16"}) == 16
+    for bad in ("4", "32", "eight"):
+        with pytest.raises(ValueError, match=env):
+            read({env: bad})
+    assert gfx950_indexer._SELECT_BATCH_WARPS == read(os.environ)
+    monkeypatch.setattr(gfx950_indexer, "_SELECT_BATCH_WARPS", 16)
+    w = gfx950_indexer.select_warps
+    for args in ((288, 65536), (8192, 12288), (287, 16384), (288, 16384, 2), (1, 64)):
+        assert w(*args) == gfx950_indexer._SELECT_WARPS == 16
 
 
 @pytest.mark.parametrize("queries", [287, 288])
