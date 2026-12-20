@@ -586,6 +586,7 @@ def _pipeline_step(
     ISSUE_CHUNK: gl.constexpr = False,
     B_EARLY: gl.constexpr = False,
     STEP_FENCE: gl.constexpr = False,
+    READS_FIRST: gl.constexpr = True,
 ):
     """One steady-state step: wait for K tile ``t`` (its registers in
     ``stage``), issue tile ``t + NUM_BUFFERS - 1``, accumulate tile ``t``
@@ -599,8 +600,9 @@ def _pipeline_step(
 
     With ``B_DIRECT`` the step runs aiter's ``bmm_a8w8_mxscale`` order
     instead (``_direct_b_step``): tile ``t``'s LDS reads first, then the
-    copies, then the MFMAs."""
-    if B_DIRECT:
+    copies, then the MFMAs. ``READS_FIRST`` False keeps the copies-first
+    order below for it too (``TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST=0``)."""
+    if B_DIRECT and READS_FIRST:
         return _direct_b_step(
             t,
             stage,
@@ -946,6 +948,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     SCALE_CHUNK: gl.constexpr = 1,
     B_EARLY: gl.constexpr = False,
     STEP_FENCE: gl.constexpr = False,
+    READS_FIRST: gl.constexpr = True,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -1027,6 +1030,9 @@ def gluon_mm_mxfp8_decode_gfx950(
     sets); the steady loop unrolls by lcm(ring, chunk) and the MFMAs are
     unchanged (bitwise). ``STEP_FENCE`` (with ``B_DIRECT``): each steady step
     ends with a scheduling barrier (``_direct_b_step``), bitwise too.
+    ``READS_FIRST`` (with ``B_DIRECT``; default True) runs each steady step in
+    ``_direct_b_step``'s order; False keeps the copies-first step of B
+    through LDS (``_pipeline_step``), its MFMAs the same, so bitwise too.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
@@ -1377,6 +1383,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                     j % CHUNK == 0,
                     EARLY,
                     STEP_FENCE,
+                    READS_FIRST=READS_FIRST,
                 )
                 scales = (
                     scales[: (j + RING) % SLOTS]
@@ -1435,6 +1442,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                 j % CHUNK == 0 and UNROLL_MAIN + j + CHUNK < TILES_PER_SPLIT,
                 EARLY,
                 STEP_FENCE,
+                READS_FIRST=READS_FIRST,
             )
             scales = (
                 scales[: (j + RING) % SLOTS] + (nxt,) + scales[(j + RING) % SLOTS + 1 :]
@@ -1491,6 +1499,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                     BLOCK_N,
                     BLOCK_K,
                     NUM_BUFFERS,
+                    READS_FIRST=READS_FIRST,
                 )
                 scales = scales[:j] + (nxt,) + scales[j + 1 :]
         for j in gl.static_range(STEADY % RING):
@@ -1539,6 +1548,7 @@ def gluon_mm_mxfp8_decode_gfx950(
                 BLOCK_N,
                 BLOCK_K,
                 NUM_BUFFERS,
+                READS_FIRST=READS_FIRST,
             )
             scales = scales[:j] + (nxt,) + scales[j + 1 :]
     elif CHUNK > 1:
@@ -1930,6 +1940,19 @@ _DIRECT_B_EARLY = os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_EARLY", "0") == "1"
 # A scheduling barrier at the end of each direct-B step (STEP_FENCE); read
 # once. Opt-in ("1").
 _DIRECT_B_STEP_FENCE = os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_FENCE", "0") == "1"
+# Each direct-B steady step in aiter's order, its LDS reads before the
+# copies (READS_FIRST, _direct_b_step); read once. "0" keeps the
+# copies-first step (the order before it). B_EARLY and STEP_FENCE act on
+# the reads-first step only.
+_DIRECT_B_READS_FIRST = (
+    os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST", "1") != "0"
+)
+if (_DIRECT_B_EARLY or _DIRECT_B_STEP_FENCE) and not _DIRECT_B_READS_FIRST:
+    raise ValueError(
+        "TOKENSPEED_MXFP8_DIRECT_B_EARLY=1 and TOKENSPEED_MXFP8_DIRECT_B_FENCE=1 "
+        "act on the reads-first direct-B step only "
+        "(TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST=0 keeps the copies-first one)"
+    )
 
 
 def _direct_b(config, b_preshuffled: bool) -> bool:
@@ -2039,6 +2062,7 @@ def _launch(
         ),
         **({"B_EARLY": True} if direct_b and _DIRECT_B_EARLY else {}),
         **({"STEP_FENCE": True} if direct_b and _DIRECT_B_STEP_FENCE else {}),
+        **({"READS_FIRST": False} if direct_b and not _DIRECT_B_READS_FIRST else {}),
         **extern_compile_options(),
     )
     return C

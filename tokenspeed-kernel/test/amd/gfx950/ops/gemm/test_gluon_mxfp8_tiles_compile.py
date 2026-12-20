@@ -29,6 +29,7 @@ the GPU test's (test_gluon_mxfp8_gfx950.py), at its shapes.
 from __future__ import annotations
 
 import importlib
+import os
 import re
 
 import pytest
@@ -389,6 +390,50 @@ def test_direct_b_reads_a_tile_before_its_copies(
     )
     assert lgkm_waits <= 3 * tiles
     assert sum(line == "s_barrier" for line in loop) == tiles + tiles // 8
+
+
+def _mfma_loop(amdgcn):
+    """The K loop holding the MFMAs (``_inner_loops``)."""
+    (loop,) = [
+        lines
+        for lines in _inner_loops(amdgcn)
+        if any(line.startswith("v_mfma_scale") for line in lines)
+    ]
+    return loop
+
+
+def _lgkm_waits(lines):
+    return sum(line.startswith("s_waitcnt") and "lgkmcnt" in line for line in lines)
+
+
+def test_direct_b_reads_first_switch_keeps_copies_first_when_off(monkeypatch):
+    # TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST (read once at import, on unless
+    # "0"): on, the launcher passes no READS_FIRST and the direct-B step reads
+    # first; off, it passes READS_FIRST False and the K loop runs the
+    # copies-first step: the same MFMAs, more LDS waits a tile.
+    if not decode._PRESHUFFLED_DIRECT_B:
+        pytest.skip("TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0 keeps B in LDS")
+    assert decode._DIRECT_B_READS_FIRST == (
+        os.environ.get("TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST", "1") != "0"
+    )
+    m, n, k, config, tiles = 592, 5120, 8192, (128, 128, 128, 1, 4, 4, 1, 8), 24
+    loops = {}
+    for reads_first in (True, False):
+        monkeypatch.setattr(decode, "_DIRECT_B_EARLY", False)
+        monkeypatch.setattr(decode, "_DIRECT_B_READS_FIRST", reads_first)
+        compiled, kwargs = _compile_decode(
+            monkeypatch, m, n, k, config, b_preshuffled=True
+        )
+        assert _value(kwargs["DIRECT_B"]) and _value(kwargs["SCALE_CHUNK"]) == 8
+        if reads_first:
+            assert "READS_FIRST" not in kwargs
+        else:
+            assert _value(kwargs["READS_FIRST"]) is False
+        loops[reads_first] = _mfma_loop(compiled.asm["amdgcn"])
+        monkeypatch.undo()
+    for loop in loops.values():
+        assert sum(line.startswith("v_mfma_scale") for line in loop) == tiles * 16
+    assert _lgkm_waits(loops[True]) <= 3 * tiles < _lgkm_waits(loops[False])
 
 
 @pytest.mark.parametrize("n,k,config", sorted(decode._PER_STAGE_SCALE_CONFIGS))

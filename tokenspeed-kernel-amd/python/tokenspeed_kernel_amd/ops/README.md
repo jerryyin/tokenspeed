@@ -912,6 +912,12 @@ Off switches (each read once at import; unset keeps today's path):
   kernel's path before it staged them through LDS): the scale chunks
   (`TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`) and B straight to registers need
   the staged scales, so a preshuffled weight then loads B through LDS.
+- `TOKENSPEED_MXFP8_DIRECT_B_READS_FIRST=0` keeps B straight to registers
+  (a preshuffled weight) but runs each steady step copies first, the order
+  before the reads-first `_direct_b_step` (`READS_FIRST` False; the same
+  MFMAs). The opt-in `TOKENSPEED_MXFP8_DIRECT_B_EARLY` and
+  `TOKENSPEED_MXFP8_DIRECT_B_FENCE` act on the reads-first step only and are
+  refused with it.
 
 The large-tile MXFP8 GEMM above reads two off switches the same way
 (`mm.py`): `TOKENSPEED_MXFP8_DESC_WALK=0` (`MXFP8_DESC_WALK = False`) keeps
