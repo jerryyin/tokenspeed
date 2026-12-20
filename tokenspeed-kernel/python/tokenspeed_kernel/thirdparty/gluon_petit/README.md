@@ -78,6 +78,15 @@ with vLLM's finish handoff), `TOKENSPEED_PETIT_COMBINE_REDUCERS`,
 (`MegaMoeConfig.compile_variants`) compiles the kernels the switches select;
 `MegaMoeConfig.variant_key` names each switch that splits a count class.
 
+One runner switch decides which rows a padded decode-graph replay hands the
+launch and is on by default: TokenSpeed's `ForwardStepRunner` arms the live
+pair (`gluon_petit_live_requests`) at attention-DP layouts, so stage 1
+dispatches and the combine writes only the replay's live rows.
+`TOKENSPEED_PETIT_DECODE_LIVE_ROWS=0` (read by `petit_decode_live_requests`
+in `tokenspeed/runtime/execution/forward_step.py` when the runner is built)
+leaves the pair unarmed: it stays (1, 1) and every filler row is dispatched,
+the path before the runner armed it. The kernels are the same either way.
+
 One model switch changes what precedes the launch and is opt-in:
 `TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1` (read by `router_fused_remap_enabled`
 in `deepseek_v41_moe.py`, whose docstring gives its measurement) makes the

@@ -46,8 +46,10 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
+    PETIT_DECODE_LIVE_ROWS_ENV,
     ForwardStepRunner,
     mega_moe_stages_whole_batches,
+    petit_decode_live_requests,
 )
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
@@ -560,6 +562,38 @@ def test_runner_arms_gluon_petit_live_rows_only_for_whole_batch_layouts(
     assert pair is expected
     if armed:
         assert pair.dtype == torch.int32 and pair.tolist() == [1, 1]
+
+
+def test_petit_decode_live_rows_switch_arms_the_pair_unless_off(monkeypatch):
+    """TOKENSPEED_PETIT_DECODE_LIVE_ROWS: unset (the default) or "1" arms the
+    pair Gluon Petit reads, as the runner did before the switch; "0" arms
+    none, the runner's pair before it armed Petit's (MegaMoE's only), so a
+    padded replay dispatches every filler row. No device: the pair is a
+    stand-in."""
+    from tokenspeed_kernel.ops.moe import gluon
+
+    pair = object()
+    devices = []
+
+    def live_requests(device):
+        devices.append(device)
+        return pair
+
+    monkeypatch.setattr(gluon, "gluon_petit_live_requests", live_requests)
+    assert PETIT_DECODE_LIVE_ROWS_ENV == "TOKENSPEED_PETIT_DECODE_LIVE_ROWS"
+    assert petit_decode_live_requests("cuda:3", {}) is pair
+    assert (
+        petit_decode_live_requests("cuda:3", {PETIT_DECODE_LIVE_ROWS_ENV: "1"}) is pair
+    )
+    assert devices == ["cuda:3", "cuda:3"]
+    assert (
+        petit_decode_live_requests("cuda:3", {PETIT_DECODE_LIVE_ROWS_ENV: "0"}) is None
+    )
+    assert devices == ["cuda:3", "cuda:3"]
+    monkeypatch.delenv(PETIT_DECODE_LIVE_ROWS_ENV, raising=False)
+    assert petit_decode_live_requests("cuda:3") is pair
+    monkeypatch.setenv(PETIT_DECODE_LIVE_ROWS_ENV, "0")
+    assert petit_decode_live_requests("cuda:3") is None
 
 
 if __name__ == "__main__":

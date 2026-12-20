@@ -388,6 +388,25 @@ def mega_moe_stages_whole_batches(
     return attention_tp_size in (1, moe_tp_ep_size)
 
 
+# Gluon Petit's live rows in padded decode-graph replays: unset or any value
+# but "0" arms Petit's (live, padded) pair, so a replay's filler rows reach no
+# expert; "0" leaves the pair unarmed (the runner's _mega_moe_live_requests
+# None), so the pair stays (1, 1) and every filler row is dispatched, the path
+# before the runner armed it. Read when a runner is built.
+PETIT_DECODE_LIVE_ROWS_ENV = "TOKENSPEED_PETIT_DECODE_LIVE_ROWS"
+
+
+def petit_decode_live_requests(device, environ=os.environ) -> torch.Tensor | None:
+    """The live-request pair a runner arms for Gluon Petit on ``device``
+    (``gluon_petit_live_requests``), or None with
+    ``TOKENSPEED_PETIT_DECODE_LIVE_ROWS=0``."""
+    if environ.get(PETIT_DECODE_LIVE_ROWS_ENV, "1") == "0":
+        return None
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+    return gluon_petit_live_requests(device)
+
+
 def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
     """Refresh captured NPU graph sequence lengths unless no op registered updates."""
     if getattr(graph, "auto_dispatch_capture", False) is True:
@@ -608,9 +627,8 @@ class ForwardStepRunner:
                 # writes only num_tokens * live // padded rows, so a padded
                 # replay's filler rows reach no expert. Their output rows stay
                 # unwritten, as in a narrowed DP prefill-graph replay.
-                from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
-
-                self._mega_moe_live_requests = gluon_petit_live_requests(self.device)
+                # TOKENSPEED_PETIT_DECODE_LIVE_ROWS=0 leaves it None.
+                self._mega_moe_live_requests = petit_decode_live_requests(self.device)
         # The capture side stream. Created here, not in capture(): the
         # prefill graph shares it (PrefillGraph._capture_bucket reads
         # decode_wrapper.stream), and a backend may declare
