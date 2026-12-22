@@ -2652,7 +2652,8 @@ where its FP8 mode (below) is on, which it is by default: a launch that passes
 no switch takes the FP8 eight-wave kernel wherever `selected_waves_plan`
 admits the shape. `TOKENSPEED_DSV41_SELECTED_WAVES=0` (or
 `TOKENSPEED_DSV41_SELECTED_FP8=0`) keeps the four-wave kernel above, the
-default before; the BF16 mode described here stays opt-in
+default before, over the V4.1 rows; over E4M3 cache rows neither variable acts
+(the last mode below); the BF16 mode described here stays opt-in
 (`TOKENSPEED_DSV41_SELECTED_WAVES=1` with `TOKENSPEED_DSV41_SELECTED_FP8=0`).
 `selected_waves_plan` admits whole 64-head blocks with at most 256
 SWA and 1024 global slots a row; other shapes keep the kernel above. Split
@@ -2695,14 +2696,15 @@ any other value off; each has a `use_selected_*` block override and a launcher
 argument):
 
 - FP8 operands (`fp8=True`, `TOKENSPEED_DSV41_SELECTED_FP8`, on by default,
-  `=0` turns it off): E4M3 queries, keys, values and P on the scaled FP8
+  `=0` turns it off over the V4.1 rows; over E4M3 rows see the last mode): E4M3 queries, keys, values and P on the scaled FP8
   MFMAs, as vLLM's per-tensor E4M3 decode does (it needs |K|, |V| <= 448;
   the lossy roundings keep every row's cosine to the exact attention at
   0.99 or more in the tests). Its early loads
   (`TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS`: every load of a row's start
   issued before any wait; unset, on over the V4.1 rows and off over E4M3 rows)
   and branch-chosen tile DMAs (`TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`, on
-  by default) change no output bit; `=0` turns each off.
+  by default over the V4.1 rows, always off over E4M3 rows) change no output
+  bit; `=0` turns each off.
 - The query's RoPE in the prologue (the launcher's `query_cos_sin`, which
   `selected_attention_qo_rope` passes; the runtime's
   `TOKENSPEED_DSV41_FUSED_ATTN_ROPE`, on by default, `=0` turns it off): bit
@@ -2715,7 +2717,15 @@ argument):
   `=1` elsewhere, `=0` off): the FP8 mode reads them in place through a
   ring of 2 (default), 3 or 4 tiles (`TOKENSPEED_DSV41_SELECTED_E4M3_SLOTS`);
   shapes the eight-wave plan refuses take the portable gather and dense
-  attention.
+  attention. Over these rows the FP8 eight-wave kernel is the only in-place
+  reader: the launcher takes it from its own `waves` and `fp8` arguments
+  alone (unset, on), which no runtime caller passes, so
+  `TOKENSPEED_DSV41_SELECTED_FP8`, `TOKENSPEED_DSV41_SELECTED_WAVES` and
+  `TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA` have no effect there (the branch
+  DMAs are off); only the early loads and the fused RoPE switches act. The FP8
+  decode therefore comes off only with the E4M3 rows,
+  `TOKENSPEED_DSV41_KV_E4M3=0` (campaign dsv41-mi355-dep8-feature-ablation's
+  r1-inv-top3, which measured them together as one group).
 
 ### gfx1250 DeepSeek V4.1 selected attention
 

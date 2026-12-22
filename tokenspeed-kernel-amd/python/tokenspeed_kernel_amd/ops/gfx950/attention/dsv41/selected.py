@@ -1939,6 +1939,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         # Only the FP8 mode reads E4M3 rows in place: it runs wherever the
         # eight-wave plan allows unless the call asks for another kernel;
         # every other shape takes the portable gather and dense attention.
+        # The import-time switches TOKENSPEED_DSV41_SELECTED_FP8, _SELECTED_WAVES
+        # and _SELECTED_FP8_BRANCH_DMA are not read here (ops/README.md).
         plan = None
         if (True if waves is None else waves) and (True if fp8 is None else fp8):
             plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
