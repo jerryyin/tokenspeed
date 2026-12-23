@@ -33,7 +33,9 @@ from tokenspeed_kernel.ops.moe import (
     ExpertDispatch,
     MaskedGateRouting,
     MegaMoEStagingBuffers,
+    dispatch_topk_ids_eplb,
     moe_topk,
+    warmup_dispatch_topk_ids_eplb,
 )
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -358,10 +360,8 @@ def check_v41_expert_placement(
             )
 
 
-def _routable_logical_ids(
-    topk_ids: torch.Tensor, dispatch: ExpertLocationDispatchInfo
-) -> torch.Tensor:
-    """The router's ids clamped into the static map's logical range.
+def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Tensor:
+    """The router's ids clamped into the placement's logical range.
 
     A padded prefill-graph replay under attention DP routes only its live
     rows (Gluon Petit's and MegaMoE's ``(live, padded)`` pair), so the filler
@@ -374,8 +374,10 @@ def _routable_logical_ids(
     index assert in ``index_elementwise_kernel`` that killed a DEP8 server's
     first replay with load recording on). Clamping keeps every real id and
     gives a filler row an id the gather can read; nothing consumes it.
+    Since Petit zeroes a captured call's filler output rows (#5011) such ids
+    are unlikely, not impossible. Online EPLB under Petit clamps the same way
+    before its routing launch, which would map the id to no slot (-1).
     """
-    num_logical = dispatch.partial_logical_to_all_physical_map.shape[0]
     return topk_ids.clamp(0, num_logical - 1)
 
 
@@ -599,6 +601,11 @@ class DeepseekV4MoE(nn.Module):
             else:
                 dispatch, _ = self.eplb_routing
                 warmup(self.experts.plan, self.experts, eplb_dispatch=dispatch)
+        if not self.use_mega_moe and self.eplb_routing is not None:
+            # Gluon Petit's online-EPLB routing launch (_forward_routed_experts).
+            warmup_dispatch_topk_ids_eplb(
+                self.eplb_routing[0], self.config.num_experts_per_tok
+            )
 
     def _routing_inputs(
         self,
@@ -698,11 +705,28 @@ class DeepseekV4MoE(nn.Module):
         routing_prepared = None
         if self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
-            routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
+            record_rows = row_mask.rows(topk_output.topk_ids.shape[0])
+            if not self.use_mega_moe:
+                # Gluon Petit (the other backend check_v41_expert_placement
+                # admits) takes slot ids and stages no routing: one launch maps
+                # the logical ids to the live placement's replicas by
+                # MegaMoE's per-row hash and counts the live routes.
+                ids = dispatch_topk_ids_eplb(
+                    _routable_logical_ids(
+                        topk_output.topk_ids, dispatch.replicas.shape[0]
+                    ),
+                    topk_output.topk_weights,
+                    dispatch,
+                    record_rows,
+                )
+                topk_output = topk_output._replace(topk_ids=ids)
+            else:
+                routing_prepared = dispatch, record_rows
         elif self.static_dispatch is not None:
             if not routing_staged:
+                table = self.static_dispatch.partial_logical_to_all_physical_map
                 ids = topk_ids_logical_to_physical(
-                    _routable_logical_ids(topk_output.topk_ids, self.static_dispatch),
+                    _routable_logical_ids(topk_output.topk_ids, table.shape[0]),
                     self.static_dispatch,
                 )
                 topk_output = topk_output._replace(topk_ids=ids)

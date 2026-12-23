@@ -242,3 +242,162 @@ def test_v41_rebalance_moves_gluon_petits_slot_tensors():
     assert all(
         a.data_ptr() == b.data_ptr() for a, b in zip(weights[4], expected, strict=True)
     )
+
+
+def _row_hash_slots(physical_to_logical, logical, ep_rank):
+    """MegaMoE's online-EPLB replica of each route: row ``t`` of rank ``r``
+    takes column ``((t + r) * 2654435769) mod 2**32 mod count``."""
+    slots = torch.empty_like(logical)
+    for t in range(logical.shape[0]):
+        for k in range(logical.shape[1]):
+            replicas = [
+                p
+                for p, e in enumerate(physical_to_logical[0].tolist())
+                if e == int(logical[t, k])
+            ]
+            column = ((t + ep_rank) * 2654435769) % 2**32 % len(replicas)
+            slots[t, k] = replicas[column]
+    return slots
+
+
+def _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank=0, windowed=False):
+    """A V4.1 MoE layer on Gluon Petit under online EPLB (layer 0's tables)."""
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk([]))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk([]))
+    moe = _router_moe()
+    moe.use_mega_moe = False
+    moe.use_gluon_petit = True
+    moe.shared_expert_fused = False
+    moe.shared_experts = None
+    moe.stream_fork = StreamFork(None)
+    moe.experts.supports_deferred_cuda_finalize = False
+    moe.experts.overlaps_shared_experts = False
+    nodes = (0,) * (physical_to_logical.shape[1] // 2)
+    placed = _placement(
+        physical_to_logical, ep_rank, nodes, local_rows=True, windowed=windowed
+    )
+    placed.reserve_load_rows(16)
+    row_mask = placed.load_rows
+    moe.eplb_routing = (
+        EplbDispatch(
+            placed.logical_to_all_physical_map[0],
+            placed.logical_to_all_physical_map_num_valid[0],
+            placed.physical_load[0],
+            row_mask.recording_enabled,
+            ep_rank,
+        ),
+        row_mask,
+    )
+    return moe, placed
+
+
+# Three ranks of two slots: logical 0 on slots 0 and 2, logical 1 on 1 and 4.
+_REPLICATED = torch.tensor([[0, 1, 0, 2, 1, 3]])
+
+
+@pytest.mark.parametrize(
+    "physical_to_logical", [_REPLICATED, torch.tensor([[2, 3, 0, 1]])]
+)
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_v41_petit_eplb_routes_by_the_row_hash_and_counts_once(
+    monkeypatch, physical_to_logical, ep_rank
+):
+    """Verify Petit under online EPLB gets MegaMoE's replica choice, counted.
+
+    Petit has no routing stage of its own, so the layer maps the router's
+    logical ids to the live placement's slots before Petit, with MegaMoE's
+    per-row hash offset by the source rank, and counts each route once at
+    its slot; Petit is called with the slot ids and no ``routing_prepared``.
+    A permutation (R = 0) has one replica per expert: the hash picks it.
+    """
+    moe, placed = _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank)
+    rows = 16
+    moe.forward_normal(torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows)
+
+    ((experts_kwargs),) = moe.experts.calls
+    topk = experts_kwargs["topk_output"]
+    assert experts_kwargs["routing_prepared"] is None
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    slots = topk.topk_ids.long()
+    assert topk.topk_ids.dtype == torch.int32
+    assert torch.equal(physical_to_logical[0][slots], logical)
+    assert torch.equal(slots, _row_hash_slots(physical_to_logical, logical, ep_rank))
+    if physical_to_logical.shape[1] == 6:
+        # With two replicas the column is the parity of t + r (the multiplier
+        # is odd); the fake router sends logical 0 from even rows only, so
+        # this rank's routes of it land on one replica and the next rank's on
+        # the other.
+        held = {0: 0, 1: 2}[ep_rank]
+        assert set(slots[logical == 0].tolist()) == {held}
+    assert torch.equal(topk.topk_weights, torch.full((rows, 2), 0.5))
+    assert torch.equal(
+        placed.physical_load[0],
+        torch.bincount(slots.flatten(), minlength=physical_to_logical.shape[1]),
+    )
+
+
+def test_v41_petit_eplb_counts_live_rows_only_and_clamps_filler_ids(monkeypatch):
+    """Verify filler rows reach Petit with a real slot but are not counted.
+
+    A padded replay's filler rows are not routes (``ExpertLoadRowMask``), and
+    a non-finite filler row's router may still write ``n_routed_experts`` as
+    its ids; the clamp before the routing launch gives it a slot Petit can
+    hold (Petit dispatches only the live rows).
+    """
+    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED)
+    rows = 4
+
+    def router(router_logits, top_k, *args, **kwargs):
+        ids = torch.arange(rows * top_k).view(rows, top_k) % 4
+        ids[1:] = 4  # n_routed_experts: out of range
+        return torch.full((rows, top_k), 0.5), ids.to(torch.int32)
+
+    monkeypatch.setattr(v4, "moe_topk", router)
+    with placed.load_rows.local_replay(rows, 1):
+        moe.forward_normal(
+            torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows
+        )
+    ((experts_kwargs),) = moe.experts.calls
+    slots = experts_kwargs["topk_output"].topk_ids.long()
+    # Row 0 routes logical (0, 1) to slots (0, 1); the filler rows' clamped
+    # id 3 has one slot, 5.
+    assert slots.tolist() == [[0, 1], [5, 5], [5, 5], [5, 5]]
+    assert placed.physical_load[0].tolist() == [1, 1, 0, 0, 0, 0]
+
+
+def test_v41_petit_eplb_counts_only_inside_the_recording_window(monkeypatch):
+    """Verify the device gate of a short window (W < N) gates Petit's counts."""
+    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED, windowed=True)
+    gate = placed.load_rows.recording_enabled
+    assert gate is not None
+    rows = 2
+    x = torch.randn(rows, 256, dtype=torch.bfloat16)
+    gate.fill_(False)
+    moe.forward_normal(x, None, rows, rows)
+    assert int(placed.physical_load.sum()) == 0
+    gate.fill_(True)
+    moe.forward_normal(x, None, rows, rows)
+    assert int(placed.physical_load[0].sum()) == rows * 2
+
+
+def test_v41_petit_eplb_follows_an_in_place_placement_switch(monkeypatch):
+    """Verify the layer reads the live tables: a switch reaches the next forward.
+
+    The rebalance rewrites the placement's rows in place
+    (``ExpertLocationMetadata.switch_layer``) after moving the slots' bytes;
+    the layer built at the first placement must route by the second without
+    being rebuilt, as a captured graph replays it.
+    """
+    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED)
+    new_map = torch.tensor([[3, 0, 1, 0, 2, 1]])
+    prepared = placed.prepare_layers((0,), new_map)
+    placed.switch_layer(prepared, 0)
+    rows = 8
+    moe.forward_normal(torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows)
+    ((experts_kwargs),) = moe.experts.calls
+    slots = experts_kwargs["topk_output"].topk_ids.long()
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    assert torch.equal(new_map[0][slots], logical)
+    assert torch.equal(slots, _row_hash_slots(new_map, logical, 0))
