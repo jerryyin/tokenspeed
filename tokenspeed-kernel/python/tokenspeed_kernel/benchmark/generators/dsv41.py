@@ -426,8 +426,8 @@ def prepare_dsv41_selected_attention(
     ``q_len_per_req``.
     ``query_rope`` (with ``output_rope``) times the query's RoPE with the
     call: ``"separate"`` launches ``rope_inplace`` on the query before the
-    attention (the default serving path), ``"fused"`` calls
-    ``dsv41_selected_attention_qo_rope`` (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE``),
+    attention (the serving path with ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=0``),
+    ``"fused"`` calls ``dsv41_selected_attention_qo_rope`` (the default),
     whose attention rotates the query in its prologue; the case's
     registration names that op's kernel.
     """
