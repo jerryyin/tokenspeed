@@ -882,7 +882,7 @@ def test_dsv41_reference_index_scores_maps_pages_and_candidate_blocks() -> None:
                 "compress_ratio": 1,
                 "validation": {"runs": 1, "max_abs": 1},
             },
-            "takes runs, atol and rtol",
+            "takes atol, rtol, runs",
         ),
         (
             "dsv41_index_topk",
@@ -1014,3 +1014,17 @@ def test_dsv41_rope_registration_takes_the_query_table_on_this_tree() -> None:
     if impl is None:
         pytest.skip("the registry does not expose the implementation")
     assert dsv41_generator._takes_query_table(SelectedKernel(spec.name, impl))
+
+
+def test_dsv41_index_validation_takes_query_rows_only_for_the_indexer() -> None:
+    assert dsv41_generator._validation_config(
+        {"validation": {"query_rows": 64}}, "index_topk"
+    ) == {"runs": 1, "atol": 2e-2, "rtol": 2e-2, "query_rows": 64}
+    with pytest.raises(BenchmarkCaseError, match="takes atol, rtol, runs"):
+        dsv41_generator._validation_config(
+            {"validation": {"query_rows": 64}}, "selected_attention"
+        )
+    with pytest.raises(BenchmarkCaseError, match="query_rows must be"):
+        dsv41_generator._validation_config(
+            {"validation": {"query_rows": 0}}, "index_topk"
+        )

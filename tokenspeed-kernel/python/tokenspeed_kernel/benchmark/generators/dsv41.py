@@ -203,16 +203,28 @@ def _validation_config(
     parameters: dict[str, Any], kind: str
 ) -> dict[str, float | int] | None:
     """The case's ``validation`` (``runs``, default 1; ``atol`` and ``rtol``
-    default the kind's ``VALIDATION_TOLERANCES``), or None without one."""
+    default the kind's ``VALIDATION_TOLERANCES``; for the indexer
+    ``query_rows``, checking only the last that many query rows, the ones
+    that see the most history, where scoring every row of a prefill chunk's
+    whole history in the reference would be too large), or None without
+    one."""
     raw = parameters.get("validation")
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {"runs", "atol", "rtol"}:
-        raise _invalid("DSV4.1 validation takes runs, atol and rtol")
+    keys = {"runs", "atol", "rtol"} | (
+        {"query_rows"} if kind == "index_topk" else set()
+    )
+    if not isinstance(raw, dict) or set(raw) - keys:
+        raise _invalid(f"DSV4.1 validation takes {', '.join(sorted(keys))}")
     runs = raw.get("runs", 1)
     if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
         raise _invalid("DSV4.1 validation runs must be a positive integer")
     config: dict[str, float | int] = {"runs": runs}
+    if "query_rows" in raw:
+        rows = raw["query_rows"]
+        if not isinstance(rows, int) or isinstance(rows, bool) or rows < 1:
+            raise _invalid("DSV4.1 validation query_rows must be a positive integer")
+        config["query_rows"] = rows
     for name in ("atol", "rtol"):
         value = raw.get(name, VALIDATION_TOLERANCES[kind][name])
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
@@ -1921,6 +1933,9 @@ def prepare_dsv41_index_topk(
             torch.empty((rows,), dtype=torch.int32, device="cuda"),
         )
 
+        checked = int(validation_config.get("query_rows", rows))
+        last = slice(max(0, rows - checked), rows)
+
         def actual() -> tuple[object, ...]:
             metadata = (
                 new_index_metadata(
@@ -1939,15 +1954,26 @@ def prepare_dsv41_index_topk(
                 config.candidate_block_size, query_chunk_size,
                 _SCORE_CHUNK_SIZE, None, run_out, metadata, *slots,
             )  # fmt: skip
-            return ((run_out[0], run_out[1]),)
+            return ((run_out[0][last], run_out[1][last]),)
 
         def reference() -> tuple[object, ...]:
+            per_row = (
+                "index_q",
+                "weights",
+                "page_table",
+                "visible",
+                "candidate_blocks",
+            )
+            rows_checked = {
+                key: (value[last] if key in per_row and value is not None else value)
+                for key, value in run.items()
+            }
             return (
                 reference_index_scores(
                     dsv41,
-                    run,
+                    rows_checked,
                     config.candidate_block_size,
-                    int(run["visible"].max()),
+                    int(rows_checked["visible"].max()),
                 ),
             )
 
@@ -2058,7 +2084,9 @@ def prepare_dsv41_q_norm_swa_scatter(
     ``rows`` query rows are launched (a captured graph's bucket, its padding
     rows included) and the first ``live_rows`` (default ``rows``) write SWA
     rows, to distinct slots of shuffled 64-row pages past a null page 0;
-    padding rows carry slot -1 and write nothing. ``q_lora_rank`` (default
+    padding rows carry slot -1 and write nothing. Pages are ``page_stride``
+    bytes apart (default the page's bytes; the served arena's are wider, as
+    ``prepare_dsv41_cache_insert`` takes it). ``q_lora_rank`` (default
     1280) is the latent's width; ``scale_layout`` (default ``"canonical"``)
     and ``return_normalized`` (default false) are the model's arguments.
 
@@ -2084,6 +2112,17 @@ def prepare_dsv41_q_norm_swa_scatter(
     return_normalized = parameters.get("return_normalized", False)
     if not isinstance(return_normalized, bool):
         raise _invalid("DSV4.1 return_normalized must be a boolean")
+    page_bytes = _PAGE_ROWS * _ROW_BYTES["swa"]
+    page_stride = parameters.get("page_stride", page_bytes)
+    if (
+        not isinstance(page_stride, int)
+        or isinstance(page_stride, bool)
+        or page_stride < page_bytes
+        or page_stride % 512
+    ):
+        raise _invalid(
+            "DSV4.1 page_stride must be a multiple of 512 bytes holding a page"
+        )
     if part != "fused":
         _no_reference(parameters, "q_norm part (the fused writer's own reference)")
     validation_config = _validation_config(parameters, "q_norm_swa_scatter")
@@ -2124,7 +2163,10 @@ def prepare_dsv41_q_norm_swa_scatter(
             ),
             "cos_sin": _randn((65536, 64), generator=generator, dtype=torch.float32),
             "cache": torch.zeros(
-                (pages, _PAGE_ROWS, _ROW_BYTES["swa"]), dtype=torch.uint8, device="cuda"
+                pages * page_stride, dtype=torch.uint8, device="cuda"
+            ).as_strided(
+                (pages, _PAGE_ROWS, _ROW_BYTES["swa"]),
+                (page_stride, _ROW_BYTES["swa"], 1),
             ),
             "slots": slots.masked_fill(logical >= live, -1),
             "norm_weight": _randn((_HEAD_DIM,), generator=generator),
@@ -2150,7 +2192,9 @@ def prepare_dsv41_q_norm_swa_scatter(
         from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 
         t = build(request.seed + run_index + 1)
-        reference_cache = t["cache"].clone()
+        reference_cache = torch.zeros(
+            pages * page_stride, dtype=torch.uint8, device="cuda"
+        ).as_strided(t["cache"].shape, t["cache"].stride())
         candidate = call(t)
 
         def as_bytes(codes, scales, cache) -> tuple[object, ...]:
@@ -2191,6 +2235,7 @@ def prepare_dsv41_q_norm_swa_scatter(
             "q_lora_rank": width,
             "scale_layout": scale_layout,
             "return_normalized": return_normalized,
+            "page_stride": page_stride,
             **(
                 {"validation": validation_config}
                 if validation_config is not None
