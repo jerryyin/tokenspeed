@@ -327,3 +327,106 @@ def _worker(rank, rendezvous):
 
 def test_four_gloo_ranks_apply_the_plan_with_batch_isend_irecv(tmp_path):
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4, join=True)
+
+
+# ----------------------------------------------------------------------
+# Four gloo ranks moving Gluon Petit's repacked DeepSeek V4.1 Flash slots.
+# ----------------------------------------------------------------------
+
+# Gluon Petit's DeepSeek V4.1 Flash slot (``_GluonPetitState.slot_tensors``):
+# gate/up codes, their E8M0 scales, down codes, their scales; uint8 bytes.
+PETIT_SLOT_SHAPES = ((5120, 2560), (5120, 160), (5120, 1280), (5120, 80))
+PETIT_SLOT_BYTES = 20_889_600
+
+
+def _petit_slot_bytes(layer: int, logical: int, shape) -> torch.Tensor:
+    """Bytes no other (layer, expert) slot holds at any position of a tensor."""
+    code = torch.arange(shape[0] * shape[1], dtype=torch.int32).view(shape)
+    return ((code * 131 + 17 * logical + 101 * layer) % 251).to(torch.uint8)
+
+
+def _petit_state(placement: ExpertLocationMetadata, layer: int):
+    """A layer's Petit state whose slots hold its placement's experts' bytes."""
+    from tokenspeed_kernel.ops.moe.gluon import _GluonPetitState
+
+    logical = placement.local_slot_logical_experts(layer, placement.ep_rank)
+    w13, s13, w2, s2 = (
+        torch.stack([_petit_slot_bytes(layer, e, shape) for e in logical])
+        for shape in PETIT_SLOT_SHAPES
+    )
+    return _GluonPetitState(
+        profile=None,
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_scale=s13,
+        w2_scale=s2,
+        w13_bias=None,
+        w2_bias=None,
+    )
+
+
+def _petit_worker(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        group = dist.new_group(list(range(4)), backend="gloo")
+        placement = _placement(_OLD, rank, _NODES)
+        states = {layer: _petit_state(placement, layer) for layer in range(2)}
+        weights = {layer: state.slot_tensors() for layer, state in states.items()}
+        live = {
+            layer: [t.data_ptr() for t in tensors] for layer, tensors in weights.items()
+        }
+        updater = ExpertLocationUpdater(
+            placement,
+            weights,
+            process_group=group,
+            peer_ranks=(0, 1, 2, 3),
+            ep_rank=rank,
+            all_to_all_ep=True,
+            num_groups=None,
+            num_nodes=2,
+        )
+        # The staging buffer is one layer of Petit slots.
+        assert updater.staging_bytes == 3 * PETIT_SLOT_BYTES
+        updater.prewarm()
+        moves = _moves(_OLD, _NEW, placement)
+        updater.apply((0,), _NEW[0:1], moves)
+        updater.apply((1,), _NEW[1:2], moves)
+        first = rank * 3
+        for layer, state in states.items():
+            # The bytes moved in place: the launches' pointers still hold them.
+            tensors = state.slot_tensors()
+            assert [t.data_ptr() for t in tensors] == live[layer]
+            for slot in range(3):
+                logical = int(_NEW[layer, first + slot])
+                for tensor, shape in zip(tensors, PETIT_SLOT_SHAPES):
+                    assert torch.equal(
+                        tensor[slot], _petit_slot_bytes(layer, logical, shape)
+                    ), (rank, layer, slot, logical)
+        assert torch.equal(placement.physical_to_logical_map_cpu, _NEW)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_four_gloo_ranks_move_gluon_petit_slots_bit_for_bit(tmp_path):
+    """The mover takes Gluon Petit's repacked tensors as they are.
+
+    Each slot of Petit's four DeepSeek V4.1 Flash tensors is 20,889,600
+    contiguous bytes that depend on its expert alone, so the same plan as
+    above (P2P within and across nodes, same-GPU swaps, free-riders) leaves
+    every slot holding its new expert's bytes bit for bit, in the tensors the
+    launches already point at.
+    """
+    assert sum(rows * cols for rows, cols in PETIT_SLOT_SHAPES) == PETIT_SLOT_BYTES
+    mp.spawn(
+        _petit_worker,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=4,
+        join=True,
+    )

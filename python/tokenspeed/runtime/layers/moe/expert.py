@@ -859,6 +859,26 @@ class MoELayer(torch.nn.Module):
             raise RuntimeError("Process the MoE weights before staging their inputs")
         return kernel_moe_prepare_mega_moe_staging_buffers(self.plan, self, num_tokens)
 
+    def routed_slot_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The routed experts' slot tensors an expert rebalance moves.
+
+        Each is ``[num_local_experts, ...]`` in slot order with every slot
+        contiguous. A kernel that repacks the experts into state of its own
+        and releases the parameters (Gluon Petit) names its tensors
+        (``slot_tensors()`` on ``_moe_backend_state``); otherwise they are
+        the processed parameters: gate/up weights and scales, then down
+        weights and scales.
+        """
+        slot_tensors = getattr(self._moe_backend_state, "slot_tensors", None)
+        if slot_tensors is not None:
+            return tuple(slot_tensors())
+        return (
+            self.w13_weight.data,
+            self.w13_weight_scale.data,
+            self.w2_weight.data,
+            self.w2_weight_scale.data,
+        )
+
     @property
     def support_routing(self) -> bool:
         return self.plan["support_routing"]

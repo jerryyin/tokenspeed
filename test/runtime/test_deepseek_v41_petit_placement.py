@@ -174,3 +174,71 @@ def test_v41_petit_padded_rows_are_not_counted(monkeypatch):
         )
     # Row 0 routes to logical (0, 1), which sit in slots (2, 3).
     assert placed.physical_load[0].tolist() == [0, 0, 1, 1]
+
+
+def _bare_experts(state=None, **params):
+    """A MoELayer holding only processed weights: Petit's state or parameters."""
+    from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+    experts = MoELayer.__new__(MoELayer)
+    torch.nn.Module.__init__(experts)
+    experts._moe_backend_state = state
+    for name, value in params.items():
+        setattr(experts, name, value)
+    return experts
+
+
+def test_v41_rebalance_moves_gluon_petits_slot_tensors():
+    """Verify the expert mover is handed Petit's slots, else the parameters.
+
+    Petit's weight processing repacks the experts into its own state and
+    releases the parameters, so under Petit the tensors the rebalance moves
+    are the state's: gate/up codes and scales, then down codes and scales,
+    one contiguous 20,889,600-byte slot per local expert of DeepSeek V4.1
+    Flash. Every other backend keeps handing over its parameters.
+    """
+    from test.runtime.moe.test_expert_location_updater import (
+        PETIT_SLOT_BYTES,
+        PETIT_SLOT_SHAPES,
+    )
+
+    from tokenspeed_kernel.ops.moe.gluon import _GluonPetitState
+
+    w13, s13, w2, s2 = (
+        torch.zeros((2, *shape), dtype=torch.uint8) for shape in PETIT_SLOT_SHAPES
+    )
+    petit = _GluonPetitState(
+        profile=None,
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_scale=s13,
+        w2_scale=s2,
+        w13_bias=None,
+        w2_bias=None,
+    )
+    params = {
+        name: torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
+        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    }
+    model = v41.DeepseekV41ForCausalLM.__new__(v41.DeepseekV41ForCausalLM)
+    model.model = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                ffn=SimpleNamespace(layer_index=3, experts=_bare_experts(petit))
+            ),
+            SimpleNamespace(
+                ffn=SimpleNamespace(layer_index=4, experts=_bare_experts(**params))
+            ),
+        ]
+    )
+    weights = model.routed_experts_weights_of_layer
+    assert weights.keys() == {3, 4}
+    assert all(a is b for a, b in zip(weights[3], (w13, s13, w2, s2), strict=True))
+    assert sum(t[0].numel() * t.element_size() for t in weights[3]) == (
+        PETIT_SLOT_BYTES
+    )
+    assert all(t[0].is_contiguous() and t.shape[0] == 2 for t in weights[3])
+    expected = [params[name].data for name in params]
+    assert all(
+        a.data_ptr() == b.data_ptr() for a, b in zip(weights[4], expected, strict=True)
+    )

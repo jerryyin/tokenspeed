@@ -6404,15 +6404,12 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         Each layer maps to its gate/up weights and scales, then its down weights
         and scales. The processed weights use MXFP4 and the scales use UE8M0.
         The views share storage with the strided tensors used by captured
-        kernels, so overwriting a slot updates those kernels' inputs.
+        kernels, so overwriting a slot updates those kernels' inputs. Under
+        Gluon Petit they are Petit's repacked tensors (its weight processing
+        releases the parameters): 20,889,600 bytes a slot for V4.1 Flash.
         """
         return {
-            layer.ffn.layer_index: (
-                layer.ffn.experts.w13_weight.data,
-                layer.ffn.experts.w13_weight_scale.data,
-                layer.ffn.experts.w2_weight.data,
-                layer.ffn.experts.w2_weight_scale.data,
-            )
+            layer.ffn.layer_index: layer.ffn.experts.routed_slot_tensors()
             for layer in self.model.layers
         }
 

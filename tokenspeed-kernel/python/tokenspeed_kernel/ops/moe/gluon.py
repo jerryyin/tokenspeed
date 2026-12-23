@@ -3527,6 +3527,22 @@ class _GluonPetitState:
     w13_bias: torch.Tensor | None
     w2_bias: torch.Tensor | None
 
+    def slot_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The repacked tensors an expert rebalance moves, slot-major.
+
+        Gate/up weights and scales, then down weights and scales (then the
+        biases, when the profile has them), each ``[num_local_experts, ...]``.
+        The native MXFP4 repack permutes rows only inside blocks of 256 (codes)
+        and 32 (scales) rows, and an expert's rows are a multiple of both, so
+        slot ``s`` of each tensor is a contiguous run of bytes that depends on
+        that slot's expert alone: moving those bytes to another slot moves the
+        expert. The launches read these tensors by pointer, so bytes written in
+        place reach captured graphs.
+        """
+        tensors = (self.w13_weight, self.w13_scale, self.w2_weight, self.w2_scale)
+        biases = tuple(t for t in (self.w13_bias, self.w2_bias) if t is not None)
+        return tensors + biases
+
 
 def _megamoe_config(
     profile: _Profile, world_size: int, max_tokens_per_rank: int
