@@ -38,6 +38,7 @@ from typing import Any
 import torch
 from tokenspeed_kernel.benchmark.graph import GraphBenchmarkConfig, GraphTimer
 from tokenspeed_kernel.benchmark.harness import (
+    TIMING_MODES,
     BenchmarkRequest,
     BenchmarkStatus,
     KernelBenchmarkHarness,
@@ -174,6 +175,11 @@ def _parse_definition(
     cold_cache = definition.get("cold_cache", True)
     if not isinstance(cold_cache, bool):
         raise SuiteConfigError(f"{location}.cold_cache must be a boolean")
+    timing_mode = definition.get("timing_mode", "graph_replay")
+    if timing_mode not in TIMING_MODES:
+        raise SuiteConfigError(
+            f"{location}.timing_mode must be one of {', '.join(TIMING_MODES)}"
+        )
     request = BenchmarkRequest(
         family=definition["family"],
         mode=definition["mode"],
@@ -182,6 +188,7 @@ def _parse_definition(
         registration=definition.get("registration"),
         cold_cache=cold_cache,
         seed=definition["seed"],
+        timing_mode=timing_mode,
     )
 
     normalized = {
@@ -193,6 +200,9 @@ def _parse_definition(
         "cold_cache": request.cold_cache,
         "seed": request.seed,
     }
+    if request.timing_mode != "graph_replay":
+        # Graph-replay definitions keep their identity across revisions.
+        normalized["timing_mode"] = request.timing_mode
     return normalized, request
 
 

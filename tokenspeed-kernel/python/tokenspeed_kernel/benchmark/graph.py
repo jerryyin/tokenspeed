@@ -252,13 +252,17 @@ class GraphTimer:
         cold_cache: bool,
         measurement_blocks: int,
         profile_invocation: InvocationProfiler | None = None,
+        eager: bool = False,
     ) -> GraphMeasurement:
         """Capture and measure one prepared invocation.
 
         Cold-cache timing clears the backend cache before every invocation and
         excludes that clear from each reported device interval. The measurement
         count applies only to this call, so one timer can serve cases with
-        different sample counts.
+        different sample counts. ``eager`` skips the capture: each sample is
+        one eager call between the same events (host launch and allocation
+        included where the device waits for them), and the replay warmup runs
+        as eager calls.
         """
         try:
             _validate_positive_int("measurement_blocks", measurement_blocks)
@@ -290,6 +294,27 @@ class GraphTimer:
                     profile_invocation=profile_invocation,
                 )
                 warmup_time_ms = _elapsed_wall_ms(backend, warmup_started)
+
+                if eager:
+                    measurement_started = backend.monotonic()
+                    samples_us = self._measure_eager(
+                        prepared,
+                        stream,
+                        event_pairs,
+                        cold_cache=cold_cache,
+                        measurement_blocks=measurement_blocks,
+                    )
+                    return _summarize(
+                        samples_us,
+                        eager_warmup_iterations=self.config.eager_warmup_iterations,
+                        replay_warmup_iterations=self.config.replay_warmup_iterations,
+                        warmup_time_ms=warmup_time_ms,
+                        capture_time_ms=0.0,
+                        first_replay_time_ms=0.0,
+                        measurement_time_ms=_elapsed_wall_ms(
+                            backend, measurement_started
+                        ),
+                    )
 
                 capture_started = backend.monotonic()
                 graph = self._capture(prepared, stream)
@@ -495,17 +520,9 @@ class GraphTimer:
                             backend.record_event(end, stream)
                 backend.synchronize_stream(stream)
 
-                samples: list[float] = []
-                for start, end in event_pairs:
-                    elapsed_ms = backend.elapsed_time_ms(start, end)
-                    sample_us = elapsed_ms * 1000.0
-                    if not math.isfinite(sample_us) or sample_us <= 0.0:
-                        raise ValueError(
-                            "device event produced an invalid per-invocation sample "
-                            f"({sample_us!r} us)"
-                        )
-                    samples.append(sample_us)
-                return tuple(samples)
+                return tuple(
+                    _event_sample_us(backend, start, end) for start, end in event_pairs
+                )
         except Exception as error:
             raise GraphBenchmarkError(
                 "measurement",
@@ -540,20 +557,67 @@ class GraphTimer:
                     backend.replay(graph)
                     backend.record_event(end, stream)
             backend.synchronize_stream(stream)
-
-            sample_us = backend.elapsed_time_ms(start, end) * 1000.0
-            if not math.isfinite(sample_us) or sample_us <= 0.0:
-                raise ValueError(
-                    "device event produced an invalid per-invocation sample "
-                    f"({sample_us!r} us)"
-                )
-            samples.append(sample_us)
+            samples.append(_event_sample_us(backend, start, end))
         return tuple(samples)
+
+    def _measure_eager(
+        self,
+        prepared: PreparedInvocation,
+        stream: object,
+        event_pairs: list[tuple[object, object]],
+        *,
+        cold_cache: bool,
+        measurement_blocks: int,
+    ) -> tuple[float, ...]:
+        backend = self._backend
+        try:
+            with backend.use_stream(stream):
+                for _ in range(self.config.replay_warmup_iterations):
+                    _reset(prepared)
+                    if cold_cache:
+                        self._clear_cache()
+                    prepared.invoke()
+            backend.synchronize_stream(stream)
+            # Cold-cache samples reuse one event pair, synchronizing after each,
+            # as graph replays do; warm samples queue every call first.
+            pairs = [event_pairs[0]] * measurement_blocks if cold_cache else event_pairs
+            samples: list[float] = []
+            for start, end in pairs:
+                with backend.use_stream(stream):
+                    _reset(prepared)
+                    if cold_cache:
+                        self._clear_cache()
+                    backend.record_event(start, stream)
+                    prepared.invoke()
+                    backend.record_event(end, stream)
+                if cold_cache:
+                    backend.synchronize_stream(stream)
+                    samples.append(_event_sample_us(backend, start, end))
+            if not cold_cache:
+                backend.synchronize_stream(stream)
+                samples = [_event_sample_us(backend, s, e) for s, e in pairs]
+            return tuple(samples)
+        except Exception as error:
+            raise GraphBenchmarkError(
+                "measurement",
+                "eager measurement failed",
+                cause=error,
+            ) from error
 
     def _clear_cache(self) -> None:
         if self._cache_clear_buffer is None:
             self._cache_clear_buffer = self._backend.new_cache_clear_buffer()
         self._backend.clear_cache(self._cache_clear_buffer)
+
+
+def _event_sample_us(backend: _GraphBackend, start: object, end: object) -> float:
+    sample_us = backend.elapsed_time_ms(start, end) * 1000.0
+    if not math.isfinite(sample_us) or sample_us <= 0.0:
+        raise ValueError(
+            "device event produced an invalid per-invocation sample "
+            f"({sample_us!r} us)"
+        )
+    return sample_us
 
 
 def _reset(prepared: PreparedInvocation) -> None:

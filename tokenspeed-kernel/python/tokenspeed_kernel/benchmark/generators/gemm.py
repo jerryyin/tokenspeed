@@ -1117,10 +1117,36 @@ def prepare_grouped_bf16_projection(
     padded attention heads. ``weight[groups, N, K]`` is contiguous. As in the
     models, no ``out`` buffer is passed, so the registration allocates its
     ``[M, groups, N]`` result.
+
+    Optional parameters time the forms of the torch registration and the
+    sequence DeepSeek V4.1's wo_a runs:
+
+    - ``form``: ``"registered"`` (default) calls the selected registration;
+      ``"copy"`` times ``grouped_bf16_bmm_copy`` (bmm into a contiguous result,
+      then a copy into ``out``: the torch registration on AMD) and ``"direct"``
+      ``grouped_bf16_bmm_direct`` (bmm written straight into the group-strided
+      ``out``: the torch registration elsewhere), both into a freshly allocated
+      ``out`` as the registration does.
+    - ``quantize_output``: when true, the ``[M, groups * N]`` result is also
+      quantized for an MXFP8 consumer (wo_b) as
+      ``grouped_bf16_projection_quantize_fp8`` does: with ``form`` registered
+      that operation itself (a fused registration when one serves the
+      geometry, else the projection then ``quantize_fp8`` group 32 UE8M0);
+      with ``copy`` or ``direct`` that form then the same ``quantize_fp8``.
     """
 
     _reject_unknown_parameters(
-        request, {"groups", "M", "N", "K", "x_token_stride", "dtype"}
+        request,
+        {
+            "groups",
+            "M",
+            "N",
+            "K",
+            "x_token_stride",
+            "dtype",
+            "form",
+            "quantize_output",
+        },
     )
     groups = _positive_int(request.parameters.get("groups"), "groups")
     M = _positive_int(request.parameters.get("M"), "M")
@@ -1136,6 +1162,19 @@ def prepare_grouped_bf16_projection(
             "groups * K",
         )
     dtype = _parse_dtype(request.parameters.get("dtype"))
+    form = request.parameters.get("form", "registered")
+    if form not in _GROUPED_PROJECTION_FORMS:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_bf16_projection form must be one of "
+            f"{', '.join(_GROUPED_PROJECTION_FORMS)}",
+        )
+    quantize_output = request.parameters.get("quantize_output", False)
+    if not isinstance(quantize_output, bool):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_bf16_projection quantize_output must be a boolean",
+        )
     shape = {"groups": groups, "M": M, "N": N, "K": K}
 
     rows, weight = _random_tensors(
@@ -1161,8 +1200,31 @@ def prepare_grouped_bf16_projection(
     load_builtin_kernels()
     spec, selected = _select_registration(request, platform, signature, traits, shape)
 
-    def invoke() -> torch.Tensor:
-        return selected(x, weight, None)
+    project = _grouped_projection_form(form, selected)
+    if not quantize_output:
+
+        def invoke() -> object:
+            return project(x, weight)
+
+    elif form == "registered":
+        from tokenspeed_kernel.ops.gemm import grouped_bf16_projection_quantize_fp8
+
+        def invoke() -> object:
+            return grouped_bf16_projection_quantize_fp8(x, weight)
+
+    else:
+        from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+        def invoke() -> object:
+            return quantize_fp8(
+                project(x, weight).flatten(1),
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="ue8m0",
+                enable_pdl=False,
+                override=None,
+                solution=None,
+            )
 
     return _prepared_timing(
         spec,
@@ -1174,8 +1236,33 @@ def prepare_grouped_bf16_projection(
             "x_layout": "MGK",
             "weight_layout": "GNK",
             "out_layout": "MGN",
+            "form": form,
+            "quantize_output": quantize_output,
         },
     )
+
+
+_GROUPED_PROJECTION_FORMS = ("registered", "copy", "direct")
+
+
+def _grouped_projection_form(
+    form: str, selected: Callable[..., torch.Tensor]
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """The projection call of one ``form`` (see ``prepare_grouped_bf16_projection``)."""
+    if form == "registered":
+        return lambda x, weight: selected(x, weight, None)
+    from tokenspeed_kernel.numerics.torch.gemm import (
+        grouped_bf16_bmm_copy,
+        grouped_bf16_bmm_direct,
+    )
+
+    body = grouped_bf16_bmm_copy if form == "copy" else grouped_bf16_bmm_direct
+
+    def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
+        return body(x, weight, out)
+
+    return project
 
 
 def prepare_linear_attnres_partials(

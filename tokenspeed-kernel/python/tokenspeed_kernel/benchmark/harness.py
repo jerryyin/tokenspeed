@@ -80,6 +80,9 @@ class BenchmarkCaseError(RuntimeError):
         self.status = status
 
 
+TIMING_MODES = ("graph_replay", "eager")
+
+
 @dataclass(frozen=True)
 class BenchmarkRequest:
     """Complete operation request accepted by the benchmark harness."""
@@ -91,10 +94,15 @@ class BenchmarkRequest:
     registration: str | None
     cold_cache: bool
     seed: int
+    # "graph_replay" times one captured graph replay per sample; "eager" times
+    # one eager call per sample, as a pass that runs outside a graph launches it.
+    timing_mode: str = "graph_replay"
 
     def __post_init__(self) -> None:
         if self.solution is not None and self.registration is not None:
             raise ValueError("solution and registration are mutually exclusive")
+        if self.timing_mode not in TIMING_MODES:
+            raise ValueError(f"timing_mode must be one of {', '.join(TIMING_MODES)}")
         object.__setattr__(self, "parameters", dict(self.parameters))
 
     @property
@@ -584,6 +592,8 @@ class KernelBenchmarkHarness:
             }
             if profile_invocation is not None:
                 measure_options["profile_invocation"] = profile_invocation
+            if request.timing_mode == "eager":
+                measure_options["eager"] = True
             measurement = self._timer.measure(prepared.invocation, **measure_options)
         except GraphBenchmarkError as exc:
             status = _GRAPH_STATUS_BY_PHASE.get(
@@ -708,6 +718,7 @@ class KernelBenchmarkHarness:
             "requested_registration": request.registration,
             "cold_cache": request.cold_cache,
             "seed": request.seed,
+            "timing_mode": request.timing_mode,
             "platform_vendor": platform.vendor if platform is not None else "",
             "platform_arch": platform.arch if platform is not None else "",
             "device_name": platform.device_name if platform is not None else "",

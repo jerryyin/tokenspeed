@@ -957,6 +957,116 @@ def test_grouped_bf16_projection_times_strided_view_without_out(
     assert prepared.parameters["x_token_stride"] == 64
 
 
+@pytest.mark.parametrize(
+    ("updates", "match"),
+    [
+        ({"form": "fused"}, "form"),
+        ({"quantize_output": 1}, "quantize_output"),
+    ],
+)
+def test_grouped_bf16_projection_rejects_invalid_forms(updates, match):
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_grouped_bf16_projection(
+            _grouped_projection_request(**updates), None
+        )
+
+
+def _seeded_cpu_tensors(seed, dtype, *shapes):
+    generator = torch.Generator().manual_seed(seed)
+    return [torch.randn(shape, generator=generator).to(dtype) for shape in shapes]
+
+
+def _grouped_projection_spec():
+    return KernelSpec(
+        name="unit_grouped_projection",
+        family="gemm",
+        mode="grouped_bf16_projection",
+        solution="unit",
+        format_signatures=frozenset(),
+        traits={},
+    )
+
+
+@pytest.mark.parametrize("form", ["copy", "direct"])
+def test_grouped_bf16_projection_forms_time_the_torch_bodies(
+    mi350_platform, monkeypatch, form
+):
+    monkeypatch.setattr(gemm_generator, "_random_tensors", _seeded_cpu_tensors)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(
+        gemm_generator,
+        "_select_registration",
+        lambda *_args: (
+            _grouped_projection_spec(),
+            lambda x, weight, out: torch.einsum("tgd,grd->tgr", x, weight),
+        ),
+    )
+
+    prepared = gemm_generator.prepare_grouped_bf16_projection(
+        _grouped_projection_request(form=form), mi350_platform
+    )
+    result = prepared.invocation.invoke()
+    registered = gemm_generator.prepare_grouped_bf16_projection(
+        _grouped_projection_request(), mi350_platform
+    ).invocation.invoke()
+
+    assert result.shape == (3, 2, 8)
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, registered)
+    assert prepared.parameters["form"] == form
+    assert prepared.parameters["quantize_output"] is False
+
+
+@pytest.mark.parametrize("form", ["registered", "copy", "direct"])
+def test_grouped_bf16_projection_quantizes_output_as_wo_b_input(
+    mi350_platform, monkeypatch, form
+):
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops import quantization as quantization_ops
+
+    calls = []
+    monkeypatch.setattr(gemm_generator, "_random_tensors", _seeded_cpu_tensors)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(
+        gemm_generator,
+        "_select_registration",
+        lambda *_args: (
+            _grouped_projection_spec(),
+            lambda x, weight, out: calls.append(("registered", x.shape)),
+        ),
+    )
+    monkeypatch.setattr(
+        gemm_ops,
+        "grouped_bf16_projection_quantize_fp8",
+        lambda x, weight: calls.append(("operation", x.shape, weight.shape)),
+    )
+    monkeypatch.setattr(
+        quantization_ops,
+        "quantize_fp8",
+        lambda projected, **kwargs: calls.append(("quantize", projected.shape, kwargs)),
+    )
+
+    prepared = gemm_generator.prepare_grouped_bf16_projection(
+        _grouped_projection_request(form=form, quantize_output=True), mi350_platform
+    )
+    prepared.invocation.invoke()
+
+    if form == "registered":
+        assert calls == [("operation", (3, 2, 16), (2, 8, 16))]
+    else:
+        ((kind, shape, kwargs),) = calls
+        assert (kind, shape) == ("quantize", (3, 16))
+        assert kwargs == {
+            "granularity": "token_group",
+            "group_size": 32,
+            "scale_encoding": "ue8m0",
+            "enable_pdl": False,
+            "override": None,
+            "solution": None,
+        }
+    assert prepared.parameters["quantize_output"] is True
+
+
 def _router_request(**updates) -> BenchmarkRequest:
     return BenchmarkRequest(
         family="gemm",
