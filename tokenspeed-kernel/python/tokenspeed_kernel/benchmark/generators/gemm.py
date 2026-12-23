@@ -844,11 +844,11 @@ def prepare_mxfp8_mm(
         finally:
             registry.clear_cache()
 
-    # The model's load under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE: the weight the
-    # gfx950 kernels read is the preshuffled one (the reference reads the
+    # The model's load under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1: the weight
+    # the gfx950 kernels read is the preshuffled one (the reference reads the
     # row-major original, the same values).
     preshuffled = block_size == list(_MXFP8_BLOCK_SIZE) and (
-        gemm_ops.dsv41_mxfp8_preshuffle_enabled()
+        gemm_ops.dsv41_mxfp8_preshuffle_mode() == "all"
     )
     if preshuffled:
         normalized_parameters["b_preshuffled"] = True
@@ -1831,9 +1831,9 @@ def prepare_grouped_fp8_projection(
             BenchmarkStatus.NOT_APPLICABLE,
             "no registered grouped FP8 projection prepares these weights",
         )
-    # The model's load under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE (off gfx950 the
-    # weight stays row-major, as there).
-    preshuffled = gemm_ops.dsv41_mxfp8_preshuffle_enabled() and (
+    # The model's load (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE: the FP8 wo_a is
+    # preshuffled unless it is 0; off gfx950 the weight stays row-major).
+    preshuffled = gemm_ops.dsv41_mxfp8_preshuffle_mode() != "none" and (
         gemm_ops.preshuffle_grouped_fp8_projection_weight_(weight, prepared)
     )
     grouped_weight = weight.view(groups, N, K)
