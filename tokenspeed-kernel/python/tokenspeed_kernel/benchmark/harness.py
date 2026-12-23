@@ -200,6 +200,7 @@ def _load_builtin_generators() -> None:
         prepare_dsv41_cache_insert,
         prepare_dsv41_dense_prefill,
         prepare_dsv41_index_topk,
+        prepare_dsv41_q_norm_swa_scatter,
         prepare_dsv41_selected_attention,
     )
     from tokenspeed_kernel.benchmark.generators.gdn import (
@@ -349,6 +350,10 @@ def _load_builtin_generators() -> None:
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "dsv41_cache_insert"), prepare_dsv41_cache_insert
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter"),
+        prepare_dsv41_q_norm_swa_scatter,
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "mla_normalize_project_query"),

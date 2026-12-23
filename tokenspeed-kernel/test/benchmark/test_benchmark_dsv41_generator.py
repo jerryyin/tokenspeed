@@ -343,10 +343,13 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
         ({"graph_batch": True}, "graph_batch must be an integer >= batch"),
         ({"output_rope": 1}, "output_rope must be a boolean"),
         ({"selected_kernel": "fast"}, "selected_kernel must be one of"),
-        ({"query_rope": "fused"}, "query_rope must be 'separate' or 'fused'"),
+        (
+            {"query_rope": "fused"},
+            "query_rope must be 'separate', 'fused' or 'prologue'",
+        ),
         (
             {"output_rope": True, "query_rope": "inline"},
-            "query_rope must be 'separate' or 'fused'",
+            "query_rope must be 'separate', 'fused' or 'prologue'",
         ),
         (
             {"output_rope": True, "query_rope": "separate", "out_group32": True},
@@ -724,3 +727,290 @@ def test_dsv41_cache_insert_parameters_are_checked(parameters, message) -> None:
     request = _request("dsv41_cache_insert", parameters)
     with pytest.raises(BenchmarkCaseError, match=message):
         dsv41_generator.prepare_dsv41_cache_insert(request, None)
+
+
+def _topk_datum(ids, lengths, scores):
+    from tokenspeed_kernel.benchmark.validation import ValidationDatum
+
+    return ValidationDatum(
+        actual=(
+            torch.tensor(ids, dtype=torch.int32),
+            torch.tensor(lengths, dtype=torch.int32),
+        ),
+        expected=torch.tensor(scores, dtype=torch.float32),
+    )
+
+
+def test_dsv41_topk_scores_validator_checks_rows_as_the_index_tests_do() -> None:
+    """The selected rows' scores match the top scores within the tolerance;
+    lengths, -1 padding, order and masked rows are exact."""
+    from tokenspeed_kernel.benchmark.validation import (
+        OutputValidationSpec,
+        validate_output,
+    )
+
+    inf = float("inf")
+    spec = OutputValidationSpec("dsv41_topk_scores", {"atol": 2e-2, "rtol": 2e-2})
+    scores = [[0.5, 0.9, 0.1, 0.89], [0.3, -inf, -inf, -inf]]
+    good = _topk_datum([[1, 3], [0, -1]], [2, 1], scores)
+    assert validate_output(spec, [good]).passed
+    # 0.5 for 0.89: off by more than the tolerance.
+    wrong = _topk_datum([[0, 1], [0, -1]], [2, 1], scores)
+    assert not validate_output(spec, [wrong]).passed
+    # a near tie within the tolerance passes
+    tie = [[0.5, 0.9, 0.1, 0.895], [0.3, -inf, -inf, -inf]]
+    assert validate_output(spec, [_topk_datum([[1, 3], [0, -1]], [2, 1], tie)]).passed
+    for ids, lengths, reason in [
+        ([[1, 3], [0, -1]], [2, 2], "length"),
+        ([[3, 1], [0, -1]], [2, 1], "ascending"),
+        ([[1, 3], [0, 2]], [2, 1], "-1"),
+        ([[1, 3], [0, -1]], [2, 0], "length"),
+    ]:
+        outcome = validate_output(spec, [_topk_datum(ids, lengths, scores)])
+        assert not outcome.passed, reason
+
+
+def test_dsv41_reference_index_scores_maps_pages_and_candidate_blocks() -> None:
+    """Every logical row a query may select is scored at the physical row its
+    page table maps it to; rows past its visible history, on a missing page
+    or outside its candidate blocks score -inf."""
+    calls = []
+
+    class FakeDsv41:
+        @staticmethod
+        def index_score(q, weights, cache, slots, group, out):
+            calls.append(slots.clone())
+            return torch.where(
+                slots >= 0, slots.float(), torch.zeros_like(slots).float()
+            )
+
+    table = torch.tensor([[2, -1, 0], [1, 2, -1]], dtype=torch.int32)
+    inputs = {
+        "page_table": table,
+        "visible": torch.tensor([150, 100], dtype=torch.int32),
+        "candidate_blocks": None,
+        "index_q": torch.zeros((2, 32, 128)),
+        "weights": torch.zeros((2, 32)),
+        "index_cache": None,
+    }
+    scores = dsv41_generator.reference_index_scores(FakeDsv41, inputs, 8, 192)
+    assert scores.shape == (2, 192)
+    assert scores[0, 0] == 128 and scores[0, 63] == 191
+    assert torch.isinf(scores[0, 64:128]).all()  # missing page
+    assert scores[0, 128] == 0 and scores[0, 149] == 21
+    assert torch.isinf(scores[0, 150:]).all()  # past the visible rows
+    assert scores[1, 64] == 128 and scores[1, 99] == 163
+    assert torch.isinf(scores[1, 100:]).all()
+    inputs["candidate_blocks"] = torch.tensor([[1, -1], [0, 12]], dtype=torch.int32)
+    blocks = dsv41_generator.reference_index_scores(FakeDsv41, inputs, 8, 192)
+    assert torch.isfinite(blocks[0]).nonzero().flatten().tolist() == list(range(8, 16))
+    assert torch.isfinite(blocks[1]).nonzero().flatten().tolist() == (
+        list(range(8)) + list(range(96, 100))
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "prepare", "parameters", "match"),
+    [
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_length": 4096,
+                "compress_ratio": 1,
+                "query_rope": "prologue",
+            },
+            "with output_rope",
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_lengths": "4096,5",
+                "compress_ratio": 1,
+            },
+            "cover the query tokens",
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_lengths": "4096",
+                "compress_ratio": 1,
+            },
+            "one positive integer a request",
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_length": 4096,
+                "compress_ratio": 1,
+                "output_rope": True,
+                "query_rope": "separate",
+                "validation": {"runs": 1},
+            },
+            "no correctness reference",
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_length": 4096,
+                "compress_ratio": 1,
+                "validation": {"runs": 0},
+            },
+            "runs must be a positive integer",
+        ),
+        (
+            "dsv41_selected_attention",
+            dsv41_generator.prepare_dsv41_selected_attention,
+            {
+                "batch": 2,
+                "q_len_per_req": 6,
+                "context_length": 4096,
+                "compress_ratio": 1,
+                "validation": {"runs": 1, "max_abs": 1},
+            },
+            "takes runs, atol and rtol",
+        ),
+        (
+            "dsv41_index_topk",
+            dsv41_generator.prepare_dsv41_index_topk,
+            {
+                "batch": 1,
+                "q_len_per_req": 6,
+                "context_length": 8192,
+                "compress_ratio": 2,
+                "selection": "full",
+                "table_pages": 64,
+                "query_chunk_size": 256,
+                "shared_table": True,
+                "request_metadata": True,
+            },
+            "not with shared_table",
+        ),
+        (
+            "dsv41_index_topk",
+            dsv41_generator.prepare_dsv41_index_topk,
+            {
+                "batch": 1,
+                "q_len_per_req": 6,
+                "context_length": 8192,
+                "compress_ratio": 2,
+                "selection": "full",
+                "table_pages": 64,
+                "query_chunk_size": 256,
+                "query_prep": "rope",
+                "validation": {"runs": 1},
+            },
+            "no correctness reference",
+        ),
+        (
+            "dsv41_dense_prefill",
+            dsv41_generator.prepare_dsv41_dense_prefill,
+            {
+                "requests": "0:64",
+                "compress_ratio": 1,
+                "kv_dtype": "fp8",
+                "qo_rope": "op",
+            },
+            "take the BF16 workspace",
+        ),
+        (
+            "dsv41_cache_gather",
+            dsv41_generator.prepare_dsv41_cache_gather,
+            {"requests": "0:64", "compress_ratio": 1, "validation": {"runs": 1}},
+            "no correctness reference",
+        ),
+        (
+            "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            dsv41_generator.prepare_dsv41_q_norm_swa_scatter,
+            {"rows": 492, "live_rows": 500},
+            "live_rows must be an integer",
+        ),
+        (
+            "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            dsv41_generator.prepare_dsv41_q_norm_swa_scatter,
+            {"rows": 492, "part": "q_norm", "validation": {"runs": 1}},
+            "no correctness reference",
+        ),
+    ],
+)
+def test_dsv41_served_options_reject_inconsistent_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    prepare: Any,
+    parameters: dict[str, object],
+    match: str,
+) -> None:
+    """The served-shape options (per-request contexts, the query table in the
+    rope op, request metadata, the prefill op, the q-norm writer) and the
+    validation refuse what they cannot run, before any device work."""
+
+    def no_selection(*args, **kwargs):
+        raise RuntimeError("selection reached")
+
+    monkeypatch.setattr(dsv41_generator, "_select", no_selection)
+    monkeypatch.setattr(
+        dsv41_generator,
+        "_request_positions",
+        lambda contexts, q_len: (_ for _ in ()).throw(
+            BenchmarkCaseError(
+                dsv41_generator.BenchmarkStatus.INVALID_CASE,
+                "DSV4.1 context_length must cover the query tokens",
+            )
+            if min(contexts) < q_len
+            else RuntimeError("positions reached")
+        ),
+    )
+    with pytest.raises(BenchmarkCaseError, match=match):
+        prepare(_request(mode, parameters), None)
+
+
+def test_dsv41_validation_tolerances_default_to_the_kernel_tests() -> None:
+    assert dsv41_generator._validation_config({}, "selected_attention") is None
+    assert dsv41_generator._validation_config(
+        {"validation": {"runs": 2}}, "selected_attention"
+    ) == {"runs": 2, "atol": 0.004, "rtol": 0.008}
+    assert dsv41_generator._validation_config({"validation": {}}, "index_topk") == {
+        "runs": 1,
+        "atol": 2e-2,
+        "rtol": 2e-2,
+    }
+    assert dsv41_generator._validation_config(
+        {"validation": {"atol": 0.01}}, "q_norm_swa_scatter"
+    ) == {"runs": 1, "atol": 0.01, "rtol": 0.0}
+
+
+def test_dsv41_rope_registration_takes_the_query_table_on_this_tree() -> None:
+    """The query table's prologue ('prologue') is main's contract: its gfx950
+    rope registration takes query_cos_sin; a callable without it does not."""
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+    from tokenspeed_kernel.selection import SelectedKernel
+
+    def final_build_rope(q, swa, slots, lens, g, gs, gl, sink, scale, s, p, cs):
+        return None
+
+    assert not dsv41_generator._takes_query_table(
+        SelectedKernel("final", final_build_rope)
+    )
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    spec = registry.get_by_name("gluon_dsv41_selected_attention_rope_gfx950")
+    if spec is None:
+        pytest.skip("no gfx950 rope registration on this tree")
+    impl = registry.get_impl(spec.name) if hasattr(registry, "get_impl") else None
+    if impl is None:
+        pytest.skip("the registry does not expose the implementation")
+    assert dsv41_generator._takes_query_table(SelectedKernel(spec.name, impl))

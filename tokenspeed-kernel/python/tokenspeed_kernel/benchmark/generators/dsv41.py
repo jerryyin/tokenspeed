@@ -41,6 +41,13 @@ from tokenspeed_kernel.benchmark.harness import (
     BenchmarkRequest,
     BenchmarkStatus,
     PreparedBenchmark,
+    PreparedValidation,
+    ValidationInvocation,
+)
+from tokenspeed_kernel.benchmark.validation import (
+    OutputValidationSpec,
+    ValidationOutcome,
+    set_output_validator,
 )
 from tokenspeed_kernel.platform import PlatformInfo
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, load_builtin_kernels
@@ -48,7 +55,10 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "VALIDATION_TOLERANCES",
     "index_topk_inputs",
+    "prepare_dsv41_q_norm_swa_scatter",
+    "reference_selected_attention",
     "parse_prefill_requests",
     "prefill_batch_layout",
     "prepare_dsv41_cache_gather",
@@ -139,8 +149,6 @@ def _nonnegative(parameters: dict[str, Any], name: str) -> int:
 
 def _resolve_config(request: BenchmarkRequest) -> _DSV41Config:
     parameters = request.parameters
-    if parameters.get("validation") is not None:
-        raise _invalid("DSV4.1 benchmark correctness validation is not implemented")
     config = _DSV41Config(
         model_profile=_implemented_value(
             "model_profile", parameters["model_profile"], _IMPLEMENTED_MODEL_PROFILES
@@ -171,12 +179,193 @@ def _common_parameters(config: _DSV41Config) -> dict[str, object]:
     }
 
 
+# Correctness references and tolerances, per case kind. Each reference is the
+# one its kernel tests check against (the files named), at their tolerances:
+# - selected attention (decode, and the prefill op): the gathered rows
+#   (cache_gather) attended by the registered torch reference
+#   torch_dsv41_dense_attention, with rope_inplace on the query before and on
+#   the output after; test_gluon_dsv41_selected.py checks the gfx950 kernels
+#   against the same gather-softmax at rtol 0.008, atol 0.004.
+# - indexer top-k: the selected rows' scores against the top scores of the
+#   portable index_score (reference rounding), each row's length exact;
+#   test_attention_dsv41_index_scan.py (_check) at rtol = atol = 2e-2.
+# - q-norm + SWA writer: the separate rmsnorm_quantize_fp8_group32 and
+#   swa_rope_scatter, bit for bit (the fused op's contract;
+#   test_rmsnorm_fp8_group32.py).
+VALIDATION_TOLERANCES = {
+    "selected_attention": {"atol": 0.004, "rtol": 0.008},
+    "index_topk": {"atol": 2e-2, "rtol": 2e-2},
+    "q_norm_swa_scatter": {"atol": 0.0, "rtol": 0.0},
+}
+
+
+def _validation_config(
+    parameters: dict[str, Any], kind: str
+) -> dict[str, float | int] | None:
+    """The case's ``validation`` (``runs``, default 1; ``atol`` and ``rtol``
+    default the kind's ``VALIDATION_TOLERANCES``), or None without one."""
+    raw = parameters.get("validation")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"runs", "atol", "rtol"}:
+        raise _invalid("DSV4.1 validation takes runs, atol and rtol")
+    runs = raw.get("runs", 1)
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        raise _invalid("DSV4.1 validation runs must be a positive integer")
+    config: dict[str, float | int] = {"runs": runs}
+    for name in ("atol", "rtol"):
+        value = raw.get(name, VALIDATION_TOLERANCES[kind][name])
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            raise _invalid(f"DSV4.1 validation {name} must be a nonnegative number")
+        config[name] = float(value)
+    return config
+
+
+def _no_reference(parameters: dict[str, Any], what: str) -> None:
+    """Refuse ``validation`` for a case kind without a reference here."""
+    if parameters.get("validation") is not None:
+        raise _invalid(f"DSV4.1 {what} has no correctness reference in this bench")
+
+
+def _prepared_validation(
+    config: dict[str, float | int] | None,
+    prepare_run,
+    validators: tuple[str, ...] = ("close",),
+) -> PreparedValidation | None:
+    if config is None:
+        return None
+    return PreparedValidation(
+        output_specs=tuple(
+            OutputValidationSpec(
+                validator, {"atol": config["atol"], "rtol": config["rtol"]}
+            )
+            for validator in validators
+        ),
+        runs=int(config["runs"]),
+        prepare_run=prepare_run,
+    )
+
+
+def reference_selected_attention(
+    q: torch.Tensor,
+    segments: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]],
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    positions: torch.Tensor | None = None,
+    query_cos_sin: torch.Tensor | None = None,
+    out_cos_sin: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The selected attention's reference output, BF16 ``[T, H, 512]``.
+
+    ``segments`` holds ``(cache, slots, lens, cache_format)`` per field (SWA,
+    then global): each query reads ``slots[t, :lens[t]]`` of the field,
+    skipping negative or out-of-range slots. The rows are dequantized with
+    ``cache_gather`` and attended by the registered torch reference
+    ``torch_dsv41_dense_attention``; ``query_cos_sin`` rotates a copy of the
+    query first and ``out_cos_sin`` the output after (``rope_inplace``).
+    """
+    from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+        torch_dsv41_dense_attention,
+    )
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    q = q.clone()
+    if query_cos_sin is not None:
+        dsv41.rope_inplace(q, positions, query_cos_sin, None)
+    parts, masks = [], []
+    for cache, slots, lens, fmt in segments:
+        slots = slots.long()
+        parts.append(dsv41.cache_gather(cache, slots.clamp_min(0), fmt, None))
+        column = torch.arange(slots.shape[1], device=slots.device)
+        masks.append(
+            (column[None, :] < lens[:, None])
+            & (slots >= 0)
+            & (slots < cache.shape[0] * _PAGE_ROWS)
+        )
+    rows = torch.cat(parts, dim=1)
+    valid = torch.cat(masks, dim=1)
+    width = rows.shape[1]
+    # Each query's valid rows first, in field order; the rest past its length.
+    order = torch.sort((~valid).to(torch.int8), dim=1, stable=True).indices
+    base = torch.arange(q.shape[0], device=q.device)[:, None] * width
+    out, _ = torch_dsv41_dense_attention(
+        q,
+        rows.reshape(-1, _HEAD_DIM),
+        base + order,
+        valid.sum(dim=1),
+        attn_sink,
+        softmax_scale,
+    )
+    if out_cos_sin is not None:
+        dsv41.rope_inplace(out, positions, out_cos_sin, None)
+    return out
+
+
+def _validate_topk_scores(spec: OutputValidationSpec, data: tuple) -> ValidationOutcome:
+    """Selected rows against reference scores, as the indexer tests check:
+    each row's length is its count of finite scores capped at the width, its
+    ids are distinct, ascending, in range and -1 past the length, and their
+    scores sorted match the top scores sorted within ``atol``/``rtol``.
+    ``actual`` is ``(ids, lengths)``, ``expected`` the scores ``[T, columns]``
+    (``-inf`` where a row cannot select)."""
+    atol, rtol = float(spec.kwargs["atol"]), float(spec.kwargs["rtol"])
+    worst = 0.0
+    for run, datum in enumerate(data):
+        ids, lengths = datum.actual
+        scores = datum.expected
+        width = ids.shape[1]
+        want = torch.minimum(
+            torch.isfinite(scores).sum(dim=1),
+            torch.full_like(lengths.long(), width),
+        )
+        if not torch.equal(lengths.long(), want):
+            bad = int((lengths.long() != want).nonzero()[0])
+            return ValidationOutcome(
+                False,
+                f"run={run} row={bad} length {int(lengths[bad])} != {int(want[bad])}",
+            )
+        column = torch.arange(width, device=ids.device)
+        live = column[None, :] < want[:, None]
+        chosen = ids.long()
+        if bool(((chosen != -1) & ~live).any()) or bool(
+            ((chosen < 0) | (chosen >= scores.shape[1]))[live].any()
+        ):
+            return ValidationOutcome(False, f"run={run} ids out of range or not -1")
+        ascending = chosen[:, 1:] > chosen[:, :-1]
+        if bool((~ascending & live[:, 1:]).any()):
+            return ValidationOutcome(False, f"run={run} ids not strictly ascending")
+        got = (
+            torch.where(live, scores.gather(1, chosen.clamp_min(0)), -torch.inf)
+            .sort(dim=1, descending=True)
+            .values
+        )
+        top = scores.topk(min(width, scores.shape[1]), dim=1).values
+        top = torch.where(live[:, : top.shape[1]], top, -torch.inf)
+        got = got[:, : top.shape[1]]
+        finite = torch.isfinite(top)
+        if not torch.equal(finite, torch.isfinite(got)):
+            return ValidationOutcome(False, f"run={run} selected a masked row")
+        diff = (got - top).abs()[finite]
+        bound = (atol + rtol * top.abs())[finite]
+        if bool((diff > bound).any()):
+            return ValidationOutcome(
+                False, f"run={run} max score gap {float(diff.max()):.6e}"
+            )
+        worst = max(worst, float(diff.max()) if diff.numel() else 0.0)
+    return ValidationOutcome(True, f"runs={len(data)} max_score_gap={worst:.6e}")
+
+
+set_output_validator("dsv41_topk_scores", _validate_topk_scores)
+
+
 def _select(
     request: BenchmarkRequest,
     platform: PlatformInfo,
     mode: str,
     signature_roles: dict[str, torch.dtype],
     traits: dict[str, object],
+    family: str = "attention",
+    solution: str | None = None,
 ) -> tuple[KernelSpec, Any]:
     load_builtin_kernels()
     signature = format_signature(
@@ -184,12 +373,12 @@ def _select(
     )
     try:
         selected = select_kernel(
-            "attention",
+            family,
             mode,
             signature,
             platform=platform,
             traits=traits,
-            solution=request.solution,
+            solution=request.solution if solution is None else solution,
             override=request.registration,
         )
     except NoKernelFoundError as error:
@@ -344,6 +533,34 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
+def _request_positions(
+    contexts: list[int], q_len_per_req: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each request's last ``q_len_per_req`` positions of its context, and
+    each query row's request index."""
+    if min(contexts) < q_len_per_req:
+        raise _invalid("DSV4.1 context_length must cover the query tokens")
+    offsets = torch.arange(q_len_per_req, dtype=torch.int64, device="cuda")
+    ctx = torch.tensor(contexts, dtype=torch.int64, device="cuda")
+    positions = (ctx[:, None] - q_len_per_req + offsets[None, :]).reshape(-1)
+    requests = torch.arange(
+        len(contexts), dtype=torch.int64, device="cuda"
+    ).repeat_interleave(q_len_per_req)
+    return positions, requests
+
+
+def _takes_query_table(kernel) -> bool:
+    """Whether a ``dsv41_selected_attention_rope`` registration takes the
+    query's RoPE table (``query_cos_sin``, main's contract)."""
+    import inspect
+
+    try:
+        parameters = inspect.signature(getattr(kernel, "impl", kernel)).parameters
+    except (TypeError, ValueError):
+        return False
+    return "query_cos_sin" in parameters
+
+
 _SELECTED_KERNELS = ("default", "waves", "fp8")
 
 
@@ -441,19 +658,33 @@ def prepare_dsv41_selected_attention(
     attention (the serving path with ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=0``),
     ``"fused"`` calls ``dsv41_selected_attention_qo_rope`` (the default),
     whose attention rotates the query in its prologue; the case's
-    registration names that op's kernel.
+    registration names that op's kernel. ``"prologue"`` passes the forward
+    table to ``dsv41_selected_attention_rope`` itself as ``query_cos_sin``
+    (main's served decode call: its gfx950 kernel rotates the query in its
+    prologue and the output in its epilogue, the query left unchanged).
     ``out_group32`` (boolean, default false; with ``query_rope`` ``"fused"``)
     calls ``dsv41.selected_attention_qo_rope`` with an ``out_group32``
     destination: the output as the FP8 wo_a's group-32 E4M3 codes and UE8M0
     bytes (``TOKENSPEED_DSV41_WO_A_FP8``), written in the kernel's epilogue
     where it can, else quantized after it, as the model's call runs.
+    ``context_lengths`` (one per request, a comma-separated string) gives
+    each request its own context, as a served step's spread; every request
+    then keeps its own compressed history (``context_length`` is ignored).
+    ``validation`` (``runs``, ``atol``, ``rtol``) checks the live rows'
+    output against ``reference_selected_attention`` (not with
+    ``out_group32`` or ``query_rope`` ``"fused"``, whose ops this tree's
+    reference does not model, nor ``"separate"``, which rotates the query in
+    place).
     """
 
     config = _resolve_config(request)
     parameters = request.parameters
     batch = _positive(parameters, "batch")
     q_len_per_req = _positive(parameters, "q_len_per_req")
-    context_length = _positive(parameters, "context_length")
+    contexts = _context_lengths(parameters, batch)
+    context_length = max(contexts)
+    if min(contexts) < q_len_per_req:
+        raise _invalid("DSV4.1 context_length must cover the query tokens")
     ratio = _implemented_value(
         "compress_ratio", parameters["compress_ratio"], _IMPLEMENTED_COMPRESS_RATIOS
     )
@@ -488,11 +719,12 @@ def prepare_dsv41_selected_attention(
             )
         fp8_steps[name] = value
     query_rope = parameters.get("query_rope")
-    if query_rope not in (None, "separate", "fused") or (
+    if query_rope not in (None, "separate", "fused", "prologue") or (
         query_rope is not None and not output_rope
     ):
         raise _invalid(
-            "DSV4.1 query_rope must be 'separate' or 'fused', with output_rope"
+            "DSV4.1 query_rope must be 'separate', 'fused' or 'prologue', "
+            "with output_rope"
         )
     out_group32 = parameters.get("out_group32", False)
     if not isinstance(out_group32, bool) or (out_group32 and query_rope != "fused"):
@@ -506,6 +738,9 @@ def prepare_dsv41_selected_attention(
         raise _invalid(
             "DSV4.1 cache_format must be 'v41', or 'e4m3' with selected_kernel 'fp8'"
         )
+    if query_rope in ("fused", "separate") or out_group32:
+        _no_reference(parameters, f"selected attention with query_rope {query_rope!r}")
+    validation_config = _validation_config(parameters, "selected_attention")
     swa_format, global_format = _SELECTED_CACHE_FORMATS[cache_format]
     spec, kernel = _select(
         request,
@@ -522,146 +757,99 @@ def prepare_dsv41_selected_attention(
         {"x": torch.bfloat16},
         {} if output_rope else {"flashmla_eligible": False},
     )
-
-    generator = _generator(request.seed)
-    positions, requests = _query_positions(batch, q_len_per_req, context_length)
-    tokens = positions.numel()
-    q = _randn((tokens, config.local_heads, _HEAD_DIM), generator=generator)
-    attn_sink = _randn((config.local_heads,), generator=generator, dtype=torch.float32)
-
     # The ring holds the window plus the verified tokens without aliasing.
     ring_rows = (
         math.ceil((config.swa_window + q_len_per_req) / _PAGE_ROWS) + 1
     ) * _PAGE_ROWS
-    swa_cache = _filled_cache(swa_format, batch * ring_rows, generator=generator)
-    # Valid window slots form a prefix, oldest first.
-    swa_lens = (positions + 1).clamp_max(config.swa_window)
-    column = torch.arange(config.swa_window, dtype=torch.int64, device="cuda")
-    window_positions = (positions - swa_lens + 1)[:, None] + column[None, :]
-    swa_slots = (
-        (requests[:, None] * ring_rows + window_positions.remainder(ring_rows))
-        .masked_fill(column[None, :] >= swa_lens[:, None], -1)
-        .to(torch.int32)
-    )
-    swa_lens = swa_lens.to(torch.int32)
-
-    global_cache = global_slots = global_lens = None
-    global_rows = 0
-    if ratio:
-        global_rows = math.ceil(context_length // ratio / _PAGE_ROWS) * _PAGE_ROWS
-        global_cache = _filled_cache(
-            global_format, batch * max(global_rows, _PAGE_ROWS), generator=generator
+    request_global_rows = [
+        math.ceil(c // ratio / _PAGE_ROWS) * _PAGE_ROWS if ratio else 0
+        for c in contexts
+    ]
+    # main's rope op takes the query's table as its last argument (None: the
+    # query is already rotated); the final build's takes none.
+    takes_query_table = output_rope and _takes_query_table(kernel)
+    if query_rope == "prologue" and not takes_query_table:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"query_rope 'prologue' needs a {spec.name!r} that takes query_cos_sin",
         )
-        rows, global_lens = spread_rows((positions + 1) // ratio, config.index_topk)
-        global_slots = torch.where(
-            rows >= 0, rows + (requests * global_rows)[:, None].to(torch.int32), -1
-        ).to(torch.int32)
 
-    if (live_rows, query_rows) != (tokens, tokens):
-        q = fit_query_rows(q, live_rows, query_rows, 0.0)
-        positions = fit_query_rows(positions, live_rows, query_rows, 0)
-        swa_slots = fit_query_rows(swa_slots, live_rows, query_rows, -1)
-        swa_lens = fit_query_rows(swa_lens, live_rows, query_rows, 0)
+    def build(seed: int) -> dict[str, Any]:
+        """One call's tensors from ``seed``; every run draws them afresh."""
+        generator = _generator(seed)
+        positions, requests = _request_positions(contexts, q_len_per_req)
+        tokens = positions.numel()
+        q = _randn((tokens, config.local_heads, _HEAD_DIM), generator=generator)
+        attn_sink = _randn(
+            (config.local_heads,), generator=generator, dtype=torch.float32
+        )
+        swa_cache = _filled_cache(swa_format, batch * ring_rows, generator=generator)
+        # Valid window slots form a prefix, oldest first.
+        swa_lens = (positions + 1).clamp_max(config.swa_window)
+        column = torch.arange(config.swa_window, dtype=torch.int64, device="cuda")
+        window_positions = (positions - swa_lens + 1)[:, None] + column[None, :]
+        swa_slots = (
+            (requests[:, None] * ring_rows + window_positions.remainder(ring_rows))
+            .masked_fill(column[None, :] >= swa_lens[:, None], -1)
+            .to(torch.int32)
+        )
+        swa_lens = swa_lens.to(torch.int32)
+        global_cache = global_slots = global_lens = None
         if ratio:
-            global_slots = fit_query_rows(global_slots, live_rows, query_rows, -1)
-            global_lens = fit_query_rows(global_lens, live_rows, query_rows, 0)
-
-    out = torch.empty_like(q)
-
-    if output_rope:
-        # The inverse RoPE table [positions, rope_dim] the decode epilogue
-        # reads; its values do not change the work.
-        rope_cos_sin = _randn(
-            (context_length, 64), generator=generator, dtype=torch.float32
-        )
-
-        def invoke_rope() -> object:
-            return kernel(
-                q,
-                swa_cache,
-                swa_slots,
-                swa_lens,
-                global_cache,
-                global_slots,
-                global_lens,
-                attn_sink,
-                config.softmax_scale,
-                None,
-                positions,
-                rope_cos_sin,
+            first = torch.tensor(
+                [sum(request_global_rows[:r]) for r in range(batch)],
+                dtype=torch.int64,
+                device="cuda",
             )
-
-        if query_rope is not None:
-            from tokenspeed_kernel.ops.attention import dsv41
-
-            # The forward table the query's RoPE reads; a rotation keeps the
-            # query's norms, so repeated in-place calls do not change the work.
-            query_cos_sin = _randn(
+            global_cache = _filled_cache(
+                global_format,
+                max(sum(request_global_rows), _PAGE_ROWS),
+                generator=generator,
+            )
+            rows, global_lens = spread_rows((positions + 1) // ratio, config.index_topk)
+            global_slots = torch.where(
+                rows >= 0, rows + first[requests][:, None].to(torch.int32), -1
+            ).to(torch.int32)
+        if (live_rows, query_rows) != (tokens, tokens):
+            q = fit_query_rows(q, live_rows, query_rows, 0.0)
+            positions = fit_query_rows(positions, live_rows, query_rows, 0)
+            swa_slots = fit_query_rows(swa_slots, live_rows, query_rows, -1)
+            swa_lens = fit_query_rows(swa_lens, live_rows, query_rows, 0)
+            if ratio:
+                global_slots = fit_query_rows(global_slots, live_rows, query_rows, -1)
+                global_lens = fit_query_rows(global_lens, live_rows, query_rows, 0)
+        tensors = {
+            "q": q,
+            "attn_sink": attn_sink,
+            "positions": positions,
+            "swa": (swa_cache, swa_slots, swa_lens),
+            "global": (global_cache, global_slots, global_lens),
+            "out": torch.empty_like(q),
+            "rope_cos_sin": None,
+            "query_cos_sin": None,
+        }
+        if output_rope:
+            # The inverse RoPE table [positions, rope_dim] the decode epilogue
+            # reads; its values do not change the work.
+            tensors["rope_cos_sin"] = _randn(
                 (context_length, 64), generator=generator, dtype=torch.float32
             )
-            attend = invoke_rope
-
-            def invoke_separate() -> object:
-                dsv41.rope_inplace(q, positions, query_cos_sin, None)
-                return attend()
-
-            def invoke_fused() -> object:
-                return kernel(
-                    q,
-                    swa_cache,
-                    swa_slots,
-                    swa_lens,
-                    global_cache,
-                    global_slots,
-                    global_lens,
-                    attn_sink,
-                    config.softmax_scale,
-                    None,
-                    None,
-                    None,
-                    None,
-                    positions,
-                    query_cos_sin,
-                    rope_cos_sin,
+            if query_rope is not None:
+                # The forward table the query's RoPE reads; a rotation keeps
+                # the query's norms, so repeated in-place calls do not change
+                # the work.
+                tensors["query_cos_sin"] = _randn(
+                    (context_length, 64), generator=generator, dtype=torch.float32
                 )
+        return tensors
 
-            invoke_rope = invoke_fused if query_rope == "fused" else invoke_separate
-            if out_group32:
-                group32 = (
-                    torch.empty(
-                        (q.shape[0], q.shape[1] * _HEAD_DIM),
-                        dtype=torch.float8_e4m3fn,
-                        device=q.device,
-                    ),
-                    torch.empty(
-                        (q.shape[0], q.shape[1] * _HEAD_DIM // 32),
-                        dtype=torch.uint8,
-                        device=q.device,
-                    ),
-                )
-
-                def invoke_rope() -> object:
-                    return dsv41.selected_attention_qo_rope(
-                        q,
-                        swa_cache,
-                        swa_slots,
-                        swa_lens,
-                        global_cache,
-                        global_slots,
-                        global_lens,
-                        attn_sink,
-                        config.softmax_scale,
-                        None,
-                        None,
-                        None,
-                        positions,
-                        query_cos_sin,
-                        rope_cos_sin,
-                        out_group32=group32,
-                    )
-
-    def invoke() -> object:
-        return kernel(
+    def call(t: dict[str, Any]):
+        """The case's call on tensors ``t`` (``build``'s)."""
+        q, attn_sink, positions = t["q"], t["attn_sink"], t["positions"]
+        swa_cache, swa_slots, swa_lens = t["swa"]
+        global_cache, global_slots, global_lens = t["global"]
+        rope_cos_sin, query_cos_sin = t["rope_cos_sin"], t["query_cos_sin"]
+        paged = (
             q,
             swa_cache,
             swa_slots,
@@ -671,19 +859,94 @@ def prepare_dsv41_selected_attention(
             global_lens,
             attn_sink,
             config.softmax_scale,
-            out,
-            _DECODE_QUERY_TILE,
-            None,
-            None,
-            None,
         )
+        if not output_rope:
 
+            def invoke() -> object:
+                return kernel(*paged, t["out"], _DECODE_QUERY_TILE, None, None, None)
+
+            return invoke
+
+        def invoke_rope() -> object:
+            if takes_query_table:
+                prologue = query_cos_sin if query_rope == "prologue" else None
+                return kernel(*paged, None, positions, rope_cos_sin, prologue)
+            return kernel(*paged, None, positions, rope_cos_sin)
+
+        if query_rope in (None, "prologue"):
+            return invoke_rope
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if query_rope == "separate":
+            attend = invoke_rope
+
+            def invoke_separate() -> object:
+                dsv41.rope_inplace(q, positions, query_cos_sin, None)
+                return attend()
+
+            return invoke_separate
+        if out_group32:
+            group32 = (
+                torch.empty(
+                    (q.shape[0], q.shape[1] * _HEAD_DIM),
+                    dtype=torch.float8_e4m3fn,
+                    device=q.device,
+                ),
+                torch.empty(
+                    (q.shape[0], q.shape[1] * _HEAD_DIM // 32),
+                    dtype=torch.uint8,
+                    device=q.device,
+                ),
+            )
+
+            def invoke_group32() -> object:
+                return dsv41.selected_attention_qo_rope(
+                    *paged, None, None, None, positions, query_cos_sin,
+                    rope_cos_sin, out_group32=group32,
+                )  # fmt: skip
+
+            return invoke_group32
+
+        def invoke_fused() -> object:
+            return kernel(
+                *paged, None, None, None, None, positions, query_cos_sin,
+                rope_cos_sin,
+            )  # fmt: skip
+
+        return invoke_fused
+
+    performance = build(request.seed)
     chosen = _with_selected_kernel(
-        spec.name,
-        invoke_rope if output_rope else invoke,
-        selected_kernel,
-        **fp8_steps,
+        spec.name, call(performance), selected_kernel, **fp8_steps
     )
+
+    def prepare_validation_run(run_index: int) -> ValidationInvocation:
+        tensors = build(request.seed + run_index + 1)
+        candidate = _with_selected_kernel(
+            spec.name, call(tensors), selected_kernel, **fp8_steps
+        )
+        swa_cache, swa_slots, swa_lens = tensors["swa"]
+        global_cache, global_slots, global_lens = tensors["global"]
+        segments = [(swa_cache, swa_slots, swa_lens, swa_format)]
+        if ratio:
+            segments.append((global_cache, global_slots, global_lens, global_format))
+
+        def reference() -> tuple[object, ...]:
+            expected = reference_selected_attention(
+                tensors["q"],
+                segments,
+                tensors["attn_sink"],
+                config.softmax_scale,
+                tensors["positions"],
+                tensors["query_cos_sin"] if query_rope == "prologue" else None,
+                tensors["rope_cos_sin"],
+            )
+            return (expected[:live_rows],)
+
+        def actual() -> tuple[object, ...]:
+            return (candidate()[:live_rows],)
+
+        return ValidationInvocation(candidate=actual, reference=reference)
 
     return PreparedBenchmark(
         registration=spec,
@@ -693,6 +956,11 @@ def prepare_dsv41_selected_attention(
             "batch": batch,
             "q_len_per_req": q_len_per_req,
             "context_length": context_length,
+            **(
+                {"context_lengths": ",".join(str(c) for c in contexts)}
+                if "context_lengths" in parameters
+                else {}
+            ),
             "compress_ratio": ratio,
             "output_rope": output_rope,
             "query_rope": query_rope,
@@ -703,10 +971,15 @@ def prepare_dsv41_selected_attention(
             "query_rows": query_rows,
             "live_rows": live_rows,
             "swa_ring_rows_per_request": ring_rows,
-            "global_rows_per_request": global_rows,
+            "global_rows_per_request": max(request_global_rows),
             "selected_width": config.swa_window + (config.index_topk if ratio else 0),
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
         },
-        validation=None,
+        validation=_prepared_validation(validation_config, prepare_validation_run),
     )
 
 
@@ -823,8 +1096,15 @@ def _prefill_requests_case(
     """``prepare_dsv41_dense_prefill`` for a served batch of ``requests``."""
     requests = parse_prefill_requests(request.parameters["requests"])
     qo_rope = request.parameters.get("qo_rope")
-    if qo_rope not in (None, "separate", "fused"):
-        raise _invalid("DSV4.1 qo_rope must be 'separate' or 'fused'")
+    if qo_rope not in (None, "separate", "fused", "op", "op_mixed"):
+        raise _invalid("DSV4.1 qo_rope must be 'separate', 'fused', 'op' or 'op_mixed'")
+    if qo_rope in ("op", "op_mixed") and kv_dtype != "bf16":
+        raise _invalid("DSV4.1 qo_rope 'op' and 'op_mixed' take the BF16 workspace")
+    if qo_rope in ("separate", "fused") or kv_dtype != "bf16":
+        _no_reference(
+            request.parameters, f"prefill with qo_rope {qo_rope!r}, kv_dtype {kv_dtype}"
+        )
+    validation_config = _validation_config(request.parameters, "selected_attention")
     out_group32 = request.parameters.get("out_group32", False)
     if not isinstance(out_group32, bool) or (out_group32 and qo_rope != "fused"):
         raise _invalid(
@@ -853,6 +1133,17 @@ def _prefill_requests_case(
             request,
             platform,
             "dsv41_selected_attention_qo_rope",
+            {"x": torch.bfloat16},
+            {},
+        )
+    elif qo_rope in ("op", "op_mixed"):
+        # The op main's prefill calls each batch: a registered kernel that
+        # rotates in its prologue and epilogue where one serves the shape,
+        # else rope_inplace, selected_attention, rope_inplace.
+        spec, _ = _select(
+            request,
+            platform,
+            "dsv41_selected_prefill_attention_rope",
             {"x": torch.bfloat16},
             {},
         )
@@ -915,6 +1206,20 @@ def _prefill_requests_case(
                 plain()
                 return dsv41.rope_inplace(out, positions, out_cos_sin, None)
 
+        elif qo_rope in ("op", "op_mixed"):
+            # A one-page SWA cache: the op reads the rows from the workspace.
+            swa_cache = _filled_cache("swa", _PAGE_ROWS, generator=generator)
+
+            def attend() -> object:
+                if qo_rope == "op_mixed":
+                    # A Mix pass rotates the query in the model first.
+                    dsv41.rope_inplace(q, positions, query_cos_sin, None)
+                return dsv41.selected_prefill_attention_rope(
+                    q, swa_cache, None, attn_sink, config.softmax_scale, out,
+                    tokens, kv, indices, positions,
+                    query_cos_sin if qo_rope == "op" else None, out_cos_sin,
+                )  # fmt: skip
+
         elif out_group32:
             # The FP8 wo_a's input (TOKENSPEED_DSV41_WO_A_FP8): group-32
             # E4M3 codes and UE8M0 bytes in place of the BF16 rows.
@@ -952,6 +1257,71 @@ def _prefill_requests_case(
             cast()
         return attend()
 
+    def prepare_validation_run(run_index: int) -> ValidationInvocation:
+        from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+            torch_dsv41_dense_attention,
+        )
+
+        # Fresh inputs of the same shapes; the indices and positions are the
+        # batch's own.
+        run_generator = _generator(request.seed + run_index + 1)
+        run_q = _randn(tuple(q.shape), generator=run_generator)
+        run_kv = _randn(tuple(kv.shape), generator=run_generator)
+        run_sink = _randn(
+            tuple(attn_sink.shape), generator=run_generator, dtype=torch.float32
+        )
+        run_out = torch.empty_like(run_q)
+        positions = layout["positions"]
+        tables = None
+        if qo_rope is not None:
+            query_table = _randn(
+                (int(positions.max().item()) + 1, 64),
+                generator=run_generator,
+                dtype=torch.float32,
+            )
+            tables = (
+                query_table,
+                torch.cat((query_table[:, :32], -query_table[:, 32:]), dim=1),
+            )
+
+        def reference() -> tuple[object, ...]:
+            from tokenspeed_kernel.ops.attention import dsv41
+
+            query = run_q.clone()
+            if tables is not None:
+                dsv41.rope_inplace(query, positions, tables[0], None)
+            expected, _ = torch_dsv41_dense_attention(
+                query, run_kv, indices, lens, run_sink, config.softmax_scale
+            )
+            if tables is not None:
+                dsv41.rope_inplace(expected, positions, tables[1], None)
+            return (expected,)
+
+        def actual() -> tuple[object, ...]:
+            from tokenspeed_kernel.ops.attention import dsv41
+            from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
+
+            query = run_q.clone()
+            if qo_rope is None:
+                return (
+                    dense_prefill(
+                        q=query, kv=run_kv, indices=indices, lens=lens,
+                        attn_sink=run_sink, softmax_scale=config.softmax_scale,
+                        out=run_out, lse=None, override=spec.name, solution=None,
+                    ),
+                )  # fmt: skip
+            if qo_rope == "op_mixed":
+                dsv41.rope_inplace(query, positions, tables[0], None)
+            return (
+                dsv41.selected_prefill_attention_rope(
+                    query, swa_cache, None, run_sink, config.softmax_scale,
+                    run_out, tokens, run_kv, indices, positions,
+                    tables[0] if qo_rope == "op" else None, tables[1],
+                ),
+            )  # fmt: skip
+
+        return ValidationInvocation(candidate=actual, reference=reference)
+
     return PreparedBenchmark(
         registration=spec,
         invocation=PreparedInvocation(invoke=invoke),
@@ -966,8 +1336,13 @@ def _prefill_requests_case(
             "qo_rope": qo_rope,
             **({"out_group32": True} if out_group32 else {}),
             "workspace_rows": rows,
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
         },
-        validation=None,
+        validation=_prepared_validation(validation_config, prepare_validation_run),
     )
 
 
@@ -987,6 +1362,7 @@ def prepare_dsv41_cache_gather(
     """
     config = _resolve_config(request)
     parameters = request.parameters
+    _no_reference(parameters, "cache_gather (the cache codec's own data movement)")
     ratio = _implemented_value("compress_ratio", parameters["compress_ratio"], {1, 2})
     out_dtype = _implemented_value(
         "out_dtype", parameters.get("out_dtype", "bf16"), _KV_DTYPES
@@ -1047,6 +1423,7 @@ def prepare_dsv41_cache_insert(
     """
     config = _resolve_config(request)
     parameters = request.parameters
+    _no_reference(parameters, "cache_insert (the cache codec's own data movement)")
     writer = _implemented_value(
         "writer", parameters["writer"], {"swa", "swa_query", "global"}
     )
@@ -1172,6 +1549,7 @@ def prepare_dsv41_dense_prefill(
         return _prefill_requests_case(request, platform, config, ratio, kv_dtype)
     if kv_dtype != "bf16":
         raise _invalid("DSV4.1 kv_dtype fp8 needs requests")
+    _no_reference(parameters, "single-request dense_prefill (use requests)")
     prefix_tokens = _nonnegative(parameters, "prefix_tokens")
     tokens = _positive(parameters, "tokens")
     ratio = _implemented_value(
@@ -1378,6 +1756,18 @@ def prepare_dsv41_index_topk(
     (a packed query: the block lengths zeroed alone). The selection is not
     run, so the in-place rotation's drift over repeated calls cannot change
     the timing of a data-dependent select.
+
+    ``request_metadata`` (boolean, default false) passes the call
+    ``new_index_metadata(page_table, visible, request_indices)`` with each
+    query row's request index, as the serving decode builds it for paged
+    scoring: consecutive rows of one request then share one history walk
+    (main's grouped scorer). Without it the call gets no metadata and scores
+    every row alone.
+    ``validation`` checks the selected rows (``dsv41_topk_scores``) against
+    the portable ``index_score``'s scores of every row the query may select
+    (its visible history; with ``reindex`` only the candidate blocks' rows).
+    A ``full_candidates`` call's candidate blocks are not checked, and a
+    ``query_prep`` case has no reference.
     """
 
     config = _resolve_config(request)
@@ -1399,6 +1789,15 @@ def prepare_dsv41_index_topk(
     history_pages = math.ceil(context_length // ratio / _PAGE_ROWS)
     if table_pages < history_pages:
         raise _invalid("DSV4.1 table_pages must cover the compressed history")
+    request_metadata = parameters.get("request_metadata", False)
+    shared_table = parameters.get("shared_table", False)
+    if not isinstance(request_metadata, bool) or (request_metadata and shared_table):
+        raise _invalid(
+            "DSV4.1 request_metadata must be a boolean, not with shared_table"
+        )
+    if parameters.get("query_prep") is not None:
+        _no_reference(parameters, "index query_prep")
+    validation_config = _validation_config(parameters, "index_topk")
     spec, kernel = _select(
         request,
         platform,
@@ -1449,6 +1848,8 @@ def prepare_dsv41_index_topk(
     # Kernels that resolve slots themselves take a trailing slots argument.
     slots = (None,) if True in spec.traits.get("supports_selection_slots", ()) else ()
 
+    request_indices = inputs["requests"].to(torch.int32).contiguous()
+
     def invoke() -> object:
         from tokenspeed_kernel.ops.attention import dsv41
         from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
@@ -1456,8 +1857,14 @@ def prepare_dsv41_index_topk(
         # Shared tables are one prefill request (dense); others score paged.
         metadata = (
             new_index_metadata(page_table, visible, None, history_rows=(tokens,))
-            if parameters.get("shared_table", False)
-            else None
+            if shared_table
+            else (
+                new_index_metadata(
+                    page_table, visible, request_indices, history_rows=None
+                )
+                if request_metadata
+                else None
+            )
         )
         if query_prep is not None:
             from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
@@ -1491,6 +1898,61 @@ def prepare_dsv41_index_topk(
             *slots,
         )
 
+    def prepare_validation_run(run_index: int) -> ValidationInvocation:
+        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
+
+        run = index_topk_inputs(
+            config,
+            contexts,
+            q_len_per_req,
+            ratio,
+            selection,
+            table_pages,
+            request.seed + run_index + 1,
+        )
+        rows = run["visible"].numel()
+        run_out = (
+            torch.empty((rows, config.index_topk), dtype=torch.int32, device="cuda"),
+            torch.empty((rows,), dtype=torch.int32, device="cuda"),
+            torch.empty(
+                (rows, run["candidate_topk"]), dtype=torch.int32, device="cuda"
+            ),
+            torch.empty((rows,), dtype=torch.int32, device="cuda"),
+        )
+
+        def actual() -> tuple[object, ...]:
+            metadata = (
+                new_index_metadata(
+                    run["page_table"],
+                    run["visible"],
+                    run["requests"].to(torch.int32).contiguous(),
+                    history_rows=None,
+                )
+                if request_metadata
+                else None
+            )
+            kernel(
+                run["index_q"], run["weights"], run["index_cache"],
+                run["page_table"], run["visible"], run["candidate_blocks"],
+                config.index_topk, run["candidate_topk"],
+                config.candidate_block_size, query_chunk_size,
+                _SCORE_CHUNK_SIZE, None, run_out, metadata, *slots,
+            )  # fmt: skip
+            return ((run_out[0], run_out[1]),)
+
+        def reference() -> tuple[object, ...]:
+            return (
+                reference_index_scores(
+                    dsv41,
+                    run,
+                    config.candidate_block_size,
+                    int(run["visible"].max()),
+                ),
+            )
+
+        return ValidationInvocation(candidate=actual, reference=reference)
+
     return PreparedBenchmark(
         registration=spec,
         invocation=PreparedInvocation(invoke=invoke),
@@ -1508,6 +1970,234 @@ def prepare_dsv41_index_topk(
             "score_chunk_size": _SCORE_CHUNK_SIZE,
             "candidate_topk": candidate_topk,
             "query_prep": query_prep,
+            **({"request_metadata": True} if request_metadata else {}),
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
         },
-        validation=None,
+        validation=_prepared_validation(
+            validation_config, prepare_validation_run, ("dsv41_topk_scores",)
+        ),
+    )
+
+
+# Query rows scored per index_score call of the reference.
+_REFERENCE_SCORE_ROWS = 16
+
+
+def reference_index_scores(
+    dsv41, inputs: dict[str, Any], candidate_block_size: int, columns: int
+) -> torch.Tensor:
+    """FP32 ``[T, columns]`` reference scores of every logical index row each
+    query may select: the portable ``index_score`` (reference rounding) of
+    the row ``page_table`` maps it to, ``-inf`` past the query's visible rows,
+    on a missing page and, with candidate blocks, outside them."""
+    table = inputs["page_table"].long()
+    visible = inputs["visible"].long()
+    blocks = inputs["candidate_blocks"]
+    column = torch.arange(columns, dtype=torch.int64, device=table.device)
+    scores = torch.empty(
+        (table.shape[0], columns), dtype=torch.float32, device=table.device
+    )
+    for start in range(0, table.shape[0], _REFERENCE_SCORE_ROWS):
+        stop = min(start + _REFERENCE_SCORE_ROWS, table.shape[0])
+        page = table[start:stop].gather(
+            1,
+            (column // _PAGE_ROWS)
+            .clamp_max(table.shape[1] - 1)[None, :]
+            .expand(stop - start, -1),
+        )
+        valid = (column[None, :] < visible[start:stop, None]) & (page >= 0)
+        if blocks is not None:
+            allowed = torch.zeros(
+                (stop - start, columns // candidate_block_size + 1),
+                dtype=torch.bool,
+                device=table.device,
+            )
+            chosen = blocks[start:stop].long()
+            row, slot = (chosen >= 0).nonzero(as_tuple=True)
+            allowed[row, chosen[row, slot].clamp_max(allowed.shape[1] - 1)] = True
+            valid &= allowed.gather(
+                1,
+                (column // candidate_block_size)[None, :].expand(stop - start, -1),
+            )
+        slots = torch.where(valid, page * _PAGE_ROWS + column % _PAGE_ROWS, -1)
+        part = dsv41.index_score(
+            inputs["index_q"][start:stop],
+            inputs["weights"][start:stop],
+            inputs["index_cache"],
+            slots,
+            None,
+            None,
+        )
+        scores[start:stop] = part.float().masked_fill(~valid, -torch.inf)
+    return scores
+
+
+_Q_NORM_PARTS = ("fused", "q_norm")
+_Q_NORM_SCALE_LAYOUTS = ("canonical", "swizzled", "packed", "packed_int16")
+
+
+def prepare_dsv41_q_norm_swa_scatter(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare a decode step's q-latent norm with its SWA rows' insert.
+
+    ``part`` ``"fused"`` (default) times
+    ``rmsnorm_quantize_fp8_group32_swa_scatter``: the q latent's RMSNorm and
+    group-32 E4M3 quantize (``wq_b``'s input) and the SWA rows' kv_norm, RoPE
+    and cache insert in one launch, as main's decode writes them
+    (``write_decode_swa_with_q_norm``). ``"q_norm"`` times
+    ``rmsnorm_quantize_fp8_group32`` of the same rows alone (the Triton
+    solution the model falls back to), the share of the fused launch that
+    another implementation runs as its own launch.
+
+    ``rows`` query rows are launched (a captured graph's bucket, its padding
+    rows included) and the first ``live_rows`` (default ``rows``) write SWA
+    rows, to distinct slots of shuffled 64-row pages past a null page 0;
+    padding rows carry slot -1 and write nothing. ``q_lora_rank`` (default
+    1280) is the latent's width; ``scale_layout`` (default ``"canonical"``)
+    and ``return_normalized`` (default false) are the model's arguments.
+
+    ``validation`` (``"fused"`` only) checks the codes, the scales and every
+    cache byte against the separate ``rmsnorm_quantize_fp8_group32`` and
+    ``swa_rope_scatter``, bit for bit.
+    """
+    config = _resolve_config(request)
+    parameters = request.parameters
+    part = _implemented_value("part", parameters.get("part", "fused"), _Q_NORM_PARTS)
+    rows = _positive(parameters, "rows")
+    live = parameters.get("live_rows", rows)
+    if not isinstance(live, int) or isinstance(live, bool) or not 0 < live <= rows:
+        raise _invalid("DSV4.1 live_rows must be an integer in [1, rows]")
+    width = parameters.get("q_lora_rank", 1280)
+    if not isinstance(width, int) or isinstance(width, bool) or width % 128:
+        raise _invalid("DSV4.1 q_lora_rank must be a multiple of 128")
+    scale_layout = _implemented_value(
+        "scale_layout",
+        parameters.get("scale_layout", "canonical"),
+        _Q_NORM_SCALE_LAYOUTS,
+    )
+    return_normalized = parameters.get("return_normalized", False)
+    if not isinstance(return_normalized, bool):
+        raise _invalid("DSV4.1 return_normalized must be a boolean")
+    if part != "fused":
+        _no_reference(parameters, "q_norm part (the fused writer's own reference)")
+    validation_config = _validation_config(parameters, "q_norm_swa_scatter")
+    if part == "fused":
+        spec, kernel = _select(
+            request,
+            platform,
+            "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            {"values": torch.bfloat16},
+            {},
+        )
+    else:
+        spec, kernel = _select(
+            request,
+            platform,
+            "rmsnorm_fp8_group32_ue8m0",
+            {"x": torch.bfloat16},
+            {},
+            family="quantization",
+            solution="triton",
+        )
+    pages = math.ceil(live / _PAGE_ROWS) + 1
+    eps = 1e-6
+
+    def build(seed: int) -> dict[str, Any]:
+        generator = _generator(seed)
+        order = 1 + torch.randperm(pages - 1, device="cuda", generator=generator)
+        logical = torch.arange(rows, dtype=torch.int64, device="cuda")
+        slots = (order[logical // _PAGE_ROWS % (pages - 1)] * _PAGE_ROWS) + (
+            logical % _PAGE_ROWS
+        )
+        return {
+            "values": _randn((rows, width), generator=generator),
+            "weight": _randn((width,), generator=generator),
+            "swa": _randn((rows, _HEAD_DIM), generator=generator),
+            "positions": torch.randint(
+                0, 65536, (rows,), device="cuda", generator=generator
+            ),
+            "cos_sin": _randn((65536, 64), generator=generator, dtype=torch.float32),
+            "cache": torch.zeros(
+                (pages, _PAGE_ROWS, _ROW_BYTES["swa"]), dtype=torch.uint8, device="cuda"
+            ),
+            "slots": slots.masked_fill(logical >= live, -1),
+            "norm_weight": _randn((_HEAD_DIM,), generator=generator),
+        }
+
+    def call(t: dict[str, Any]):
+        if part == "q_norm":
+            return lambda: kernel(
+                t["values"],
+                t["weight"],
+                eps,
+                scale_layout=scale_layout,
+                return_normalized=return_normalized,
+            )
+        return lambda: kernel(
+            t["values"], t["weight"], eps, scale_layout, return_normalized,
+            t["swa"], t["positions"], t["cos_sin"], t["cache"], t["slots"],
+            "swa", t["norm_weight"], eps,
+        )  # fmt: skip
+
+    def prepare_validation_run(run_index: int) -> ValidationInvocation:
+        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
+
+        t = build(request.seed + run_index + 1)
+        reference_cache = t["cache"].clone()
+        candidate = call(t)
+
+        def as_bytes(codes, scales, cache) -> tuple[object, ...]:
+            return tuple(
+                x.contiguous().view(torch.uint8).float() for x in (codes, scales, cache)
+            )
+
+        def reference() -> tuple[object, ...]:
+            _, codes, scales = rmsnorm_quantize_fp8_group32(
+                t["values"],
+                t["weight"],
+                eps,
+                scale_layout=scale_layout,
+                return_normalized=False,
+                override=None,
+                solution="triton",
+            )
+            dsv41.swa_rope_scatter(
+                t["swa"], t["positions"], t["cos_sin"], reference_cache,
+                t["slots"], "swa", None, t["norm_weight"], eps,
+            )  # fmt: skip
+            return as_bytes(codes, scales, reference_cache)
+
+        def actual() -> tuple[object, ...]:
+            _, codes, scales = candidate()
+            return as_bytes(codes, scales, t["cache"])
+
+        return ValidationInvocation(candidate=actual, reference=reference)
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=call(build(request.seed))),
+        parameters={
+            **_common_parameters(config),
+            "part": part,
+            "rows": rows,
+            "live_rows": live,
+            "q_lora_rank": width,
+            "scale_layout": scale_layout,
+            "return_normalized": return_normalized,
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
+        },
+        validation=_prepared_validation(
+            validation_config, prepare_validation_run, ("close", "close", "close")
+        ),
     )
