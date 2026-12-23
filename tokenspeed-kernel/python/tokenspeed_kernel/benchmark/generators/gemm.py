@@ -62,6 +62,23 @@ from tokenspeed_kernel.signature import (
 # isort: split
 import tokenspeed_kernel.numerics.gemm  # noqa: F401
 
+
+def _final_build_only(parameter: str, owner: str) -> BenchmarkCaseError:
+    """A case parameter whose kernel-side support (``owner``) this tree does
+    not have: the final build's kernels carry it, ``main``'s do not."""
+    return BenchmarkCaseError(
+        BenchmarkStatus.NOT_APPLICABLE,
+        f"{parameter} needs {owner}, which this tree does not have",
+    )
+
+
+def _dsv41_preshuffle_mode(gemm_ops) -> str:
+    """``dsv41_mxfp8_preshuffle_mode()`` where the tree has it (the final
+    build), else ``"none"``: a tree without it loads no preshuffled weight."""
+    mode = getattr(gemm_ops, "dsv41_mxfp8_preshuffle_mode", None)
+    return "none" if mode is None else mode()
+
+
 __all__ = [
     "prepare_mv",
     "prepare_dense_bmm",
@@ -738,7 +755,9 @@ def _mxfp8_config_alias(
 
     name, config = forced
     decode_table = decode._DECODE_CONFIGS
-    native_table = mxfp8_mm._NATIVE_TUNED_CONFIGS
+    native_table = getattr(mxfp8_mm, "_NATIVE_TUNED_CONFIGS", None)
+    if name != "decode_config" and native_table is None:
+        raise _final_build_only("large_tile_config", "mm._NATIVE_TUNED_CONFIGS")
     served = dict(decode_table.get((N, K), {}))
     if name == "decode_config":
         bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
@@ -871,7 +890,7 @@ def prepare_mxfp8_mm(
     # the gfx950 kernels read is the preshuffled one (the reference reads the
     # row-major original, the same values).
     preshuffled = block_size == list(_MXFP8_BLOCK_SIZE) and (
-        gemm_ops.dsv41_mxfp8_preshuffle_mode() == "all"
+        _dsv41_preshuffle_mode(gemm_ops) == "all"
     )
     if preshuffled:
         normalized_parameters["b_preshuffled"] = True
@@ -1856,7 +1875,7 @@ def prepare_grouped_fp8_projection(
         )
     # The model's load (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE: the FP8 wo_a is
     # preshuffled unless it is 0; off gfx950 the weight stays row-major).
-    preshuffled = gemm_ops.dsv41_mxfp8_preshuffle_mode() != "none" and (
+    preshuffled = _dsv41_preshuffle_mode(gemm_ops) != "none" and (
         gemm_ops.preshuffle_grouped_fp8_projection_weight_(weight, prepared)
     )
     grouped_weight = weight.view(groups, N, K)
@@ -1904,7 +1923,12 @@ def _grouped_mxfp8_config_alias(
     if forced is None:
         yield
         return
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
+    except ImportError as error:
+        raise _final_build_only(
+            "decode_config", "the gfx950 grouped MXFP8 kernel (mxfp8.grouped)"
+        ) from error
 
     # Both tables: a preshuffled weight's own entries come first.
     tables = [grouped._GROUPED_DECODE_CONFIGS]
@@ -1926,10 +1950,15 @@ def _grouped_projection_form(
     """The projection call of one ``form`` (see ``prepare_grouped_bf16_projection``)."""
     if form == "registered":
         return lambda x, weight: selected(x, weight, None)
-    from tokenspeed_kernel.numerics.torch.gemm import (
-        grouped_bf16_bmm_copy,
-        grouped_bf16_bmm_direct,
-    )
+    try:
+        from tokenspeed_kernel.numerics.torch.gemm import (
+            grouped_bf16_bmm_copy,
+            grouped_bf16_bmm_direct,
+        )
+    except ImportError as error:
+        raise _final_build_only(
+            f"form {form!r}", "grouped_bf16_bmm_copy and grouped_bf16_bmm_direct"
+        ) from error
 
     body = grouped_bf16_bmm_copy if form == "copy" else grouped_bf16_bmm_direct
 

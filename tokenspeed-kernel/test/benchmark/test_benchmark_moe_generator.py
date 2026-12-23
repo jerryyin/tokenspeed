@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import tokenspeed_kernel.benchmark.generators.moe as moe_generator
 import torch
+from final_build_kernels import requires
 from tokenspeed_kernel.benchmark.generators.moe import prepare_moe_apply
 from tokenspeed_kernel.benchmark.harness import (
     BenchmarkCaseError,
@@ -279,6 +280,7 @@ def _check_served_replica_tables(dispatch: moe_ops.ExpertDispatch) -> None:
     assert (dispatch.replicas[single, 1] == -1).all()
 
 
+@requires("tokenspeed_kernel.ops.moe", "replica_hash_salt")
 def test_topk_generator_passes_the_served_route_remap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -318,6 +320,7 @@ def test_topk_generator_passes_the_served_route_remap(
     assert "redundant_experts" not in plain.parameters
 
 
+@requires("tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk", "TOPK_PRIORITY")
 def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> None:
     """gate runs the router gate GEMM first and the top-k on its logits;
     topk_num_warps launches the Triton top-k on that many waves for the call
@@ -400,6 +403,7 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
         )
 
 
+@requires("tokenspeed_kernel.ops.moe", "replica_hash_salt")
 def test_topk_generator_splitk_gate_feeds_its_partials_to_the_top_k(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -541,6 +545,7 @@ def test_topk_beside_shared_gate_up_forks_and_joins() -> None:
         assert torch.equal(a, b)
 
 
+@requires("tokenspeed_kernel.ops.moe", "replica_hash_salt")
 def test_dispatch_hashed_generator_maps_distinct_routes_onto_replicas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

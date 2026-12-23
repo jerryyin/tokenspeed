@@ -375,12 +375,23 @@ def _with_selected_kernel(
             BenchmarkStatus.NOT_APPLICABLE,
             f"selected_kernel '{kind}' needs a gfx950 registration, not {registration}",
         )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
-        use_selected_fp8,
-        use_selected_fp8_branch_dma,
-        use_selected_fp8_early_loads,
-        use_selected_waves,
-    )
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+            use_selected_fp8,
+            use_selected_fp8_branch_dma,
+            use_selected_fp8_early_loads,
+            use_selected_waves,
+        )
+    except ImportError as error:
+        # A tree without the eight-wave kernel (main) has one gfx950 kernel:
+        # "default" is the registration's own call.
+        if kind == "default":
+            return invoke
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"selected_kernel '{kind}' needs the gfx950 eight-wave selected "
+            "attention's switches, which this tree does not have",
+        ) from error
 
     def invoke_held() -> object:
         with use_selected_waves(kind != "default"), use_selected_fp8(

@@ -774,6 +774,12 @@ def _route_remap(
     if redundant is None:
         return None
     dispatch = _hashed_replica_dispatch(experts, int(redundant), seed, device)
+    if not hasattr(moe_ops, "replica_hash_salt"):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            "redundant_experts needs moe.replica_hash_salt (the hashed replica "
+            "dispatch), which this tree does not have",
+        )
     salt = moe_ops.replica_hash_salt(
         int(parameters.get("replica_layer", 5)),
         int(parameters.get("replica_rank", 0)),
@@ -855,6 +861,13 @@ def _topk_launch(num_warps: int | None, priority: int | None) -> Iterator[None]:
 
     fn = topk_mod.triton_sqrt_softplus_topk
     saved = dict(fn.__kwdefaults__ or {})
+    absent = sorted(set(launch) - set(saved))
+    if absent:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"topk_{absent[0]} needs triton_sqrt_softplus_topk's {absent[0]!r} "
+            "launch option, which this tree does not have",
+        )
     fn.__kwdefaults__ = {**saved, **launch}
     try:
         yield

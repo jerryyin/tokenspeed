@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 import tokenspeed_kernel.benchmark.ci as benchmark_ci
 import torch
+from final_build_kernels import requires
 from tokenspeed_kernel.benchmark.ci import (
     SuiteConfigError,
     load_suite,
@@ -910,6 +911,7 @@ def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
     assert all(c.request.parameters["quantize_output"] for c in suite.cases)
 
 
+@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8", "grouped")
 def test_gfx950_dsv41_dep8_wo_a_fp8_buckets_cover_every_decode_bucket():
     """The FP8 grouped wo_a with its quantized output at rows in every decode
     bucket of its tile table (both ends of the 512, 768 and 1,024 buckets),

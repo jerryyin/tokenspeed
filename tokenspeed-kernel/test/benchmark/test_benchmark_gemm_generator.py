@@ -23,6 +23,7 @@ from __future__ import annotations
 import pytest
 import tokenspeed_kernel.benchmark.generators.gemm as gemm_generator
 import torch
+from final_build_kernels import requires
 from tokenspeed_kernel.benchmark.graph import GraphBenchmarkConfig, GraphTimer
 from tokenspeed_kernel.benchmark.harness import (
     BenchmarkCaseError,
@@ -1065,6 +1066,7 @@ def _grouped_projection_spec():
     )
 
 
+@requires("tokenspeed_kernel.numerics.torch.gemm", "grouped_bf16_bmm_copy")
 @pytest.mark.parametrize("form", ["copy", "direct"])
 def test_grouped_bf16_projection_forms_time_the_torch_bodies(
     mi350_platform, monkeypatch, form
@@ -1095,7 +1097,24 @@ def test_grouped_bf16_projection_forms_time_the_torch_bodies(
     assert prepared.parameters["quantize_output"] is False
 
 
-@pytest.mark.parametrize("form", ["registered", "copy", "direct"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "registered",
+        pytest.param(
+            "copy",
+            marks=requires(
+                "tokenspeed_kernel.numerics.torch.gemm", "grouped_bf16_bmm_copy"
+            ),
+        ),
+        pytest.param(
+            "direct",
+            marks=requires(
+                "tokenspeed_kernel.numerics.torch.gemm", "grouped_bf16_bmm_direct"
+            ),
+        ),
+    ],
+)
 def test_grouped_bf16_projection_quantizes_output_as_wo_b_input(
     mi350_platform, monkeypatch, form
 ):
@@ -1248,6 +1267,7 @@ def test_grouped_fp8_projection_times_the_operation_the_model_calls(
     assert prepared.parameters["scale_dtype"] == "uint8"
 
 
+@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8", "grouped")
 def test_grouped_fp8_projection_forces_a_decode_tile_per_call(
     mi350_platform, monkeypatch
 ):
@@ -1386,6 +1406,7 @@ def test_mxfp8_mm_rejects_invalid_forced_configs(mi350_platform, updates, match)
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
 
 
+@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm", "_NATIVE_TUNED_CONFIGS")
 def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platform):
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
@@ -1411,6 +1432,7 @@ def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platfo
     assert mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape) == served_native
 
 
+@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm", "supports_native_tile")
 @pytest.mark.parametrize(
     "tile", [[128, 128, 1], [256, 128, 2], [128, 64, 1], [64, 64, 1], [64, 128, 1]]
 )
@@ -1427,6 +1449,7 @@ def test_mxfp8_large_tile_config_takes_the_smaller_ue8m0_tiles(mi350_platform, t
         assert tuple(mxfp8_mm._native_launch_config(600, *shape)) == tuple(tile)
 
 
+@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm", "_NATIVE_TUNED_CONFIGS")
 def test_mxfp8_forced_config_does_not_reuse_or_leave_a_cached_selection(
     mi350_platform, monkeypatch
 ):

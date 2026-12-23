@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 import tokenspeed_kernel.benchmark.generators.dsv41 as dsv41_generator
 import torch
+from final_build_kernels import requires
 from tokenspeed_kernel.benchmark.harness import BenchmarkCaseError, BenchmarkRequest
 
 _DSV41_CONFIG = {
@@ -418,6 +419,9 @@ def _selected_switches(selected):
     )
 
 
+@requires(
+    "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected", "use_selected_waves"
+)
 @pytest.mark.parametrize(
     ("kind", "held"),
     [
@@ -475,6 +479,9 @@ def test_dsv41_selected_fp8_needs_a_gfx950_registration() -> None:
         )
 
 
+@requires(
+    "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected", "use_selected_fp8"
+)
 def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
     pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
