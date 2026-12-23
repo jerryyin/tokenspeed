@@ -136,8 +136,10 @@ def _parse_block_shape(value: object) -> tuple[int, int]:
     )
 
 
-def _validate_request_options(request: BenchmarkRequest) -> None:
-    if request.parameters.get("validation") is not None:
+def _validate_request_options(
+    request: BenchmarkRequest, validated: bool = False
+) -> None:
+    if not validated and request.parameters.get("validation") is not None:
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
             "MoE benchmark correctness validation is not implemented yet",
@@ -1054,9 +1056,15 @@ def prepare_topk(
     MoE layers): HIP replays a captured graph with a few forks on one
     hardware queue, so only a graph with a fork a layer for many layers (as
     the served pass) runs the side stream beside the top-k.
+
+    ``validation`` (``runs``, ``atol``, ``rtol``; default 1, 1e-7, 1e-6) checks
+    the top-k of fresh logits against the portable Triton top-k, as the gfx950
+    top-k's tests do: the ids sorted per token exactly, the weights per
+    expert within the tolerance (``routing_topk``). Not with
+    ``redundant_experts``, ``layers`` or the split-K gate.
     """
 
-    _validate_request_options(request)
+    _validate_request_options(request, validated=True)
     parameters = request.parameters
     model_profile = _implemented_value(
         "model_profile",
@@ -1068,6 +1076,7 @@ def prepare_topk(
         parameters["score_function"],
         _IMPLEMENTED_SCORE_FUNCTIONS,
     )
+    validation_config = _topk_validation_config(parameters)
     tokens = parameters["tokens"]
     experts = parameters["num_experts"]
     topk = parameters["topk"]
@@ -1210,9 +1219,144 @@ def prepare_topk(
             **({} if priority is None else {"topk_priority": int(priority)}),
             **({} if layers == 1 else {"layers": layers}),
             **neighbours,
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
         },
-        validation=None,
+        validation=_topk_validation(
+            validation_config,
+            parameters,
+            route,
+            lambda seed: _randn(
+                (tokens, experts),
+                generator=_generator(seed),
+                dtype=router_logits_dtype,
+            ),
+            lambda logits: _reference_topk(
+                logits,
+                topk,
+                normalize_topk_weights,
+                correction_bias,
+                routed_scaling_factor,
+            ),
+            request.seed,
+        ),
     )
+
+
+def _topk_validation_config(parameters: dict) -> dict | None:
+    raw = parameters.get("validation")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"runs", "atol", "rtol"}:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "topk validation takes runs, atol and rtol"
+        )
+    if (
+        parameters.get("redundant_experts") is not None
+        or int(parameters.get("layers", 1)) != 1
+        or parameters.get("gate") == "splitk"
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "topk validation takes one layer's plain top-k: not with "
+            "redundant_experts, layers or the split-K gate",
+        )
+    runs = raw.get("runs", 1)
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "topk validation runs must be positive"
+        )
+    return {
+        "runs": runs,
+        "atol": float(raw.get("atol", 1e-7)),
+        "rtol": float(raw.get("rtol", 1e-6)),
+    }
+
+
+def _reference_topk(logits, topk, renormalize, bias, routed_scaling_factor):
+    """The portable Triton sqrt-softplus top-k, the gfx950 top-k tests' oracle."""
+    from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
+        triton_sqrt_softplus_topk,
+    )
+
+    weights, ids, _ = triton_sqrt_softplus_topk(
+        logits.contiguous(),
+        topk,
+        renormalize,
+        bias,
+        None,
+        None,
+        False,
+        routed_scaling_factor,
+        torch.float32,
+    )
+    return weights, ids
+
+
+def _topk_validation(config, parameters, route, logits_for, reference, seed):
+    if config is None:
+        return None
+    from tokenspeed_kernel.benchmark.harness import (
+        PreparedValidation,
+        ValidationInvocation,
+    )
+    from tokenspeed_kernel.benchmark.validation import OutputValidationSpec
+
+    def prepare_run(run_index: int) -> ValidationInvocation:
+        logits = logits_for(seed + run_index + 1)
+        return ValidationInvocation(
+            candidate=lambda: (tuple(route(logits)[:2]),),
+            reference=lambda: (reference(logits),),
+        )
+
+    return PreparedValidation(
+        output_specs=(
+            OutputValidationSpec(
+                "routing_topk", {"atol": config["atol"], "rtol": config["rtol"]}
+            ),
+        ),
+        runs=config["runs"],
+        prepare_run=prepare_run,
+    )
+
+
+def _validate_routing_topk(spec, data):
+    """Top-k routes as the gfx950 top-k tests compare them: each token's ids
+    sorted are equal; the weights gathered in that order agree within
+    ``atol``/``rtol`` (kernels may order equal-choice slots differently)."""
+    from tokenspeed_kernel.benchmark.validation import ValidationOutcome
+
+    worst = 0.0
+    for run, datum in enumerate(data):
+        weights, ids = datum.actual
+        expected_weights, expected_ids = datum.expected
+        ids_sorted, order = ids.long().sort(dim=1)
+        expected_sorted, expected_order = expected_ids.long().sort(dim=1)
+        if not torch.equal(ids_sorted, expected_sorted):
+            bad = int((ids_sorted != expected_sorted).any(dim=1).nonzero()[0])
+            return ValidationOutcome(False, f"run={run} token={bad} ids differ")
+        got = weights.float().gather(1, order)
+        want = expected_weights.float().gather(1, expected_order)
+        diff = (got - want).abs()
+        bound = float(spec.kwargs["atol"]) + float(spec.kwargs["rtol"]) * want.abs()
+        if bool((diff > bound).any()):
+            return ValidationOutcome(
+                False, f"run={run} max weight gap {float(diff.max()):.3e}"
+            )
+        worst = max(worst, float(diff.max()) if diff.numel() else 0.0)
+    return ValidationOutcome(True, f"runs={len(data)} max_weight_gap={worst:.3e}")
+
+
+def _register_routing_topk_validator() -> None:
+    from tokenspeed_kernel.benchmark.validation import set_output_validator
+
+    set_output_validator("routing_topk", _validate_routing_topk)
+
+
+_register_routing_topk_validator()
 
 
 def prepare_dispatch_hashed(

@@ -1438,3 +1438,39 @@ def test_routed_rmsnorm_sum_reduces_topk_routes_per_token() -> None:
     # Unit-RMS routes summed with weights that sum to one stay within unit RMS
     # (up to the ~1.1 norm gain).
     assert torch.all(out.float().square().mean(-1).sqrt() < 1.5)
+
+
+def test_routing_topk_validator_compares_ids_by_expert_and_weights() -> None:
+    """The top-k validator compares as the gfx950 top-k tests do: ids sorted
+    per token exactly, weights per expert within the tolerance."""
+    from tokenspeed_kernel.benchmark.validation import (
+        OutputValidationSpec,
+        ValidationDatum,
+        validate_output,
+    )
+
+    spec = OutputValidationSpec("routing_topk", {"atol": 1e-7, "rtol": 1e-6})
+    want = (torch.tensor([[0.5, 0.25]]), torch.tensor([[3, 7]], dtype=torch.int32))
+    swapped = (torch.tensor([[0.25, 0.5]]), torch.tensor([[7, 3]], dtype=torch.int32))
+    other = (torch.tensor([[0.5, 0.25]]), torch.tensor([[3, 8]], dtype=torch.int32))
+    off = (torch.tensor([[0.5, 0.2501]]), torch.tensor([[3, 7]], dtype=torch.int32))
+    assert validate_output(spec, [ValidationDatum(swapped, want)]).passed
+    assert not validate_output(spec, [ValidationDatum(other, want)]).passed
+    assert not validate_output(spec, [ValidationDatum(off, want)]).passed
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"redundant_experts": 32},
+        {"layers": 2},
+        {"gate": "splitk"},
+        {"validation": {"runs": 1, "exact": True}},
+    ],
+)
+def test_topk_validation_refuses_what_it_cannot_check(updates) -> None:
+    parameters = {"score_function": "sqrt_softplus", "tokens": 64}
+    parameters.update(updates)
+    parameters.setdefault("validation", {"runs": 1})
+    with pytest.raises(BenchmarkCaseError, match="validation"):
+        moe_generator.prepare_topk(_router_request("topk", **parameters), None)
