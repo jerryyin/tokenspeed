@@ -35,6 +35,7 @@ import sys
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import tokenspeed_kernel
@@ -1281,6 +1282,401 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
 
             all_ranks(check)
             dist.barrier()
+        del graph
+        torch.cuda.synchronize()
+        dist.barrier()
+
+
+# Online expert rebalancing under Gluon Petit (--enable-eplb). Each profile
+# names the slot count Petit compiles for (its ``experts``) and the routed
+# experts the router chooses among; R = slots - routed replicas.
+_REBALANCE_ROUTED = {"dsv41_flash": 384, "dsv41_flash_dspark": 128}
+
+
+def _rebalance_runtime() -> SimpleNamespace:
+    """The TokenSpeed runtime pieces of an online rebalance (skip without them)."""
+    pytest.importorskip("tokenspeed.runtime.moe.expert_location_updater")
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
+    from tokenspeed.runtime.models import deepseek_v41_moe as v4
+    from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
+    from tokenspeed.runtime.moe.expert_location_updater import ExpertLocationUpdater
+    from tokenspeed.runtime.moe.expert_rebalance import plan_slot_moves
+
+    return SimpleNamespace(
+        Mapping=Mapping,
+        StandardTopKOutput=StandardTopKOutput,
+        v4=v4,
+        ExpertLocationMetadata=ExpertLocationMetadata,
+        ExpertLocationUpdater=ExpertLocationUpdater,
+        plan_slot_moves=plan_slot_moves,
+        EplbDispatch=EplbDispatch,
+    )
+
+
+def _slot_experts(routed: int, slots: int, world_size: int, seed: int) -> torch.Tensor:
+    """A seeded placement: the logical expert of each of ``slots`` slots.
+
+    Every routed expert once, ``slots - routed`` replicas spread evenly over
+    the ranks, no rank holding an expert twice, each rank's slots shuffled;
+    the same on every rank. ``[slots]`` int64.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    assert routed % world_size == 0 and (slots - routed) % world_size == 0
+    base, local = routed // world_size, slots // world_size
+    primary = torch.randperm(routed, generator=generator).tolist()
+    ranks = [primary[r * base : (r + 1) * base] for r in range(world_size)]
+    candidates = torch.randperm(routed, generator=generator).tolist()
+    replicated: set[int] = set()
+    for held in ranks:
+        for expert in candidates:
+            if len(held) == local:
+                break
+            if expert not in replicated and expert not in held:
+                held.append(expert)
+                replicated.add(expert)
+        assert len(held) == local
+    return torch.tensor(
+        [
+            held[i]
+            for held in ranks
+            for i in torch.randperm(local, generator=generator).tolist()
+        ]
+    )
+
+
+class _PetitExperts(torch.nn.Module):
+    """``MoELayer.forward`` for a bare V4.1 MoE layer: Petit on the slot ids.
+
+    Keeps the slot ids the layer's routing handed Petit (``slot_ids``), which
+    a captured call leaves in the graph's memory for every replay.
+    """
+
+    def __init__(self, plan: dict, layer: torch.nn.Module) -> None:
+        super().__init__()
+        self.plan = plan
+        self.layer = layer
+        self.slot_ids: torch.Tensor | None = None
+
+    def forward(
+        self,
+        *,
+        hidden_states,
+        topk_output,
+        num_global_tokens,
+        max_num_tokens_per_gpu,
+        do_finalize,
+        low_latency,
+        routing_prepared,
+        x_quantized,
+        routing_staged,
+    ):
+        assert routing_prepared is None and x_quantized is None
+        assert not routing_staged and do_finalize
+        self.slot_ids = topk_output.topk_ids
+        return kernel_moe_apply(
+            self.plan,
+            hidden_states,
+            self.layer,
+            hidden_states.new_empty((hidden_states.shape[0], 0)),
+            topk_weights=topk_output.topk_weights,
+            topk_ids=topk_output.topk_ids,
+            num_tokens_global=num_global_tokens,
+            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            do_finalize=True,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            routing_staged=False,
+        )
+
+
+def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, rows):
+    """A DeepSeek V4.1 MoE layer on Gluon Petit under online EPLB.
+
+    Petit's weights fill each slot with its placement's expert, and the
+    layer's routing (``DeepseekV4MoE._forward_routed_experts``) maps logical
+    ids to slots through the placement's live tables and counts the routes,
+    as a served layer does. Returns the layer and its placement.
+    """
+    placement = rt.ExpertLocationMetadata.from_physical_to_logical_map(
+        # A copy: the rebalance rewrites the placement's map in place.
+        slot_experts[None, :].to(device, copy=True),
+        routed,
+        ep_size=ws,
+        ep_rank=rank,
+        ep_rank_nodes=(0,) * ws,
+    )
+    placement.enable_load_recording(
+        rt.Mapping(rank=rank, world_size=ws, moe_ep_size=ws),
+        local_rows=True,
+        windowed=False,
+    )
+    placement.reserve_load_rows(max(rows, 1))
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws, slot_experts=slot_experts)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    moe = rt.v4.DeepseekV4MoE.__new__(rt.v4.DeepseekV4MoE)
+    torch.nn.Module.__init__(moe)
+    moe.use_gluon_petit = True
+    moe.use_mega_moe = False
+    moe.static_dispatch = None
+    moe.experts = _PetitExperts(plan, layer)
+    moe.eplb_routing = (
+        rt.EplbDispatch(
+            placement.logical_to_all_physical_map[0],
+            placement.logical_to_all_physical_map_num_valid[0],
+            placement.physical_load[0],
+            placement.load_rows.recording_enabled,
+            rank,
+        ),
+        placement.load_rows,
+    )
+    return moe, placement
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", tuple(_REBALANCE_ROUTED))
+def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
+    """A captured layer, rebalanced live, replays as a layer built at the new
+    placement, bit for bit.
+
+    The served path of ``--enable-eplb`` under Gluon Petit: one DeepSeek V4.1
+    MoE layer (``DeepseekV4MoE._forward_routed_experts``: the router's ids
+    clamped, mapped to the live placement's slots by MegaMoE's per-row hash
+    and counted, then Petit) built at placement A and captured in a CUDA
+    graph. ``plan_slot_moves`` plans A -> B on every rank and
+    ``ExpertLocationUpdater`` moves Petit's repacked slots over RCCL
+    (``batch_isend_irecv``, same-GPU copies, free-riders) and switches the
+    tables in place (``switch_layer``). Replaying the graph captured at A
+    must then equal a layer built at B from the start, bit for bit: the
+    output, the slot ids Petit received and the slot counters, over
+    refreshed inputs including routes concentrated on one rank's experts.
+    A padded replay after the move dispatches the live rows only (filler
+    rows routed to an out-of-range id, which the clamp keeps routable),
+    zeroes the filler rows and counts the live routes only. The layer then
+    moves back B -> A and the same holds against a layer built at A.
+    """
+    rt = _rebalance_runtime()
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    routed, slots = _REBALANCE_ROUTED[profile_name], profile.experts
+    local_experts = slots // ws
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    group = dist.new_group(list(range(ws)))
+    maps = (
+        _slot_experts(routed, slots, ws, seed=20261223),
+        _slot_experts(routed, slots, ws, seed=20261224),
+    )
+    assert not torch.equal(maps[0], maps[1])
+    counts_by_case = {
+        "uneven": {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws],
+        "stage1_m64_w4": [640] * ws,
+    }
+    rows = max(max(counts) for counts in counts_by_case.values())
+    moving, placed = _placed_petit_layer(
+        rt, profile, routed, maps[0], rank, ws, device, rows
+    )
+    fixed = [
+        _placed_petit_layer(rt, profile, routed, m, rank, ws, device, rows)
+        for m in maps
+    ]
+    updater = rt.ExpertLocationUpdater(
+        placed,
+        {0: moving.experts.layer._moe_backend_state.slot_tensors()},
+        process_group=group,
+        peer_ranks=tuple(range(ws)),
+        ep_rank=rank,
+        all_to_all_ep=True,
+        num_groups=None,
+        num_nodes=1,
+    )
+    updater.prewarm()
+    pair = petit.gluon_petit_live_requests(device)
+    routing = SimpleNamespace(experts=routed, top_k=profile.top_k)
+    routed_per_rank = routed // ws
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    for case_index, (case, counts) in enumerate(counts_by_case.items()):
+        current, target = case_index % 2, 1 - case_index % 2
+        count = counts[rank]
+        x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(count, rank, routing, ws, device)
+
+        def refresh(step):
+            values = torch.arange(x.numel(), device=device).reshape(x.shape)
+            x.copy_((((values * 13 + rank * 7 + step * 17) % 127) - 63).float() * 4.0)
+            new_ids, new_weights = _routing(count, rank + step, routing, ws, device)
+            if step:
+                # Every route on one rank's logical experts.
+                new_ids = (new_ids % routed_per_rank) + (step % ws) * routed_per_rank
+            ids.copy_(new_ids)
+            weights.copy_(new_weights)
+
+        def run(moe, live=None):
+            n = count if live is None else live
+            topk = rt.StandardTopKOutput(weights[:n], ids[:n], None)
+            return moe._forward_routed_experts(
+                x[:n],
+                topk,
+                sum(counts),
+                max(counts),
+                True,
+                low_latency=None,
+                x_quantized=None,
+                routing_staged=False,
+            )
+
+        refresh(0)
+        torch.cuda.synchronize()
+        dist.barrier()
+        eager = run(moving).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(moving)
+        captured_slots = moving.experts.slot_ids
+        graph.replay()
+        before = captured.clone()
+        at_current = run(fixed[current][0]).clone()
+        torch.cuda.synchronize()
+
+        def check_before():
+            torch.testing.assert_close(before, eager, atol=0, rtol=0)
+            torch.testing.assert_close(before, at_current, atol=0, rtol=0)
+
+        all_ranks(check_before)
+        dist.barrier()
+
+        # The live move: plan, P2P over RCCL, same-GPU copies, table switch.
+        moves = rt.plan_slot_moves(
+            maps[current],
+            maps[target],
+            ep_rank=rank,
+            ep_rank_nodes=(0,) * ws,
+            num_local=local_experts,
+        )
+        updater.apply((0,), maps[target][None, :], {0: moves})
+        torch.cuda.synchronize()
+        moved = torch.tensor(
+            [len(moves.recv), len(moves.local_copy), len(moves.free_rider)],
+            device=device,
+        )
+        dist.all_reduce(moved)
+        print(
+            f"[rebalance] rank {rank} {profile_name} {case} placement "
+            f"{'AB'[current]} -> {'AB'[target]}: {len(moves.recv)} slots in, "
+            f"{len(moves.send)} out, {len(moves.local_copy)} same-GPU, "
+            f"{len(moves.free_rider)} free-riders; all ranks {moved.tolist()}"
+        )
+        assert int(moved[0]) > 0, "the plan moved no slot between GPUs"
+        assert torch.equal(placed.physical_to_logical_map_cpu[0], maps[target])
+        reference_moe, reference_placement = fixed[target]
+        for step in (0, 1, 2):
+            refresh(step)
+            placed.physical_load.zero_()
+            reference_placement.physical_load.zero_()
+            graph.replay()
+            replayed = captured.clone()
+            replayed_slots = captured_slots.clone()
+            expected = run(reference_moe).clone()
+            expected_slots = reference_moe.experts.slot_ids.clone()
+            torch.cuda.synchronize()
+            diff = (
+                (replayed.float() - expected.float()).abs().max().item()
+                if count
+                else 0.0
+            )
+            print(
+                f"[rebalance] rank {rank} {profile_name} {case} step {step} rows "
+                f"{count} max|replayed-built| {diff}"
+            )
+
+            def check():
+                torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+                assert torch.equal(replayed_slots, expected_slots)
+                assert torch.equal(
+                    maps[target][replayed_slots.long().cpu()], ids.long().cpu()
+                )
+                assert torch.equal(
+                    placed.physical_load, reference_placement.physical_load
+                )
+                assert torch.equal(
+                    placed.physical_load[0],
+                    torch.bincount(replayed_slots.long().flatten(), minlength=slots),
+                )
+                if count:
+                    torch.testing.assert_close(
+                        replayed,
+                        _reference(x, ids, weights, profile),
+                        atol=2e-6,
+                        rtol=8e-3,
+                    )
+
+            all_ranks(check)
+            dist.barrier()
+
+        # A padded replay. A filler row's first route holds n_routed_experts
+        # (what the gfx950 top-k writes for a non-finite row); its other
+        # routes are distinct real experts.
+        live = count // 2
+        refresh(1)
+        ids[live:, 0] = routed
+        ids[live:, 1:] = torch.arange(1, profile.top_k, device=device, dtype=ids.dtype)
+        placed.physical_load.zero_()
+        reference_placement.physical_load.zero_()
+        if count:
+            pair[0].fill_(live)
+            pair[1].fill_(count)
+        try:
+            with placed.load_rows.local_replay(count, live):
+                graph.replay()
+                torch.cuda.synchronize()
+        finally:
+            pair.fill_(1)
+        padded = captured.clone()
+        padded_slots = captured_slots.clone()
+        unpadded = run(reference_moe, live).clone()
+        torch.cuda.synchronize()
+
+        def check_padded():
+            torch.testing.assert_close(padded[:live], unpadded, atol=0, rtol=0)
+            assert torch.count_nonzero(padded[live:]) == 0
+            # Clamped, the filler id has a slot (n_routed_experts - 1's), and no
+            # filler route is counted.
+            assert bool((padded_slots >= 0).all())
+            assert torch.equal(
+                placed.physical_load[0],
+                torch.bincount(padded_slots[:live].long().flatten(), minlength=slots),
+            )
+            assert torch.equal(placed.physical_load, reference_placement.physical_load)
+
+        all_ranks(check_padded)
         del graph
         torch.cuda.synchronize()
         dist.barrier()
