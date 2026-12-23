@@ -852,9 +852,9 @@ def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
         ("direct", True),
     }
     assert {c.request.parameters["K"] for c in quantizes} == {8192, 32768}
-    # The FP8 grouped wo_a (TOKENSPEED_DSV41_WO_A_FP8=1): BF16 out, the
-    # quantized output wo_b reads, and with wo_a's input quantize, at the
-    # decode rows in graph replay and the Mix rows eagerly.
+    # The FP8 grouped wo_a (TOKENSPEED_DSV41_WO_A_FP8, on by default): BF16
+    # out, the quantized output wo_b reads, and with wo_a's input quantize, at
+    # the decode rows in graph replay and the Mix rows eagerly.
     fp8 = [c for c in suite.cases if c.request.mode == "grouped_fp8_projection"]
     assert len(fp8) == 3 * 4 + 3 * 2
     for case in fp8:
