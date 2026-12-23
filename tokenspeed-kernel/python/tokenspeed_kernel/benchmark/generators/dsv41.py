@@ -1356,6 +1356,17 @@ def prepare_dsv41_index_topk(
     page table of ``table_pages`` columns; decode tables are sized by the
     serving context capacity rather than by the live history, and the scored
     width follows the table.
+
+    ``query_prep`` (unset: the call on rotated BF16 queries) times only the
+    call's query preparation instead, the call's queries and weights taken
+    pre-RoPE: ``"rope"`` the served sequence, ``rope_weights_inplace`` (in
+    place, weight scale 1 so repeated calls keep the weights) then the
+    scorer's own pack as the call makes it (``_prepared_index_q``: the pack
+    zeroes the block lengths); ``"rope_pack"`` ``rope_index_query`` (the RoPE
+    and the pack in one launch where the platform folds them) then the same
+    (a packed query: the block lengths zeroed alone). The selection is not
+    run, so the in-place rotation's drift over repeated calls cannot change
+    the timing of a data-dependent select.
     """
 
     config = _resolve_config(request)
@@ -1399,8 +1410,18 @@ def prepare_dsv41_index_topk(
         request.seed,
         shared_table=parameters.get("shared_table", False),
     )
+    query_prep = parameters.get("query_prep")
+    if query_prep not in (None, "rope", "rope_pack"):
+        raise _invalid("DSV4.1 query_prep must be rope or rope_pack")
     index_q = inputs["index_q"]
     weights = inputs["weights"]
+    if query_prep is not None:
+        positions = inputs["positions"]
+        rope_table = _randn(
+            (int(positions.max()) + 1, 64),
+            generator=_generator(request.seed + 1),
+            dtype=torch.float32,
+        )
     index_cache = inputs["index_cache"]
     page_table = inputs["page_table"]
     visible = inputs["visible"]
@@ -1418,6 +1439,7 @@ def prepare_dsv41_index_topk(
     slots = (None,) if True in spec.traits.get("supports_selection_slots", ()) else ()
 
     def invoke() -> object:
+        from tokenspeed_kernel.ops.attention import dsv41
         from tokenspeed_kernel.ops.attention.dsv41 import new_index_metadata
 
         # Shared tables are one prefill request (dense); others score paged.
@@ -1426,6 +1448,20 @@ def prepare_dsv41_index_topk(
             if parameters.get("shared_table", False)
             else None
         )
+        if query_prep is not None:
+            from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+                _prepared_index_q,
+            )
+
+            if query_prep == "rope":
+                query, query_weights = dsv41.rope_weights_inplace(
+                    index_q, positions, rope_table, weights, 1.0, None
+                )
+            else:
+                query, query_weights = dsv41.rope_index_query(
+                    index_q, positions, rope_table, weights, 1.0
+                )
+            return _prepared_index_q(query, query_weights, out[3])
         return kernel(
             index_q,
             weights,
@@ -1460,6 +1496,7 @@ def prepare_dsv41_index_topk(
             "query_chunk_size": query_chunk_size,
             "score_chunk_size": _SCORE_CHUNK_SIZE,
             "candidate_topk": candidate_topk,
+            "query_prep": query_prep,
         },
         validation=None,
     )
