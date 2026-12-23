@@ -1883,19 +1883,23 @@ def _grouped_mxfp8_config_alias(
         return
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
 
-    table = grouped._GROUPED_DECODE_CONFIGS
+    # Both tables: a preshuffled weight's own entries come first.
+    tables = [grouped._GROUPED_DECODE_CONFIGS]
+    tables += [getattr(grouped, "_GROUPED_PRESHUFFLED_DECODE_CONFIGS", {})]
     key = (groups, N, K)
     missing = object()
-    saved = table.get(key, missing)
+    saved = [table.get(key, missing) for table in tables]
     bucket = grouped._bucket(M)
-    table[key] = {**({} if saved is missing else saved), bucket: forced}
+    for table, old in zip(tables, saved):
+        table[key] = {**({} if old is missing else old), bucket: forced}
     try:
         yield
     finally:
-        if saved is missing:
-            table.pop(key, None)
-        else:
-            table[key] = saved
+        for table, old in zip(tables, saved):
+            if old is missing:
+                table.pop(key, None)
+            else:
+                table[key] = old
 
 
 _GROUPED_PROJECTION_FORMS = ("registered", "copy", "direct")
