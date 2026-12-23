@@ -1553,3 +1553,120 @@ def test_dep8_dense_suite_times_the_dsv41_dep8_projections():
             assert parameters["M"] <= 512
         assert case.request.registration is None
     assert modes == {"mm", "dsv4_linear_fp32"}
+
+
+@pytest.mark.parametrize(
+    "kernel_name,keyword",
+    [
+        ("gluon_mm_mxfp8_gfx950", "shuffled_B_scales"),
+        ("gluon_mm_mxfp8_decode_gfx950", "B_preshuffled"),
+        ("unit_other_mm", None),
+    ],
+)
+def test_mxfp8_mm_served_weight_preparation_passes_the_served_operands(
+    mi350_platform, fresh_registry, monkeypatch, kernel_name, keyword
+):
+    """weight_preparation "served" hands the selected kernel the operand a
+    served MXFP8 linear prepares for it at load (mm's shuffled_B_scales for the
+    large tile, decode_B as B_preshuffled for the decode kernel), and nothing
+    to another kernel; the reference reads the canonical weight."""
+    from tokenspeed_kernel.numerics.torch.gemm import torch_mm_fp8_blockscale
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    scale = ScaleFormat(
+        storage_dtype=torch.uint8, granularity="block", block_shape=(1, 32)
+    )
+    signature = format_signature(
+        a=tensor_format("mxfp8", torch.float8_e4m3fn, scale=scale),
+        b=tensor_format("mxfp8", torch.float8_e4m3fn, scale=scale),
+    )
+    candidate_spec = KernelSpec(
+        name=kernel_name,
+        family="gemm",
+        mode="mm",
+        solution="unit",
+        format_signatures=frozenset({signature}),
+        traits={"out_inner_stride_one": frozenset({True})},
+    )
+    reference_spec = KernelSpec(
+        name="unit_scaled_mm_reference",
+        family="gemm",
+        mode="mm",
+        solution="torch",
+        format_signatures=frozenset({signature}),
+    )
+    prepared: dict[str, list] = {"scales": [], "weight": []}
+
+    def shuffled(weight, scales):
+        prepared["scales"].append(weight.shape)
+        return scales + 1
+
+    def decode_weight(weight, scales):
+        prepared["weight"].append(weight.shape)
+        return weight.clone()
+
+    monkeypatch.setattr(gemm_ops, "prepare_shuffled_mxfp8_weight_scales", shuffled)
+    monkeypatch.setattr(gemm_ops, "prepare_mxfp8_decode_weight", decode_weight)
+    seen: list[set[str]] = []
+
+    def candidate(**inputs):
+        seen.append(set(inputs))
+        extra = {k: inputs.pop(k, None) for k in ("shuffled_B_scales", "B_preshuffled")}
+        extra = {k: v for k, v in extra.items() if v is not None}
+        if "shuffled_B_scales" in extra:
+            assert torch.equal(extra["shuffled_B_scales"], inputs["B_scales"] + 1)
+        if "B_preshuffled" in extra:
+            assert torch.equal(
+                extra["B_preshuffled"].view(torch.uint8), inputs["B"].view(torch.uint8)
+            )
+        return torch_mm_fp8_blockscale(**inputs)
+
+    KernelRegistry.get().register(candidate_spec, candidate)
+    KernelRegistry.get().register(reference_spec, torch_mm_fp8_blockscale)
+    get_generator = gemm_generator.get_input_generator
+    monkeypatch.setattr(
+        gemm_generator,
+        "get_input_generator",
+        lambda *a, **kw: get_generator(*a, **dict(kw, device="cpu")),
+    )
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    result = KernelBenchmarkHarness(
+        FakeTimer(), platform_provider=lambda: mi350_platform
+    ).run(
+        _gemm_mm_request(
+            _mxfp8_parameters(
+                M=3,
+                N=128,
+                K=256,
+                block_size=[1, 32],
+                validation={"runs": 1},
+                weight_preparation="served",
+            ),
+            registration=kernel_name,
+        ),
+        measurement_blocks=3,
+    )
+    assert result.status is BenchmarkStatus.SUCCESS, result.to_dict()
+    assert result.parameters["weight_preparation"] == "served"
+    assert seen and all(
+        (
+            (keyword in names)
+            if keyword
+            else not (names & {"shuffled_B_scales", "B_preshuffled"})
+        )
+        for names in seen
+    )
+    if keyword == "shuffled_B_scales":
+        assert prepared["scales"] and not prepared["weight"]
+    elif keyword == "B_preshuffled":
+        assert prepared["weight"] and not prepared["scales"]
+    else:
+        assert not prepared["weight"] and not prepared["scales"]
+
+
+def test_mxfp8_mm_rejects_an_unknown_weight_preparation(mi350_platform):
+    request = _gemm_mm_request(
+        _mxfp8_parameters(M=3, N=128, K=256, weight_preparation="preshuffled")
+    )
+    with pytest.raises(BenchmarkCaseError, match="weight_preparation"):
+        gemm_generator.prepare_mxfp8_mm(request, mi350_platform)

@@ -792,11 +792,53 @@ def _mxfp8_config_alias(
         yield
 
 
+_MXFP8_WEIGHT_PREPARATIONS = ("canonical", "served")
+
+
+def served_mxfp8_weight_operands(
+    kernel_name: str, weight: torch.Tensor, weight_scales: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """The prepared weight operands a served dense layer hands ``mm`` for the
+    kernel it selected, as keyword arguments of that registration.
+
+    A 1x32 MXFP8 linear (``Fp8LinearMethod``) prepares, at load, the
+    shuffled weight scales (``prepare_shuffled_mxfp8_weight_scales``) and the
+    preshuffled decode weight (``prepare_mxfp8_decode_weight``) and passes
+    them as ``mm(shuffled_B_scales=..., decode_B=...)``; ``mm`` hands the
+    scales to ``gluon_mm_mxfp8_gfx950`` and the weight, as ``B_preshuffled``,
+    to ``gluon_mm_mxfp8_decode_gfx950``. A preparation that returns None
+    (another platform, a shape without a preshuffled config) is not passed,
+    as in serving. A tree without these preparations passes nothing.
+    """
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    operands: dict[str, torch.Tensor] = {}
+    if kernel_name == "gluon_mm_mxfp8_gfx950":
+        prepare = getattr(gemm_ops, "prepare_shuffled_mxfp8_weight_scales", None)
+        shuffled = None if prepare is None else prepare(weight, weight_scales)
+        if shuffled is not None:
+            operands["shuffled_B_scales"] = shuffled
+    elif kernel_name == "gluon_mm_mxfp8_decode_gfx950":
+        prepare = getattr(gemm_ops, "prepare_mxfp8_decode_weight", None)
+        decode_weight = None if prepare is None else prepare(weight, weight_scales)
+        if decode_weight is not None:
+            operands["B_preshuffled"] = decode_weight
+    return operands
+
+
 def prepare_mxfp8_mm(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
-    """Prepare canonical E4M3 GEMM with E8M0 K32 or FP32 block128 scales."""
+    """Prepare canonical E4M3 GEMM with E8M0 K32 or FP32 block128 scales.
+
+    ``weight_preparation`` (default ``"canonical"``: the canonical weight and
+    scales alone) set to ``"served"`` also passes the selected kernel the
+    prepared weight operands a served dense layer passes it
+    (``served_mxfp8_weight_operands``): on gfx950 the shuffled scales to the
+    large tile and the preshuffled weight to the decode kernel where it has
+    preshuffled configs. The reference reads the canonical operands.
+    """
     from tokenspeed_kernel.ops import gemm as gemm_ops
 
     allowed = {
@@ -810,12 +852,20 @@ def prepare_mxfp8_mm(
         "decode_configs_from",
         "decode_config",
         "large_tile_config",
+        "weight_preparation",
     }
     unknown = sorted(set(request.parameters) - allowed)
     if unknown:
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
             f"Unknown MXFP8 gemm.mm parameters: {', '.join(unknown)}",
+        )
+    weight_preparation = request.parameters.get("weight_preparation", "canonical")
+    if weight_preparation not in _MXFP8_WEIGHT_PREPARATIONS:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "MXFP8 gemm.mm weight_preparation must be one of "
+            + ", ".join(_MXFP8_WEIGHT_PREPARATIONS),
         )
 
     M = _positive_int(request.parameters.get("M"), "M")
@@ -869,6 +919,13 @@ def prepare_mxfp8_mm(
     forced = _parse_mxfp8_forced_config(request.parameters, M, block_size)
     if forced is not None:
         normalized_parameters[forced[0]] = list(forced[1])
+    if weight_preparation != "canonical":
+        if block_size != list(_MXFP8_BLOCK_SIZE):
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "MXFP8 gemm.mm weight_preparation 'served' needs block_size [1, 32]",
+            )
+        normalized_parameters["weight_preparation"] = weight_preparation
 
     @contextlib.contextmanager
     def alias() -> Iterator[None]:
@@ -981,6 +1038,12 @@ def prepare_mxfp8_mm(
         call_kwargs = dict(inputs)
         call_kwargs["B"] = B
         call_kwargs["out"] = out
+        if weight_preparation == "served":
+            call_kwargs.update(
+                served_mxfp8_weight_operands(
+                    kernel_spec.name, inputs["B"], inputs["B_scales"]
+                )
+            )
 
         def invoke() -> torch.Tensor:
             # The launch reads its tile config when called (eagerly and at
