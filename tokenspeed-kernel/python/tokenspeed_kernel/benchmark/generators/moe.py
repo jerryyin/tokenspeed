@@ -919,7 +919,7 @@ def prepare_topk(
     side stream before them and joins it after the top-k (one captured graph
     of two streams, as ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN`` orders a decode
     layer); ``topk_num_warps`` launches the Triton top-k on that many waves a
-    token (4: the launch before the dep8 token-time campaign's round 3) and
+    token (4: the earlier launch) and
     ``topk_priority`` at that wave priority (AMD s_setprio, 0-3).
     ``layers`` repeats the call that many times in one invocation, each
     repetition with its own logits, gate and side weights (a decode pass's
