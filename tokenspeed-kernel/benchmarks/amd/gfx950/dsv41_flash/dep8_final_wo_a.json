@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {"id": "dsv41_flash.dep8final.grouped_fp8_projection/wo_a-g8-m426-n1024-k4096", "comparison_epoch": 1, "definition": {"family": "gemm", "mode": "grouped_fp8_projection", "parameters": {"groups": 8, "M": 426, "N": 1024, "K": 4096, "quantize_output": true, "quantize_input": false}, "cold_cache": true, "seed": 10300}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.grouped_fp8_projection/wo_a-g8-m492-n1024-k4096", "comparison_epoch": 1, "definition": {"family": "gemm", "mode": "grouped_fp8_projection", "parameters": {"groups": 8, "M": 492, "N": 1024, "K": 4096, "quantize_output": true, "quantize_input": false}, "cold_cache": true, "seed": 10301}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.grouped_fp8_projection/wo_a-g8-m570-n1024-k4096", "comparison_epoch": 1, "definition": {"family": "gemm", "mode": "grouped_fp8_projection", "parameters": {"groups": 8, "M": 570, "N": 1024, "K": 4096, "quantize_output": true, "quantize_input": false}, "cold_cache": true, "seed": 10302}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.grouped_fp8_projection/wo_a-g8-m32768-n1024-k4096-eager", "comparison_epoch": 1, "definition": {"family": "gemm", "mode": "grouped_fp8_projection", "parameters": {"groups": 8, "M": 32768, "N": 1024, "K": 4096, "quantize_output": true, "quantize_input": false}, "timing_mode": "eager", "cold_cache": true, "seed": 10303}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}}
+  ]
+}

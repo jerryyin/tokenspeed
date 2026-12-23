@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "suite_id": "amd-gfx950-dsv41-dep8-main-decode-attention",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 decode-attention at the served shapes (r5-hours-h1), naming main's registrations and making main's served calls, each case checked against its reference where the generator has one. Written by dep8_served_cases.py.",
+  "environment": {
+    "vendor": "amd",
+    "arch": "9.5"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "cases": [],
+  "case_files": [
+    "gfx950/dsv41_flash/dep8_main_decode_attention.json"
+  ]
+}

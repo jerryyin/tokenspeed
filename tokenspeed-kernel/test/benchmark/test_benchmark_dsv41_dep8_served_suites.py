@@ -1,0 +1,263 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The DeepSeek V4.1 DEP8 served-shape suites (main-* and final-*): each is
+what dep8_served_cases.py writes, loads with load_suite, has a generator for
+every case and names registrations that resolve (the final build's own
+kernels on its tree only).
+
+The final-* tests also run on the final build's tree (a ``git archive`` of
+it with these suites, their case files, the maker and this file added): its
+loader, generators and registry then resolve every final case."""
+
+from __future__ import annotations
+
+import importlib.util
+import statistics
+from pathlib import Path
+
+import pytest
+from tokenspeed_kernel.benchmark.ci import load_suite
+from tokenspeed_kernel.benchmark.harness import (
+    _BENCHMARK_GENERATORS,
+    BenchmarkCaseError,
+    _load_builtin_generators,
+)
+
+_AMD = Path(__file__).parents[2] / "benchmarks" / "amd"
+_AREAS = (
+    "decode-attention",
+    "prefill-attention",
+    "decode-indexer",
+    "prefill-indexer",
+    "dense-gemm",
+    "mhc",
+    "wo-a",
+    "router",
+)
+# Expanded cases per suite (the final suites' include the reused dep8 files).
+_CASES = {
+    ("main", "decode-attention"): 32,
+    ("main", "prefill-attention"): 15,
+    ("main", "decode-indexer"): 21,
+    ("main", "prefill-indexer"): 15,
+    ("main", "dense-gemm"): 163,
+    ("main", "mhc"): 30,
+    ("main", "wo-a"): 20,
+    ("main", "router"): 28,
+    ("final", "decode-attention"): 16,
+    ("final", "prefill-attention"): 15,
+    ("final", "decode-indexer"): 36,
+    ("final", "prefill-indexer"): 15,
+    ("final", "dense-gemm"): 37 + 174,
+    ("final", "mhc"): 8 + 110,
+    ("final", "wo-a"): 4 + 18,
+    ("final", "router"): 8 + 24,
+}
+# Registrations only the DEP8 final build's tree carries.
+_FINAL_BUILD_ONLY = {
+    "gluon_dsv41_selected_attention_qo_rope_gfx950",
+    "gluon_dsv41_index_topk_walk32_gfx950",
+}
+# Case kinds the generators have no correctness reference for (the reason is
+# the generator's refusal): main's cache gathers and its standalone q norm.
+_UNCHECKED_MAIN = {
+    ("dsv41_cache_gather", None),
+    ("dsv41_rmsnorm_quantize_fp8_group32_swa_scatter", "q_norm"),
+}
+
+
+def _final_build_tree() -> bool:
+    """Whether this tree has the final build's kernels (the eight-wave
+    selected attention's FP8 switch)."""
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+    except ImportError:
+        return False
+    return hasattr(selected, "use_selected_fp8")
+
+
+def _maker():
+    path = _AMD / "gfx950" / "dsv41_flash" / "dep8_served_cases.py"
+    spec = importlib.util.spec_from_file_location("dep8_served_cases", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_dep8_served_files_are_what_the_maker_writes() -> None:
+    maker = _maker()
+    assert maker.main(["--check"]) == 0
+    assert len(maker.outputs()) == 32
+
+
+@pytest.mark.parametrize("side", ["main", "final"])
+@pytest.mark.parametrize("area", _AREAS)
+def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    if side == "main" and _final_build_tree():
+        pytest.skip("main's suites name main's registrations")
+    suite = load_suite(_AMD / f"gfx950-dsv41-dep8-{side}-{area}.json")
+    assert suite.suite_id == f"amd-gfx950-dsv41-dep8-{side}-{area}"
+    assert len(suite.cases) == _CASES[(side, area)]
+    _load_builtin_generators()
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    for case in suite.cases:
+        request = case.request
+        assert (request.family, request.mode) in _BENCHMARK_GENERATORS, case.id
+        name = request.registration
+        if name is not None:
+            if side == "final" and name in _FINAL_BUILD_ONLY:
+                resolved = registry.get_by_name(name) is not None
+                assert resolved == _final_build_tree(), name
+            else:
+                assert registry.get_by_name(name) is not None, (case.id, name)
+        if side == "main":
+            kind = (request.mode, request.parameters.get("part"))
+            has_reference = request.parameters.get("validation") is not None
+            assert has_reference != (kind in _UNCHECKED_MAIN), case.id
+            assert name is None or "walk32" not in name and "qo_rope" not in name
+
+
+def test_dep8_served_contexts_follow_the_served_distribution() -> None:
+    """The per-row contexts are the hour's decode-step quantiles: means near
+    173,158 and medians near 134,140 (r5-hours-h1)."""
+    maker = _maker()
+    for rows, contexts in maker.SERVED_CONTEXTS.items():
+        assert len(contexts) == rows and contexts == sorted(contexts)
+        assert abs(statistics.mean(contexts) - 173158) < 0.01 * 173158
+        assert abs(statistics.median(contexts) - 134140) < 0.01 * 134140
+    windows = maker.PREFILL_WINDOWS
+    for requests in (windows["p1"], windows["p2"]):
+        chunks = [int(item.split(":")[1]) for item in requests.split(",")]
+        assert sum(chunks) == 32400 and max(chunks) <= 8192
+
+
+def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
+    """Every final new case's shape has a main case of the same name, so the
+    two trees are timed at the same shapes (the reused files aside)."""
+    for area in _AREAS:
+        key = area.replace("-", "_")
+        main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
+        names = {case.id.split("/", 1)[1] for case in main.cases}
+        final = _maker().AREAS[area][0]("final")
+        for case in final.cases:
+            name = case["id"].split("/", 1)[1].removesuffix("-walk32")
+            if area == "decode-attention" and name.startswith("writer-"):
+                continue
+            assert name in names, (key, name)
+
+
+class _Selected(Exception):
+    """Raised in place of kernel selection: the case passed every check its
+    generator makes before it selects."""
+
+
+@pytest.mark.parametrize("side", ["main", "final"])
+@pytest.mark.parametrize("area", _AREAS)
+def test_dep8_served_cases_pass_their_generators_checks(
+    monkeypatch: pytest.MonkeyPatch, side: str, area: str
+) -> None:
+    """Each case reaches kernel selection (or the device) in its generator:
+    no parameter is refused as invalid, unknown or not applicable before it.
+    On the final build's tree this runs the final build's generators."""
+    if side == "main" and _final_build_tree():
+        pytest.skip("main's suites run main's generators")
+    from tokenspeed_kernel.benchmark import harness
+    from tokenspeed_kernel.benchmark.generators import (
+        dsv41,
+        gemm,
+        moe,
+        quantization,
+        residual,
+    )
+
+    def selected(*_args, **_kwargs):
+        raise _Selected
+
+    for module in (dsv41, gemm, moe, quantization, residual):
+        monkeypatch.setattr(module, "load_builtin_kernels", lambda: None, raising=False)
+    monkeypatch.setattr(dsv41, "_select", selected)
+    monkeypatch.setattr(gemm, "_select_registration", selected)
+    monkeypatch.setattr(moe, "_selected_spec", selected)
+    monkeypatch.setattr(quantization, "select_kernel", selected)
+    monkeypatch.setattr(residual, "select_kernel", selected)
+    harness._load_builtin_generators()
+    suite = load_suite(_AMD / f"gfx950-dsv41-dep8-{side}-{area}.json")
+    for case in suite.cases:
+        request = case.request
+        generator = harness._BENCHMARK_GENERATORS[(request.family, request.mode)]
+        with pytest.raises((_Selected, RuntimeError)) as caught:
+            generator(request, None)
+        assert not isinstance(caught.value, BenchmarkCaseError), (
+            case.id,
+            caught.value,
+        )
+        if not isinstance(caught.value, _Selected):
+            # A generator that allocates before it selects reached the device.
+            assert "GPU" in str(caught.value) or "CUDA" in str(caught.value), (
+                case.id,
+                caught.value,
+            )
+
+
+def test_main_served_calls_match_this_trees_kernel_signatures() -> None:
+    """The calls the main-* cases make take the arguments the generators pass:
+    the decode kernel's B_preshuffled and the large tile's shuffled_B_scales,
+    the rope op's query table, the fused writer's thirteen arguments, the
+    prefill op, the shifted mHC join and its prepared mixer."""
+    if _final_build_tree():
+        pytest.skip("main's calls on main's kernels")
+    import inspect
+
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops import residual as residual_ops
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+
+    def parameters(name: str) -> list[str]:
+        assert registry.get_by_name(name) is not None, name
+        return list(inspect.signature(registry.get_impl(name)).parameters)
+
+    assert "B_preshuffled" in parameters("gluon_mm_mxfp8_decode_gfx950")
+    assert "shuffled_B_scales" in parameters("gluon_mm_mxfp8_gfx950")
+    assert parameters("gluon_dsv41_selected_attention_rope_gfx950")[-1] == (
+        "query_cos_sin"
+    )
+    assert (
+        len(parameters("triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter")) == 13
+    )
+    assert len(parameters("gluon_dsv41_selected_prefill_attention_rope_gfx950")) == 12
+    for function in (
+        gemm_ops.prepare_mxfp8_decode_weight,
+        gemm_ops.prepare_shuffled_mxfp8_weight_scales,
+        dsv41.selected_prefill_attention_rope,
+        dsv41.new_index_metadata,
+        residual_ops.prepare_mhc_shifted_weight,
+        residual_ops.try_mhc_shifted_post_pre_norm,
+        residual_ops.try_mhc_shifted_post_pre_norm_quantize_fp8,
+    ):
+        assert callable(function)
+    assert "request_indices" in inspect.signature(dsv41.new_index_metadata).parameters

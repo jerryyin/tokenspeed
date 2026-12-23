@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "common_parameters": {"model_profile": "dsv41_flash_tp4", "num_experts": 384, "topk": 6, "router_logits_dtype": "float32", "routed_scaling_factor": 1.5, "normalize_topk_weights": true},
+  "cases": [
+    {"id": "dsv41_flash.dep8final.topk/topk-m426", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 426, "score_function": "sqrt_softplus"}, "cold_cache": true, "seed": 10500}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/gate-topk-m426", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 426, "score_function": "sqrt_softplus", "gate": true}, "cold_cache": true, "seed": 10501}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/topk-m492", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 492, "score_function": "sqrt_softplus"}, "cold_cache": true, "seed": 10502}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/gate-topk-m492", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 492, "score_function": "sqrt_softplus", "gate": true}, "cold_cache": true, "seed": 10503}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/topk-m570", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 570, "score_function": "sqrt_softplus"}, "cold_cache": true, "seed": 10504}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/gate-topk-m570", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 570, "score_function": "sqrt_softplus", "gate": true}, "cold_cache": true, "seed": 10505}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/topk-m32768-eager", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 32768, "score_function": "sqrt_softplus"}, "timing_mode": "eager", "cold_cache": true, "seed": 10506}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}},
+    {"id": "dsv41_flash.dep8final.topk/gate-topk-m32768-eager", "comparison_epoch": 1, "definition": {"family": "moe", "mode": "topk", "parameters": {"tokens": 32768, "score_function": "sqrt_softplus", "gate": true}, "timing_mode": "eager", "cold_cache": true, "seed": 10507}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}}
+  ]
+}

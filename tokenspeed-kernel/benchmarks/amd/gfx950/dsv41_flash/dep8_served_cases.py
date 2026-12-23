@@ -1,0 +1,639 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Write the DeepSeek V4.1 Flash DEP8 C=1024 served-shape suites.
+
+Two sets of suites time each kernel area at the shapes DEP8 (attention DP 8,
+experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
+
+- ``gfx950-dsv41-dep8-main-<area>.json`` (case files
+  ``gfx950/dsv41_flash/dep8_main_<area>.json``) name main's registrations and
+  make main's served calls (main's decode attention with the query's RoPE in
+  its prologue and the fused q-norm SWA writer, the indexer with request
+  metadata for the grouped scorer, the prefill op, the prepared MXFP8
+  weights, the shifted mHC join, the BF16 wo_a and its quantize, the router
+  GEMM and top-k), each case with a correctness check (``validation``) where
+  the generator has a reference.
+- ``gfx950-dsv41-dep8-final-<area>.json`` time the DEP8 final build's
+  versions (the FP8 eight-wave decode attention on E4M3 rows, walk32, the
+  FP8 prefill, the T2 grouped FP8 wo_a, the T6 seam, its router) with the
+  parameters the final build's own generators read, for the final build's
+  tree and, later, for the ports of those kernels onto main. Where the final
+  build's own ``dep8_*`` case files already sit at the served rows (dense
+  GEMM, mHC, wo_a, router) its suite reuses them and adds the served rows
+  below; its DSV4.1 attention and indexer generators refuse ``validation``,
+  so those cases carry none.
+
+The served shapes (the C=1024 campaign's final hour ``r5-hours-h1``):
+decode-only rows a rank p10/p50/p90 46/74/86, 6 query rows each (DSpark), the
+graph each rank replays at the DP maximum, 71/82/95 rows; 72 decode rows
+riding along in a prompt-carrying step; per-row contexts drawn from the
+hour's decode-step distribution (below); top-k 512; window-only, ratio-1 and
+ratio-2 attention layers; prompt-carrying ranks of about 32,400 prompt tokens
+in chunks of at most 8,192 tokens after cached prefixes p25/p50/p75/p90/p99
+24,832/67,328/133,376/238,080/597,760; decode GEMM rows graph rows x 6
+(426/492/570) and the 32,768-token step budget.
+
+Run ``python3 dep8_served_cases.py`` to write the files (into
+``tokenspeed-kernel/benchmarks/amd`` beside this directory), ``--check`` to
+compare them with what it writes, ``--final-generators DIR`` to check that
+every parameter of the final suites' new cases is one the final build's
+generators (``DIR``: its ``tokenspeed_kernel/benchmark/generators``) read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+AMD = Path(__file__).resolve().parents[2]
+CASE_DIR = "gfx950/dsv41_flash"
+
+# Per-row contexts: weighted quantiles at (k + 0.5) / N of r5-hours-h1's
+# decode steps (each request's decode steps spread evenly over its prompt ..
+# prompt + output, weighted by its output tokens: 112,781 requests, mean
+# 173,158, P50 134,140, P90 375,883), N the rows of the case, by the toolkit's
+# `tokenspeed/serving/e2e_decompose.py --decode-contexts
+# r5-hours-h1/aiperf/profile_export.jsonl --decode-context-quantiles N`.
+SERVED_CONTEXTS = {
+    46: [3109, 3652, 4499, 27203, 35680, 42621, 48434, 54308, 59813, 65025, 70166, 74930, 79947, 85144, 89807, 94455, 99421, 104215, 109414, 114545, 119756, 125688, 131430, 136698, 141792, 147537, 153433, 159309, 165339, 171579, 177876, 185540, 193005, 201610, 211882, 223409, 236227, 252032, 271389, 295274, 338571, 379800, 438656, 508242, 585680, 727756],
+    72: [3011, 3356, 3707, 4126, 8888, 27327, 32801, 37713, 42130, 45837, 49683, 53431, 57054, 60456, 63884, 67124, 70383, 73467, 76598, 79742, 83017, 86309, 89233, 92126, 95248, 98439, 101541, 104569, 107826, 111116, 114478, 117782, 121335, 125143, 128714, 132447, 135748, 138983, 142295, 145941, 149727, 153515, 157209, 161094, 164904, 168756, 172913, 176875, 181325, 186544, 191211, 196221, 202017, 208739, 215206, 222909, 230785, 239667, 249853, 261972, 274439, 289128, 311388, 341059, 368172, 397226, 437804, 484725, 524605, 577090, 654741, 770399],
+    74: [3006, 3342, 3683, 4074, 7477, 26733, 31367, 36777, 41078, 44949, 48597, 52333, 55825, 59235, 62554, 65741, 68982, 72037, 74930, 78105, 81203, 84423, 87466, 90273, 93129, 96264, 99284, 102326, 105287, 108550, 111689, 114945, 118176, 121706, 125388, 128862, 132494, 135702, 138860, 142067, 145571, 149297, 152947, 156588, 160316, 163999, 167736, 171760, 175666, 179680, 184701, 189378, 194048, 199298, 205734, 211882, 218523, 226585, 234210, 243385, 253749, 266239, 278692, 294421, 318838, 346871, 373476, 403727, 444537, 489271, 528447, 580756, 657977, 772150],
+    86: [2956, 3272, 3562, 3867, 4322, 10145, 27044, 31079, 36016, 39747, 43332, 46313, 49547, 52734, 55745, 58688, 61545, 64338, 67089, 69838, 72439, 74930, 77691, 80295, 83055, 85821, 88334, 90765, 93199, 95887, 98545, 101160, 103661, 106323, 109167, 111843, 114653, 117443, 120258, 123535, 126585, 129641, 132740, 135484, 138215, 140888, 143781, 146968, 150106, 153295, 156428, 159605, 162831, 166032, 169276, 172774, 176116, 179571, 183863, 188041, 191952, 196153, 200928, 206649, 211882, 217581, 224296, 230870, 238269, 246383, 255696, 266542, 277117, 289734, 308078, 333772, 355791, 377902, 405114, 440261, 481031, 514354, 549850, 605759, 674354, 781270],
+}  # fmt: skip
+# The rank-mean context's p50 (r5-hours-h1's avg_seq_len, time-weighted): the
+# one context of a uniform case.
+UNIFORM_CONTEXT = 173948
+# Decode-only rows a rank and the graph rows every rank replays (DP max):
+# p50, p90, p10; and the decode rows riding along a prompt-carrying step.
+DECODE_ROWS = (("p50", 74, 82), ("p90", 86, 95), ("p10", 46, 71))
+MIX_DECODE_ROWS = 72
+Q_LEN = 6
+RATIOS = (0, 1, 2)
+DSV41_COMMON = {
+    "model_profile": "dsv41_flash_tp4",
+    "local_heads": 64,
+    "swa_window": 128,
+    "index_topk": 512,
+    "index_heads": 32,
+    "candidate_block_size": 8,
+    "candidate_topk_blocks": 2048,
+}
+# A prompt-carrying rank's prefill batches ("PREFIX:TOKENS", in order): P1 the
+# largest rank (~32,400 tokens) as four capped chunks after the chunk-start
+# quartiles and p90; P2 the same budget as six chunks (the median request
+# count) mixing capped chunks with short tails, one after the p99 prefix; P3
+# the p99 prefix's chunk alone.
+PREFILL_WINDOWS = {
+    "p1": "24832:8192,67328:8192,133376:8192,238080:7824",
+    "p2": "67328:8192,24832:8192,133376:8192,0:3000,238080:2500,597760:2324",
+    "p3": "597760:8192",
+}
+PREFILL_CHUNK_STARTS = (24832, 67328, 133376, 238080, 597760)
+PREFILL_CHUNK = 8192
+# Decode GEMM rows: graph rows x 6 at p10/p50/p90; the prompt-carrying step's
+# largest rank: the 32,768-token budget.
+DECODE_M = (426, 492, 570)
+MIX_M = 32768
+# The final build's dep8_dense.json rows (reused there; main times the same).
+F_DENSE_DECODE_M = (320, 375, 384, 420, 450, 500, 504, 576, 600, 672, 768)
+F_DENSE_MIX_M = (22408, 31083)
+PROJECTIONS = (
+    ("wq_a_wkv", 1792, 5120, True),
+    ("wq_b", 32768, 1280, True),
+    ("idx_wq_b", 4096, 1280, True),
+    ("wo_b", 5120, 8192, True),
+    ("shared_gate_up", 4608, 5120, True),
+    ("shared_down", 5120, 2304, True),
+    ("engram_wkv", 25600, 6144, False),
+    ("dspark_context_wkv", 1536, 5120, False),
+    ("dspark_main_proj", 5120, 15360, False),
+)
+MHC_DECODE_M = (384, 426, 450, 492, 504, 570, 592, 600, 768)
+MHC_MIX_M = (2048, 4096, 8192, 16384, 22408, 32768)
+WO_A_DECODE_M = (384, 426, 450, 492, 504, 570, 600)
+WO_A_MIX_M = (22408, 31083, 32768)
+ROUTER_M = (64, 128, 256, 384, 426, 450, 492, 504, 570, 600, 768, 1024)
+ROUTER_MIX_M = (22408, 32768)
+# The served arena's SWA page stride (the final build's dep8_decode.json
+# writer cases): V4.1 rows and E4M3 rows.
+SWA_PAGE_STRIDE = {"v41": 1612800, "e4m3": 1515520}
+TIMER = {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30,
+}
+POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
+VALIDATE = {"runs": 1}
+
+
+class Cases:
+    """One case file's cases, ids unique, seeds assigned in order."""
+
+    def __init__(self, prefix: str, seed: int, common: dict | None = None):
+        self.prefix = prefix
+        self.seed = seed
+        self.common = common
+        self.cases: list[dict] = []
+
+    def add(self, family, mode, name, parameters, registration=None, timing=None):
+        definition = {"family": family, "mode": mode, "parameters": parameters}
+        if registration is not None:
+            definition["registration"] = registration
+        if timing is not None:
+            definition["timing_mode"] = timing
+        definition["cold_cache"] = True
+        definition["seed"] = self.seed + len(self.cases)
+        self.cases.append(
+            {
+                "id": f"{self.prefix}.{mode}/{name}",
+                "comparison_epoch": 1,
+                "definition": definition,
+                "policy": POLICY,
+            }
+        )
+
+    def text(self) -> str:
+        head = {"schema_version": 1}
+        if self.common is not None:
+            head["common_parameters"] = self.common
+        lines = ["{", '  "schema_version": 1,']
+        if self.common is not None:
+            lines.append('  "common_parameters": ' + json.dumps(self.common) + ",")
+        lines.append('  "cases": [')
+        body = [f"    {json.dumps(case)}" for case in self.cases]
+        lines.append(",\n".join(body))
+        lines += ["  ]", "}"]
+        return "\n".join(lines) + "\n"
+
+
+def suite_text(area: str, side: str, description: str, case_files) -> str:
+    suite = {
+        "schema_version": 1,
+        "suite_id": f"amd-gfx950-dsv41-dep8-{side}-{area}",
+        "description": description,
+        "environment": {"vendor": "amd", "arch": "9.5"},
+        "timer": TIMER,
+        "min_regression_absolute_us": 1.0,
+        "cases": [],
+        "case_files": [f"{CASE_DIR}/{name}.json" for name in case_files],
+    }
+    return json.dumps(suite, indent=2) + "\n"
+
+
+def contexts(rows: int) -> str:
+    return ",".join(str(c) for c in SERVED_CONTEXTS[rows])
+
+
+def ratio_name(ratio: int) -> str:
+    return "swa" if ratio == 0 else f"csa{ratio}"
+
+
+# ----------------------------------------------------------------- areas
+
+
+def decode_attention(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 9100, DSV41_COMMON)
+    main = side == "main"
+    rows = [(n, b, g) for n, b, g in DECODE_ROWS] + [("mix", MIX_DECODE_ROWS, None)]
+    for name, batch, graph in rows:
+        context_modes = (("served", {"context_lengths": contexts(batch)}),) * main
+        context_modes += (("uniform", {"context_length": UNIFORM_CONTEXT}),)
+        for ratio in RATIOS:
+            for ctx_name, ctx in context_modes:
+                shape = {"batch": batch, "q_len_per_req": Q_LEN, **ctx}
+                if graph is not None:
+                    shape["graph_batch"] = graph
+                label = (
+                    f"{name}-b{batch}-"
+                    + (f"g{graph}-" if graph else "eager-")
+                    + f"{ratio_name(ratio)}-{ctx_name}"
+                )
+                timing = None if graph else "eager"
+                if main:
+                    cases.add(
+                        "attention", "dsv41_selected_attention", label,
+                        {**shape, "compress_ratio": ratio, "output_rope": True,
+                         "query_rope": "prologue", "validation": VALIDATE},
+                        "gluon_dsv41_selected_attention_rope_gfx950", timing,
+                    )  # fmt: skip
+                else:
+                    cases.add(
+                        "attention", "dsv41_selected_attention", label,
+                        {**shape, "compress_ratio": ratio, "output_rope": True,
+                         "query_rope": "fused", "selected_kernel": "fp8",
+                         "fp8_early_loads": True, "fp8_branch_dma": False,
+                         "cache_format": "e4m3"},
+                        "gluon_dsv41_selected_attention_qo_rope_gfx950", timing,
+                    )  # fmt: skip
+        launched = (graph or batch) * Q_LEN
+        live = batch * Q_LEN
+        label = f"{name}-rows{launched}-live{live}"
+        timing = None if graph else "eager"
+        if main:
+            cases.add(
+                "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+                f"writer-{label}",
+                {"rows": launched, "live_rows": live,
+                 "page_stride": SWA_PAGE_STRIDE["v41"], "validation": VALIDATE},
+                "triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter", timing,
+            )  # fmt: skip
+            cases.add(
+                "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+                f"q-norm-{label}",
+                {"rows": launched, "live_rows": live, "part": "q_norm"},
+                "triton_rmsnorm_fp8_group32_ue8m0", timing,
+            )  # fmt: skip
+        else:
+            cases.add(
+                "attention", "dsv41_cache_insert", f"writer-{label}",
+                {"writer": "swa", "rows": live, "cache_format": "e4m3",
+                 "page_stride": SWA_PAGE_STRIDE["e4m3"]},
+                "triton_dsv41_swa_rope_scatter", timing,
+            )  # fmt: skip
+    return cases
+
+
+def prefill_attention(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 9300, DSV41_COMMON)
+    main = side == "main"
+    for window, requests in PREFILL_WINDOWS.items():
+        for ratio in RATIOS:
+            label = f"{window}-{ratio_name(ratio)}"
+            if main:
+                cases.add(
+                    "attention", "dsv41_dense_prefill", label,
+                    {"requests": requests, "compress_ratio": ratio,
+                     "kv_dtype": "bf16", "selection": "shared",
+                     "qo_rope": "op_mixed", "validation": VALIDATE},
+                    "gluon_dsv41_selected_prefill_attention_rope_gfx950", "eager",
+                )  # fmt: skip
+            else:
+                cases.add(
+                    "attention", "dsv41_dense_prefill", label,
+                    {"requests": requests, "compress_ratio": ratio,
+                     "kv_dtype": "fp8", "selection": "shared", "qo_rope": "fused"},
+                    "gluon_dsv41_selected_attention_qo_rope_gfx950", "eager",
+                )  # fmt: skip
+        for ratio in (1, 2):
+            gather = (
+                {"out_dtype": "bf16"} if main
+                else {"out_dtype": "fp8", "cache_format": "e4m3"}
+            )  # fmt: skip
+            cases.add(
+                "attention", "dsv41_cache_gather",
+                f"history-{window}-{ratio_name(ratio)}",
+                {"requests": requests, "compress_ratio": ratio, **gather},
+                "triton_dsv41_cache_gather", "eager",
+            )  # fmt: skip
+    return cases
+
+
+def _index_kinds():
+    return (
+        ("full", 2, "full", 8192),
+        ("full-candidates", 1, "full_candidates", 16384),
+        ("reindex", 1, "reindex", 16384),
+    )
+
+
+def decode_indexer(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 9500, DSV41_COMMON)
+    main = side == "main"
+    registrations = (
+        (("", "gluon_dsv41_index_topk_gfx950"),)
+        if main
+        else (
+            ("", "gluon_dsv41_index_topk_gfx950"),
+            ("-walk32", "gluon_dsv41_index_topk_walk32_gfx950"),
+        )
+    )
+    for name, batch, _graph in DECODE_ROWS:
+        for ctx_name, ctx in (
+            ("served", {"context_lengths": contexts(batch)}),
+            ("uniform", {"context_length": UNIFORM_CONTEXT}),
+        ):
+            for kind, ratio, selection, table_pages in _index_kinds():
+                for suffix, registration in registrations:
+                    parameters = {
+                        "batch": batch, "q_len_per_req": Q_LEN, **ctx,
+                        "compress_ratio": ratio, "selection": selection,
+                        "table_pages": table_pages, "query_chunk_size": 256,
+                    }  # fmt: skip
+                    if main:
+                        parameters["request_metadata"] = True
+                        parameters["validation"] = VALIDATE
+                    cases.add(
+                        "attention", "dsv41_index_topk",
+                        f"decode-{kind}-{ratio_name(ratio)}-{name}-b{batch}-"
+                        f"t{Q_LEN}-{ctx_name}{suffix}",
+                        parameters, registration,
+                    )  # fmt: skip
+    if main:
+        # The p50 rows without the request metadata: every row scored alone.
+        for kind, ratio, selection, table_pages in _index_kinds():
+            cases.add(
+                "attention", "dsv41_index_topk",
+                f"decode-{kind}-{ratio_name(ratio)}-p50-b74-t6-served-ungrouped",
+                {"batch": 74, "q_len_per_req": Q_LEN,
+                 "context_lengths": contexts(74), "compress_ratio": ratio,
+                 "selection": selection, "table_pages": table_pages,
+                 "query_chunk_size": 256, "validation": VALIDATE},
+                "gluon_dsv41_index_topk_gfx950",
+            )  # fmt: skip
+    return cases
+
+
+def prefill_indexer(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 9700, DSV41_COMMON)
+    main = side == "main"
+    for start in PREFILL_CHUNK_STARTS:
+        context = start + PREFILL_CHUNK
+        for kind, ratio, selection, _ in _index_kinds():
+            parameters = {
+                "batch": 1, "q_len_per_req": PREFILL_CHUNK,
+                "context_lengths": str(context), "compress_ratio": ratio,
+                "selection": selection,
+                "table_pages": -(-(context // ratio) // 64),
+                "query_chunk_size": PREFILL_CHUNK, "shared_table": True,
+            }  # fmt: skip
+            if main:
+                parameters["validation"] = {"runs": 1, "query_rows": 64}
+            cases.add(
+                "attention", "dsv41_index_topk",
+                f"prefill-{kind}-{ratio_name(ratio)}-c{PREFILL_CHUNK}-s{start}",
+                parameters, "gluon_dsv41_index_topk_gfx950", "eager",
+            )  # fmt: skip
+    return cases
+
+
+def dense_gemm(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 9900)
+    main = side == "main"
+    for name, n, k, mix in PROJECTIONS:
+        rows = [(m, None) for m in DECODE_M] + ([(MIX_M, "eager")] if mix else [])
+        if main:
+            rows = [(m, None) for m in F_DENSE_DECODE_M] + rows
+            rows += [(m, None) for m in F_DENSE_MIX_M] if mix else []
+        for m, timing in sorted(rows):
+            parameters = {
+                "M": m, "N": n, "K": k, "quant": "mxfp8",
+                "block_size": [[1, 32]], "out_dtype": "bfloat16",
+                "validation": VALIDATE,
+            }  # fmt: skip
+            if main:
+                parameters["weight_preparation"] = "served"
+            cases.add(
+                "gemm", "mm",
+                f"{name}-m{m}-n{n}-k{k}-mxfp8" + ("-eager" if timing else ""),
+                parameters, None, timing,
+            )  # fmt: skip
+    router = [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+    if main:
+        router = [(m, None) for m in (48, 64) + F_DENSE_DECODE_M + F_DENSE_MIX_M]
+        router += [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+    for m, timing in sorted(router):
+        cases.add(
+            "gemm", "dsv4_linear_fp32",
+            f"router-m{m}-n384-k5120" + ("-eager" if timing else ""),
+            {"M": m, "N": 384, "K": 5120, "dtype": "bfloat16",
+             "validation": VALIDATE},
+            None, timing,
+        )  # fmt: skip
+    return cases
+
+
+MHC_COMMON = {
+    "model_profile": "dsv41_flash_tp4",
+    "hc_mult": 4,
+    "hidden_size": 5120,
+    "dtype": "bfloat16",
+    "sinkhorn_iters": 20,
+    "rms_eps": 1e-20,
+    "hc_eps": 1e-06,
+}
+
+
+def mhc(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 10100, MHC_COMMON)
+    main = side == "main"
+    rows = [(m, None) for m in MHC_DECODE_M] + [(m, "eager") for m in MHC_MIX_M]
+    if not main:
+        # dep8_mhc_seam.json (reused) holds the rows it already times.
+        rows = [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+    for consumer in ("attention", "ffn"):
+        for m, timing in rows:
+            parameters = {"tokens": m, "consumer": consumer, "repeats": 1}
+            if main:
+                # main's shifted join serves these rows but 1,537-4,095
+                # (the unfused seam there).
+                if not 1536 < m < 4096:
+                    parameters["seam"] = "shifted"
+            else:
+                parameters["fused_input"] = True
+            parameters["validation"] = VALIDATE
+            cases.add(
+                "residual", "mhc_seam",
+                f"{consumer}-t{m}" + ("-eager" if timing else ""),
+                parameters, None, timing,
+            )  # fmt: skip
+    return cases
+
+
+def wo_a(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 10300)
+    main = side == "main"
+    rows = [(m, None) for m in WO_A_DECODE_M] + [(m, "eager") for m in WO_A_MIX_M]
+    if not main:
+        # dep8_wo_a_fp8.json (reused) holds 384/450/504/600 and 22,408/31,083.
+        rows = [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+    for m, timing in rows:
+        suffix = "-eager" if timing else ""
+        if main:
+            cases.add(
+                "gemm", "grouped_bf16_projection",
+                f"wo_a-g8-m{m}-n1024-k4096{suffix}",
+                {"groups": 8, "M": m, "N": 1024, "K": 4096,
+                 "x_token_stride": 32768, "dtype": "bfloat16",
+                 "form": "registered", "quantize_output": False,
+                 "validation": VALIDATE},
+                None, timing,
+            )  # fmt: skip
+            cases.add(
+                "quantization", "fp8_with_scale",
+                f"wo_b_input-m{m}-k8192{suffix}",
+                {"M": m, "K": 8192, "granularity": "token_group",
+                 "group_size": 32, "scale_encoding": "ue8m0",
+                 "dtype": "bfloat16", "validation": VALIDATE},
+                None, timing,
+            )  # fmt: skip
+        else:
+            # T2: the attention writes wo_a's E4M3 input; one grouped FP8
+            # launch quantizes wo_b's input in its epilogue.
+            cases.add(
+                "gemm", "grouped_fp8_projection",
+                f"wo_a-g8-m{m}-n1024-k4096{suffix}",
+                {"groups": 8, "M": m, "N": 1024, "K": 4096,
+                 "quantize_output": True, "quantize_input": False},
+                None, timing,
+            )  # fmt: skip
+    return cases
+
+
+ROUTER_COMMON = {
+    "model_profile": "dsv41_flash_tp4",
+    "num_experts": 384,
+    "topk": 6,
+    "router_logits_dtype": "float32",
+    "routed_scaling_factor": 1.5,
+    "normalize_topk_weights": True,
+}
+
+
+def router(side: str) -> Cases:
+    cases = Cases(f"dsv41_flash.dep8{side}", 10500, ROUTER_COMMON)
+    main = side == "main"
+    rows = [(m, None) for m in ROUTER_M] + [(m, "eager") for m in ROUTER_MIX_M]
+    if not main:
+        # dep8_router.json (reused) holds its rows; the served ones it lacks.
+        rows = [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+    for m, timing in rows:
+        suffix = "-eager" if timing else ""
+        for gate in (False, True):
+            parameters = {"tokens": m, "score_function": "sqrt_softplus"}
+            if gate:
+                parameters["gate"] = True
+            if main:
+                parameters["validation"] = VALIDATE
+            cases.add(
+                "moe", "topk",
+                ("gate-topk" if gate else "topk") + f"-m{m}{suffix}",
+                parameters, None, timing,
+            )  # fmt: skip
+    return cases
+
+
+AREAS = {
+    "decode-attention": (decode_attention, ()),
+    "prefill-attention": (prefill_attention, ()),
+    "decode-indexer": (decode_indexer, ()),
+    "prefill-indexer": (prefill_indexer, ()),
+    "dense-gemm": (dense_gemm, ("dep8_dense",)),
+    "mhc": (mhc, ("dep8_mhc_seam",)),
+    "wo-a": (wo_a, ("dep8_wo_a_fp8",)),
+    "router": (router, ("dep8_router",)),
+}
+DESCRIPTIONS = {
+    "main": (
+        "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes "
+        "(r5-hours-h1), naming main's registrations and making main's served "
+        "calls, each case checked against its reference where the generator "
+        "has one. Written by dep8_served_cases.py."
+    ),
+    "final": (
+        "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes "
+        "(r5-hours-h1) for the DEP8 final build's tree "
+        "(5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) and, later, for the "
+        "ports of its kernels onto main: the final build's registrations, "
+        "with only parameters its generators read{reuse}. Written by "
+        "dep8_served_cases.py."
+    ),
+}
+
+
+def outputs() -> dict[str, str]:
+    """Every file this writes, by path relative to benchmarks/amd."""
+    files = {}
+    for area, (make, reused) in AREAS.items():
+        key = area.replace("-", "_")
+        for side in ("main", "final"):
+            name = f"dep8_{side}_{key}"
+            files[f"{CASE_DIR}/{name}.json"] = make(side).text()
+            case_files = (name,) + (reused if side == "final" else ())
+            reuse = (
+                "; it reuses the final build's own " + ", ".join(reused)
+                if side == "final" and reused
+                else ""
+            )
+            files[f"gfx950-dsv41-dep8-{side}-{area}.json"] = suite_text(
+                area,
+                side,
+                DESCRIPTIONS[side].format(area=area, reuse=reuse),
+                case_files,
+            )
+    return files
+
+
+def parameter_names(text: str) -> set[str]:
+    names = set()
+    case_file = json.loads(text)
+    names |= set(case_file.get("common_parameters", {}))
+    for case in case_file["cases"]:
+        names |= set(case["definition"]["parameters"])
+    return names
+
+
+def check_final_parameters(generators: Path) -> list[str]:
+    """Parameters of the final suites' new cases that no file of the final
+    build's generators quotes (``"name"``): each would be a parameter its
+    generator does not read."""
+    source = "\n".join(p.read_text() for p in sorted(generators.glob("*.py")))
+    missing = []
+    for path, text in outputs().items():
+        if "/dep8_final_" not in path:
+            continue
+        for name in sorted(parameter_names(text)):
+            if f'"{name}"' not in source:
+                missing.append(f"{path}: {name}")
+    return missing
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--check", action="store_true", help="compare, write nothing")
+    parser.add_argument(
+        "--final-generators",
+        type=Path,
+        help="the final build's tokenspeed_kernel/benchmark/generators directory",
+    )
+    args = parser.parse_args(argv)
+    if args.final_generators is not None:
+        missing = check_final_parameters(args.final_generators)
+        for line in missing:
+            print(f"not read by the final build's generators: {line}")
+        print(f"final parameters checked: {len(missing)} not read")
+        return 1 if missing else 0
+    stale = []
+    for relative, text in outputs().items():
+        path = AMD / relative
+        if args.check:
+            if not path.is_file() or path.read_text() != text:
+                stale.append(relative)
+        else:
+            path.write_text(text)
+    for relative in stale:
+        print(f"differs from dep8_served_cases.py: {relative}")
+    return 1 if stale else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
