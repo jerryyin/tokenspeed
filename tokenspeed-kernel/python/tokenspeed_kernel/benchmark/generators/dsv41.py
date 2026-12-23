@@ -341,36 +341,32 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
-_SELECTED_KERNELS = ("default", "waves", "persistent", "fp8")
+_SELECTED_KERNELS = ("default", "waves", "fp8")
 
 
 def _with_selected_waves(
     registration: str,
     invoke,
-    persistent: bool = False,
-    max_pieces=None,
     fp8: bool = False,
     fp8_early_loads: bool = False,
     fp8_branch_dma: bool = False,
 ):
     """``invoke`` with the gfx950 selected attention's eight-wave kernel on
-    (and, with ``persistent``, its persistent work-list mode, the last
-    round's rows split into at most ``max_pieces`` key ranges; with ``fp8``,
-    its FP8 operand mode, with its opt-in early loads and branch-chosen tile
-    DMAs as ``fp8_early_loads`` and ``fp8_branch_dma`` say).
+    (and, with ``fp8``, its FP8 operand mode, with its opt-in early loads and
+    branch-chosen tile DMAs as ``fp8_early_loads`` and ``fp8_branch_dma``
+    say).
 
     Only the gfx950 registrations have that kernel; any other registration is
     not applicable. The switches are held while the call launches, so an
     eager warmup and a graph capture both record the chosen kernel.
     """
-    kind = "persistent" if persistent else "fp8" if fp8 else "waves"
+    kind = "fp8" if fp8 else "waves"
     if not registration.endswith("_gfx950"):
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
             f"selected_kernel '{kind}' needs a gfx950 registration, not {registration}",
         )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
-        use_selected_persistent,
         use_selected_waves,
     )
 
@@ -386,9 +382,9 @@ def _with_selected_waves(
             )
 
             def invoke_fp8_steps() -> object:
-                with use_selected_waves(True), use_selected_persistent(
-                    False
-                ), use_selected_fp8(True), use_selected_fp8_early_loads(
+                with use_selected_waves(True), use_selected_fp8(
+                    True
+                ), use_selected_fp8_early_loads(
                     fp8_early_loads
                 ), use_selected_fp8_branch_dma(
                     fp8_branch_dma
@@ -398,15 +394,13 @@ def _with_selected_waves(
             return invoke_fp8_steps
 
         def invoke_fp8() -> object:
-            with use_selected_waves(True), use_selected_persistent(
-                False
-            ), use_selected_fp8(True):
+            with use_selected_waves(True), use_selected_fp8(True):
                 return invoke()
 
         return invoke_fp8
 
     def invoke_waves() -> object:
-        with use_selected_waves(True), use_selected_persistent(persistent, max_pieces):
+        with use_selected_waves(True):
             return invoke()
 
     return invoke_waves
@@ -431,9 +425,6 @@ def prepare_dsv41_selected_attention(
     nothing. ``selected_kernel`` (default ``"default"``) set to ``"waves"``
     runs the gfx950 registration with its opt-in eight-wave DMA-ring kernel
     (``use_selected_waves``), so one suite times both kernels on one call;
-    ``"persistent"`` runs that kernel's persistent work-list mode
-    (``use_selected_persistent``), with ``persistent_max_pieces`` (default
-    the launcher's) key ranges at most for a row of the last round;
     ``"fp8"`` runs the eight-wave kernel's FP8 operand mode
     (``use_selected_fp8``), with ``fp8_early_loads`` and ``fp8_branch_dma``
     (booleans, default false) its opt-in steps
@@ -481,17 +472,6 @@ def prepare_dsv41_selected_attention(
     if selected_kernel not in _SELECTED_KERNELS:
         raise _invalid(
             f"DSV4.1 selected_kernel must be one of {', '.join(_SELECTED_KERNELS)}"
-        )
-    max_pieces = parameters.get("persistent_max_pieces")
-    if max_pieces is not None and (
-        selected_kernel != "persistent"
-        or not isinstance(max_pieces, int)
-        or isinstance(max_pieces, bool)
-        or not 1 <= max_pieces <= 16
-    ):
-        raise _invalid(
-            "DSV4.1 persistent_max_pieces must be an integer in [1, 16] "
-            "with selected_kernel 'persistent'"
         )
     fp8_steps = {}
     for name in ("fp8_early_loads", "fp8_branch_dma"):
@@ -653,12 +633,10 @@ def prepare_dsv41_selected_attention(
         )
 
     chosen = invoke_rope if output_rope else invoke
-    if selected_kernel in ("waves", "persistent", "fp8"):
+    if selected_kernel in ("waves", "fp8"):
         chosen = _with_selected_waves(
             spec.name,
             chosen,
-            selected_kernel == "persistent",
-            max_pieces,
             selected_kernel == "fp8",
             **fp8_steps,
         )
@@ -677,7 +655,6 @@ def prepare_dsv41_selected_attention(
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
             "cache_format": cache_format,
-            "persistent_max_pieces": max_pieces,
             "query_rows": query_rows,
             "live_rows": live_rows,
             "swa_ring_rows_per_request": ring_rows,

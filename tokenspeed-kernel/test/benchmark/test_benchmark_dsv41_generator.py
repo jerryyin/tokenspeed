@@ -419,51 +419,6 @@ def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts
         dsv41_generator._context_lengths({"context_lengths": [1, 2]}, 3)
 
 
-def test_dsv41_selected_persistent_needs_a_gfx950_registration() -> None:
-    with pytest.raises(BenchmarkCaseError, match="'persistent' needs a gfx950"):
-        dsv41_generator._with_selected_waves(
-            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, True
-        )
-
-
-def test_dsv41_selected_persistent_holds_both_switches_while_invoking() -> None:
-    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
-    before = (
-        selected._waves_default,
-        selected._persistent_default,
-        selected._persistent_pieces,
-    )
-    seen = []
-    invoke = dsv41_generator._with_selected_waves(
-        "gluon_dsv41_selected_attention_rope_gfx950",
-        lambda: seen.append(
-            (
-                selected._waves_default,
-                selected._persistent_default,
-                selected._persistent_pieces,
-            )
-        )
-        or "out",
-        True,
-        2,
-    )
-    assert invoke() == "out"
-    waves_only = dsv41_generator._with_selected_waves(
-        "gluon_dsv41_selected_attention_rope_gfx950",
-        lambda: seen.append((selected._waves_default, selected._persistent_default))
-        or "out",
-    )
-    assert waves_only() == "out"
-    assert seen == [(True, True, 2), (True, False)]
-    assert (
-        selected._waves_default,
-        selected._persistent_default,
-        selected._persistent_pieces,
-    ) == before
-
-
 def test_dsv41_selected_fp8_needs_a_gfx950_registration() -> None:
     with pytest.raises(BenchmarkCaseError, match="'fp8' needs a gfx950"):
         dsv41_generator._with_selected_waves(
@@ -476,22 +431,17 @@ def test_dsv41_selected_fp8_holds_the_switches_while_invoking() -> None:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
     def state():
-        return (
-            selected._waves_default,
-            selected._persistent_default,
-            selected._fp8_default,
-        )
+        return (selected._waves_default, selected._fp8_default)
 
     before = state()
     seen = []
-    with selected.use_selected_persistent(True):
-        invoke = dsv41_generator._with_selected_waves(
-            "gluon_dsv41_selected_attention_rope_gfx950",
-            lambda: seen.append(state()) or "out",
-            fp8=True,
-        )
-        assert invoke() == "out"
-    assert seen == [(True, False, True)]
+    invoke = dsv41_generator._with_selected_waves(
+        "gluon_dsv41_selected_attention_rope_gfx950",
+        lambda: seen.append(state()) or "out",
+        fp8=True,
+    )
+    assert invoke() == "out"
+    assert seen == [(True, True)]
     assert state() == before
 
 
@@ -502,7 +452,6 @@ def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
     def state():
         return (
             selected._waves_default,
-            selected._persistent_default,
             selected._fp8_default,
             selected._fp8_early_loads_default,
             selected._fp8_branch_dma_default,
@@ -510,20 +459,19 @@ def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
 
     before = state()
     seen = []
-    with selected.use_selected_persistent(True):
-        for early, branch in ((True, False), (True, True), (False, True)):
-            invoke = dsv41_generator._with_selected_waves(
-                "gluon_dsv41_selected_attention_rope_gfx950",
-                lambda: seen.append(state()) or "out",
-                fp8=True,
-                fp8_early_loads=early,
-                fp8_branch_dma=branch,
-            )
-            assert invoke() == "out"
+    for early, branch in ((True, False), (True, True), (False, True)):
+        invoke = dsv41_generator._with_selected_waves(
+            "gluon_dsv41_selected_attention_rope_gfx950",
+            lambda: seen.append(state()) or "out",
+            fp8=True,
+            fp8_early_loads=early,
+            fp8_branch_dma=branch,
+        )
+        assert invoke() == "out"
     assert seen == [
-        (True, False, True, True, False),
-        (True, False, True, True, True),
-        (True, False, True, False, True),
+        (True, True, True, False),
+        (True, True, True, True),
+        (True, True, False, True),
     ]
     assert state() == before
 
@@ -550,31 +498,6 @@ def test_dsv41_selected_fp8_steps_are_checked(parameters) -> None:
         },
     )
     with pytest.raises(BenchmarkCaseError, match="must be a boolean"):
-        dsv41_generator.prepare_dsv41_selected_attention(request, None)
-
-
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        {"selected_kernel": "waves", "persistent_max_pieces": 2},
-        {"selected_kernel": "persistent", "persistent_max_pieces": 0},
-        {"selected_kernel": "persistent", "persistent_max_pieces": 17},
-        {"selected_kernel": "persistent", "persistent_max_pieces": True},
-    ],
-)
-def test_dsv41_selected_persistent_max_pieces_is_checked(parameters) -> None:
-    request = _request(
-        "dsv41_selected_attention",
-        {
-            "local_heads": 64,
-            "batch": 2,
-            "q_len_per_req": 6,
-            "context_length": 4096,
-            "compress_ratio": 2,
-            **parameters,
-        },
-    )
-    with pytest.raises(BenchmarkCaseError, match="persistent_max_pieces"):
         dsv41_generator.prepare_dsv41_selected_attention(request, None)
 
 
