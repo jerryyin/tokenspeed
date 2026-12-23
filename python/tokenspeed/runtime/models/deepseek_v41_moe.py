@@ -306,14 +306,16 @@ def check_v41_expert_placement(
     """Refuse an expert placement a V4.1 MoE layer cannot serve.
 
     The layer maps the router's logical ids to the placement's slots
-    (``static_dispatch``, or MegaMoE's EPLB staging) and counts the routes, so
-    it needs attention TP1 (each rank routes its own rows) and the static
-    replica choice. MegaMoE serves any placement, replicas and online EPLB
-    included. Gluon Petit owns ``n_routed_experts / ep_size`` contiguous slots
-    per rank and takes global slot ids, so it serves a permutation of the
-    routed experts (the trivial one included, which load recording builds):
-    no redundant experts, and no online EPLB, whose replica dispatch and
-    weight moves are wired for MegaMoE only.
+    (``static_dispatch``, or under online EPLB MegaMoE's staging kernel's
+    per-row hash) and counts the routes, so it needs attention TP1 (each rank
+    routes its own rows) and the static replica choice. MegaMoE serves any
+    placement, replicas and online EPLB included. Gluon Petit owns
+    ``n_routed_experts / ep_size`` contiguous slots per rank and takes global
+    slot ids, so it serves a permutation of the routed experts (the trivial
+    one included, which load recording builds), static or rebalanced online
+    (``--enable-eplb``: the same routing launch maps and counts the routes
+    before Petit, and the expert mover moves Petit's repacked slots); no
+    redundant experts, for which Petit has no solution registered.
 
     Args:
         placement: The ``ExpertLocationMetadata`` the layer is built under.
@@ -345,12 +347,6 @@ def check_v41_expert_placement(
             "V4.1 expert placement does not match the routed expert geometry"
         )
     if gluon_petit:
-        if enable_eplb:
-            raise ValueError(
-                "Gluon Petit serves a static V4.1 expert placement only: online "
-                "EPLB (--enable-eplb) moves experts through MegaMoE's replica "
-                "dispatch, which Petit does not have"
-            )
         if placement.num_physical_experts != num_routed_experts:
             raise ValueError(
                 "Gluon Petit serves a permutation of the routed experts only "

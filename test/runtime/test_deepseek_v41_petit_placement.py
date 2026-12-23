@@ -63,8 +63,21 @@ def _geometry(physical=384, logical=384, ep_size=8):
         # Gluon Petit: a permutation (the trivial one included) under static
         # dispatch at attention TP1.
         (_geometry(), {}, None),
-        (_geometry(), {"enable_eplb": True}, "online EPLB"),
+        # Online EPLB rebalances the permutation; the DSpark draft's 128
+        # experts too (--eplb-balance-draft builds its own trivial placement).
+        (_geometry(), {"enable_eplb": True}, None),
+        (
+            _geometry(physical=128, logical=128),
+            {"enable_eplb": True, "num_routed_experts": 128},
+            None,
+        ),
         (_geometry(physical=392), {}, "permutation of the routed experts only"),
+        (
+            _geometry(physical=392),
+            {"enable_eplb": True},
+            "permutation of the routed experts only",
+        ),
+        (_geometry(), {"enable_eplb": True, "attention_tp_size": 2}, "attention TP1"),
         (_geometry(), {"attention_tp_size": 2}, "attention TP1"),
         (_geometry(), {"ep_dispatch_algorithm": "dynamic"}, "static replica"),
         (_geometry(), {"ep_dispatch_algorithm": None}, "static replica"),

@@ -366,8 +366,18 @@ def test_petit_shared_parallelism(petit_args, attn_tp, dense_tp) -> None:
         ({}, {"tp_size": 2}, {}, {}, True, "MoE tensor parallel size 1"),
         ({}, {}, {}, {"ep_size": 4}, True, "world_size=ep_size in"),
         ({}, {}, {}, {"ep_size": 1, "tp_size": 2}, True, "MoE tensor parallel size 1"),
-        ({}, {}, {"enable_eplb": True}, {}, True, "trivial expert placement"),
-        ({}, {}, {"ep_num_redundant_experts": 8}, {}, True, "trivial expert placement"),
+        # Online EPLB is judged by the installed placement too: the flag alone
+        # (a draft built with the target's placement hidden) is served
+        # (test_petit_layer_serves_a_placement_only_for_a_slot_router).
+        ({}, {}, {"enable_eplb": True}, {}, True, None),
+        (
+            {},
+            {},
+            {"ep_num_redundant_experts": 8},
+            {},
+            True,
+            "without redundant experts",
+        ),
         # The layer judges the installed placement, not the flag: a draft is
         # built with the target's placement hidden
         # (test_petit_layer_serves_a_placement_only_for_a_slot_router).
@@ -462,26 +472,30 @@ def test_petit_layer_constraints(
             weights.assert_called_once()
 
 
+@pytest.mark.parametrize("enable_eplb", [False, True])
 @pytest.mark.parametrize("routes_physical_experts", [False, True])
 @pytest.mark.parametrize("installed", [False, True])
 def test_petit_layer_serves_a_placement_only_for_a_slot_router(
-    petit_args, installed, routes_physical_experts
+    petit_args, installed, routes_physical_experts, enable_eplb
 ) -> None:
     """Verify Petit admits an installed placement only for a caller mapping ids.
 
     DeepSeek V4.1 maps the router's logical ids to the placement's slots
-    (static dispatch), so Petit, which takes global slot ids, serves the
-    permutation as is; a layer that routes logical ids keeps refusing it.
+    (static dispatch, or online EPLB's routing launch), so Petit, which takes
+    global slot ids, serves the permutation as is, static or rebalanced; a
+    layer that routes logical ids keeps refusing it, and so does a layer
+    whose expert count is not the placement's slot count.
     """
     # 128 experts over EP8, every layer's experts in reverse order.
     placement = SimpleNamespace(
-        physical_to_logical_map=torch.arange(127, -1, -1).repeat(2, 1)
+        physical_to_logical_map=torch.arange(127, -1, -1).repeat(2, 1),
+        num_physical_experts=128,
     )
     with (
         mock.patch.dict(
             expert_module.global_server_args_dict,
             mapping=petit_args.mapping,
-            enable_eplb=False,
+            enable_eplb=enable_eplb,
             ep_num_redundant_experts=0,
             init_expert_location="placement.pt" if installed else "trivial",
             moe_mxfp4_fp8_activation=False,
@@ -533,6 +547,9 @@ def test_petit_layer_serves_a_placement_only_for_a_slot_router(
                 MoELayer(**args)
         else:
             assert MoELayer(**args).num_experts == 128
+        if installed and routes_physical_experts:
+            with pytest.raises(ValueError, match="128 slots only on a layer"):
+                MoELayer(**{**args, "num_experts": 96})
 
 
 def _model_config(architecture: str, hf_config: PretrainedConfig) -> SimpleNamespace:

@@ -40,8 +40,10 @@ across ranks. The supported configurations are:
   MoE. This path requires static dispatch and supports neither load recording
   nor online rebalancing.
 - **DeepSeek-V4.1-Flash**: Supports static placement and online rebalancing
-  with attention tensor parallelism (TP) 1, MoE TP 1, MegaMoE, and
-  `--ep-dispatch-algorithm static`.
+  with attention tensor parallelism (TP) 1, MoE TP 1, MegaMoE or Gluon Petit,
+  and `--ep-dispatch-algorithm static`. Gluon Petit serves a permutation of
+  the routed experts, static or rebalanced online; before Petit, one launch
+  maps the routes to slots and counts them as MegaMoE's staging does.
 
 TokenSpeed refuses the placement flags for any other model, so it never
 installs a placement only to ignore it.

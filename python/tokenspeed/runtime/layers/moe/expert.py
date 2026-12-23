@@ -160,8 +160,9 @@ class MoELayer(torch.nn.Module):
         expert_layout: str | None = None,
         # Whether the caller maps the router's logical ids to the installed
         # expert placement's slots before this layer (DeepSeek V4.1's static
-        # dispatch). A kernel with fixed contiguous shards (Gluon Petit) then
-        # serves a permutation as is; otherwise it refuses any placement.
+        # dispatch, or its online-EPLB routing launch). A kernel with fixed
+        # contiguous shards (Gluon Petit) then serves a permutation as is;
+        # otherwise it refuses any placement.
         routes_physical_experts: bool = False,
     ):
         super().__init__()
@@ -402,24 +403,34 @@ class MoELayer(torch.nn.Module):
                     f"{mapping.world_size}, moe.ep_size={mapping.moe.ep_size}, "
                     f"layer ep_size={self.ep_size}"
                 )
-            if global_server_args_dict["enable_eplb"] or self.ep_num_redundant_experts:
+            if self.ep_num_redundant_experts:
                 raise ValueError(
-                    "Gluon Petit MegaMoE requires trivial expert placement "
-                    "without EPLB or redundant experts: it holds num_experts / "
-                    "ep_size experts per rank"
+                    "Gluon Petit MegaMoE requires an expert placement without "
+                    "redundant experts: it holds num_experts / ep_size experts "
+                    "per rank"
                 )
-            # Judge the placement installed for this model (load recording
-            # builds one too; a draft is built with the target's hidden), not
-            # the --init-expert-location flag.
-            if (
-                not routes_physical_experts
-                and _installed_expert_placement() is not None
-            ):
+            # Judge the placement installed for this model (load recording and
+            # online EPLB build one too; a draft is built with the target's
+            # hidden), not the --init-expert-location or --enable-eplb flags:
+            # Petit serves one for a caller that maps the router's ids to its
+            # slots, statically or by online EPLB's routing launch, and moves
+            # nothing itself (the expert mover rewrites its slots in place).
+            installed_placement = _installed_expert_placement()
+            if installed_placement is not None and not routes_physical_experts:
                 raise ValueError(
                     "Gluon Petit MegaMoE requires trivial expert placement "
                     "unless its caller maps the router's expert ids to the "
                     "placement's slots (DeepSeek V4.1 with --ep-dispatch-algorithm "
                     "static); this layer routes logical ids"
+                )
+            if (
+                installed_placement is not None
+                and installed_placement.num_physical_experts != num_experts
+            ):
+                raise ValueError(
+                    "Gluon Petit MegaMoE holds the installed expert placement's "
+                    f"{installed_placement.num_physical_experts} slots only on a "
+                    f"layer of that many experts; this layer has {num_experts}"
                 )
             if self._quant_kind != "mxfp4" or not (
                 (
