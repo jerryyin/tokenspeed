@@ -1670,3 +1670,43 @@ def test_mxfp8_mm_rejects_an_unknown_weight_preparation(mi350_platform):
     )
     with pytest.raises(BenchmarkCaseError, match="weight_preparation"):
         gemm_generator.prepare_mxfp8_mm(request, mi350_platform)
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_grouped_bf16_projection_validates_against_the_einsum(
+    mi350_platform, monkeypatch, wrong
+):
+    """validation compares the projection with test_grouped_bf16_projection.py's
+    einsum on fresh inputs (default tolerance 0)."""
+    spec = KernelSpec(
+        name="unit_grouped_projection",
+        family="gemm",
+        mode="grouped_bf16_projection",
+        solution="unit",
+        format_signatures=frozenset(),
+        traits={},
+    )
+
+    def random_tensors(seed, dtype, *shapes):
+        generator = torch.Generator().manual_seed(seed)
+        return [torch.randn(shape, generator=generator).to(dtype) for shape in shapes]
+
+    def project(x, weight, out):
+        result = torch.einsum("tgd,grd->tgr", x, weight)
+        return result + 1 if wrong else result
+
+    monkeypatch.setattr(gemm_generator, "_random_tensors", random_tensors)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(
+        gemm_generator, "_select_registration", lambda *_args: (spec, project)
+    )
+    result = KernelBenchmarkHarness(
+        FakeTimer(), platform_provider=lambda: mi350_platform
+    ).run(_grouped_projection_request(validation={"runs": 2}), measurement_blocks=3)
+    assert result.correctness is not None and result.correctness["runs"] == 2
+    assert result.correctness["passed"] is not wrong
+    with pytest.raises(BenchmarkCaseError, match="BF16 projection only"):
+        gemm_generator.prepare_grouped_bf16_projection(
+            _grouped_projection_request(validation={"runs": 1}, quantize_output=True),
+            mi350_platform,
+        )

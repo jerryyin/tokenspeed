@@ -102,3 +102,61 @@ def test_fp8_with_scale_rejects_invalid_cases(
 ) -> None:
     with pytest.raises(BenchmarkCaseError, match=message):
         quantization_generator.prepare_fp8_with_scale(_request(None, **updates), None)
+
+
+@pytest.mark.parametrize(
+    ("updates", "reference"),
+    [
+        ({}, "triton_quantize_fp8_group32_ue8m0"),
+        (
+            {"group_size": 128, "scale_encoding": "float32"},
+            "torch_quantize_fp8_with_scale",
+        ),
+    ],
+)
+def test_fp8_with_scale_validates_against_the_reference_registration(
+    monkeypatch: pytest.MonkeyPatch, updates: dict[str, object], reference: str
+) -> None:
+    """validation quantizes fresh rows with the case's selection and with the
+    reference registration (the group-32 UE8M0 tests' Triton kernel, else the
+    torch reference) and compares codes and scales exactly."""
+    from tokenspeed_kernel.ops import quantization as quantization_ops
+
+    overrides = []
+
+    def fake_quantize(rows, *, override=None, **_kwargs):
+        overrides.append(override)
+        return rows.to(torch.float8_e4m3fn), torch.zeros(
+            rows.shape[0], dtype=torch.uint8
+        )
+
+    class FakeSelected:
+        name = "unit_quantize"
+
+    monkeypatch.setattr(quantization_ops, "quantize_fp8", fake_quantize)
+    monkeypatch.setattr(quantization_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(
+        quantization_generator, "select_kernel", lambda *a, **k: FakeSelected()
+    )
+    monkeypatch.setattr(
+        quantization_generator.KernelRegistry.get(),
+        "get_by_name",
+        lambda name: name,
+    )
+    real_generator = torch.Generator
+    monkeypatch.setattr(
+        torch, "Generator", lambda device=None: real_generator(device="cpu")
+    )
+    real_randn = torch.randn
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda *a, device=None, **k: real_randn(*a, **k),
+    )
+    prepared = quantization_generator.prepare_fp8_with_scale(
+        _request(None, M=4, K=256, validation={"runs": 1}, **updates), None
+    )
+    run = prepared.validation.prepare_run(0)
+    assert [len(run.candidate()), len(run.reference())] == [2, 2]
+    assert overrides == [None, reference]
+    assert prepared.parameters["validation"] == {"runs": 1, "atol": 0.0, "rtol": 0.0}

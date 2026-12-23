@@ -1720,6 +1720,7 @@ def prepare_grouped_bf16_projection(
             "dtype",
             "form",
             "quantize_output",
+            "validation",
         },
     )
     groups = _positive_int(request.parameters.get("groups"), "groups")
@@ -1800,10 +1801,40 @@ def prepare_grouped_bf16_projection(
                 solution=None,
             )
 
-    return _prepared_timing(
-        spec,
-        invoke,
-        {
+    validation_config = _grouped_validation_config(
+        request.parameters.get("validation"), quantize_output
+    )
+    validation = None
+    if validation_config is not None:
+
+        def prepare_validation_run(run_index: int) -> ValidationInvocation:
+            run_rows, run_weight = _random_tensors(
+                request.seed + run_index + 1, dtype, (M, x_token_stride), (groups, N, K)
+            )
+            run_x = run_rows[:, : groups * K].unflatten(1, (groups, K))
+            # test_grouped_bf16_projection.py's reference: the einsum.
+            return ValidationInvocation(
+                candidate=lambda: (project(run_x, run_weight),),
+                reference=lambda: (torch.einsum("tgd,grd->tgr", run_x, run_weight),),
+            )
+
+        validation = PreparedValidation(
+            output_specs=(
+                OutputValidationSpec(
+                    "close",
+                    {
+                        "atol": validation_config["atol"],
+                        "rtol": validation_config["rtol"],
+                    },
+                ),
+            ),
+            runs=validation_config["runs"],
+            prepare_run=prepare_validation_run,
+        )
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
             **shape,
             "x_token_stride": x_token_stride,
             "dtype": "bfloat16",
@@ -1812,8 +1843,46 @@ def prepare_grouped_bf16_projection(
             "out_layout": "MGN",
             "form": form,
             "quantize_output": quantize_output,
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
         },
+        validation=validation,
     )
+
+
+def _grouped_validation_config(
+    value: object, quantize_output: bool
+) -> dict[str, float | int] | None:
+    """``gemm.grouped_bf16_projection``'s ``validation`` (``runs``, ``atol``,
+    ``rtol``; default 1, 0, 0: the torch projection is the einsum bit for bit
+    in test_grouped_bf16_projection.py), BF16 output only."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"runs", "atol", "rtol"}:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_bf16_projection validation takes runs, atol and rtol",
+        )
+    if quantize_output:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_bf16_projection validates the BF16 projection only "
+            "(time the quantize as quantization.fp8_with_scale)",
+        )
+    runs = value.get("runs", 1)
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_bf16_projection validation runs must be positive",
+        )
+    return {
+        "runs": runs,
+        "atol": float(value.get("atol", 0.0)),
+        "rtol": float(value.get("rtol", 0.0)),
+    }
 
 
 def _bool_parameter(request: BenchmarkRequest, name: str) -> bool:
