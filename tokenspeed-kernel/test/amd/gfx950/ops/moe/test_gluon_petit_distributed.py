@@ -124,6 +124,21 @@ _PROFILES = {
             ("dsv41_flash_dspark", 128, 3),
         )
     },
+    # DeepSeek V4.1 Flash's 384 experts with 32 redundant slots: 416 slots,
+    # 52 a rank, registered at EP8 only. Here the slots are the kernel's
+    # experts; the rebalance test routes 384 logical experts onto them.
+    "dsv41_flash_r32": _BenchmarkProfile(
+        name="dsv41_flash_r32",
+        experts=416,
+        top_k=6,
+        hidden=5120,
+        logical_intermediate=2304,
+        compute_intermediate=2560,
+        activation="swiglu",
+        has_bias=False,
+        clamp=10.0,
+        world_sizes=(8,),
+    ),
 }
 
 
@@ -1289,8 +1304,14 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
 
 # Online expert rebalancing under Gluon Petit (--enable-eplb). Each profile
 # names the slot count Petit compiles for (its ``experts``) and the routed
-# experts the router chooses among; R = slots - routed replicas.
-_REBALANCE_ROUTED = {"dsv41_flash": 384, "dsv41_flash_dspark": 128}
+# experts the router chooses among; R = slots - routed replicas: R = 0 for
+# the target and the DSpark draft at EP4 and EP8, R = 32 for the target at
+# EP8 (416 slots).
+_REBALANCE_ROUTED = {
+    "dsv41_flash": 384,
+    "dsv41_flash_dspark": 128,
+    "dsv41_flash_r32": 384,
+}
 
 
 def _rebalance_runtime() -> SimpleNamespace:
@@ -1316,18 +1337,29 @@ def _rebalance_runtime() -> SimpleNamespace:
     )
 
 
-def _slot_experts(routed: int, slots: int, world_size: int, seed: int) -> torch.Tensor:
+def _slot_experts(
+    routed: int,
+    slots: int,
+    world_size: int,
+    seed: int,
+    *,
+    twice: int = 0,
+    avoid: frozenset[int] = frozenset(),
+) -> torch.Tensor:
     """A seeded placement: the logical expert of each of ``slots`` slots.
 
     Every routed expert once, ``slots - routed`` replicas spread evenly over
-    the ranks, no rank holding an expert twice, each rank's slots shuffled;
-    the same on every rank. ``[slots]`` int64.
+    the ranks, each rank's slots shuffled; the same on every rank. No rank
+    holds an expert twice, except that rank 0's first ``twice`` replicas are
+    copies of its own experts outside ``avoid`` (a rank receiving an expert
+    into two slots: the second free-rides the first). ``[slots]`` int64.
     """
     generator = torch.Generator().manual_seed(seed)
     assert routed % world_size == 0 and (slots - routed) % world_size == 0
     base, local = routed // world_size, slots // world_size
     primary = torch.randperm(routed, generator=generator).tolist()
     ranks = [primary[r * base : (r + 1) * base] for r in range(world_size)]
+    ranks[0] += [e for e in ranks[0] if e not in avoid][:twice]
     candidates = torch.randperm(routed, generator=generator).tolist()
     replicated: set[int] = set()
     for held in ranks:
@@ -1463,7 +1495,10 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     A padded replay after the move dispatches the live rows only (filler
     rows routed to an out-of-range id, which the clamp keeps routable),
     zeroes the filler rows and counts the live routes only. The layer then
-    moves back B -> A and the same holds against a layer built at A.
+    moves back B -> A and the same holds against a layer built at A. With
+    replicas (dsv41_flash_r32, 32 at EP8) each placement holds 32 of the 384
+    experts twice (B holds two of them twice on rank 0), the row hash spreads
+    their routes over both copies and the plan A -> B has free-riders.
     """
     rt = _rebalance_runtime()
     profile = _PROFILES[profile_name]
@@ -1479,9 +1514,18 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     rank = dist.get_rank()
     device = torch.device("cuda", local_rank)
     group = dist.new_group(list(range(ws)))
+    first = _slot_experts(routed, slots, ws, seed=20261223)
     maps = (
-        _slot_experts(routed, slots, ws, seed=20261223),
-        _slot_experts(routed, slots, ws, seed=20261224),
+        first,
+        _slot_experts(
+            routed,
+            slots,
+            ws,
+            seed=20261224,
+            # With replicas, rank 0 receives two experts into two slots each.
+            twice=2 if slots > routed else 0,
+            avoid=frozenset(first[:local_experts].tolist()),
+        ),
     )
     assert not torch.equal(maps[0], maps[1])
     counts_by_case = {
@@ -1595,6 +1639,9 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             f"{len(moves.free_rider)} free-riders; all ranks {moved.tolist()}"
         )
         assert int(moved[0]) > 0, "the plan moved no slot between GPUs"
+        if slots > routed and target == 1:
+            # Rank 0 receives two experts into two slots each.
+            assert int(moved[2]) >= 2, "the replicated plan has no free-rider"
         assert torch.equal(placed.physical_to_logical_map_cpu[0], maps[target])
         reference_moe, reference_placement = fixed[target]
         for step in (0, 1, 2):
