@@ -755,6 +755,7 @@ def prepare_mxfp8_mm(
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
     """Prepare canonical E4M3 GEMM with E8M0 K32 or FP32 block128 scales."""
+    from tokenspeed_kernel.ops import gemm as gemm_ops
 
     allowed = {
         "M",
@@ -843,8 +844,18 @@ def prepare_mxfp8_mm(
         finally:
             registry.clear_cache()
 
+    # The model's load under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE: the weight the
+    # gfx950 kernels read is the preshuffled one (the reference reads the
+    # row-major original, the same values).
+    preshuffled = block_size == list(_MXFP8_BLOCK_SIZE) and (
+        gemm_ops.dsv41_mxfp8_preshuffle_enabled()
+    )
+    if preshuffled:
+        normalized_parameters["b_preshuffled"] = True
     shape = {"M": M, "N": N, "K": K}
     traits = _mxfp8_mm_traits(M, N, K, out_dtype)
+    if preshuffled:
+        traits["b_preshuffled"] = True
     load_builtin_kernels()
     with alias():
         spec, selected = _select_registration(
@@ -896,8 +907,21 @@ def prepare_mxfp8_mm(
         A = inputs["A"]
         B = inputs["B"]
         out = torch.empty((M, N), dtype=out_dtype, device=A.device)
+        reads_preshuffled = preshuffled and kernel_spec.traits.get(
+            "b_preshuffled", frozenset()
+        ) >= {True}
+        if reads_preshuffled:
+            # As the model's load: off gfx950 (or without whole 16 x 32
+            # tiles) the weight stays row-major.
+            preshuffled_b = B.clone()
+            if gemm_ops.preshuffle_mxfp8_weight_(preshuffled_b):
+                B = preshuffled_b
+            else:
+                reads_preshuffled = False
         if validate_layout:
             actual_traits = _mxfp8_mm_traits(M, N, K, out_dtype)
+            if reads_preshuffled:
+                actual_traits["b_preshuffled"] = True
             actual_traits["a_inner_stride_one"] = A.stride(-1) == 1
             actual_traits["b_inner_stride_one"] = B.stride(-1) == 1
             # The registrations' problem filters read the aliased table too.
@@ -913,6 +937,7 @@ def prepare_mxfp8_mm(
                 )
 
         call_kwargs = dict(inputs)
+        call_kwargs["B"] = B
         call_kwargs["out"] = out
 
         def invoke() -> torch.Tensor:
@@ -1806,6 +1831,11 @@ def prepare_grouped_fp8_projection(
             BenchmarkStatus.NOT_APPLICABLE,
             "no registered grouped FP8 projection prepares these weights",
         )
+    # The model's load under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE (off gfx950 the
+    # weight stays row-major, as there).
+    preshuffled = gemm_ops.dsv41_mxfp8_preshuffle_enabled() and (
+        gemm_ops.preshuffle_grouped_fp8_projection_weight_(weight, prepared)
+    )
     grouped_weight = weight.view(groups, N, K)
 
     def project() -> object:
@@ -1836,6 +1866,7 @@ def prepare_grouped_fp8_projection(
             "quantize_output": quantize_output,
             "quantize_input": quantize_input,
             **({"decode_config": list(forced)} if forced is not None else {}),
+            **({"b_preshuffled": True} if preshuffled else {}),
         },
     )
 
