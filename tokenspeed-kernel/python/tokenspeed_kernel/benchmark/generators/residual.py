@@ -701,6 +701,7 @@ def prepare_mhc_post(
 
 
 _MHC_SEAM_CONSUMERS = ("attention", "ffn", "layer")
+_MHC_SEAM_KINDS = ("unfused", "shifted")
 # DeepSeek V4.1's q LoRA rank: the attention's q rows the decode pass
 # normalizes and quantizes (rmsnorm_quantize_fp8_group32) between its seams.
 _DSV41_Q_LORA_RANK = 1280
@@ -766,8 +767,16 @@ def prepare_mhc_seam(
     ``mhc_seam_launches`` launches (a decode pass's launch count). The
     optional boolean ``fused_input`` (default false) runs post and apply-pre
     as one launch (``try_mhc_post_apply_pre``,
-    ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``) before the mixes. Validation
-    (one seam) checks every output against the torch references.
+    ``TOKENSPEED_DSV41_MHC_POST_APPLY_PRE``) before the mixes. ``seam``
+    (default ``"unfused"``, the launches above) set to ``"shifted"`` runs
+    main's shifted join instead (``try_mhc_shifted_post_pre_norm``, with the
+    attention consumer ``..._quantize_fp8``): post, the input RMSNorm with
+    the carried pre, the codes for the attention, and the next pre/post/comb
+    in one pass, on the mixer weight ``prepare_mhc_shifted_weight`` prepares
+    where the device has one, as main's DEP8 seams run at the decode rows
+    above 16 (attention) or 336 (FFN) and the Mix rows outside 1,537-4,095; a
+    shape the join does not serve is not applicable. Validation (one seam)
+    checks every output against the torch references.
     """
 
     model_profile, tokens, hc_mult, hidden_size = _mhc_common(request, "mhc_seam")
@@ -796,6 +805,14 @@ def prepare_mhc_seam(
     fused_input = (
         _flag(parameters, "fused_input") if "fused_input" in parameters else False
     )
+    seam_kind = parameters.get("seam", "unfused")
+    if seam_kind not in _MHC_SEAM_KINDS or (seam_kind != "unfused" and fused_input):
+        raise _invalid(
+            f"mhc_seam seam must be one of {', '.join(_MHC_SEAM_KINDS)}, "
+            "'shifted' without fused_input"
+        )
+    if seam_kind == "shifted" and consumer == "layer":
+        raise _invalid("mhc_seam seam 'shifted' times one attention or ffn seam")
     validation_config = _mhc_validation_config(parameters.get("validation"))
     if validation_config is not None and (consumer == "layer" or repeats != 1):
         raise _invalid("mhc_seam validates one attention or ffn seam (repeats 1)")
@@ -907,6 +924,35 @@ def prepare_mhc_seam(
                         solution=None,
                     ).name
                 )
+        if seam_kind == "shifted":
+            # main's join reads the mixer's prepared BF16 terms where the
+            # device prepares them (gfx950), else the FP32 mixer.
+            names = [
+                select_kernel(
+                    "residual",
+                    "mhc_shifted_weight",
+                    format_signature(weight=dense_tensor_format(torch.float32)),
+                    platform=platform,
+                    traits=None,
+                    override=None,
+                    solution=None,
+                ).name
+            ]
+            names.append(
+                select_kernel(
+                    "residual",
+                    "mhc_shifted_post_pre_norm"
+                    + ("_quantize_fp8" if consumer == "attention" else ""),
+                    format_signature(
+                        residual=dense_tensor_format(torch.bfloat16),
+                        weight=dense_tensor_format(torch.bfloat16),
+                    ),
+                    platform=platform,
+                    traits={"buffer_offsets_fit_int32": int32_ok, "hc_mult": hc_mult},
+                    override=None,
+                    solution=None,
+                ).name
+            )
     except NoKernelFoundError as error:
         raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
 
@@ -970,6 +1016,39 @@ def prepare_mhc_seam(
             base,
             norm_weight,
         ) = values[:9]
+        if seam_kind == "shifted":
+            join = (
+                residual_ops.try_mhc_shifted_post_pre_norm_quantize_fp8
+                if quantize
+                else residual_ops.try_mhc_shifted_post_pre_norm
+            )
+            prepared = shifted_weight.get(weight.data_ptr())
+            if prepared is None:
+                prepared = residual_ops.prepare_mhc_shifted_weight(weight)
+                prepared = weight if prepared is None else prepared
+                shifted_weight[weight.data_ptr()] = prepared
+            joined = join(
+                hidden_states,
+                residual,
+                carried_pre,
+                post.reshape(tokens, hc_mult),
+                comb,
+                prepared,
+                scale,
+                base,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm_weight,
+                rms_eps,
+            )
+            if joined is None:
+                raise BenchmarkCaseError(
+                    BenchmarkStatus.NOT_APPLICABLE,
+                    f"main's shifted mHC join does not serve {tokens} rows here",
+                )
+            new_residual, x, pre, next_post, next_comb, *codes = joined
+            return (new_residual, pre, next_post, next_comb, x, *codes[:2])
         if fused_input:
             new_residual, *joined = residual_ops.try_mhc_post_apply_pre(
                 hidden_states,
@@ -1071,7 +1150,13 @@ def prepare_mhc_seam(
         new_residual, pre, next_post, next_comb, x = out
         return new_residual, pre, next_post.reshape(tokens, hc_mult), next_comb, x
 
+    # The shifted join's prepared mixer, per mixer tensor (prepared once, as
+    # the model does at load).
+    shifted_weight: dict[int, torch.Tensor] = {}
     inputs = generate_inputs(request.seed)
+    if seam_kind == "shifted":
+        # A shape the join does not serve is found before timing.
+        seam(list(inputs), consumer == "attention")
     (norm_weight_q,) = _random_tensors(request.seed + 2, (_DSV41_Q_LORA_RANK,))
     (addend,) = _random_tensors(request.seed + 3, (tokens, hidden_size))
     if consumer == "layer":
@@ -1094,8 +1179,13 @@ def prepare_mhc_seam(
         "hc_eps": hc_eps,
         "dtype": "bfloat16",
         **({"fused_input": True} if fused_input else {}),
+        **({"seam": seam_kind} if seam_kind != "unfused" else {}),
         "kernels": names,
-        "launches": mhc_seam_launches(consumer, repeats, fused_input),
+        "launches": (
+            2
+            if seam_kind == "shifted"
+            else mhc_seam_launches(consumer, repeats, fused_input)
+        ),
         **mhc_seam_min_bytes(tokens, hc_mult, hidden_size, consumer != "ffn"),
     }
     validation = None

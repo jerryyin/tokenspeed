@@ -429,6 +429,15 @@ def test_mhc_seam_fused_input_launches_and_selection(
         ),
         ({"consumer": "ffn", "repeats": 1, "hc_mult": 8}, "hc_mult 4"),
         ({"consumer": "ffn", "repeats": 1, "fused_input": 1}, "boolean"),
+        ({"consumer": "ffn", "repeats": 1, "seam": "mega"}, "seam must be one of"),
+        (
+            {"consumer": "ffn", "repeats": 1, "seam": "shifted", "fused_input": True},
+            "without fused_input",
+        ),
+        (
+            {"consumer": "layer", "repeats": 1, "seam": "shifted"},
+            "one attention or ffn",
+        ),
     ],
 )
 def test_mhc_seam_generator_rejects_invalid_cases(
@@ -436,3 +445,32 @@ def test_mhc_seam_generator_rejects_invalid_cases(
 ) -> None:
     with pytest.raises(BenchmarkCaseError, match=message):
         residual_generator.prepare_mhc_seam(_request("mhc_seam", **overrides), None)
+
+
+@pytest.mark.parametrize(
+    ("consumer", "join"),
+    [
+        ("attention", "mhc_shifted_post_pre_norm_quantize_fp8"),
+        ("ffn", "mhc_shifted_post_pre_norm"),
+    ],
+)
+def test_mhc_seam_shifted_selects_mains_join_after_the_unfused_seam(
+    monkeypatch: pytest.MonkeyPatch, consumer: str, join: str
+) -> None:
+    """seam "shifted" names main's prepared mixer and its join (quantizing at
+    the attention) after the unfused seam's kernels."""
+    captured: list[str] = []
+
+    def capture_selection(family, mode, _signature, **kwargs):
+        captured.append(mode)
+        if mode == join:
+            raise RuntimeError("selection captured")
+        return type("Kernel", (), {"name": f"k_{mode}"})()
+
+    monkeypatch.setattr(residual_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(residual_generator, "select_kernel", capture_selection)
+    with pytest.raises(RuntimeError, match="selection captured"):
+        residual_generator.prepare_mhc_seam(
+            _request("mhc_seam", consumer=consumer, repeats=1, seam="shifted"), None
+        )
+    assert captured[-2:] == ["mhc_shifted_weight", join]
