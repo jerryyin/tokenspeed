@@ -24,6 +24,13 @@ import torch
 
 from tokenspeed.runtime.moe.eplb_algorithms import deepseek, vector_lpt
 
+# The planners a live rebalance (--enable-eplb) runs: the Rust controller's
+# (tokenspeed-engine/crates/ts-control/src/eplb/algorithm.rs, Algorithm).
+LIVE_EPLB_ALGORITHMS = ("auto", "deepseek", "deepseek_hierarchical", "vector_lpt")
+# The planners that balance each step kind's load as its own objective: under
+# them the live counters keep decode-only and prefill-carrying steps apart.
+STEP_KIND_EPLB_ALGORITHMS = frozenset({"vector_lpt"})
+
 
 class EplbAlgorithm(Enum):
     deepseek = auto()

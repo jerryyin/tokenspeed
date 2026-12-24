@@ -3973,6 +3973,15 @@ class ServerArgs:
                     "the MoE layers whose experts move in one scheduling round "
                     "(at most the model's MoE layer count)."
                 )
+            # Deferred: the planners' module imports torch.
+            from tokenspeed.runtime.moe.eplb_algorithms import LIVE_EPLB_ALGORITHMS
+
+            if self.eplb_algorithm not in LIVE_EPLB_ALGORITHMS:
+                raise ValueError(
+                    f"--eplb-algorithm {self.eplb_algorithm} has no live planner; "
+                    "--enable-eplb plans with one of "
+                    f"{', '.join(LIVE_EPLB_ALGORITHMS)}."
+                )
             if self.mapping.moe.ep_size <= 1:
                 raise ValueError(
                     "--enable-eplb balances expert load across expert-parallel "
@@ -5574,7 +5583,11 @@ class ServerArgs:
             "auto, deepseek, deepseek_hierarchical, deepseek_refined "
             "(deepseek, then pairwise exchanges lowering each layer's busiest "
             "rank) or vector_lpt (longest processing time first; balances "
-            "several loads as objectives where ts expert-placement gives them).",
+            "several loads as objectives where ts expert-placement gives them). "
+            "Under --enable-eplb it is also the live planner (auto, deepseek, "
+            "deepseek_hierarchical or vector_lpt); vector_lpt then counts the "
+            "decode-only and prefill-carrying steps apart and balances each "
+            "GPU's larger normalised load of the two.",
         )
         parser.add_argument(
             "--expert-distribution-recorder-mode",

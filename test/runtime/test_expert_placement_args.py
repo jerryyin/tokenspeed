@@ -173,6 +173,19 @@ class TestServerArgsPlacementValidation:
                 ServerArgs(model="x", **{**full, "ep_dispatch_algorithm": algorithm})
         with pytest.raises(ValueError, match="ep_size=1"):
             ServerArgs(model="x", **{**full, "ep_size": 1, "attn_tp_size": 1})
+        # The live planners are the Rust controller's; vector_lpt balances
+        # the step kinds as objectives, deepseek_refined plans at startup only.
+        for algorithm in ("auto", "deepseek", "deepseek_hierarchical", "vector_lpt"):
+            assert ServerArgs(model="x", **{**full, "eplb_algorithm": algorithm})
+        with pytest.raises(ValueError, match="deepseek_refined has no live planner"):
+            ServerArgs(model="x", **{**full, "eplb_algorithm": "deepseek_refined"})
+        assert ServerArgs(
+            model="x",
+            init_expert_location="/tmp/load.pt",
+            ep_dispatch_algorithm="static",
+            eplb_algorithm="deepseek_refined",
+            **ep,
+        )
         # The knobs mean nothing without the switch.
         with pytest.raises(ValueError, match="no effect without --enable-eplb"):
             ServerArgs(model="x", eplb_rebalance_num_iterations=10, **ep)

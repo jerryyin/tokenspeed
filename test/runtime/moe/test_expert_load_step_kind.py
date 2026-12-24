@@ -189,8 +189,20 @@ def test_records_merge_by_step_kind_across_ranks(tmp_path):
     assert merged["logical_count"].tolist() == [[3, 3, 4, 4]]
 
 
-@pytest.mark.parametrize("enable_eplb", [False, True])
-def test_serving_splits_the_recorder_by_step_kind_without_online_eplb(enable_eplb):
+@pytest.mark.parametrize(
+    "enable_eplb,eplb_algorithm,split",
+    [
+        (False, "auto", True),
+        # The online rebalance balances the counters' sum...
+        (True, "auto", False),
+        (True, "deepseek", False),
+        # ...unless its planner balances the step kinds as objectives.
+        (True, "vector_lpt", True),
+    ],
+)
+def test_serving_splits_the_recorder_by_step_kind_without_online_eplb(
+    enable_eplb, eplb_algorithm, split
+):
     from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 
     class Placed(BaseCausalLM):
@@ -203,6 +215,7 @@ def test_serving_splits_the_recorder_by_step_kind_without_online_eplb(enable_epl
         ep_dispatch_algorithm="static",
         all2all_backend="none",
         enable_eplb=enable_eplb,
+        eplb_algorithm=eplb_algorithm,
         eplb_window_size=None,
         eplb_rebalance_num_iterations=10,
         mapping=Mapping(rank=0, world_size=2, moe_ep_size=2),
@@ -234,8 +247,7 @@ def test_serving_splits_the_recorder_by_step_kind_without_online_eplb(enable_epl
             args, SimpleNamespace(hf_config=None), draft=False
         )
     assert placement.physical_load is not None
-    # The online rebalance snapshots the counters itself and balances their sum.
-    assert (placement.load_by_step_kind is None) == enable_eplb
+    assert (placement.load_by_step_kind is not None) == split
 
 
 @pytest.mark.parametrize(
@@ -307,6 +319,7 @@ def test_the_recorder_counts_a_supporting_draft_apart(
         ep_dispatch_algorithm="static",
         all2all_backend="none",
         enable_eplb=enable_eplb,
+        eplb_algorithm="auto",
         eplb_balance_draft=True if enable_eplb else None,
         eplb_window_size=None,
         eplb_rebalance_num_iterations=10,
@@ -393,3 +406,137 @@ def test_the_dump_writes_the_drafts_record_beside_the_targets(tmp_path):
     assert sorted(p.name for p in tmp_path.glob("*.expert-load.pt")) == [path.name]
     assert not draft.load_by_step_kind.any() and not draft.physical_load.any()
     assert not target.load_by_step_kind.any() and not target.physical_load.any()
+
+
+def _live(slots_by_layer, ep_size=2):
+    """A live-rebalanced placement split by step kind: ``slots_by_layer`` its
+    ``[layers, physical]`` logical ids."""
+    rows = torch.tensor(slots_by_layer)
+    placement = ExpertLocationMetadata.from_physical_to_logical_map(
+        rows,
+        int(rows.max()) + 1,
+        ep_size=ep_size,
+        ep_rank=0,
+        ep_rank_nodes=(0,) * ep_size,
+    )
+    placement.enable_load_recording(
+        Mapping(rank=0, world_size=ep_size, moe_ep_size=ep_size),
+        local_rows=True,
+        windowed=False,
+        by_step_kind=True,
+    )
+    placement.reserve_load_rows(8)
+    return placement
+
+
+def _count(placement, layer, slots):
+    """One forward's routes of ``layer`` (``[rows, 2]`` slots), as the router counts."""
+    LayerExpertLoad(placement.physical_load[layer], placement.load_rows).record(
+        torch.tensor(slots, dtype=torch.int32)
+    )
+
+
+def test_a_live_snapshot_keeps_each_step_kind_credited_under_the_map_at_dispatch():
+    """Under --enable-eplb with vector_lpt the snapshot carries each step
+    kind's load, every route credited to the logical expert its slot held when
+    it was dispatched, across table switches between and within the kinds."""
+    placement = _live([[0, 1, 2, 3], [0, 1, 2, 3]])
+    placement.begin_load_step(DECODE)
+    _count(placement, 0, [[0, 1], [0, 2]])  # decode: logical 0, 1, 0, 2
+    _count(placement, 1, [[3, 3]])  # decode: logical 3, 3
+    # A chunk switches layer 0 while decode counts sit in the live counters:
+    # slots 0 and 3 trade experts.
+    placement.update_layers([0], torch.tensor([[3, 1, 2, 0]]))
+    _count(placement, 0, [[0, 3]])  # decode: logical 3, 0
+    placement.begin_load_step(PREFILL)  # the decode counts leave for their row
+    _count(placement, 0, [[0, 0], [1, 2]])  # prefill: logical 3, 3, 1, 2
+    # A second switch of layer 0, now with decode counts in their kind's row
+    # and prefill counts live: back to the identity.
+    placement.update_layers([0], torch.tensor([[0, 1, 2, 3]]))
+    _count(placement, 0, [[3, 3]])  # prefill: logical 3, 3
+    placement.begin_load_step(DECODE)
+    _count(placement, 1, [[0, 1]])  # decode: logical 0, 1
+    snapshot = placement.snapshot_load()
+    decode = [[3, 1, 1, 1], [1, 1, 0, 2]]
+    prefill = [[0, 1, 1, 4], [0, 0, 0, 0]]
+    assert snapshot.logical_count_by_step_kind.tolist() == [decode, prefill]
+    assert torch.equal(
+        snapshot.logical_count, snapshot.logical_count_by_step_kind.sum(0)
+    )
+    assert torch.equal(
+        snapshot.physical_count, snapshot.physical_count_by_step_kind.sum(0)
+    )
+    # Per slot, where the routes went, whatever the slot held.
+    assert snapshot.physical_count_by_step_kind.tolist() == [
+        [[3, 1, 1, 1], [1, 1, 0, 2]],
+        [[2, 1, 1, 2], [0, 0, 0, 0]],
+    ]
+    assert int(snapshot.physical_count.sum()) == int(snapshot.logical_count.sum())
+    # The snapshot started a new window.
+    assert not placement.physical_load.any() and not placement.load_by_step_kind.any()
+    assert not placement._logical_correction_by_step_kind.any()
+    empty = placement.snapshot_load()
+    assert not empty.logical_count_by_step_kind.any()
+
+
+def test_a_live_snapshot_without_the_split_keeps_its_fields():
+    placement = _live([[0, 1, 2, 3]])
+    placement.load_by_step_kind = None
+    _count(placement, 0, [[0, 1]])
+    snapshot = placement.snapshot_load()
+    assert snapshot.logical_count_by_step_kind is None
+    assert snapshot.physical_count_by_step_kind is None
+    assert snapshot.logical_count.tolist() == [[1, 1, 0, 0]]
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_the_host_hands_the_controller_the_split_as_a_fourth_item(draft):
+    """rust_host.HostDataPlane.snapshot_expert_load: three lists as main's
+    controller reads them, and the logical load per step kind as a fourth only
+    when the counters split it (the draft's layers after the target's)."""
+    from tokenspeed.runtime.engine import rust_host
+    from tokenspeed.runtime.moe.expert_location import ExpertLoadSnapshot
+
+    def snap(layers, experts, by_kind):
+        physical = torch.arange(layers * experts).view(layers, experts)
+        split = torch.stack([physical, 2 * physical]) if by_kind else None
+        return ExpertLoadSnapshot(
+            physical_count=physical if split is None else split.sum(0),
+            physical_to_logical_map=torch.arange(experts).repeat(layers, 1),
+            logical_count=physical if split is None else split.sum(0),
+            physical_count_by_step_kind=split,
+            logical_count_by_step_kind=split,
+        )
+
+    for by_kind in (False, True):
+        snapshots = {False: snap(2, 4, by_kind), True: snap(1, 3, by_kind)}
+        plane = SimpleNamespace(
+            _device=SimpleNamespace(
+                snapshot_expert_load=lambda *, draft: snapshots[draft]
+            ),
+            _draft_layer_offset=2 if draft else None,
+        )
+        load = rust_host.HostDataPlane.snapshot_expert_load(plane)
+        assert len(load) == (4 if by_kind else 3)
+        assert len(load[0]) == len(load[2]) == (3 if draft else 2)
+        if by_kind:
+            expected = [
+                snapshots[False].logical_count_by_step_kind[k].tolist()
+                + (
+                    snapshots[True].logical_count_by_step_kind[k].tolist()
+                    if draft
+                    else []
+                )
+                for k in range(2)
+            ]
+            assert load[3] == expected
+    if draft:
+        snapshots = {False: snap(2, 4, True), True: snap(1, 3, False)}
+        plane = SimpleNamespace(
+            _device=SimpleNamespace(
+                snapshot_expert_load=lambda *, draft: snapshots[draft]
+            ),
+            _draft_layer_offset=2,
+        )
+        with pytest.raises(RuntimeError, match="both count their step kinds apart"):
+            rust_host.HostDataPlane.snapshot_expert_load(plane)

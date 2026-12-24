@@ -96,6 +96,7 @@ __all__ = [
     "compute_initial_expert_location_metadata",
     "compute_logical_to_rank_dispatch_physical_map",
     "compute_placement_maps",
+    "eplb_balances_step_kinds",
     "expert_load_recording_enabled",
     "expert_placement_requested",
     "get_global_expert_location_metadata",
@@ -127,11 +128,20 @@ class ExpertLoadSnapshot:
         physical_count: ``[layers, physical]`` int64 routes per slot.
         physical_to_logical_map: Current placement used to plan the next moves.
         logical_count: Routes credited under the placement live at dispatch.
+        physical_count_by_step_kind: ``[kinds, layers, physical]`` the
+            per-slot routes of each step kind (``EXPERT_LOAD_STEP_KINDS``),
+            summing to ``physical_count``; None unless the counters are split
+            by step kind.
+        logical_count_by_step_kind: ``[kinds, layers, logical]`` the same
+            credited per logical expert under the placement live at dispatch,
+            summing to ``logical_count``; None unless split.
     """
 
     physical_count: torch.Tensor
     physical_to_logical_map: torch.Tensor
     logical_count: torch.Tensor
+    physical_count_by_step_kind: torch.Tensor | None = None
+    logical_count_by_step_kind: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +200,13 @@ class ExpertLocationMetadata:
     # each step kind (EXPERT_LOAD_STEP_KINDS) whose counts have left
     # ``physical_load``; None unless the counters are split by step kind.
     load_by_step_kind: torch.Tensor | None = field(init=False, default=None)
+    # (kinds, layers, num_logical_experts) int64: ``_logical_correction`` of
+    # the counts in ``load_by_step_kind``, so each kind's logical load stays
+    # credited under the placement live at dispatch across table switches
+    # (online EPLB); None unless split by step kind.
+    _logical_correction_by_step_kind: torch.Tensor | None = field(
+        init=False, default=None, repr=False
+    )
     # The step kind ``physical_load`` is counting now, None before the
     # first forward of a window.
     _load_step_kind: int | None = field(init=False, default=None, repr=False)
@@ -339,6 +356,8 @@ class ExpertLocationMetadata:
         """
         layer_id = prepared.layer_ids[index]
         row = self.physical_to_logical_map[layer_id]
+        if self.load_by_step_kind is not None:
+            old_row = row.to(torch.long, copy=True)  # rewritten below
         if self._logical_correction is not None:
             counts = self.physical_load[layer_id]
             correction = self._logical_correction[layer_id]
@@ -348,6 +367,15 @@ class ExpertLocationMetadata:
             # Cancel the credit these existing counts would get under the new
             # map. The corrections telescope even across several switches.
             correction.scatter_add_(0, row.long(), -counts)
+        if self.load_by_step_kind is not None:
+            # The counts that already left ``physical_load`` for their step
+            # kind's row keep the credit of the map they were counted under.
+            for kind_load, kind_correction in zip(
+                self.load_by_step_kind, self._logical_correction_by_step_kind
+            ):
+                kind_counts = kind_load[layer_id]
+                kind_correction[layer_id].scatter_add_(0, old_row, kind_counts)
+                kind_correction[layer_id].scatter_add_(0, row.long(), -kind_counts)
         self.logical_to_all_physical_map[layer_id].copy_(
             prepared.replicas[index], non_blocking=True
         )
@@ -386,6 +414,16 @@ class ExpertLocationMetadata:
         if self.physical_load is None:
             raise RuntimeError("expert load recording is not enabled")
         physical = self.physical_load.to(device="cpu", dtype=torch.int64, copy=True)
+        if self.load_by_step_kind is not None:
+            physical_by_kind, logical_by_kind = self._load_by_step_kind(physical)
+            self.reset_load()
+            return ExpertLoadSnapshot(
+                physical_count=physical_by_kind.sum(0),
+                physical_to_logical_map=self.physical_to_logical_map_cpu.clone(),
+                logical_count=logical_by_kind.sum(0),
+                physical_count_by_step_kind=physical_by_kind,
+                logical_count_by_step_kind=logical_by_kind,
+            )
         logical = self._logical_load(physical)
         self.reset_load()
         return ExpertLoadSnapshot(
@@ -393,6 +431,34 @@ class ExpertLocationMetadata:
             physical_to_logical_map=self.physical_to_logical_map_cpu.clone(),
             logical_count=logical,
         )
+
+    def _load_by_step_kind(
+        self, physical: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Host ``[kinds, layers, physical]`` and ``[kinds, layers, logical]``
+        counts since the last reset, ``physical`` being ``physical_load`` read
+        back: the counts that left it for their kind's row plus the current
+        kind's, each kind credited under the placement live at dispatch."""
+        physical_by_kind = self.load_by_step_kind.to(
+            device="cpu", dtype=torch.int64, copy=True
+        )
+        correction_by_kind = self._logical_correction_by_step_kind.to(
+            device="cpu", dtype=torch.int64, copy=True
+        )
+        if self._load_step_kind is not None:
+            physical_by_kind[self._load_step_kind] += physical
+            correction_by_kind[self._load_step_kind] += self._logical_correction.cpu()
+        logical_by_kind = torch.stack(
+            [
+                logical_count_of(
+                    kind,
+                    self.physical_to_logical_map_cpu,
+                    self.num_logical_experts,
+                )
+                for kind in physical_by_kind
+            ]
+        )
+        return physical_by_kind, logical_by_kind.add_(correction_by_kind)
 
     # -------------------------------- placement queries ------------------------------
 
@@ -484,6 +550,11 @@ class ExpertLocationMetadata:
                 dtype=torch.int64,
                 device=self.physical_load.device,
             )
+            self._logical_correction_by_step_kind = torch.zeros(
+                (len(EXPERT_LOAD_STEP_KINDS), *self._logical_correction.shape),
+                dtype=torch.int64,
+                device=self.physical_load.device,
+            )
 
     def begin_load_step(self, kind: int) -> None:
         """Count the next forward's routes as a step of ``kind``.
@@ -505,6 +576,12 @@ class ExpertLocationMetadata:
         if self._load_step_kind is not None and kind != self._load_step_kind:
             self.load_by_step_kind[self._load_step_kind].add_(self.physical_load)
             self.physical_load.zero_()
+            # Online EPLB's table switches credit these counts through the
+            # correction; it moves with them (zero without a switch).
+            self._logical_correction_by_step_kind[self._load_step_kind].add_(
+                self._logical_correction
+            )
+            self._logical_correction.zero_()
         self._load_step_kind = kind
         self.forwards_by_step_kind[kind] += 1
 
@@ -521,6 +598,7 @@ class ExpertLocationMetadata:
         self._logical_correction.zero_()
         if self.load_by_step_kind is not None:
             self.load_by_step_kind.zero_()
+            self._logical_correction_by_step_kind.zero_()
             self._load_step_kind = None
             self.forwards_by_step_kind = [0] * len(EXPERT_LOAD_STEP_KINDS)
 
@@ -1054,6 +1132,20 @@ def _draft_placement_requested(server_args: ServerArgs) -> bool:
     )
 
 
+def eplb_balances_step_kinds(server_args: ServerArgs) -> bool:
+    """Whether the live rebalance plans each step kind's load as its own objective.
+
+    Under ``--enable-eplb`` with such a planner
+    (``eplb_algorithms.STEP_KIND_EPLB_ALGORITHMS``) the counters keep the
+    decode-only and prefill-carrying steps apart and the snapshot carries
+    both; every other live planner balances the counters' sum as before.
+    """
+    return (
+        bool(server_args.enable_eplb)
+        and server_args.eplb_algorithm in eplb_algorithms.STEP_KIND_EPLB_ALGORITHMS
+    )
+
+
 def build_expert_placement(
     server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
 ) -> ExpertLocationMetadata | None:
@@ -1131,8 +1223,11 @@ def build_expert_placement(
             local_rows=is_causal_lm and model_class.expert_placement_local_rows,
             windowed=windowed,
             # The EXPERT_LOAD profile's counts, by step kind; the online
-            # rebalance snapshots the counters itself and balances their sum.
-            by_step_kind=not server_args.enable_eplb,
+            # rebalance snapshots the counters itself and balances their sum,
+            # or, under a planner that balances the step kinds as separate
+            # objectives (``--eplb-algorithm vector_lpt``), keeps them apart.
+            by_step_kind=not server_args.enable_eplb
+            or eplb_balances_step_kinds(server_args),
         )
     if server_args.ep_dispatch_algorithm in STATIC_EP_DISPATCH_ALGORITHMS and (
         server_args.all2all_backend != "none"

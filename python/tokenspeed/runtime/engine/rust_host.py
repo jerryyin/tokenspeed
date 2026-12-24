@@ -1513,18 +1513,42 @@ class HostDataPlane:
 
     def snapshot_expert_load(
         self,
-    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
-        """Return each bank's slot counts, slot map and logical load."""
+    ) -> (
+        tuple[list[list[int]], list[list[int]], list[list[int]]]
+        | tuple[
+            list[list[int]], list[list[int]], list[list[int]], list[list[list[int]]]
+        ]
+    ):
+        """Return each bank's slot counts, slot map and logical load.
+
+        When the counters keep the step kinds apart (a planner that balances
+        them as objectives, ``eplb_balances_step_kinds``), a fourth item
+        carries the logical load per step kind, ``[kinds][layers][logical]``,
+        the draft's layers after the target's as in the other three.
+        """
         snapshot = self._device.snapshot_expert_load(draft=False)
         counts = snapshot.physical_count.tolist()
         placement = snapshot.physical_to_logical_map.tolist()
         logical = snapshot.logical_count.tolist()
+        snapshots = [snapshot]
         if self._draft_layer_offset is not None:
             draft = self._device.snapshot_expert_load(draft=True)
             counts.extend(draft.physical_count.tolist())
             placement.extend(draft.physical_to_logical_map.tolist())
             logical.extend(draft.logical_count.tolist())
-        return counts, placement, logical
+            snapshots.append(draft)
+        split = [s.logical_count_by_step_kind for s in snapshots]
+        if all(by_kind is None for by_kind in split):
+            return counts, placement, logical
+        if any(by_kind is None for by_kind in split):
+            raise RuntimeError(
+                "the target and the draft must both count their step kinds apart"
+            )
+        by_kind = [
+            [row for model in split for row in model[kind].tolist()]
+            for kind in range(split[0].shape[0])
+        ]
+        return counts, placement, logical, by_kind
 
     def apply_expert_placement(
         self,
