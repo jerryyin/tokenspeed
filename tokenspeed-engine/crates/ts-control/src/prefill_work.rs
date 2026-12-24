@@ -243,6 +243,7 @@ mod tests {
             extend_prefix_lens: vec![80000],
             extend_replay_lens: vec![128],
             num_extends: 1,
+            capped_prefills: 0,
         };
         let features = Features::of(&batch).unwrap();
         assert_eq!(features.tokens, 70000.);
