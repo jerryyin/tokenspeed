@@ -2887,7 +2887,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         )
         if async_scales:
             scale_mode = MXFP8_SCALES_ASYNC
-            if shuffled_B_scales is not None:
+            # The shuffled order's LDS view is the 256-column scale tile; a
+            # narrower tile (_NATIVE_TUNED_CONFIGS) reads the row-major scales.
+            if shuffled_B_scales is not None and block_n == MXFP8_BLOCK_N:
                 B_scales = shuffled_B_scales
                 shuffled_b_scales = True
         elif triton.cdiv(k, MXFP8_K_UNROLL) * 2 <= MXFP8_PRELOAD_TILES:

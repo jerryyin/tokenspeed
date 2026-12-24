@@ -207,6 +207,40 @@ def test_mxfp8_gemm_smaller_tiles_match_dequantized_reference(
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
+@pytest.mark.parametrize("m,n,k,splits", [(600, 1152, 5120, 1), (641, 1296, 5120, 2)])
+def test_mxfp8_gemm_tuned_tiles_take_served_shuffled_scales(
+    monkeypatch, block_m: int, block_n: int, m: int, n: int, k: int, splits: int
+) -> None:
+    # The served call passes #4563's shuffled weight scales: a 256-column tile
+    # reads them, a narrower _NATIVE_TUNED_CONFIGS tile the row-major ones.
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(block_m, block_n, splits)),),
+    )
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    shuffled = prepare_shuffled_mxfp8_weight_scales(b, b_scales)
+    assert shuffled is not None
+
+    actual = kernel_mm(
+        a,
+        b,
+        A_scales=a_scales,
+        B_scales=b_scales,
+        out_dtype=torch.bfloat16,
+        quant="mxfp8",
+        block_size=[1, 32],
+        override="gluon_mm_mxfp8_gfx950",
+        shuffled_B_scales=shuffled,
+    )
+    expected = torch_mm_fp8_blockscale(
+        a, b, a_scales, b_scales, actual.dtype, block_size=[1, 32]
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_shuffled_weight_scales_skip_unshuffleable_k() -> None:
     weight = torch.zeros((64, 576), device="cuda", dtype=torch.float8_e4m3fn)
     scales = torch.zeros((64, 18), device="cuda", dtype=torch.uint8)
