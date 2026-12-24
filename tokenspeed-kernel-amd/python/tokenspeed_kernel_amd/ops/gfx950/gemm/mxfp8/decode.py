@@ -1542,10 +1542,11 @@ def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
 
 
 # UE8M0 scales staged through LDS (``LDS_SCALES``) where a launch allows it;
-# read once. "0" keeps every launch's scales in registers, loaded beside each
-# K tile's values (the kernel's path before LDS_SCALES; scale chunks and B
-# straight to registers need the staged scales, so they go too).
-_DECODE_LDS_SCALES = os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "1") != "0"
+# read once. Off by default on this branch (main's path): only "1" stages
+# them; unset or "0" keeps every launch's scales in registers, loaded beside
+# each K tile's values (the kernel's path before LDS_SCALES; the scale chunks
+# need the staged scales, so they go too).
+_DECODE_LDS_SCALES = os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "0") == "1"
 
 
 def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
@@ -1554,7 +1555,7 @@ def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
     Native UE8M0 scales whose K walk has no tail and whose scale rows, group
     stride and bases are dword-aligned (the direct-to-LDS copy moves one
     dword a lane); the FP32 block-scale contract keeps its register loads,
-    and so does every launch with ``TOKENSPEED_MXFP8_DECODE_LDS_SCALES=0``.
+    and so does every launch unless ``TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1``.
     """
     block_k = config[2]
     return (
@@ -1571,8 +1572,9 @@ def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
 
 # UE8M0 scales copied several K tiles at a time (``SCALE_CHUNK``) where the
 # kernel stages them and B through LDS: the largest chunk in K tiles (8, 4
-# or 2; read once). "0" or "1" keeps one K tile's scales a stage.
-_MAX_SCALE_CHUNK = int(os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "8"))
+# or 2; read once). "0" or "1" keeps one K tile's scales a stage, the
+# default on this branch (the final build's was 8).
+_MAX_SCALE_CHUNK = int(os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "1"))
 if _MAX_SCALE_CHUNK not in (0, 1, 2, 4, 8):
     raise ValueError("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK takes 0, 1, 2, 4 or 8")
 # LDS a workgroup may allocate on gfx950.
@@ -1612,7 +1614,7 @@ def _scale_chunk(config, K, lds_scales: bool) -> int:
     stage that completes before its first tile), at most 64 dwords a chunk
     row (a wave instruction covers whole rows) and the two chunk slots in
     LDS beside the value ring. The largest of 8, 4 and 2 that qualifies and
-    is at most ``TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`` (default 8).
+    is at most ``TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`` (default 1: none).
     """
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, _ = config
     if not lds_scales:
@@ -1860,20 +1862,22 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 # 1,024 bucket on a 128x64x128 tile of 2x2 waves, and wo_b's 768 bucket on
 # a 128x128x128 tile of 2x4 waves (dsv41-mi355-dep8-token-time r3-mxfp8).
 
-# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES (read once at import): unset or any
-# value but "0" keeps the DeepSeek V4.1 DEP8 tables (the DSV41_DEP8 entries
-# above and mm._NATIVE_TUNED_CONFIGS); "0" drops them, so the decode kernel
-# and the large-tile kernel select as before them: the entries the
-# DSV41_DEP8_DECODE_BUCKETS added go, DSpark context_wkv's 512 bucket keeps
-# its one-wave 32x64x128 tile, and the large-tile kernel runs the 256x256
-# tile with the cost model's splits at every row.
+# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES (read once at import): "1" keeps the
+# DeepSeek V4.1 DEP8 tables (the DSV41_DEP8 entries above and
+# mm._NATIVE_TUNED_CONFIGS); unset or "0", the default on this branch, drops
+# them, so the decode kernel and the large-tile kernel select as main does:
+# the entries the DSV41_DEP8_DECODE_BUCKETS added go, DSpark context_wkv's
+# 512 bucket keeps its one-wave 32x64x128 tile, and the large-tile kernel
+# runs the 256x256 tile with the cost model's splits at every row. The
+# tables with the DEP8 entries stay importable as _DSV41_DEP8_DECODE_CONFIGS
+# (and mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS) for the tests and benchmarks.
 DSV41_MXFP8_DEP8_TABLES_ENV = "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
 
 
 def dsv41_mxfp8_dep8_tables_from_env(environ=os.environ) -> bool:
     """Whether the DeepSeek V4.1 DEP8 MXFP8 tables are on
-    (``TOKENSPEED_DSV41_MXFP8_DEP8_TABLES``; on unless "0")."""
-    return environ.get(DSV41_MXFP8_DEP8_TABLES_ENV, "1") != "0"
+    (``TOKENSPEED_DSV41_MXFP8_DEP8_TABLES``; off unless "1")."""
+    return environ.get(DSV41_MXFP8_DEP8_TABLES_ENV, "0") == "1"
 
 
 DSV41_MXFP8_DEP8_TABLES = dsv41_mxfp8_dep8_tables_from_env()
@@ -1908,6 +1912,7 @@ def _without_dsv41_dep8_decode_buckets(
     return table
 
 
+_DSV41_DEP8_DECODE_CONFIGS = _DECODE_CONFIGS
 if not DSV41_MXFP8_DEP8_TABLES:
     _DECODE_CONFIGS = _without_dsv41_dep8_decode_buckets(_DECODE_CONFIGS)
 

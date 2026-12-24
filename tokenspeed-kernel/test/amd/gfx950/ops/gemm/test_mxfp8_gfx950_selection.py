@@ -36,6 +36,16 @@ decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.de
 mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
 
 
+@pytest.fixture
+def dep8_tables(monkeypatch):
+    """The DeepSeek V4.1 DEP8 tables in force, as
+    TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 loads them (off by default)."""
+    monkeypatch.setattr(decode, "_DECODE_CONFIGS", decode._DSV41_DEP8_DECODE_CONFIGS)
+    monkeypatch.setattr(
+        mm, "_NATIVE_TUNED_CONFIGS", mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS
+    )
+
+
 def test_decode_rows_above_256_need_their_bucket(monkeypatch):
     shape = (1792, 5120)
     configs = dict(decode._DECODE_CONFIGS[shape])
@@ -172,7 +182,7 @@ def _selection(m: int, n: int, k: int):
     return "large", tuple(mm._native_launch_config(m, n, k))
 
 
-def test_dsv41_dep8_selection_is_pinned_at_the_served_rows():
+def test_dsv41_dep8_selection_is_pinned_at_the_served_rows(dep8_tables):
     for name, (n, k) in _DSV41_DEP8.items():
         for m in range(1, 1100):
             expected = _expected(name, m)
@@ -194,7 +204,7 @@ def test_dsv41_dep8_selection_is_pinned_at_the_served_rows():
                 assert m <= 512 or (n, k) in ((1792, 5120), (1536, 5120))
 
 
-def test_every_native_tuned_row_is_one_mm_serves_with_the_large_tile():
+def test_every_native_tuned_row_is_one_mm_serves_with_the_large_tile(dep8_tables):
     """No _NATIVE_TUNED_CONFIGS row is shadowed: at every row of every range
     the selection (row-major weight) takes the large-tile kernel, so the entry
     is the launch mm makes there. The decode kernel's buckets win by registry
@@ -216,7 +226,7 @@ def test_every_native_tuned_row_is_one_mm_serves_with_the_large_tile():
         assert _selection(m, 1536, 5120)[0] == "decode"
 
 
-def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
+def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs(dep8_tables):
     for (n, k), ranges in mm._NATIVE_TUNED_CONFIGS.items():
         for first, last, config in ranges:
             assert 257 <= first <= last <= 1024
@@ -229,7 +239,7 @@ def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs():
     assert decode._DECODE_CONFIGS[(4096, 1280)][512] == (128, 64, 256, 4, 1, 3, 1, 8)
 
 
-def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit():
+def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit(dep8_tables):
     """SHARED_DOWN_BESIDE_PETIT_RULE: the shared expert's down projection, which
     runs beside Gluon Petit's combine, keeps 128x256 tiles above 512 rows, a
     grid of at most half the CUs at the served rows (513-768)."""
@@ -302,25 +312,63 @@ def _b6949c1e_selection(m: int, n: int, k: int):
     return "large", (256, 256, mm._mxfp8_num_splits(m, n, k))
 
 
+# main's (2e9b2d76) decode-table shapes: the table with the DEP8 tables off.
+_MAIN_DECODE_SHAPES = {
+    (8192, 1280),
+    (5120, 2048),
+    (1152, 5120),
+    (5120, 576),
+    (1792, 5120),
+    (4096, 1280),
+    (1536, 5120),
+    (25600, 6144),
+    (5120, 15360),
+}
+
+
 def test_dsv41_dep8_tables_switch_reads_the_environment():
-    """TOKENSPEED_DSV41_MXFP8_DEP8_TABLES: on unless "0", read once at import
-    by decode.py, whose flag mm.py takes; on (the default), the tables are
-    the DEP8 ones the tests above pin."""
+    """TOKENSPEED_DSV41_MXFP8_DEP8_TABLES: off (main's tables) unless "1", read
+    once at import by decode.py, whose flag mm.py takes; on, the tables are
+    the DEP8 ones the tests above pin (_DSV41_DEP8_*, importable either way)."""
     env = decode.DSV41_MXFP8_DEP8_TABLES_ENV
     assert env == "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
-    assert decode.dsv41_mxfp8_dep8_tables_from_env({})
+    assert not decode.dsv41_mxfp8_dep8_tables_from_env({})
     assert decode.dsv41_mxfp8_dep8_tables_from_env({env: "1"})
     assert not decode.dsv41_mxfp8_dep8_tables_from_env({env: "0"})
     assert decode.DSV41_MXFP8_DEP8_TABLES == decode.dsv41_mxfp8_dep8_tables_from_env()
     assert mm.DSV41_MXFP8_DEP8_TABLES is decode.DSV41_MXFP8_DEP8_TABLES
+    dep8 = decode._DSV41_DEP8_DECODE_CONFIGS
+    assert dep8[(1792, 5120)][768] == _DECODE_2X2_128X64
+    assert dep8[(1536, 5120)][512] == _CONTEXT_DECODE_512
+    assert dep8[(5120, 2304)] == {512: _DOWN_DECODE_512}
+    assert dep8[(5120, 8192)] == {768: _WO_B_DECODE_768}
+    assert len(mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS) == 8
     if decode.DSV41_MXFP8_DEP8_TABLES:
-        assert decode._DECODE_CONFIGS[(1792, 5120)][768] == _DECODE_2X2_128X64
-        assert decode._DECODE_CONFIGS[(1536, 5120)][512] == _CONTEXT_DECODE_512
-        assert decode._DECODE_CONFIGS[(5120, 2304)] == {512: _DOWN_DECODE_512}
-        assert decode._DECODE_CONFIGS[(5120, 8192)] == {768: _WO_B_DECODE_768}
-        assert len(mm._NATIVE_TUNED_CONFIGS) == 8
+        assert decode._DECODE_CONFIGS is dep8
+        assert mm._NATIVE_TUNED_CONFIGS is mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS
     else:
+        assert decode._DECODE_CONFIGS == decode._without_dsv41_dep8_decode_buckets(dep8)
+        assert set(decode._DECODE_CONFIGS) == _MAIN_DECODE_SHAPES
         assert mm._NATIVE_TUNED_CONFIGS == {}
+
+
+def test_dsv41_dep8_tables_off_keep_mains_other_decode_selections(monkeypatch):
+    """With the tables off the 768 and 1,024 buckets serve nothing: above 512
+    rows main's preshuffled (#4688), SwiGLU (#4578) and grouped (#4815)
+    selections find no config, as main's (whose buckets stop at 512) did."""
+    monkeypatch.setattr(
+        decode,
+        "_DECODE_CONFIGS",
+        decode._without_dsv41_dep8_decode_buckets(decode._DSV41_DEP8_DECODE_CONFIGS),
+    )
+    for m in range(513, 1100):
+        for n, k in decode._PRESHUFFLED_DECODE_CONFIGS:
+            assert decode._choose_preshuffled_config(m, n, k) is None
+            assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
+        assert not decode.supports_gluon_mm_mxfp8_decode_swiglu_gfx950(m, 1152, 5120)
+        assert not decode.supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+            m, 2, 1024, 4096
+        )
 
 
 def test_dsv41_dep8_tables_off_select_as_before_them(monkeypatch):
@@ -350,12 +398,15 @@ def test_dsv41_dep8_tables_off_select_as_before_them(monkeypatch):
 
 
 def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
-    """TOKENSPEED_MXFP8_DECODE_LDS_SCALES (read once at import, on unless
-    "0"): on, a UE8M0 launch with no K tail and dword-aligned scales stages
+    """TOKENSPEED_MXFP8_DECODE_LDS_SCALES (read once at import, off unless
+    "1"): on, a UE8M0 launch with no K tail and dword-aligned scales stages
     them through LDS; off, none does (LDS_SCALES False: register scales, so
-    one K tile's scales a stage and no B straight to registers)."""
+    one K tile's scales a stage)."""
     assert decode._DECODE_LDS_SCALES == (
-        os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "1") != "0"
+        os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "0") == "1"
+    )
+    assert decode._MAX_SCALE_CHUNK == int(
+        os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "1")
     )
     n, k = 1792, 5120
     config = decode._DECODE_CONFIGS[(n, k)][512]
@@ -376,12 +427,12 @@ def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
     ],
 )
 def test_large_tile_walk_and_store_switches_read_the_environment(name, flag):
-    """The 256x256 tile's descriptor K walk and quadrant stores are on unless
-    their switch is "0" (read once at import); off, the launcher passes
-    DESC_WALK_ALLOWED / QUADRANT_STORE_ALLOWED False, the base-pointer walk
-    and the [WARPS_M, WARPS_N] store layout
+    """The 256x256 tile's descriptor K walk and quadrant stores are off (main's
+    walk and store) unless their switch is "1" (read once at import); off,
+    the launcher passes DESC_WALK_ALLOWED / QUADRANT_STORE_ALLOWED False, the
+    base-pointer walk and the [WARPS_M, WARPS_N] store layout
     (test_gluon_mxfp8_tiles_compile.py compiles both forms)."""
-    assert mm._mxfp8_switch(name, {})
+    assert not mm._mxfp8_switch(name, {})
     assert mm._mxfp8_switch(name, {name: "1"})
     assert not mm._mxfp8_switch(name, {name: "0"})
-    assert getattr(mm, flag) == (os.environ.get(name, "1") != "0")
+    assert getattr(mm, flag) == (os.environ.get(name, "0") == "1")

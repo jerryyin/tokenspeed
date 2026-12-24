@@ -910,25 +910,31 @@ arrival counter, and a reduction in split order by the last arrival, so
 results are deterministic and the launch is HIP-graph safe. An XCD remap
 keeps the M tiles that share a weight tile on one XCD's L2.
 
-Off switches (each read once at import; unset keeps today's path):
+Switches of the DeepSeek V4.1 DEP8 changes (each read once at import, off by
+default: unset or "0" keeps main's path, "1" turns the change on):
 
-- `TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0` drops the DeepSeek V4.1 DEP8
-  tables of both MXFP8 kernels: the decode table's `DSV41_DEP8_DECODE_BUCKETS`
-  entries (DSpark context_wkv's 512 bucket goes back to its one-wave
-  `32 x 64 x 128` tile; the 768 and 1,024 buckets and the shared expert
-  down's 512 bucket go) and the large-tile kernel's `_NATIVE_TUNED_CONFIGS`,
-  so rows above 512 (above 256 without a 512 bucket) take the `256 x 256`
-  tile with the cost model's splits, the selection before those tables.
-- `TOKENSPEED_MXFP8_DECODE_LDS_SCALES=0` keeps every launch's UE8M0 scales
-  in registers, loaded beside each K tile's values (`_lds_scales` False, the
-  kernel's path before it staged them through LDS): the scale chunks
-  (`TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`) and B straight to registers need
-  the staged scales, so a preshuffled weight then loads B through LDS.
+- `TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1` adds the DeepSeek V4.1 DEP8 tables
+  of both MXFP8 kernels: the decode table's `DSV41_DEP8_DECODE_BUCKETS`
+  entries (DSpark context_wkv's 512 bucket on a staged `128 x 64 x 256`
+  tile, the 768 and 1,024 buckets and the shared expert down's 512 bucket)
+  and the large-tile kernel's `_NATIVE_TUNED_CONFIGS` (`128 x 256`,
+  `128 x 128` and `128 x 64` tiles at 257-1,024 rows). Off, rows above 512
+  (above 256 without a 512 bucket) take the `256 x 256` tile with the cost
+  model's splits, main's selection.
+- `TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1` stages the UE8M0 scales of every
+  launch that reads the weight through LDS in row order (no K tail,
+  dword-aligned scale rows) through LDS; off, each K tile's scales load into
+  registers beside its values. The preshuffled weight (#4688) keeps its own
+  scale prologue either way.
+- `TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8` (or 4, 2) copies those staged scales
+  several K tiles at a time; 1 (the default) or 0 one K tile's a stage. It
+  acts only with the LDS-staged scales.
 
-The large-tile MXFP8 GEMM above reads two off switches the same way
-(`mm.py`): `TOKENSPEED_MXFP8_DESC_WALK=0` (`MXFP8_DESC_WALK = False`) keeps
-the `256 x 256` tile's base-pointer K walk and
-`TOKENSPEED_MXFP8_QUADRANT_STORE=0` (`MXFP8_QUADRANT_STORE = False`) its
+The large-tile MXFP8 GEMM above reads two switches the same way (`mm.py`):
+`TOKENSPEED_MXFP8_DESC_WALK=1` (`MXFP8_DESC_WALK = True`) walks the
+`256 x 256` tile's K through buffer descriptors and
+`TOKENSPEED_MXFP8_QUADRANT_STORE=1` (`MXFP8_QUADRANT_STORE = True`) stores
+its quadrants from all eight waves; off, the base-pointer K walk and the
 `[WARPS_M, WARPS_N]` store layout.
 
 ### gfx950 FP8 block-scale decode projection

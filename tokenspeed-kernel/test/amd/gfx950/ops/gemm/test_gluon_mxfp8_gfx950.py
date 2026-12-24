@@ -270,6 +270,10 @@ def test_mxfp8_gemm_descriptor_walk_is_bitwise_the_pointer_walk(
     # row-major weight scales and with #4563's shuffled ones (main's served
     # call).
     assert mxfp8_mm._native_launch_config(m, n, k) == (256, 256, 1)
+    # TOKENSPEED_MXFP8_DESC_WALK=1 and TOKENSPEED_MXFP8_QUADRANT_STORE=1, as
+    # the final build served them (both off by default).
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     if shuffled:
@@ -304,6 +308,8 @@ def test_mxfp8_gemm_descriptor_walk_edges_are_bitwise_the_pointer_walk(
         (n, k),
         ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
     )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     actual = launch_gluon_mm_mxfp8_gfx950(
@@ -326,7 +332,9 @@ def test_mxfp8_gemm_quadrant_store_is_bitwise_the_warp_grid_store(
     # The 256x256 tile stores each quadrant from all eight waves: the same
     # BF16 values reach the same addresses as through the [WARPS_M, WARPS_N]
     # store layout (also with #4563's shuffled weight scales, main's served
-    # call).
+    # call). Both switches on, as the final build served them.
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     if shuffled:
@@ -362,6 +370,8 @@ def test_mxfp8_gemm_quadrant_store_edges_are_bitwise_the_warp_grid_store(
         (n, k),
         ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
     )
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
+    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     actual = launch_gluon_mm_mxfp8_gfx950(
@@ -486,9 +496,10 @@ def test_mxfp8_gemm_async_scales_accept_row_padding() -> None:
 @pytest.mark.parametrize(
     "m,n,k,selected",
     [
-        # wq_a_wkv: the decode kernel serves up to 1,024 rows (its DEP8 1,024
-        # bucket), the large tile above.
-        (1024, 1792, 5120, False),
+        # wq_a_wkv: the decode kernel serves up to 1,024 rows with the DEP8
+        # tables (its 1,024 bucket; TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1), up
+        # to 512 without (the default, main's), the large tile above.
+        (1024, 1792, 5120, not mxfp8_mm.DSV41_MXFP8_DEP8_TABLES),
         (1025, 1792, 5120, True),
         (8175, 1152, 5120, True),
         (641, 5120, 576, True),

@@ -97,19 +97,19 @@ MXFP8_K_UNROLL = 2 * MXFP8_BLOCK_K
 
 
 def _mxfp8_switch(name: str, environ=os.environ) -> bool:
-    """A default-on switch of this module, read once at import: on unless
-    ``name`` is "0"."""
-    return environ.get(name, "1") != "0"
+    """A switch of this module, read once at import: off (main's path) unless
+    ``name`` is "1"; "0" is off as well."""
+    return environ.get(name, "0") == "1"
 
 
 # The 256x256 UE8M0 tile walks K through buffer descriptors (DESC_WALK in
-# gluon_mm_mxfp8_gfx950); False (TOKENSPEED_MXFP8_DESC_WALK=0) keeps its
-# base-pointer walk (bitwise equal).
+# gluon_mm_mxfp8_gfx950) with TOKENSPEED_MXFP8_DESC_WALK=1; False, the
+# default, keeps its base-pointer walk (bitwise equal).
 MXFP8_DESC_WALK = _mxfp8_switch("TOKENSPEED_MXFP8_DESC_WALK")
 # The 256x256 UE8M0 tile stores each output quadrant from all eight waves
-# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950); False
-# (TOKENSPEED_MXFP8_QUADRANT_STORE=0) keeps the [WARPS_M, WARPS_N] store
-# layout (bitwise equal).
+# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950) with
+# TOKENSPEED_MXFP8_QUADRANT_STORE=1; False, the default, keeps the [WARPS_M,
+# WARPS_N] store layout (bitwise equal).
 MXFP8_QUADRANT_STORE = _mxfp8_switch("TOKENSPEED_MXFP8_QUADRANT_STORE")
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
@@ -2766,8 +2766,10 @@ _NATIVE_TUNED_CONFIGS: dict[
     ),
 }
 
-# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0 (decode.DSV41_MXFP8_DEP8_TABLES) drops
-# every entry: the derived policy at every row, as before the table.
+# Unless TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 (decode.DSV41_MXFP8_DEP8_TABLES)
+# every entry goes: the derived policy at every row, as on main. The table
+# stays importable as _DSV41_DEP8_NATIVE_TUNED_CONFIGS.
+_DSV41_DEP8_NATIVE_TUNED_CONFIGS = _NATIVE_TUNED_CONFIGS
 if not DSV41_MXFP8_DEP8_TABLES:
     _NATIVE_TUNED_CONFIGS = {}
 

@@ -466,15 +466,29 @@ def _inside(bucket: int) -> int:
     return max(bucket * 3 // 4, below + 1)
 
 
+# The DEP8 tables (TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1) hold every tuned
+# config of the default table and the DEP8 buckets.
 _TUNED_CASES = [
     (_inside(bucket), n, k)
-    for (n, k), buckets in decode._DECODE_CONFIGS.items()
+    for (n, k), buckets in decode._DSV41_DEP8_DECODE_CONFIGS.items()
     for bucket in buckets
 ]
 
 
+@pytest.fixture
+def ported_switches_on(monkeypatch):
+    """The ported decode changes in force, as the final build served them:
+    TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1, TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1
+    and TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8 (all off by default)."""
+    monkeypatch.setattr(decode, "_DECODE_CONFIGS", decode._DSV41_DEP8_DECODE_CONFIGS)
+    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
+    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
+
+
 @pytest.mark.parametrize("m,n,k", _TUNED_CASES)
-def test_lds_scales_match_register_scales(m: int, n: int, k: int, monkeypatch) -> None:
+def test_lds_scales_match_register_scales(
+    m: int, n: int, k: int, monkeypatch, ported_switches_on
+) -> None:
     # Staging the UE8M0 scales through LDS changes where the scale bytes come
     # from, not the MFMA sequence: the output is bitwise the register path's
     # (itself checked against the reference above; long split-K walks such as
@@ -489,7 +503,7 @@ def test_lds_scales_match_register_scales(m: int, n: int, k: int, monkeypatch) -
     assert torch.equal(staged.view(torch.int16), direct.view(torch.int16))
 
 
-def test_unaligned_scale_rows_keep_register_scales() -> None:
+def test_unaligned_scale_rows_keep_register_scales(ported_switches_on) -> None:
     # A scale row stride that is not a whole number of dwords cannot take the
     # dword direct-to-LDS copy; the launch keeps the register loads.
     torch.manual_seed(0)
@@ -536,21 +550,26 @@ _CHUNK_CASES = [
     (700, 1792, 5120, (128, 256, 128, 1, 4, 3, 1, 8), 2),
     (513, 5120, 8192, (128, 128, 128, 2, 4, 4, 1, 8), 8),
 ] + [
-    (m, n, k, config, decode._scale_chunk(config, k, True))
-    for m, n, k, config in (
-        (m, n, k, decode._choose_config(m, n, k, False)) for m, n, k in _TUNED_CASES
-    )
-    if decode._scale_chunk(config, k, True) > 1
+    # chunk None: the rule decides (a tuned config the rule gives no chunk
+    # skips).
+    (m, n, k, decode._DSV41_DEP8_DECODE_CONFIGS[(n, k)][bucket], None)
+    for (n, k), buckets in decode._DSV41_DEP8_DECODE_CONFIGS.items()
+    for bucket in buckets
+    for m in (_inside(bucket),)
 ]
 
 
 @pytest.mark.parametrize("m,n,k,config,chunk", _CHUNK_CASES)
 def test_scale_chunks_are_bitwise_the_per_stage_scales(
-    m: int, n: int, k: int, config, chunk: int, monkeypatch
+    m: int, n: int, k: int, config, chunk, monkeypatch, ported_switches_on
 ) -> None:
     # Copying several K tiles of scales at once moves the same bytes into
     # LDS and reads the same ones back for each MFMA: bitwise the per-stage
     # copies' output (itself bitwise the register path's, above).
+    if chunk is None:
+        chunk = decode._scale_chunk(config, k, True)
+        if chunk == 1:
+            pytest.skip("the chunk rule gives this tuned config no chunk")
     assert decode._scale_chunk(config, k, True) == chunk
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _operands(m, n, k)

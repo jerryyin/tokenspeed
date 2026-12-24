@@ -164,7 +164,8 @@ def _lds_copy_soffsets(amdgcn):
 def test_256x256_tile_walks_k_through_buffer_descriptors(monkeypatch, m, n, k, splits):
     # The descriptor walk puts each copy's K position in the scalar offset;
     # the base-pointer walk (MXFP8_DESC_WALK=False) builds a resource per copy
-    # and leaves the scalar offset 0.
+    # and leaves the scalar offset 0 (off by default: main's walk).
+    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", True)
     compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
     walk = _lds_copy_soffsets(compiled.asm["amdgcn"])
     assert "DESC_WALK_ALLOWED" not in kwargs
@@ -182,6 +183,7 @@ def test_256x256_tile_walks_k_through_buffer_descriptors(monkeypatch, m, n, k, s
 def test_other_tiles_keep_the_pointer_walk(monkeypatch, block_m, block_n):
     # The descriptor walk acts on the 256x256 tile only: the decode-row tiles
     # compile the same instructions whichever MXFP8_DESC_WALK says.
+    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", True)
     compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
     walk = compiled.asm["amdgcn"]
     monkeypatch.undo()
@@ -205,7 +207,8 @@ def test_256x256_tile_stores_quadrants_from_every_wave(monkeypatch, m, n, k, spl
     # Each wave stores 16 rows of each 128x128 BF16 quadrant: 4 x 16-byte
     # stores a quadrant. The [WARPS_M, WARPS_N] layout holds each quadrant
     # four times over its N warps: 16 stores a quadrant, three in four out
-    # of bounds.
+    # of bounds (off by default: main's store).
+    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", True)
     compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
     quadrant = compiled.asm["amdgcn"]
     assert "QUADRANT_STORE_ALLOWED" not in kwargs
@@ -219,6 +222,7 @@ def test_256x256_tile_stores_quadrants_from_every_wave(monkeypatch, m, n, k, spl
 
 @pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
 def test_other_tiles_keep_their_store_layout(monkeypatch, block_m, block_n):
+    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", True)
     compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
     quadrant = compiled.asm["amdgcn"]
     monkeypatch.undo()
@@ -250,7 +254,9 @@ decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.de
         ((128, 256, 128, 1, 4, 3, 1, 8), 5120, 2),
     ],
 )
-def test_decode_scale_chunk_rules(config, k, chunk):
+def test_decode_scale_chunk_rules(monkeypatch, config, k, chunk):
+    # TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8 (the default is 1: no chunks).
+    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
     assert decode._scale_chunk(config, k, True) == chunk
     # Register-path scales (FP32 scales, a K tail, unaligned rows) never chunk.
     assert decode._scale_chunk(config, k, False) == 1
@@ -303,7 +309,10 @@ def _compile_decode(monkeypatch, m, n, k, config):
 )
 def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
     # The chunked pipeline compiles within the LDS the launcher allows for it,
-    # and its K loop copies a chunk's scales once every SCALE_CHUNK tiles.
+    # and its K loop copies a chunk's scales once every SCALE_CHUNK tiles
+    # (TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1, TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8).
+    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
+    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
     compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config)
     chunk = _value(kwargs["SCALE_CHUNK"])
     assert chunk == decode._scale_chunk(config, k, True) > 1
@@ -316,6 +325,8 @@ def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
 def test_decode_per_stage_scales_where_chunks_were_slower(monkeypatch, n, k, config):
     # These served launches keep one K tile's scales a stage (their measured
     # rows were slower with chunks); the rule still allows a chunk there.
+    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
+    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
     assert decode._scale_chunk(config, k, True) > 1
     m = config[0] * 3
     _, kwargs = _compile_decode(monkeypatch, m, n, k, config)
