@@ -345,9 +345,10 @@ def test_preshuffled_swiglu_matches_the_canonical_launch(
     assert bool((error <= bound).all())
 
 
-def _grouped_operands(m: int):
-    # DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups.
-    groups, n, k = 2, 1024, 4096
+def _grouped_operands(m: int, groups: int = 2):
+    # DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups; at attention TP 1
+    # (DEP8, TOKENSPEED_DSV41_WO_A_FP8): eight.
+    n, k = 1024, 4096
     a = (torch.randn((m, groups, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
     b = (torch.randn((groups * n, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
     a_scales = torch.randint(
@@ -374,10 +375,16 @@ def _run_grouped(a, b_preshuffled, a_scales, b_scales):
     )
 
 
-@pytest.mark.parametrize("m", [1, 12, 16, 32, 54, 96, 192, 384, 512])
-def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
+@pytest.mark.parametrize(
+    "m,groups",
+    [(m, 2) for m in (1, 12, 16, 32, 54, 96, 192, 384, 512)]
+    # Eight groups across their buckets, DEP8's decode rows and the 768 and
+    # 1,024 buckets only they key.
+    + [(m, 8) for m in (6, 48, 96, 192, 426, 492, 570, 768, 1024)],
+)
+def test_grouped_quant_matches_dequantized_reference(m: int, groups: int) -> None:
     torch.manual_seed(m)
-    a, b, a_scales, b_scales = _grouped_operands(m)
+    a, b, a_scales, b_scales = _grouped_operands(m, groups)
     groups, n, k = a.shape[1], b.shape[0] // a.shape[1], a.shape[2]
     codes, scales = _run_grouped(
         a, preshuffle_mxfp8_decode_weight(b), a_scales, b_scales
