@@ -153,10 +153,12 @@ import contextlib
 import enum
 import json
 import os
+import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -1500,6 +1502,9 @@ class DeviceHandle:
             draft: Read and reset the draft runner's counters when true, or
                 the target's recording placement when false.
 
+        Under ``--enable-eplb`` the runner's updater keeps the snapshot for
+        the rebalance's cost lines (``ExpertLocationUpdater.note_snapshot``).
+
         Returns:
             Per-slot counts, the current placement and per-expert counts at dispatch.
         """
@@ -1512,7 +1517,14 @@ class DeviceHandle:
         executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load snapshot"):
-                return placement.snapshot_load()
+                snapshot = placement.snapshot_load()
+        runner = getattr(
+            executor, "draft_model_runner" if draft else "model_runner", None
+        )
+        updater = getattr(runner, "expert_location_updater", None)
+        if updater is not None:
+            updater.note_snapshot(snapshot, model="draft" if draft else "target")
+        return snapshot
 
     def set_expert_recording(self, enabled: bool) -> None:
         """Toggle expert-load recording at the edges of a short window."""
@@ -1564,10 +1576,37 @@ class DeviceHandle:
                 "expert placement updates need the server to start with --enable-eplb"
             )
         executor = self._executor
+        # The chunk's cost: host time from the call to the synchronize, and
+        # on a CUDA device the stream's time between events around the apply
+        # (from where the in-flight forward ends).
+        events = (
+            (
+                executor.device_module.Event(enable_timing=True),
+                executor.device_module.Event(enable_timing=True),
+            )
+            if self._forward_device.type == "cuda"
+            else None
+        )
+        started = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        start = time.perf_counter()
         with executor.device_module.stream(executor.execution_stream):
+            if events is not None:
+                events[0].record(executor.execution_stream)
             updater.apply(layer_ids, new_rows, moves_by_layer)
+            if events is not None:
+                events[1].record(executor.execution_stream)
             with allow_host_sync("expert placement chunk"):
                 executor.execution_stream.synchronize()
+        host_ms = (time.perf_counter() - start) * 1e3
+        updater.log_chunk(
+            layer_ids,
+            new_rows,
+            moves_by_layer,
+            model="draft" if draft else "target",
+            started=started,
+            host_ms=host_ms,
+            device_ms=None if events is None else events[0].elapsed_time(events[1]),
+        )
 
     def check_weight_update(self, req) -> tuple[bool, str]:
         """Check a weight load's local prerequisites without changing anything.

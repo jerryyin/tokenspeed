@@ -430,3 +430,228 @@ def test_four_gloo_ranks_move_gluon_petit_slots_bit_for_bit(tmp_path):
         nprocs=4,
         join=True,
     )
+
+
+# ----------------------------------------------------------------------
+# The cost lines: each applied chunk's slots, bytes and milliseconds, and its
+# layers' balance in the snapshot and under the committed rows.
+# ----------------------------------------------------------------------
+
+
+def test_busiest_over_mean_and_the_expected_split_over_replicas():
+    from tokenspeed.runtime.moe.expert_location_updater import (
+        busiest_over_mean,
+        expected_rank_load,
+    )
+
+    # Two ranks of three slots: expert 0 has two replicas, one a rank.
+    rows = torch.tensor([[0, 1, 2, 0, 3, 4]])
+    logical = torch.tensor([[60, 10, 20, 30, 0]])
+    load = expected_rank_load(logical, rows, 2)
+    assert load.tolist() == [[60.0, 60.0]]
+    assert busiest_over_mean(load) == [1.0]
+    ratios = busiest_over_mean(torch.tensor([[3, 1], [0, 0]]))
+    assert ratios[0] == 1.5 and ratios[1] != ratios[1]  # nan: no load
+
+
+def _snapshot(physical, logical, by_kind=None):
+    from tokenspeed.runtime.moe.expert_location import ExpertLoadSnapshot
+
+    physical, logical = torch.tensor(physical), torch.tensor(logical)
+    return ExpertLoadSnapshot(
+        physical_count=physical,
+        physical_to_logical_map=torch.zeros_like(physical),
+        logical_count=logical,
+        physical_count_by_step_kind=(
+            None if by_kind is None else torch.tensor(by_kind[0])
+        ),
+        logical_count_by_step_kind=(
+            None if by_kind is None else torch.tensor(by_kind[1])
+        ),
+    )
+
+
+def test_a_chunk_logs_its_cost_and_its_layers_balance_by_step_kind(caplog):
+    """One rank of two (the other's counts are this rank's: replicated-input
+    EP, no reduction): the cost line counts the chunk's slots and bytes and
+    carries the apply's milliseconds; the balance line has per layer the
+    busiest rank over the mean, observed in the snapshot and expected under
+    the committed rows, in total and per step kind."""
+    import logging
+
+    old_map = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]])
+    new_map = torch.tensor([[0, 3, 2, 1], [1, 0, 2, 3]])
+    placement = _placement(old_map, 0, (0, 0))
+    weights = _weights(placement)
+    updater = ExpertLocationUpdater(
+        placement,
+        weights,
+        process_group=mock.Mock(name="pg"),
+        peer_ranks=(0, 1),
+        ep_rank=0,
+        all_to_all_ep=False,
+        num_groups=None,
+        num_nodes=1,
+    )
+    slot = 2 * 3 * 4 + 4 * 2 + 4
+    assert updater.slot_bytes == slot
+    # Decode loads experts 0 and 1 (rank 0), prefill 3 (rank 1).
+    decode = [[40, 40, 10, 10], [40, 40, 10, 10]]
+    prefill = [[0, 0, 10, 70], [0, 0, 10, 70]]
+    total = [[a + b for a, b in zip(x, y)] for x, y in zip(decode, prefill)]
+    snapshot = _snapshot(total, total, by_kind=([decode, prefill], [decode, prefill]))
+    with caplog.at_level(
+        logging.INFO, logger="tokenspeed.runtime.moe.expert_location_updater"
+    ):
+        updater.note_snapshot(snapshot, model="target")
+        moves = _moves(old_map, new_map, placement)
+        updater.log_chunk(
+            (0, 1),
+            new_map,
+            moves,
+            model="target",
+            started="2026-12-24T03:00:00.000001+00:00",
+            host_ms=12.5,
+            device_ms=None,
+        )
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines[0].startswith(
+        "Expert rebalance 1 target snapshot: EP rank 0 counted 360 routes "
+        "(decode 200, prefill 160); load the group's (every rank counts every token)"
+    )
+    received = sum(len(m.recv) for m in moves.values())
+    sent = sum(len(m.send) for m in moves.values())
+    same = sum(len(m.local_copy) for m in moves.values())
+    free = sum(len(m.free_rider) for m in moves.values())
+    assert (received, sent, same, free) == (1, 1, 2, 0)
+    assert lines[1] == (
+        f"Expert rebalance 1 target chunk 1 layers 0,1: EP rank 0 received {received} "
+        f"slots, sent {sent}, same-GPU {same}, free-riders {free}; wrote "
+        f"{(received + same + free) * slot} bytes, sent {sent * slot} bytes ({slot} a "
+        "slot); apply 12.500 ms host, - ms device; started 2026-12-24T03:00:00.000001+00:00"
+    )
+    # Observed: rank 0 holds experts 0, 1 in both layers (decode 80 of 100,
+    # prefill 0 of 80, total 80 of 180). Expected: layer 0 pairs expert 0
+    # with 3 and 2 with 1 (decode 50 / 50, prefill 70 / 10, total 120 / 60);
+    # layer 1 keeps 0 and 1 on rank 0.
+    assert lines[2] == (
+        "Expert rebalance 1 target chunk 1 balance, busiest/mean per layer 0,1: "
+        "observed total 1.1111,1.1111; expected total 1.3333,1.1111; "
+        "observed decode 1.6000,1.6000; expected decode 1.0000,1.6000; "
+        "observed prefill 2.0000,2.0000; expected prefill 1.7500,2.0000"
+    )
+
+
+def _cost_worker(rank, rendezvous, out):
+    import logging
+
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        group = dist.new_group(list(range(4)), backend="gloo")
+        cpu_group = dist.new_group(list(range(4)), backend="gloo")
+        placement = _placement(_OLD, rank, _NODES)
+        weights = _weights(placement)
+        updater = ExpertLocationUpdater(
+            placement,
+            weights,
+            process_group=group,
+            peer_ranks=(0, 1, 2, 3),
+            ep_rank=rank,
+            all_to_all_ep=True,
+            num_groups=None,
+            num_nodes=2,
+            cpu_group=cpu_group,
+        )
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        log = logging.getLogger("tokenspeed.runtime.moe.expert_location_updater")
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+        # Each rank counted its own tokens: rank r sent (r + 1) routes to slot r.
+        physical = torch.zeros(NUM_LAYERS, 12, dtype=torch.int64)
+        physical[:, rank] = rank + 1
+        logical = torch.zeros(NUM_LAYERS, 8, dtype=torch.int64)
+        logical.scatter_add_(1, _OLD.long(), physical)
+        updater.note_snapshot(
+            _snapshot(physical.tolist(), logical.tolist()), model="target"
+        )
+        moves = _moves(_OLD, _NEW, placement)
+        for layers in ((0,), (1,)):
+            updater.apply(layers, _NEW[list(layers)], moves)
+            updater.log_chunk(
+                layers,
+                _NEW[list(layers)],
+                moves,
+                model="target",
+                started="2026-12-24T03:00:00.000000+00:00",
+                host_ms=1.0,
+                device_ms=0.5,
+            )
+        log.removeHandler(handler)
+        torch.save(records, f"{out}/{rank}.pt")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_four_gloo_ranks_log_each_chunks_cost_and_the_groups_balance(tmp_path):
+    """Under all-to-all EP the snapshot's load is summed over the EP group's
+    gloo group before the balance line: rank 0 logs the group's balance, every
+    rank its own slots and bytes per chunk."""
+    mp.spawn(
+        _cost_worker,
+        args=((tmp_path / "rendezvous").as_uri(), str(tmp_path)),
+        nprocs=4,
+        join=True,
+    )
+    from tokenspeed.runtime.moe.expert_location_updater import (
+        busiest_over_mean,
+        expected_rank_load,
+    )
+
+    # The group's load: slot r holds r + 1 routes, every layer.
+    physical = torch.zeros(NUM_LAYERS, 12, dtype=torch.int64)
+    physical[:, :4] = torch.arange(1, 5)
+    logical = torch.zeros(NUM_LAYERS, 8, dtype=torch.int64)
+    logical.scatter_add_(1, _OLD.long(), physical)
+    for rank in range(4):
+        lines = torch.load(tmp_path / f"{rank}.pt")
+        assert lines[0].startswith(
+            f"Expert rebalance 1 target snapshot: EP rank {rank} counted {2 * (rank + 1)} "
+            "routes; load summed over 4 EP ranks in "
+        )
+        placement = _placement(_OLD, rank, _NODES)
+        moves = _moves(_OLD, _NEW, placement)
+        cost = [line for line in lines if " chunk " in line and " balance" not in line]
+        assert len(cost) == 2
+        for chunk, layer in enumerate((0, 1), start=1):
+            m = moves[layer]
+            assert cost[chunk - 1].startswith(
+                f"Expert rebalance 1 target chunk {chunk} layers {layer}: EP rank {rank} "
+                f"received {len(m.recv)} slots, sent {len(m.send)}, same-GPU "
+                f"{len(m.local_copy)}, free-riders {len(m.free_rider)}; wrote "
+            )
+            assert "apply 1.000 ms host, 0.500 ms device" in cost[chunk - 1]
+        balance = [line for line in lines if " balance" in line]
+        if rank != 0:
+            assert balance == []
+            continue
+        for chunk, layer in enumerate((0, 1), start=1):
+            observed = busiest_over_mean(physical[layer].view(1, 4, 3).sum(-1))
+            expected = busiest_over_mean(
+                expected_rank_load(
+                    logical[layer : layer + 1], _NEW[layer : layer + 1], 4
+                )
+            )
+            assert balance[chunk - 1] == (
+                f"Expert rebalance 1 target chunk {chunk} balance, busiest/mean per "
+                f"layer {layer}: observed total {observed[0]:.4f}; expected total "
+                f"{expected[0]:.4f}"
+            )

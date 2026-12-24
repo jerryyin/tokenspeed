@@ -1878,11 +1878,69 @@ def test_expert_load_snapshot_reads_then_zeroes_on_the_execution_stream():
     assert not placement.physical_load.any()
 
 
+def test_expert_load_snapshot_starts_the_rebalances_cost_lines():
+    """Under --enable-eplb the runner's updater keeps each snapshot (target or
+    draft) for the cost lines of the chunks that apply its plan."""
+    import contextlib
+
+    from tokenspeed.runtime.moe import expert_location
+
+    def placement():
+        p = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+            torch.tensor([[0, 1, 2, 0]]), 3, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+        )
+        p.enable_load_recording(
+            Mapping(rank=0, world_size=2, moe_ep_size=2),
+            local_rows=False,
+            windowed=False,
+        )
+        p.physical_load.copy_(torch.tensor([[3, 1, 2, 5]]))
+        return p
+
+    noted: list = []
+
+    class _Updater:
+        def __init__(self, name):
+            self.name = name
+
+        def note_snapshot(self, snapshot, *, model):
+            noted.append((self.name, model, snapshot.physical_count.tolist()))
+
+    class _DeviceModule:
+        @staticmethod
+        def stream(stream):
+            return contextlib.nullcontext()
+
+    target, draft = placement(), placement()
+    handle = DeviceHandle(
+        SimpleNamespace(
+            device="cpu",
+            device_module=_DeviceModule(),
+            execution_stream="execution-stream",
+            complete_pending_drafting=lambda: None,
+            model_runner=SimpleNamespace(expert_location_updater=_Updater("t")),
+            draft_model_runner=SimpleNamespace(
+                expert_placement=draft, expert_location_updater=_Updater("d")
+            ),
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    expert_location.set_global_expert_location_metadata(target)
+    try:
+        handle.snapshot_expert_load(draft=False)
+        handle.snapshot_expert_load(draft=True)
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert noted == [("t", "target", [[3, 1, 2, 5]]), ("d", "draft", [[3, 1, 2, 5]])]
+
+
 def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream():
     """A chunk is one blocking operation: the updater moves the weights and
     switches the tables inside the execution stream, and the stream is
     synchronized before the call returns so a P2P failure surfaces in the
-    op's reply. Without --enable-eplb there is no updater to run."""
+    op's reply. The chunk's cost line follows, timed from the call to the
+    synchronize (no device events off a CUDA device). Without --enable-eplb
+    there is no updater to run."""
     import contextlib
 
     from tokenspeed.runtime.moe.expert_rebalance import SlotMoves
@@ -1903,6 +1961,9 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
         def apply(self, layer_ids, new_rows, moves_by_layer):
             trace.append(("apply", tuple(layer_ids), new_rows.tolist(), moves_by_layer))
 
+        def log_chunk(self, layer_ids, new_rows, moves_by_layer, **cost):
+            trace.append(("log", tuple(layer_ids), moves_by_layer, cost))
+
     stream = _Stream()
     moves = {0: SlotMoves(recv=(), send=(), local_copy=((1, 0),), free_rider=())}
     rows = torch.tensor([[0, 0, 1, 2]])
@@ -1917,11 +1978,15 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
         fence_l2_transfers_before_forward=False,
     )
     handle.apply_expert_placement((0,), rows, moves, draft=False)
-    assert trace == [
+    *applied, (log, layers, logged_moves, cost) = trace
+    assert applied == [
         ("stream", stream),
         ("apply", (0,), [[0, 0, 1, 2]], moves),
         "synchronize",
     ]
+    assert (log, layers, logged_moves) == ("log", (0,), moves)
+    assert cost["model"] == "target" and cost["device_ms"] is None
+    assert cost["host_ms"] >= 0 and cost["started"].endswith("+00:00")
     handle = DeviceHandle(
         SimpleNamespace(
             device="cpu",

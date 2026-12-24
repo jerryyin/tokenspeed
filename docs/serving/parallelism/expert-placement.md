@@ -212,7 +212,24 @@ To enable and verify online rebalancing, follow these steps:
    contains `Expert rebalance` entries for the snapshot, committed placement,
    and completed apply. The snapshot entry reports the observed balancedness,
    and the committed-placement entry reports the balancedness expected from
-   the new placement.
+   the new placement. Each rebalance's cost is logged where it runs, with its
+   own UTC time to the microsecond (the Python log stamps whole seconds):
+
+   - `Expert rebalance <k> <model> snapshot: EP rank <r> counted <n> routes
+     (decode <d>, prefill <p>); load summed over <ranks> EP ranks in <ms> ms;
+     at <time>`, one a rank;
+   - `Expert rebalance <k> <model> chunk <c> layers <ids>: EP rank <r>
+     received <i> slots, sent <o>, same-GPU <s>, free-riders <f>; wrote <b>
+     bytes, sent <b> bytes (<b> a slot); apply <ms> ms host, <ms> ms device;
+     started <time>`, one a rank and chunk: the host time runs from the call
+     to the execution stream's synchronize, the device time between events
+     around the apply on that stream;
+   - `Expert rebalance <k> <model> chunk <c> balance, busiest/mean per layer
+     <ids>: observed total ...; expected total ...`, on EP rank 0: per layer
+     the busiest rank's load over the mean rank's in the snapshot and under
+     the committed rows (each expert's load split evenly over its replicas),
+     then `observed decode`, `expected decode`, `observed prefill` and
+     `expected prefill` when the counters keep the step kinds apart.
 
 ### Rebalance timing and manual triggers
 

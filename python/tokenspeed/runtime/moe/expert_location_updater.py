@@ -45,13 +45,24 @@ before the KV arena is sized (a transient allocation inside the op could not
 be guaranteed under a cache-first memory budget). Slot tensors are the
 *processed* parameters (quantized weights and scales included): the rebalance
 moves bytes between identical slots and never re-runs weight processing.
+
+Each rebalance's cost is logged where it runs (``note_snapshot``,
+``log_chunk``): the snapshot's group load (summed over the EP group's gloo
+group when each rank counted its own tokens), then per applied chunk one line
+a rank with its slots and bytes and the apply's milliseconds, and on EP rank 0
+one line of each chunk layer's busiest rank over the mean rank, observed in
+the snapshot and expected under the committed rows, per step kind when the
+counters keep them apart. The Python logger stamps whole seconds, so the
+lines carry their own UTC time to the microsecond.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 
 import torch
 import torch.distributed as dist
@@ -59,16 +70,51 @@ import torch.distributed as dist
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.moe.expert_load_rows import EXPERT_LOAD_STEP_KINDS
 from tokenspeed.runtime.moe.expert_location import (
+    ExpertLoadSnapshot,
     ExpertLocationMetadata,
     ModelConfigForExpertLocation,
     get_global_expert_location_metadata,
 )
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 
-__all__ = ["ExpertLocationUpdater", "build_expert_location_updater"]
+__all__ = [
+    "ExpertLocationUpdater",
+    "build_expert_location_updater",
+    "busiest_over_mean",
+    "expected_rank_load",
+]
 
 logger = logging.getLogger(__name__)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def busiest_over_mean(rank_load: torch.Tensor) -> list[float]:
+    """Per layer, the busiest rank's load over the mean rank's, from
+    ``[layers, ranks]`` loads (``nan`` for a layer with none): the inverse of
+    ``load_balancedness``."""
+    rank_load = rank_load.double()
+    mean = rank_load.mean(-1)
+    ratio = rank_load.max(-1).values / mean
+    return [float(r) if m > 0 else float("nan") for r, m in zip(ratio, mean)]
+
+
+def expected_rank_load(
+    logical_count: torch.Tensor, physical_to_logical_map: torch.Tensor, ep_size: int
+) -> torch.Tensor:
+    """``[layers, ranks]`` loads a placement is expected to give each rank:
+    every expert's ``[layers, logical]`` routes split evenly over its
+    replicas in ``physical_to_logical_map`` ``[layers, physical]`` (the
+    expectation of every hashed replica choice), slots owned contiguously."""
+    rows = physical_to_logical_map.long()
+    replicas = torch.zeros_like(logical_count, dtype=torch.float64)
+    replicas.scatter_add_(1, rows, torch.ones_like(rows, dtype=torch.float64))
+    per_slot = logical_count.double().gather(1, rows) / replicas.gather(1, rows)
+    return per_slot.view(rows.shape[0], ep_size, -1).sum(-1)
 
 
 class ExpertLocationUpdater:
@@ -88,6 +134,9 @@ class ExpertLocationUpdater:
             must then be summed over the EP group).
         num_groups: The model's expert groups, or None.
         num_nodes: Nodes the job spans.
+        cpu_group: The EP group's gloo group, over which ``note_snapshot``
+            sums the ranks' loads for the cost lines when each rank counted
+            its own tokens; None leaves them rank-local (named so).
     """
 
     def __init__(
@@ -101,6 +150,7 @@ class ExpertLocationUpdater:
         all_to_all_ep: bool,
         num_groups: int | None,
         num_nodes: int,
+        cpu_group: dist.ProcessGroup | None = None,
     ) -> None:
         if len(peer_ranks) != placement.ep_size or ep_rank != placement.ep_rank:
             raise ValueError(
@@ -128,6 +178,14 @@ class ExpertLocationUpdater:
             num_nodes=num_nodes,
         )
         self._staging = self._reserve_staging()
+        self._cpu_group = cpu_group
+        # The cost lines' state: rebalances snapshotted so far (the Rust
+        # controller's "Expert rebalance <k> applied" count once applied),
+        # chunks applied of the current one, and its snapshot's group load.
+        self.rebalance_index = 0
+        self._chunk_index = 0
+        self._snapshot_load: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._snapshot_reduced = False
 
     def _reserve_staging(self) -> tuple[torch.Tensor, ...]:
         """One layer's worth of slot tensors; every layer must share their layout."""
@@ -170,6 +228,154 @@ class ExpertLocationUpdater:
     @property
     def staging_bytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self._staging)
+
+    @property
+    def slot_bytes(self) -> int:
+        """Bytes of one slot over every slot tensor of a layer."""
+        return self.staging_bytes // self._placement.num_local_physical_experts
+
+    def note_snapshot(self, snapshot: ExpertLoadSnapshot, *, model: str) -> None:
+        """Start a rebalance's cost lines from the snapshot its plan comes from.
+
+        Keeps the group's load, physical ``[layers, physical]`` under the
+        snapshot's placement and logical ``[layers, logical]``, in total and
+        per step kind when the snapshot splits them, for ``log_chunk``'s
+        balance line. When each rank counted only its own tokens they are
+        summed over the EP group's gloo group: one CPU all-reduce, run by every
+        EP rank inside the snapshot's gated round, and timed on the line.
+
+        Args:
+            snapshot: This rank's snapshot (``ExpertLocationMetadata.snapshot_load``).
+            model: ``target`` or ``draft``, as the controller names it.
+        """
+        self.rebalance_index += 1
+        self._chunk_index = 0
+        loads = {"total": (snapshot.physical_count, snapshot.logical_count)}
+        if snapshot.logical_count_by_step_kind is not None:
+            for kind, name in enumerate(EXPERT_LOAD_STEP_KINDS):
+                loads[name] = (
+                    snapshot.physical_count_by_step_kind[kind],
+                    snapshot.logical_count_by_step_kind[kind],
+                )
+        local_routes = {
+            name: int(physical.sum()) for name, (physical, _) in loads.items()
+        }
+        reduce = (
+            self.specs.all_to_all_ep
+            and self.specs.ep_size > 1
+            and self._cpu_group is not None
+        )
+        start = time.perf_counter()
+        if reduce:
+            flat = torch.cat(
+                [t.reshape(-1).to(torch.int64) for pair in loads.values() for t in pair]
+            )
+            dist.all_reduce(flat, group=self._cpu_group)
+            offset, reduced = 0, {}
+            for name, pair in loads.items():
+                parts = []
+                for t in pair:
+                    parts.append(flat[offset : offset + t.numel()].view(t.shape))
+                    offset += t.numel()
+                reduced[name] = tuple(parts)
+            loads = reduced
+        reduce_ms = (time.perf_counter() - start) * 1e3
+        self._snapshot_load = loads
+        self._snapshot_reduced = reduce or not self.specs.all_to_all_ep
+        split = ", ".join(
+            f"{name} {routes}"
+            for name, routes in local_routes.items()
+            if name != "total"
+        )
+        group = (
+            f"summed over {self.specs.ep_size} EP ranks in {reduce_ms:.3f} ms"
+            if reduce
+            else (
+                "the group's (every rank counts every token)"
+                if not self.specs.all_to_all_ep
+                else "rank-local (no EP gloo group)"
+            )
+        )
+        logger.info(
+            f"Expert rebalance {self.rebalance_index} {model} snapshot: EP rank "
+            f"{self._ep_rank} counted {local_routes['total']} routes"
+            f"{f' ({split})' if split else ''}; load {group}; at {_utc_now()}"
+        )
+
+    def log_chunk(
+        self,
+        layer_ids: Sequence[int],
+        new_rows: torch.Tensor,
+        moves_by_layer: Mapping[int, SlotMoves],
+        *,
+        model: str,
+        started: str,
+        host_ms: float,
+        device_ms: float | None,
+    ) -> None:
+        """Log an applied chunk's cost and its layers' balance.
+
+        Every rank: its slots received, sent, copied on the GPU and
+        free-riding, the bytes written into its slots (received + same-GPU +
+        free-riders, each ``slot_bytes``) and sent, and the apply's
+        milliseconds (host: from the call to the execution stream's
+        synchronize; device: between events around the apply on that stream,
+        when the device has them). EP rank 0: per layer the busiest rank over
+        the mean rank, observed in the snapshot (``note_snapshot``) under the
+        placement it was counted on and expected under ``new_rows`` (each
+        expert's load split evenly over its replicas), in total and per step
+        kind when the snapshot splits them. Call after ``apply``.
+
+        Args:
+            layer_ids: The chunk's layers.
+            new_rows: Their committed rows ``[len(layer_ids), physical]``.
+            moves_by_layer: This rank's ``SlotMoves`` per layer.
+            model: ``target`` or ``draft``.
+            started: UTC time the apply was called (ISO 8601, microseconds).
+            host_ms: Milliseconds from the call to the synchronize.
+            device_ms: Milliseconds between the device events, or None.
+        """
+        self._chunk_index += 1
+        moves = [moves_by_layer[layer_id] for layer_id in layer_ids]
+        held = [layer_id in self._weights_of_layer for layer_id in layer_ids]
+        received = sum(len(m.recv) for m, h in zip(moves, held) if h)
+        sent = sum(len(m.send) for m, h in zip(moves, held) if h)
+        same_gpu = sum(len(m.local_copy) for m, h in zip(moves, held) if h)
+        free_riders = sum(len(m.free_rider) for m, h in zip(moves, held) if h)
+        slot_bytes = self.slot_bytes
+        layers = ",".join(str(layer_id) for layer_id in layer_ids)
+        device = "-" if device_ms is None else f"{device_ms:.3f}"
+        logger.info(
+            f"Expert rebalance {self.rebalance_index} {model} chunk "
+            f"{self._chunk_index} layers {layers}: EP rank {self._ep_rank} "
+            f"received {received} slots, sent {sent}, same-GPU {same_gpu}, "
+            f"free-riders {free_riders}; wrote "
+            f"{(received + same_gpu + free_riders) * slot_bytes} bytes, sent "
+            f"{sent * slot_bytes} bytes ({slot_bytes} a slot); apply {host_ms:.3f} "
+            f"ms host, {device} ms device; started {started}"
+        )
+        if self._ep_rank != 0 or not self._snapshot_load:
+            return
+        index = torch.tensor(list(layer_ids), dtype=torch.long)
+        ep_size = self.specs.ep_size
+        parts = []
+        for name, (physical, logical) in self._snapshot_load.items():
+            observed = physical.index_select(0, index).view(len(layer_ids), ep_size, -1)
+            expected = expected_rank_load(
+                logical.index_select(0, index), new_rows, ep_size
+            )
+            for when, rank_load in (
+                ("observed", observed.sum(-1)),
+                ("expected", expected),
+            ):
+                values = ",".join(f"{v:.4f}" for v in busiest_over_mean(rank_load))
+                parts.append(f"{when} {name} {values}")
+        scope = "" if self._snapshot_reduced else " (rank-local load)"
+        logger.info(
+            f"Expert rebalance {self.rebalance_index} {model} chunk "
+            f"{self._chunk_index} balance{scope}, busiest/mean per layer "
+            f"{layers}: " + "; ".join(parts)
+        )
 
     def prewarm(self) -> None:
         """Exchange one element with every peer so the first rebalance pays no channel setup."""
@@ -286,6 +492,11 @@ def build_expert_location_updater(
         )
     mapping = server_args.mapping
     pg_manager.init_process_group(mapping.moe.ep_group)
+    cpu_group = (
+        pg_manager.get_process_group("gloo", mapping.moe.ep_group)
+        if pg_manager.has_process_group("gloo", mapping.moe.ep_group)
+        else None
+    )
     updater = ExpertLocationUpdater(
         placement,
         model.routed_experts_weights_of_layer,
@@ -297,6 +508,7 @@ def build_expert_location_updater(
             model_config
         ).num_groups,
         num_nodes=mapping.nnodes,
+        cpu_group=cpu_group,
     )
     updater.prewarm()
     logger.info(
