@@ -100,7 +100,10 @@ def test_walk32_compiles_without_spills(pin, rows, short, order):
     compiled = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
-        options={"num_warps": 2, "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1"},
+        options={
+            "num_warps": 2,
+            "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1",
+        },
     )
     asm = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
@@ -146,7 +149,10 @@ def test_cand32_compiles_without_spills(staged):
     compiled = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
-        options={"num_warps": 2, "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1"},
+        options={
+            "num_warps": 2,
+            "enable_fp_fusion": os.environ.get("WALK32_FMA") == "1",
+        },
     )
     asm = compiled.asm["amdgcn"]
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
@@ -155,7 +161,10 @@ def test_cand32_compiles_without_spills(staged):
     occupancy = int(re.search(r"; Occupancy: (\d+)", asm).group(1))
     print(f"cand32 staged={staged}: {vgprs} VGPRs, occupancy {occupancy}")
     if os.environ.get("WALK32_ASM_DIR"):
-        with open(os.path.join(os.environ["WALK32_ASM_DIR"], f"cand32-staged{int(staged)}.s"), "w") as f:
+        with open(
+            os.path.join(os.environ["WALK32_ASM_DIR"], f"cand32-staged{int(staged)}.s"),
+            "w",
+        ) as f:
             f.write(asm)
 
 
@@ -241,9 +250,7 @@ def reference_block_maxima(x):
 def run_walk(x, pin=False, segments=None, seg_tiles=0):
     walk = _walk32()
     rows = x["values"].shape[0]
-    out = torch.full(
-        (rows, x["page_table"].shape[1] * 8), float("nan"), device="cuda"
-    )
+    out = torch.full((rows, x["page_table"].shape[1] * 8), float("nan"), device="cuda")
     walk.dsv41_index_walk32_gfx950(
         x["values"],
         x["scales"],
@@ -276,9 +283,9 @@ def check_block_maxima(x, got):
         err = torch.where(both_inf, 0.0, (g - r).abs())
         assert not torch.isnan(err).any(), f"row {row}: unwritten or NaN block"
         lim = _REL_TOL * s + 1e-30
-        assert bool((err <= lim).all()), (
-            f"row {row}: block maxima off by {float((err / (s + 1e-30)).max())} of S"
-        )
+        assert bool(
+            (err <= lim).all()
+        ), f"row {row}: block maxima off by {float((err / (s + 1e-30)).max())} of S"
         worst = max(worst, float((err / (s + 1e-30)).max()))
         equal += int((g == r.float().double()).sum())
         total += nb
@@ -357,7 +364,8 @@ def check_topk(x, candidates=0):
         x["visible"],
         None if cand is None else cand.to(torch.int32).contiguous(),
         scored,
-        256, None,
+        256,
+        None,
     )
     col = torch.arange(width, device="cuda")
     if cand is None:
@@ -383,9 +391,9 @@ def check_topk(x, candidates=0):
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (logits[row, diff] - kth).abs().double()
         scale = logits[row, diff].abs().double().max() + kth.abs().double()
-        assert bool((gap <= _REL_TOL * scale + 1e-30).all()), (
-            f"row {row}: {len(a ^ b) // 2} rows differ, not boundary ties"
-        )
+        assert bool(
+            (gap <= _REL_TOL * scale + 1e-30).all()
+        ), f"row {row}: {len(a ^ b) // 2} rows differ, not boundary ties"
         stats["rows_tie"] += 1
         stats["keys_swapped"] += len(a - b)
     if candidates:
@@ -420,8 +428,14 @@ def reference_candidate_logits(x):
         lg = logical[ok]
         page = table[row, lg // 64].long()
         data = cache[page]
-        codes = data[torch.arange(lg.numel(), device=q.device)[:, None], (lg % 64)[:, None] * 64 + torch.arange(64, device=q.device)]
-        sf = data[torch.arange(lg.numel(), device=q.device)[:, None], 64 * 64 + (lg % 64)[:, None] * 4 + torch.arange(4, device=q.device)]
+        codes = data[
+            torch.arange(lg.numel(), device=q.device)[:, None],
+            (lg % 64)[:, None] * 64 + torch.arange(64, device=q.device),
+        ]
+        sf = data[
+            torch.arange(lg.numel(), device=q.device)[:, None],
+            64 * 64 + (lg % 64)[:, None] * 4 + torch.arange(4, device=q.device),
+        ]
         k = _decode(codes, sf)
         dots = (q[row] @ k.T).clamp_min(0)
         ref[row, ok] = (dots * w[row, :, None]).sum(0)
@@ -437,8 +451,14 @@ def check_candidate_logits(x):
     cand = x["candidate_blocks"].to(torch.int32).contiguous()
     got = torch.full((cand.shape[0], cand.shape[1] * 8), float("nan"), device="cuda")
     dsv41_index_cand32_gfx950(
-        x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-        x["visible"], cand, got,
+        x["values"],
+        x["scales"],
+        x["folded"],
+        x["cache_2d"],
+        x["page_table"],
+        x["visible"],
+        cand,
+        got,
     )
     ref, bound = reference_candidate_logits(x)
     g = got.double()
@@ -471,8 +491,11 @@ def test_walk32_block_maxima_match_reference(ratio, pin, rows, monkeypatch):
     print(f"ratio {ratio}: {total} blocks, max err/S {worst:.3g}, {equal} bit-equal")
 
 
-_KINDS = {"dense": (2, 0, "full"), "source": (1, 2048, "full_candidates"),
-          "consumer": (1, 0, "reindex")}
+_KINDS = {
+    "dense": (2, 0, "full"),
+    "source": (1, 2048, "full_candidates"),
+    "consumer": (1, 0, "reindex"),
+}
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
@@ -515,10 +538,18 @@ def _cand32_staged_equal(x, monkeypatch):
     outs = []
     for staged in ("1", "0"):
         monkeypatch.setenv("TOKENSPEED_CAND32_STAGED", staged)
-        got = torch.full((cand.shape[0], cand.shape[1] * 8), float("nan"), device="cuda")
+        got = torch.full(
+            (cand.shape[0], cand.shape[1] * 8), float("nan"), device="cuda"
+        )
         dsv41_index_cand32_gfx950(
-            x["values"], x["scales"], x["folded"], x["cache_2d"], x["page_table"],
-            x["visible"], cand, got,
+            x["values"],
+            x["scales"],
+            x["folded"],
+            x["cache_2d"],
+            x["page_table"],
+            x["visible"],
+            cand,
+            got,
         )
         outs.append(got)
     assert not outs[0].isnan().any()
@@ -557,7 +588,9 @@ def test_served_block_maxima(ratio):
     _gpu()
     x = make_inputs(_served(), ratio)
     total, worst, equal = check_block_maxima(x, run_walk(x))
-    print(f"served ratio {ratio}: {total} blocks, max err/S {worst:.3g}, {equal} bit-equal")
+    print(
+        f"served ratio {ratio}: {total} blocks, max err/S {worst:.3g}, {equal} bit-equal"
+    )
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))

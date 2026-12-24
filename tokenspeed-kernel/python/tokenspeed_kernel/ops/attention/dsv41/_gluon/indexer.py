@@ -1388,7 +1388,9 @@ def run_dsv41_csa2_index_topk_two_level(
         )
         shared = table.stride(0) == 0
         tokens_buf = (
-            torch.empty((min(tile, tokens), width), dtype=torch.float32, device=values.device)
+            torch.empty(
+                (min(tile, tokens), width), dtype=torch.float32, device=values.device
+            )
             if short
             else None
         )

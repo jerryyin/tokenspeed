@@ -99,9 +99,9 @@ def test_route_candidate_widths(monkeypatch):
     assert not _route(monkeypatch, blocks=65)
     assert _route(monkeypatch, blocks=2048)
     for blocks in range(0, 2049):
-        assert _route(monkeypatch, blocks=blocks, pages=257) == _cand32_width(blocks), (
+        assert _route(monkeypatch, blocks=blocks, pages=257) == _cand32_width(
             blocks
-        )
+        ), blocks
 
 
 def test_route_warmup_and_decode_shapes(monkeypatch):
@@ -443,9 +443,9 @@ def test_decode_graph_replay_matches_one_level(kind, table, monkeypatch):
                 (rows, width), -1, dtype=torch.int32, device="cuda"
             ),
             "visible": torch.zeros((rows,), dtype=torch.int32, device="cuda"),
-            "candidate_blocks": None
-            if cand is None
-            else torch.full_like(cand[:rows], -1),
+            "candidate_blocks": (
+                None if cand is None else torch.full_like(cand[:rows], -1)
+            ),
             "candidate_topk": cands,
         }
         out = _outs(rows, cands)

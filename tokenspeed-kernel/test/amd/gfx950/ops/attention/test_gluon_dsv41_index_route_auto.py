@@ -84,9 +84,7 @@ def clean_env(monkeypatch):
 def _route(table, kind, topk=512):
     gi = _gi()
     rows = table.shape[0]
-    cand = (
-        torch.zeros((rows, 2048), dtype=torch.int32) if kind == "consumer" else None
-    )
+    cand = torch.zeros((rows, 2048), dtype=torch.int32) if kind == "consumer" else None
     return gi._two_level_route(
         table,
         torch.empty((2, 64, 68), dtype=torch.uint8),
@@ -239,8 +237,22 @@ def test_forcing_switches_take_precedence(clean_env):
 # t the two-level selection, p prefill32 + the radix select, o qtile + the radix
 # select, - not an index_topk call (at most 512 keys, or a consumer the runtime
 # scores as a full scan). Rows 2 .. 8192 (powers of two) down, starts across.
-_STARTS = (0, 2048, 4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072,
-           196608, 262144, 524288, 1040384)
+_STARTS = (
+    0,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    49152,
+    65536,
+    98304,
+    131072,
+    196608,
+    262144,
+    524288,
+    1040384,
+)
 _ROWS = (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _PREFILL_TABLE = {
     # ratio 2 full scan: keys = (start + rows) / 2
@@ -278,7 +290,9 @@ _PREFILL_TABLE = {
 
 def _expected(kind, ratio):
     rows = [r.strip() for r in _PREFILL_TABLE[(kind, ratio)].strip().splitlines()]
-    return {(r, s): row[i] for r, row in zip(_ROWS, rows) for i, s in enumerate(_STARTS)}
+    return {
+        (r, s): row[i] for r, row in zip(_ROWS, rows) for i, s in enumerate(_STARTS)
+    }
 
 
 def _decide(kind, rows, start, ratio):
@@ -293,7 +307,7 @@ def _decide(kind, rows, start, ratio):
 
 def test_prefill_route_table_literal_matches_rules():
     """The literal tables above are the rules' decisions."""
-    for (kind, ratio) in _PREFILL_TABLE:
+    for kind, ratio in _PREFILL_TABLE:
         want = _expected(kind, ratio)
         for (rows, start), mark in want.items():
             assert _decide(kind, rows, start, ratio) == mark, (kind, rows, start)
@@ -306,7 +320,7 @@ def test_prefill_route_through_two_level_route(clean_env, source):
         clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
     else:
         clean_env.setitem(ir._UNSET, ir.PREFILL_ROUTE_ENV, "auto")
-    for (kind, ratio) in _PREFILL_TABLE:
+    for kind, ratio in _PREFILL_TABLE:
         for (rows, start), mark in _expected(kind, ratio).items():
             if mark == "-":
                 continue
@@ -357,7 +371,13 @@ def _inputs(kind, contexts, q_len, table_pages, seed, shared=False):
     ratio, cands, selection = _KINDS[kind]
     config = gen._DSV41Config("dsv41_flash_tp4", 64, 128, 512, 32, 8, 2048)
     x = gen.index_topk_inputs(
-        config, contexts, q_len, ratio, selection, table_pages, seed,
+        config,
+        contexts,
+        q_len,
+        ratio,
+        selection,
+        table_pages,
+        seed,
         shared_table=shared,
     )
     x["candidate_topk"] = cands
@@ -379,9 +399,20 @@ def _run(x, env, monkeypatch):
         torch.full((rows,), -7, dtype=torch.int32, device="cuda"),
     )
     gi.run_dsv41_csa2_index_topk(
-        x["index_q"], x["weights"], x["index_cache"], x["page_table"],
-        x["visible"], x["candidate_blocks"], 512, cands, 8, min(8192, rows), 256,
-        None, out, None,
+        x["index_q"],
+        x["weights"],
+        x["index_cache"],
+        x["page_table"],
+        x["visible"],
+        x["candidate_blocks"],
+        512,
+        cands,
+        8,
+        min(8192, rows),
+        256,
+        None,
+        out,
+        None,
         launch_logits=gi.launch_gfx950_logits,
         select_rows=gi.select_rows_gfx950,
         select_blocks=gi.select_blocks_gfx950,
@@ -400,14 +431,22 @@ def _assert_equal(name, got, want):
     for i, (a, b) in enumerate(zip(got, want, strict=True)):
         if not torch.equal(a, b):
             bad = (a != b).reshape(a.shape[0], -1).any(1).nonzero().flatten().tolist()
-            raise AssertionError(f"{name}: output {i} differs in rows {bad[:16]} ({len(bad)})")
+            raise AssertionError(
+                f"{name}: output {i} differs in rows {bad[:16]} ({len(bad)})"
+            )
 
 
 # (kind, batch): each side of the decode crossovers (dense: every size)
 _DECODE_POINTS = [
-    ("dense", 1), ("dense", 2), ("dense", 90),
-    ("source", 1), ("source", 2), ("source", 21), ("source", 22),
-    ("consumer", 11), ("consumer", 12),
+    ("dense", 1),
+    ("dense", 2),
+    ("dense", 90),
+    ("source", 1),
+    ("source", 2),
+    ("source", 21),
+    ("source", 22),
+    ("consumer", 11),
+    ("consumer", 12),
 ]
 
 
@@ -436,7 +475,9 @@ def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
     one = _run(x, {}, monkeypatch)
     assert routed == int(bs in _DECODE_TWO_LEVEL[kind]), (kind, bs)
     _assert_equal(f"{kind} bs {bs}", auto, one)
-    print(f"{kind} bs {bs}: routed={routed}, lengths {int(one[1].min())}..{int(one[1].max())}, equal")
+    print(
+        f"{kind} bs {bs}: routed={routed}, lengths {int(one[1].min())}..{int(one[1].max())}, equal"
+    )
 
 
 def _prefill_logits(x, row):
@@ -444,13 +485,23 @@ def _prefill_logits(x, row):
     reference; a row at a time keeps the launch's int32 offsets in range)."""
     gi = _gi()
     r = slice(row, row + 1)
-    values, scales, folded = gi._pack_index_q(x["index_q"][r], x["weights"][r], None, None)
+    values, scales, folded = gi._pack_index_q(
+        x["index_q"][r], x["weights"][r], None, None
+    )
     out = torch.full((1, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_ROUTE", None)
     gi.launch_gfx950_logits(
-        values, scales, folded, x["index_cache"].flatten(1), x["page_table"][r],
-        x["visible"][r], None, out, 256, None,
+        values,
+        scales,
+        folded,
+        x["index_cache"].flatten(1),
+        x["page_table"][r],
+        x["visible"][r],
+        None,
+        out,
+        256,
+        None,
     )
     return out[0]
 
@@ -480,27 +531,47 @@ def _assert_sets(name, got, want, x):
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (lg[diff] - kth).abs().double()
         scale = lg[diff].abs().double().max() + kth.abs().double()
-        assert bool((gap <= 2.0**-17 * scale + 1e-30).all()), f"{name}: row {r} not a boundary tie"
+        assert bool(
+            (gap <= 2.0**-17 * scale + 1e-30).all()
+        ), f"{name}: row {r} not a boundary tie"
         ties += 1
     return ties
 
 
 # (kind, rows, start, expected decision): each side of every prefill corner
 _PREFILL_POINTS = [
-    ("dense", 8, 524288, "t"), ("dense", 4, 524288, "o"), ("dense", 8, 262144, "o"),
-    ("dense", 16, 262144, "t"), ("dense", 16, 196608, "o"),
-    ("dense", 64, 131072, "t"), ("dense", 32, 131072, "o"), ("dense", 64, 98304, "o"),
-    ("dense", 2048, 98304, "t"), ("dense", 2048, 65536, "p"),
-    ("dense", 1024, 2048, "p"), ("dense", 512, 2048, "o"),
-    ("dense", 512, 16384, "p"), ("dense", 256, 32768, "p"), ("dense", 256, 16384, "o"),
-    ("dense", 128, 65536, "p"), ("dense", 128, 49152, "o"),
-    ("source", 8, 98304, "t"), ("source", 8, 65536, "o"), ("source", 4, 1040384, "o"),
-    ("source", 32, 49152, "t"), ("source", 16, 49152, "o"),
-    ("source", 64, 32768, "t"), ("source", 64, 16384, "o"),
-    ("source", 1024, 16384, "p"), ("source", 512, 8192, "p"), ("source", 256, 8192, "o"),
-    ("consumer", 64, 32768, "o"), ("consumer", 128, 32768, "t"),
+    ("dense", 8, 524288, "t"),
+    ("dense", 4, 524288, "o"),
+    ("dense", 8, 262144, "o"),
+    ("dense", 16, 262144, "t"),
+    ("dense", 16, 196608, "o"),
+    ("dense", 64, 131072, "t"),
+    ("dense", 32, 131072, "o"),
+    ("dense", 64, 98304, "o"),
+    ("dense", 2048, 98304, "t"),
+    ("dense", 2048, 65536, "p"),
+    ("dense", 1024, 2048, "p"),
+    ("dense", 512, 2048, "o"),
+    ("dense", 512, 16384, "p"),
+    ("dense", 256, 32768, "p"),
+    ("dense", 256, 16384, "o"),
+    ("dense", 128, 65536, "p"),
+    ("dense", 128, 49152, "o"),
+    ("source", 8, 98304, "t"),
+    ("source", 8, 65536, "o"),
+    ("source", 4, 1040384, "o"),
+    ("source", 32, 49152, "t"),
+    ("source", 16, 49152, "o"),
+    ("source", 64, 32768, "t"),
+    ("source", 64, 16384, "o"),
+    ("source", 1024, 16384, "p"),
+    ("source", 512, 8192, "p"),
+    ("source", 256, 8192, "o"),
+    ("consumer", 64, 32768, "o"),
+    ("consumer", 128, 32768, "t"),
     # block maxima past the one-level peak: the two-level path's row tiles
-    ("dense", 4096, 1040384, "t"), ("source", 8192, 262144, "t"),
+    ("dense", 4096, 1040384, "t"),
+    ("source", 8192, 262144, "t"),
 ]
 
 

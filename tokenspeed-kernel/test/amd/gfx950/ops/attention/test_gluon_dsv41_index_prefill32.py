@@ -103,7 +103,8 @@ def test_prefill32_compiles_without_spills(rows):
     print(f"prefill32 rows={rows}: {vgprs} VGPRs, occupancy {occupancy}")
     if os.environ.get("PREFILL32_ASM_DIR"):
         with open(
-            os.path.join(os.environ["PREFILL32_ASM_DIR"], f"prefill32-rows{rows}.s"), "w"
+            os.path.join(os.environ["PREFILL32_ASM_DIR"], f"prefill32-rows{rows}.s"),
+            "w",
         ) as f:
             f.write(asm)
 
@@ -138,7 +139,13 @@ def make_window(start, chunk, ratio, selection="full", seed=7401):
     config = gen._DSV41Config("dsv41_flash_tp4", 64, 128, 512, 32, 8, 2048)
     table_pages = -(-((start + chunk) // ratio) // 64)
     x = gen.index_topk_inputs(
-        config, [start + chunk], chunk, ratio, selection, table_pages, seed,
+        config,
+        [start + chunk],
+        chunk,
+        ratio,
+        selection,
+        table_pages,
+        seed,
         shared_table=True,
     )
     values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"], None, None)
@@ -173,7 +180,9 @@ def reference_logits(x):
     pages = table[0].long()
     for p0 in range(0, pages.numel(), 64):
         data = cache[pages[p0 : p0 + 64]]
-        k = _decode(data[:, : 64 * 64].reshape(-1, 64), data[:, 64 * 64 :].reshape(-1, 4))
+        k = _decode(
+            data[:, : 64 * 64].reshape(-1, 64), data[:, 64 * 64 :].reshape(-1, 4)
+        )
         cols = slice(p0 * 64, p0 * 64 + k.shape[0])
         for r0 in range(0, rows, 256):
             rr = slice(r0, r0 + 256)
@@ -197,8 +206,16 @@ def score(x, scorer, monkeypatch, rows=slice(None)):
         (values.shape[0], x["page_table"].shape[1] * 64), float("nan"), device="cuda"
     )
     gi.launch_gfx950_logits(
-        values, x["scales"][rows], x["folded"][rows], x["cache_2d"],
-        x["page_table"][rows], x["visible"][rows], None, out, 256, None,
+        values,
+        x["scales"][rows],
+        x["folded"][rows],
+        x["cache_2d"],
+        x["page_table"][rows],
+        x["visible"][rows],
+        None,
+        out,
+        256,
+        None,
     )
     return out
 
@@ -220,8 +237,19 @@ def select(x, scorer, candidates, monkeypatch):
         torch.empty((rows,), dtype=torch.int32, device="cuda"),
     )
     gi.run_dsv41_csa2_index_topk(
-        x["index_q"], x["weights"], x["index_cache"], x["page_table"],
-        x["visible"], None, 512, candidates, 8, min(8192, rows), 256, None, out,
+        x["index_q"],
+        x["weights"],
+        x["index_cache"],
+        x["page_table"],
+        x["visible"],
+        None,
+        512,
+        candidates,
+        8,
+        min(8192, rows),
+        256,
+        None,
+        out,
         None,
         launch_logits=gi.launch_gfx950_logits,
         select_rows=gi.select_rows_gfx950,
@@ -256,9 +284,9 @@ def check_sets(x, candidates, monkeypatch, other="prefill32"):
         diff = torch.tensor(sorted(a ^ b), device="cuda")
         gap = (lg[diff] - kth).abs().double()
         scale = lg[diff].abs().double().max() + kth.abs().double()
-        assert bool((gap <= _REL_TOL * scale + 1e-30).all()), (
-            f"row {row}: {len(a ^ b) // 2} keys differ, not boundary ties"
-        )
+        assert bool(
+            (gap <= _REL_TOL * scale + 1e-30).all()
+        ), f"row {row}: {len(a ^ b) // 2} keys differ, not boundary ties"
         stats["rows_tie"] += 1
         stats["keys_swapped"] += len(a - b)
     if candidates:
@@ -294,8 +322,10 @@ def test_prefill32_logits_match_reference(start, chunk, ratio, monkeypatch):
     live = col[None, :] < vis[:, None]
     worst = float(((g - ref).abs()[live] / (bound[live] + 1e-30)).max())
     equal = int((g[live] == ref[live].float().double()).sum())
-    print(f"prefill32 s{start} c{chunk} r{ratio}: {int(live.sum())} logits, "
-          f"max err/S {worst:.3g}, {equal} bit-equal")
+    print(
+        f"prefill32 s{start} c{chunk} r{ratio}: {int(live.sum())} logits, "
+        f"max err/S {worst:.3g}, {equal} bit-equal"
+    )
 
 
 @pytest.mark.parametrize("other", ["prefill32", "two_level"])
@@ -360,8 +390,15 @@ def test_two_level_window_past_the_peak_runs_in_row_tiles(
 
 # (start, chunk, ratio): windows whose rows are all short (2-chunk and 1-chunk
 # token logits) and windows with only their first rows short or none.
-_SHORT_WINDOWS = [(32768, 8, 2), (8192, 512, 2), (0, 8192, 2), (8192, 8, 1), (2048, 2048, 1),
-                  (49152, 8, 2), (73728, 2048, 1)]
+_SHORT_WINDOWS = [
+    (32768, 8, 2),
+    (8192, 512, 2),
+    (0, 8192, 2),
+    (8192, 8, 1),
+    (2048, 2048, 1),
+    (49152, 8, 2),
+    (73728, 2048, 1),
+]
 
 
 @pytest.mark.parametrize("start,chunk,ratio", _SHORT_WINDOWS)
@@ -392,7 +429,9 @@ def test_two_level_short_rows_window_runs_in_one_tile(start, chunk, ratio, monke
     block = select(x, "two_level", candidates, monkeypatch)
     for i, (a, b) in enumerate(zip(short, block)):
         assert torch.equal(a, b), f"output {i}"
-    print(f"short rows window s{start} c{chunk} r{ratio}: one tile, equal to the block path")
+    print(
+        f"short rows window s{start} c{chunk} r{ratio}: one tile, equal to the block path"
+    )
 
 
 def test_prefill_two_level_route_is_opt_in(monkeypatch):
@@ -404,7 +443,10 @@ def test_prefill_two_level_route_is_opt_in(monkeypatch):
     route = lambda t, topk=512: gi._two_level_route(  # noqa: E731
         t, cache, None, topk, None, gi.launch_gfx950_logits
     )
-    for var in ("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"):
+    for var in (
+        "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
+        "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
+    ):
         monkeypatch.delenv(var, raising=False)
     assert not route(shared) and not route(paged)
     monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
