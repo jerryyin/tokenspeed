@@ -150,14 +150,14 @@ def test_unset_switches_follow_the_callers_defaults(clean_env):
 
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
 # at under TOKENSPEED_DSV41_INDEX_ROUTE=auto, measured at the served tables:
-# dense at every size with the two-level path's short rows (the default,
-# TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384: no slower than one-level at
-# 1-160 requests, contexts 1k-1M), never without them (1.43-1.66x at 2-160
-# requests and contexts to 16k; 1.05x at one request of 1M tokens); the
-# source at one request and from 22 (132 rows, more than one one-level tile
-# of 128 rows), consumers from 12 (72 rows).
+# dense from 74 requests (444 rows, DENSE_MIN_ROWS) with the two-level path's
+# short rows (the default, TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384; main's
+# one-level path won at 46 requests, the port at 74 and 86), never without
+# them (1.43-1.66x at 2-160 requests and contexts to 16k; 1.05x at one
+# request of 1M tokens); the source at one request and from 22 (132 rows,
+# more than one one-level tile of 128 rows), consumers from 12 (72 rows).
 _DECODE_TWO_LEVEL = {
-    "dense": set(_BATCHES),
+    "dense": set(range(74, 161)),
     "source": {1} | set(range(22, 161)),
     "consumer": set(range(12, 161)),
 }
@@ -436,10 +436,12 @@ def _assert_equal(name, got, want):
             )
 
 
-# (kind, batch): each side of the decode crossovers (dense: every size)
+# (kind, batch): each side of the decode crossovers
 _DECODE_POINTS = [
     ("dense", 1),
     ("dense", 2),
+    ("dense", 73),
+    ("dense", 74),
     ("dense", 90),
     ("source", 1),
     ("source", 2),
