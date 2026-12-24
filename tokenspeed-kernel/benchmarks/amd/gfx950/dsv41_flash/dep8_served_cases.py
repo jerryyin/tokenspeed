@@ -89,6 +89,14 @@ bound); ``--out DIR`` writes the files under ``DIR`` (its
 ``benchmarks/amd`` layout) instead of this tree, and ``--no-validation``
 (with ``--out``) writes every case without its ``validation``, for timing
 repetitions after a validated one.
+
+The ports of the final build's kernels onto main time the final-* suite of
+their area on the port's tree with the area's switches on (``PORT_SWITCHES``,
+off by default on main's branch; ``--port-switches AREA`` prints them as one
+``VAR=VALUE ...`` line, e.g. for ``bench-lease.py --bench-env``), each case
+against its main-* twin: ``--pairs AREA`` prints every pair of case IDs (main,
+final; tab-separated, the IDs as the case files hold them) and then each
+final case without a twin (``final-only`` lines).
 """
 
 from __future__ import annotations
@@ -176,6 +184,19 @@ TIMER = {
     "measurement_blocks": 30,
 }
 POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
+# The switches that put a port of the final build's kernels onto main in force
+# (each off by default on main's branch), by area: the MXFP8 dense GEMM's
+# DEP8 tables (T1b), LDS-staged scales (T1c), scale chunks (T5a, the final
+# build's 8) and the 256x256 tile's descriptor walk and quadrant stores (T5b).
+PORT_SWITCHES = {
+    "dense-gemm": (
+        "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1",
+        "TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1",
+        "TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8",
+        "TOKENSPEED_MXFP8_DESC_WALK=1",
+        "TOKENSPEED_MXFP8_QUADRANT_STORE=1",
+    ),
+}
 VALIDATE = {"runs": 1}
 # The served tolerance of the selected attention (r2-kref): main's kernel at
 # the served 64-head shapes rounds P to BF16 before its FP32 sums and differs
@@ -783,6 +804,36 @@ def route_decisions() -> list[tuple[str, str]]:
     return out
 
 
+def case_ids(name: str) -> list[str]:
+    """The case IDs of the case file ``CASE_DIR/<name>.json`` as written."""
+    return [
+        case["id"]
+        for case in json.loads((AMD / CASE_DIR / f"{name}.json").read_text())["cases"]
+    ]
+
+
+def pairs(area: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The main-* and final-* cases of ``area`` paired by shape: a main case's
+    twin is the final case (its own file's, then the reused files') with the
+    same name after the mode, else the final build's ``-served`` case of that
+    name (the router GEMM's served selection in dep8_dense). Returns the pairs
+    in main's order and the final cases no main case pairs with (the reused
+    files' forced tiles and variants)."""
+    key = area.replace("-", "_")
+    final: dict[str, str] = {}
+    for name in (f"dep8_final_{key}",) + AREAS[area][1]:
+        for case_id in case_ids(name):
+            final.setdefault(case_id.split("/", 1)[1], case_id)
+    paired, used = [], set()
+    for case_id in case_ids(f"dep8_main_{key}"):
+        name = case_id.split("/", 1)[1]
+        twin = final.get(name) or final.get(f"{name}-served")
+        if twin is not None:
+            paired.append((case_id, twin))
+            used.add(twin)
+    return paired, [case_id for case_id in final.values() if case_id not in used]
+
+
 def parameter_names(text: str) -> set[str]:
     names = set()
     case_file = json.loads(text)
@@ -857,10 +908,30 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print the indexer path each ported case's call takes under the routes",
     )
+    parser.add_argument(
+        "--pairs",
+        choices=tuple(AREAS),
+        help="print the area's main/final case-ID pairs, then its final-only cases",
+    )
+    parser.add_argument(
+        "--port-switches",
+        choices=tuple(PORT_SWITCHES),
+        help="print the switches a port of the area's final kernels runs with",
+    )
     args = parser.parse_args(argv)
     if args.routes:
         for case_id, path in route_decisions():
             print(f"{path:9} {case_id}")
+        return 0
+    if args.port_switches is not None:
+        print(" ".join(PORT_SWITCHES[args.port_switches]))
+        return 0
+    if args.pairs is not None:
+        paired, alone = pairs(args.pairs)
+        for main_id, final_id in paired:
+            print(f"{main_id}\t{final_id}")
+        for final_id in alone:
+            print(f"final-only\t{final_id}")
         return 0
     if args.no_validation and args.out is None:
         parser.error("--no-validation writes only under --out")

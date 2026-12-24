@@ -304,6 +304,44 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
         assert twins == {case.id.split("/", 1)[1] for case in main.cases}, area
 
 
+def test_dep8_dense_gemm_pairs_every_main_case_with_a_final_twin() -> None:
+    """--pairs dense-gemm: each of main's 163 cases has its final twin (the
+    same shape name, or the final build's -served router GEMM case), so the
+    port's final-* run is timed at main's rows; the reused dep8_dense's forced
+    decode configs (28) and router GEMM variants (20) have no twin."""
+    paired, alone = _maker().pairs("dense-gemm")
+    main = load_suite(_AMD / "gfx950-dsv41-dep8-main-dense-gemm.json")
+    final = load_suite(_AMD / "gfx950-dsv41-dep8-final-dense-gemm.json")
+    assert len(paired) == len(main.cases) == 163
+    assert len(paired) + len(alone) == len(final.cases) == 211
+    assert len({f for _, f in paired}) == len(paired)
+    for main_id, final_id in paired:
+        name = main_id.split("/", 1)[1]
+        assert final_id.split("/", 1)[1] in (name, f"{name}-served"), main_id
+    assert sum("-decode-cfg-" in case_id for case_id in alone) == 28
+    assert sum("/router-" in case_id for case_id in alone) == 20
+
+
+def test_dep8_port_switches_are_this_trees_switches() -> None:
+    """--port-switches dense-gemm names the switches the MXFP8 decode and
+    large-tile modules read (off by default on main's branch)."""
+    if _final_build_tree():
+        pytest.skip("the final build's tree has the changes on, without these switches")
+    maker = _maker()
+    mxfp8 = (
+        Path(__file__).parents[2].parent
+        / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8"
+    )
+    source = (mxfp8 / "decode.py").read_text() + (mxfp8 / "mm.py").read_text()
+    switches = maker.PORT_SWITCHES["dense-gemm"]
+    assert len(switches) == 5
+    for switch in switches:
+        name, value = switch.split("=")
+        assert f'"{name}"' in source, name
+        assert value in ("1", "8"), switch
+    assert maker.main(["--port-switches", "dense-gemm"]) == 0
+
+
 class _Selected(Exception):
     """Raised in place of kernel selection: the case passed every check its
     generator makes before it selects."""
