@@ -1434,13 +1434,17 @@ class _PetitExperts(torch.nn.Module):
         )
 
 
-def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, rows):
+def _placed_petit_layer(
+    rt, profile, routed, slot_experts, rank, ws, device, rows, route_hash=False
+):
     """A DeepSeek V4.1 MoE layer on Gluon Petit under online EPLB.
 
     Petit's weights fill each slot with its placement's expert, and the
     layer's routing (``DeepseekV4MoE._forward_routed_experts``) maps logical
     ids to slots through the placement's live tables and counts the routes,
-    as a served layer does. Returns the layer and its placement.
+    as a served layer does: by main's per-row hash, or with ``route_hash`` by
+    the per-route hash a layer built under TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1
+    holds (``petit_eplb_route_hash``). Returns the layer and its placement.
     """
     placement = rt.ExpertLocationMetadata.from_physical_to_logical_map(
         # A copy: the rebalance rewrites the placement's map in place.
@@ -1476,6 +1480,10 @@ def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, row
         ),
         placement.load_rows,
     )
+    if route_hash:
+        moe.eplb_route_hash = rt.v4.petit_eplb_route_hash(
+            *moe.eplb_routing, layer_index=0
+        )
     return moe, placement
 
 
@@ -1484,7 +1492,10 @@ def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, row
     reason="requires torchrun with four or eight gfx950 GPUs",
 )
 @pytest.mark.parametrize("profile_name", tuple(_REBALANCE_ROUTED))
-def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
+@pytest.mark.parametrize("route_hash", [False, True], ids=["row_hash", "route_hash"])
+def test_distributed_petit_rebalance_replays_as_the_new_placement(
+    profile_name, route_hash
+):
     """A captured layer, rebalanced live, replays as a layer built at the new
     placement, bit for bit.
 
@@ -1506,6 +1517,10 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     replicas (dsv41_flash_r32, 32 at EP8) each placement holds 32 of the 384
     experts twice (B holds two of them twice on rank 0), the row hash spreads
     their routes over both copies and the plan A -> B has free-riders.
+    ``route_hash`` (TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1) maps the routes by
+    the per-route hash over the same live tables instead, every layer of the
+    case (moving and built) alike: the in-place switch must reach the
+    captured hash launch as it reaches the per-row one.
     """
     rt = _rebalance_runtime()
     profile = _PROFILES[profile_name]
@@ -1541,10 +1556,10 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     }
     rows = max(max(counts) for counts in counts_by_case.values())
     moving, placed = _placed_petit_layer(
-        rt, profile, routed, maps[0], rank, ws, device, rows
+        rt, profile, routed, maps[0], rank, ws, device, rows, route_hash
     )
     fixed = [
-        _placed_petit_layer(rt, profile, routed, m, rank, ws, device, rows)
+        _placed_petit_layer(rt, profile, routed, m, rank, ws, device, rows, route_hash)
         for m in maps
     ]
     updater = rt.ExpertLocationUpdater(

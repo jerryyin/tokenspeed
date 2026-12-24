@@ -35,7 +35,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.moe import dispatch_topk_ids_hashed, replica_hash_salt
+from tokenspeed_kernel.ops.moe import (
+    ExpertDispatch,
+    dispatch_topk_ids_hashed,
+    replica_hash_salt,
+)
 
 from tokenspeed.runtime.layers.moe.topk import ExpertLocationDispatchInfo
 from tokenspeed.runtime.models import deepseek_v41 as v41
@@ -313,8 +317,10 @@ def _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank=0, windowed=False)
     moe.experts.supports_deferred_cuda_finalize = False
     moe.experts.overlaps_shared_experts = False
     nodes = (0,) * (physical_to_logical.shape[1] // 2)
+    # A copy: an in-place placement switch rewrites the placement's map, which
+    # would otherwise be the caller's (a module constant such as _REPLICATED).
     placed = _placement(
-        physical_to_logical, ep_rank, nodes, local_rows=True, windowed=windowed
+        physical_to_logical.clone(), ep_rank, nodes, local_rows=True, windowed=windowed
     )
     placed.reserve_load_rows(16)
     row_mask = placed.load_rows
@@ -439,6 +445,280 @@ def test_v41_petit_eplb_follows_an_in_place_placement_switch(monkeypatch):
     logical = torch.arange(rows * 2).view(rows, 2) % 4
     assert torch.equal(new_map[0][slots], logical)
     assert torch.equal(slots, _row_hash_slots(new_map, logical, 0))
+
+
+def _petit_eplb_route_hash_moe(
+    monkeypatch, physical_to_logical, ep_rank=0, windowed=False, layer_index=0
+):
+    """``_petit_eplb_moe`` with TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1's routing."""
+    moe, placed = _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank, windowed)
+    moe.eplb_route_hash = v4.petit_eplb_route_hash(
+        *moe.eplb_routing, layer_index=layer_index
+    )
+
+    def per_row(*args, **kwargs):
+        raise AssertionError("the per-row routing launch ran under the switch")
+
+    monkeypatch.setattr(v4, "dispatch_topk_ids_eplb", per_row)
+    return moe, placed
+
+
+def _live_route_hash_slots(placed, logical, layer_index, ep_rank):
+    """The per-route hash's slot of each route over the placement's live tables."""
+    dispatch = ExpertDispatch(
+        placed.logical_to_all_physical_map[0].clone(),
+        placed.logical_to_all_physical_map_num_valid[0].clone(),
+    )
+    salt = replica_hash_salt(layer_index, ep_rank)
+    return dispatch_topk_ids_hashed(logical.to(torch.int32), dispatch, salt).long()
+
+
+def _built_eplb_layer(monkeypatch, *, route_hash, petit=True, eplb=True, ep_rank=1):
+    """A V4.1 MoE layer built by ``DeepseekV4MoE.__init__`` over a placement.
+
+    The gate, top-k, experts and quantization are stand-ins (as
+    ``test_deepseek_v4_config``'s construction test has them), so only the
+    placement's routing is built: under ``--enable-eplb`` (``eplb``) or a
+    static placement, on Gluon Petit (``petit``) or MegaMoE. ``route_hash``
+    is TOKENSPEED_PETIT_EPLB_ROUTE_HASH's value (None: unset).
+    """
+    placed = _placement(_REPLICATED.clone(), ep_rank, (0, 0, 0), local_rows=True)
+    placed.reserve_load_rows(16)
+    if route_hash is None:
+        monkeypatch.delenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", route_hash)
+    backend = SimpleNamespace(
+        is_mega_moe=lambda: not petit, is_gluon_petit=lambda: petit
+    )
+    gate = SimpleNamespace(e_score_correction_bias=None, tid2eid=None)
+    monkeypatch.setattr(v4, "get_moe_backend", lambda: backend)
+    monkeypatch.setattr(v4, "get_global_expert_location_metadata", lambda: placed)
+    monkeypatch.setattr(v4, "check_v41_expert_placement", lambda *a, **k: None)
+    monkeypatch.setattr(v4, "DeepseekV4MoEGate", lambda *a, **k: gate)
+    monkeypatch.setattr(
+        v4, "_deepseek_v4_routed_expert_quant_config", lambda *a: (None, False)
+    )
+    monkeypatch.setattr(
+        v4,
+        "MoELayer",
+        lambda **k: SimpleNamespace(topk_weights_dtype=torch.float32, plan={}),
+    )
+    monkeypatch.setattr(v4, "DeepseekV4TopK", lambda **k: None)
+    monkeypatch.setitem(v4.global_server_args_dict, "enable_eplb", eplb)
+    monkeypatch.setitem(v4.global_server_args_dict, "ep_dispatch_algorithm", "static")
+    monkeypatch.setitem(v4.global_server_args_dict, "moe_mxfp4_fp8_activation", False)
+    monkeypatch.setitem(
+        v4.global_server_args_dict, "deepseek_v4_mega_moe_max_num_tokens", 16
+    )
+    config = SimpleNamespace(
+        n_shared_experts=None,
+        routed_scaling_factor=1.0,
+        scoring_func="sqrtsoftplus",
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        hidden_size=256,
+        moe_intermediate_size=128,
+        hidden_act="silu",
+        norm_topk_prob=True,
+    )
+    mapping = SimpleNamespace(
+        attn=SimpleNamespace(tp_size=1),
+        moe=SimpleNamespace(
+            ep_size=3, tp_size=1, tp_ep_size=3, tp_rank=0, ep_rank=ep_rank
+        ),
+    )
+    return v4.DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn"), placed
+
+
+@pytest.mark.parametrize("value", [None, "0", "false", "1", "true"])
+def test_v41_petit_eplb_route_hash_is_read_when_the_layer_is_built(monkeypatch, value):
+    """TOKENSPEED_PETIT_EPLB_ROUTE_HASH is off unless set (EnvBool, read by
+    ``DeepseekV4MoE.__init__``). On, a Gluon Petit layer under online EPLB
+    holds views of its ``EplbDispatch``'s live tables, its own layer's and
+    rank's salt and its placement's counters and row mask; off, it keeps
+    main's per-row routing (``eplb_route_hash`` None)."""
+    assert v4.DeepseekV4MoE.eplb_route_hash is None
+    moe, placed = _built_eplb_layer(monkeypatch, route_hash=value)
+    dispatch, row_mask = moe.eplb_routing
+    if value not in ("1", "true"):
+        assert moe.eplb_route_hash is None
+        return
+    replicas, salt, load = moe.eplb_route_hash
+    assert replicas.replicas is dispatch.replicas
+    assert replicas.num_replicas is dispatch.num_replicas
+    assert replicas.replicas.data_ptr() == placed.logical_to_all_physical_map.data_ptr()
+    assert salt == replica_hash_salt(0, 1)
+    assert load.physical_load is dispatch.physical_load
+    assert load.physical_load.data_ptr() == placed.physical_load.data_ptr()
+    assert load.rows is row_mask is placed.load_rows
+
+
+@pytest.mark.parametrize(
+    "petit, eplb", [(False, True), (True, False)], ids=["mega_moe", "static"]
+)
+def test_v41_petit_eplb_route_hash_acts_on_petit_under_online_eplb_only(
+    monkeypatch, petit, eplb
+):
+    """The switch leaves MegaMoE (its own staging launch routes) and a static
+    placement (``petit_replica_dispatch`` already hashes per route) alone."""
+    moe, _ = _built_eplb_layer(monkeypatch, route_hash="1", petit=petit, eplb=eplb)
+    assert moe.eplb_route_hash is None
+    assert (moe.eplb_routing is not None) == eplb
+
+
+@pytest.mark.parametrize(
+    "physical_to_logical", [_REPLICATED, torch.tensor([[2, 3, 0, 1]])]
+)
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_v41_petit_eplb_route_hash_routes_per_route_and_counts_once(
+    monkeypatch, physical_to_logical, ep_rank
+):
+    """Verify TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1 under online EPLB: each route
+    takes the replica of vLLM's per-route hash over the live tables, salted by
+    the layer and this source rank, and is counted once at that slot; Petit
+    gets the slot ids and no ``routing_prepared``, and the per-row launch
+    does not run. Where the per-row hash sends all of a rank's routes of
+    logical 0 (even rows only) to one replica, the per-route hash uses both.
+    """
+    moe, placed = _petit_eplb_route_hash_moe(
+        monkeypatch, physical_to_logical, ep_rank, layer_index=5
+    )
+    rows = 16
+    moe.forward_normal(torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows)
+
+    ((experts_kwargs),) = moe.experts.calls
+    topk = experts_kwargs["topk_output"]
+    assert experts_kwargs["routing_prepared"] is None
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    slots = topk.topk_ids.long()
+    assert topk.topk_ids.dtype == torch.int32
+    assert torch.equal(physical_to_logical[0][slots], logical)
+    assert torch.equal(slots, _live_route_hash_slots(placed, logical, 5, ep_rank))
+    if physical_to_logical.shape[1] == 6:
+        assert set(slots[logical == 0].tolist()) == {0, 2}
+        assert set(slots[logical == 1].tolist()) == {1, 4}
+        assert not torch.equal(
+            slots, _row_hash_slots(physical_to_logical, logical, ep_rank)
+        )
+    assert torch.equal(topk.topk_weights, torch.full((rows, 2), 0.5))
+    assert torch.equal(
+        placed.physical_load[0],
+        torch.bincount(slots.flatten(), minlength=physical_to_logical.shape[1]),
+    )
+
+
+def test_v41_petit_eplb_route_hash_counts_live_rows_only_and_clamps_filler_ids(
+    monkeypatch,
+):
+    """Verify a padded replay's filler rows reach Petit with a real slot (the
+    hash launch clamps their out-of-range ids) but are not counted."""
+    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED)
+    rows = 4
+
+    def router(router_logits, top_k, *args, **kwargs):
+        ids = torch.arange(rows * top_k).view(rows, top_k) % 4
+        ids[1:] = 4  # n_routed_experts: out of range
+        return torch.full((rows, top_k), 0.5), ids.to(torch.int32)
+
+    monkeypatch.setattr(v4, "moe_topk", router)
+    with placed.load_rows.local_replay(rows, 1):
+        moe.forward_normal(
+            torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows
+        )
+    ((experts_kwargs),) = moe.experts.calls
+    slots = experts_kwargs["topk_output"].topk_ids.long()
+    # The filler rows' clamped id 3 has one slot, 5.
+    assert slots[1:].tolist() == [[5, 5], [5, 5], [5, 5]]
+    expected = torch.bincount(slots[:1].flatten(), minlength=6)
+    assert torch.equal(placed.physical_load[0], expected)
+    assert int(placed.physical_load.sum()) == 2
+
+
+def test_v41_petit_eplb_route_hash_counts_only_inside_the_recording_window(
+    monkeypatch,
+):
+    """Verify the device gate of a short window (W < N) gates the counts."""
+    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED, windowed=True)
+    gate = placed.load_rows.recording_enabled
+    assert gate is not None
+    rows = 2
+    x = torch.randn(rows, 256, dtype=torch.bfloat16)
+    gate.fill_(False)
+    moe.forward_normal(x, None, rows, rows)
+    assert int(placed.physical_load.sum()) == 0
+    gate.fill_(True)
+    moe.forward_normal(x, None, rows, rows)
+    assert int(placed.physical_load[0].sum()) == rows * 2
+
+
+def test_v41_petit_eplb_route_hash_follows_an_in_place_placement_switch(
+    monkeypatch,
+):
+    """Verify the switch's routing reads the live tables: a rebalance's
+    in-place rewrite (``switch_layer``) reaches the next call of the layer
+    built at the first placement, as a captured graph replays it."""
+    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED)
+    rows = 8
+    x = torch.randn(rows, 256, dtype=torch.bfloat16)
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    moe.forward_normal(x, None, rows, rows)
+    before = moe.experts.calls[-1]["topk_output"].topk_ids.long()
+    assert torch.equal(_REPLICATED[0][before], logical)
+    new_map = torch.tensor([[3, 0, 1, 0, 2, 1]])
+    prepared = placed.prepare_layers((0,), new_map)
+    placed.switch_layer(prepared, 0)
+    placed.physical_load.zero_()
+    moe.forward_normal(x, None, rows, rows)
+    slots = moe.experts.calls[-1]["topk_output"].topk_ids.long()
+    assert torch.equal(new_map[0][slots], logical)
+    assert torch.equal(slots, _live_route_hash_slots(placed, logical, 0, 0))
+    assert set(slots[logical == 0].tolist()) == {1, 3}
+    assert torch.equal(
+        placed.physical_load[0], torch.bincount(slots.flatten(), minlength=6)
+    )
+
+
+def test_v41_petit_eplb_route_hash_counts_a_dspark_draft_apart(monkeypatch):
+    """Verify a DSpark draft layer (its own trivial placement under
+    ``--eplb-balance-draft``) counts its routes into its own placement's
+    counters and the target layer into the target's, under the switch."""
+    target, target_placed = _petit_eplb_route_hash_moe(
+        monkeypatch, _REPLICATED, layer_index=5
+    )
+    draft, draft_placed = _petit_eplb_route_hash_moe(
+        monkeypatch, torch.tensor([[0, 1, 2, 3]]), layer_index=0
+    )
+    assert target.eplb_route_hash[2].physical_load is not (
+        draft.eplb_route_hash[2].physical_load
+    )
+    rows = 4
+    x = torch.randn(rows, 256, dtype=torch.bfloat16)
+    draft.forward_normal(x, None, rows, rows)
+    assert int(target_placed.physical_load.sum()) == 0
+    assert draft_placed.physical_load[0].tolist() == [2, 2, 2, 2]
+    target.forward_normal(x, None, rows, rows)
+    assert draft_placed.physical_load[0].tolist() == [2, 2, 2, 2]
+    slots = target.experts.calls[-1]["topk_output"].topk_ids.long()
+    assert torch.equal(
+        target_placed.physical_load[0], torch.bincount(slots.flatten(), minlength=6)
+    )
+
+
+@pytest.mark.parametrize("route_hash", [False, True])
+def test_v41_petit_eplb_warms_the_per_row_launch_only_when_it_routes(
+    monkeypatch, route_hash
+):
+    """The per-row routing launch is warmed for main's choice only; under
+    the switch it never runs, so it is not compiled at startup."""
+    builder = _petit_eplb_route_hash_moe if route_hash else _petit_eplb_moe
+    moe, _ = builder(monkeypatch, _REPLICATED)
+    warmed = []
+    monkeypatch.setattr(
+        v4, "warmup_dispatch_topk_ids_eplb", lambda *a: warmed.append(a)
+    )
+    moe.warmup()
+    assert len(warmed) == (0 if route_hash else 1)
 
 
 def test_v41_petit_routes_a_permutation_through_the_static_map_only(monkeypatch):
