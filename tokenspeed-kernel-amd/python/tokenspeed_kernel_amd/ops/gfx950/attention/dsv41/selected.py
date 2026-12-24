@@ -43,14 +43,17 @@ from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
     dense_prefill,
+    dense_prefill_fp8,
     dense_prefill_sparse,
 )
 
 __all__ = [
     "launch_gluon_dsv41_selected_attention_gfx950",
+    "fused_prefill_rope",
     "selected_waves_plan",
     "use_selected_fp8",
     "use_selected_fp8_branch_dma",
+    "use_fused_prefill_rope",
     "use_selected_fp8_early_loads",
     "use_selected_waves",
 ]
@@ -128,6 +131,18 @@ _fp8_branch_dma_default = _env_switch(_FP8_BRANCH_DMA_ENV, False)
 # first.
 _BF16_WAVES_QUERY_ROPE_ENV = "TOKENSPEED_DSV41_FUSED_ATTN_ROPE"
 _bf16_waves_query_rope = _env_switch(_BF16_WAVES_QUERY_ROPE_ENV, False)
+# The same variable hands an E4M3 prefill workspace's query and output RoPE
+# to the FP8 prefill kernel's prologue and epilogue in the served prefill op
+# (gluon_dsv41_selected_prefill_attention_rope_gfx950); off unless "1", when
+# the op returns None and the separate rope_inplace launches run around it.
+_fused_prefill_rope = _env_switch(_BF16_WAVES_QUERY_ROPE_ENV, False)
+
+
+def fused_prefill_rope():
+    """Whether the served prefill op fuses an E4M3 workspace's RoPE
+    (``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1`` at import, or
+    ``use_fused_prefill_rope``)."""
+    return _fused_prefill_rope
 
 
 def selected_waves_plan(heads, swa_width, global_width):
@@ -182,6 +197,13 @@ def use_selected_fp8_branch_dma(enabled):
     ``TOKENSPEED_DSV41_SELECTED_FP8_BRANCH_DMA`` at import (off unless "1").
     It applies only where the FP8 mode runs over the V4.1 rows."""
     return _override_default("_fp8_branch_dma_default", bool(enabled))
+
+
+def use_fused_prefill_rope(enabled):
+    """Make the served prefill op fuse (or not) an E4M3 workspace's query and
+    output RoPE into the FP8 prefill kernel inside the block; the default is
+    ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE`` at import (off unless "1")."""
+    return _override_default("_fused_prefill_rope", bool(enabled))
 
 
 def use_selected_waves(enabled):
@@ -1559,7 +1581,18 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         if prefill_indices is None:
             raise ValueError("prefill_kv requires prefill_indices")
         if rope_cos_sin is not None or query_cos_sin is not None:
-            raise ValueError("in-kernel RoPE needs paged decode inputs")
+            return _prefill_qo_rope(
+                q,
+                attn_sink,
+                softmax_scale,
+                out,
+                query_chunk_size,
+                prefill_kv,
+                prefill_indices,
+                rope_positions,
+                rope_cos_sin,
+                query_cos_sin,
+            )
         from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
@@ -1911,6 +1944,73 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             num_warps=4,
         )
     return out
+
+
+def _prefill_qo_rope(
+    q,
+    attn_sink,
+    softmax_scale,
+    out,
+    query_chunk_size,
+    prefill_kv,
+    prefill_indices,
+    rope_positions,
+    rope_cos_sin,
+    query_cos_sin,
+):
+    """A prefill workspace's attention of a query before its RoPE
+    (``query_cos_sin``) and/or with the output's inverse RoPE
+    (``rope_cos_sin``): the E4M3 workspace's FP8 kernel rotates both in its
+    prologue and epilogue (the output by ``query_cos_sin``'s inverse, which
+    ``rope_cos_sin`` must be); a BF16 workspace gets a rotated copy of q and
+    the output rotated in place by the separate ``rope_inplace`` launches."""
+    if rope_positions is None:
+        raise ValueError("a prefill RoPE table requires rope_positions")
+    for table in (rope_cos_sin, query_cos_sin):
+        if table is not None and (
+            table.ndim != 2
+            or table.dtype != torch.float32
+            or table.stride(1) != 1
+            or table.shape[1] not in (2, 4, 8, 16, 32, 64)
+        ):
+            raise ValueError("RoPE tables must be FP32 [positions, rope_dim]")
+    if prefill_kv.dtype != torch.float8_e4m3fn:
+        # Only the E4M3 kernel rotates in place of the separate launches.
+        if query_cos_sin is not None:
+            q = rope_inplace(q.clone(), rope_positions, query_cos_sin)
+        out = launch_gluon_dsv41_selected_attention_gfx950(
+            q, None, None, None, None, None, None, attn_sink, softmax_scale, out,
+            query_chunk_size, None, prefill_kv, prefill_indices,
+        )  # fmt: skip
+        if rope_cos_sin is not None:
+            rope_inplace(out, rope_positions, rope_cos_sin)
+        return out
+    if query_cos_sin is None:
+        raise ValueError("output RoPE of a prefill workspace needs query_cos_sin")
+    if rope_cos_sin is not None and rope_cos_sin.shape[1] != query_cos_sin.shape[1]:
+        raise ValueError("the query and output RoPE tables must share a layout")
+    out = _output(out, q.shape, q.dtype, q.device)
+    lengths = torch.full(
+        (q.shape[0],),
+        prefill_indices.shape[-1],
+        dtype=torch.int32,
+        device=q.device,
+    )
+    # FP8 dots at any width (holes and the last tile's overhang are masked
+    # in the kernel).
+    return dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950(
+        q,
+        prefill_kv,
+        prefill_indices,
+        lengths,
+        attn_sink[: q.shape[1]].contiguous(),
+        softmax_scale,
+        out,
+        positions=rope_positions,
+        cos_sin=query_cos_sin,
+        rotate_query=True,
+        rotate_output=rope_cos_sin is not None,
+    )
 
 
 def _e4m3_portable(

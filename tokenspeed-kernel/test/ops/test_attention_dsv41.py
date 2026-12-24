@@ -113,6 +113,7 @@ def test_public_argument_defaults():
                 ("new_index_metadata", "visible_total"),
                 ("selection_table", "active_only"),
                 ("selected_attention_fp8", "out"),
+                ("selected_attention_qo_rope", "out"),
                 ("prefill_workspace_rows", "rope_io"),
                 ("swa_rope_scatter", "prefill_counts"),
                 ("swa_rope_scatter", "out_rows"),

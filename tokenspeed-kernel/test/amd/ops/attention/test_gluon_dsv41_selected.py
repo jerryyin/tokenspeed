@@ -1986,6 +1986,14 @@ def test_selected_query_rope_matches_separate_rope(
         assert torch.count_nonzero(actual[live:]).item() == 0
 
 
+def test_selected_query_rope_is_selected_on_gfx950():
+    _gfx950_selected()
+    assert (
+        _selected_name("dsv41_selected_attention_qo_rope", {})
+        == "gluon_dsv41_selected_attention_qo_rope_gfx950"
+    )
+
+
 @pytest.mark.parametrize("fp8", [True, False])
 def test_selected_query_rope_graph_replays_new_queries_and_positions(fp8):
     """GPU only: the served decode bucket (705 launched rows, 588 live) with

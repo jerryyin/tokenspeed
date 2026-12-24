@@ -113,6 +113,7 @@ __all__ = [
     "scatter_attention_output_fp8",
     "prepare_fused_decode_weights",
     "selected_attention_rope",
+    "selected_attention_qo_rope",
     "selected_attention_rope_mxfp8",
     "selected_prefill_attention_rope",
     "new_attention_schedule",
@@ -1116,6 +1117,108 @@ def selected_attention_rope_mxfp8(
         positions,
         cos_sin_cache,
         query_cos_sin,
+    )
+
+
+def selected_attention_qo_rope(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor | None,
+    swa_slots: torch.Tensor | None,
+    swa_lens: torch.Tensor | None,
+    global_cache: torch.Tensor | None,
+    global_slots: torch.Tensor | None,
+    global_lens: torch.Tensor | None,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    schedule: object | None,
+    prefill_kv: torch.Tensor | None,
+    prefill_indices: torch.Tensor | None,
+    positions: torch.Tensor,
+    query_cos_sin_cache: torch.Tensor,
+    out_cos_sin_cache: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``selected_attention`` of a query before its RoPE, with the output's
+    inverse RoPE: ``rope_inplace(q, positions, query_cos_sin_cache)``, the
+    attention, then ``rope_inplace(out, positions, out_cos_sin_cache)``.
+    ``out_cos_sin_cache`` must be ``query_cos_sin_cache``'s inverse (the same
+    cosines, the negated sines), as the model's two tables are: a kernel may
+    rotate the output back by the query table.
+
+    Paged decode inputs (``prefill_kv`` None; ``schedule`` as
+    ``selected_attention_rope``) or a prefill workspace (``prefill_kv`` and
+    ``prefill_indices``, the paged arguments None; ``out`` an optional
+    destination). A kernel registered for ``dsv41_selected_attention_qo_rope``
+    does the rotations inside the attention where it can; it may rotate ``q``
+    in place where it cannot, so ``q`` must be the caller's own scratch.
+    Without one, the three ops run back to back.
+    """
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsv41_selected_attention_qo_rope",
+            dense_format_signature(("x",), (q.dtype,)),
+            features=None,
+            platform=None,
+            traits={},
+            solution=None,
+            override=None,
+        )
+    except NoKernelFoundError:
+        if prefill_kv is None:
+            # main's decode op takes the query table itself.
+            return selected_attention_rope(
+                q,
+                swa_cache,
+                swa_slots,
+                swa_lens,
+                global_cache,
+                global_slots,
+                global_lens,
+                attn_sink,
+                softmax_scale,
+                schedule,
+                positions,
+                out_cos_sin_cache,
+                query_cos_sin_cache,
+            )
+        rope_inplace(q, positions, query_cos_sin_cache, None)
+        result = selected_attention(
+            q,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            attn_sink,
+            softmax_scale,
+            out,
+            max(1, q.shape[0]),
+            None,
+            prefill_kv,
+            prefill_indices,
+            lse=None,
+        )
+        return rope_inplace(result, positions, out_cos_sin_cache, None)
+    return kernel(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+        schedule,
+        prefill_kv,
+        prefill_indices,
+        positions,
+        query_cos_sin_cache,
+        out_cos_sin_cache,
     )
 
 

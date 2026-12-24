@@ -430,3 +430,161 @@ def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
         results[name] = float((actual.float() - exact).norm() / exact.norm())
     assert results["e4m3"] <= results["v41"], results
     assert results["e4m3"] <= 0.1, results
+
+
+# The opt-in fused RoPE (dsv41.selected_attention_qo_rope, and the served
+# prefill op with TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1): the kernel rotates q's
+# RoPE tail in its prologue and the output's back in its epilogue, in place of
+# rope_inplace before and after it. Both sides round the same FP32 products
+# and sums to BF16 in the same order, so the outputs must be bit-identical.
+
+
+def _rope_tables(rows: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Forward and inverse [rows, 64] tables, cosine then sine halves, of the
+    checkpoint's base frequencies (the values the model's tables hold)."""
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
+    angles = torch.arange(rows, dtype=torch.float64)[:, None] * inv_freq[None, :]
+    cos, sin = angles.cos().float(), angles.sin().float()
+    return (
+        torch.cat((cos, sin), dim=1).to(device),
+        torch.cat((cos, -sin), dim=1).to(device),
+    )
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "requests, ratio, heads",
+    [
+        ("0:70", 2, 64),
+        ("4000:64,100:37", 2, 64),
+        ("7872:128,0:300", 1, 64),
+        ("200:96,9000:160", 0, 64),
+        ("200:96,9000:160", 2, 128),
+        ("100000:2048", 2, 64),  # the s2k chunk
+        ("60000:4096,140000:4096", 1, 64),  # the s8k step
+    ],
+)
+def test_fp8_prefill_fused_rope_matches_separate_rope(
+    requests: str, ratio: int, heads: int
+) -> None:
+    """GPU only: selected_attention_qo_rope over the E4M3 workspace (the
+    backend's call with the switch on) against rope_inplace(q), the attention
+    and rope_inplace(out) (the call without it): bit-identical outputs, and q
+    left unrotated. Over a BF16 workspace the launcher runs the two separate
+    launches itself, also bit-identically (on a copy of q there)."""
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(83)
+    pairs = [tuple(int(x) for x in r.split(":")) for r in requests.split(",")]
+    layout = prefill_batch_layout(pairs, 128, 512, ratio, device)
+    indices, positions = layout["indices"], layout["positions"]
+    tokens = indices.shape[0]
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=g
+    )
+    kv8 = _fp8_rows((layout["workspace_rows"], 512), g, device)
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=g)
+    scale = 512**-0.5
+    forward, inverse = _rope_tables(int(positions.max()) + 1, device)
+    for kv in (kv8, kv8.to(torch.bfloat16)):
+        rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
+        expected = dsv41.selected_attention(
+            rotated, None, None, None, None, None, None, sink, scale, None, tokens,
+            None, kv[:, None, :], indices, lse=None,
+        )  # fmt: skip
+        plain = expected.clone()
+        expected = dsv41.rope_inplace(expected, positions, inverse, None)
+        # The rotations are not no-ops on these inputs.
+        assert not torch.equal(plain[..., -64:], expected[..., -64:])
+        assert not torch.equal(rotated[..., -64:], q[..., -64:])
+        query = q.clone()
+        actual = dsv41.selected_attention_qo_rope(
+            query, None, None, None, None, None, None, sink, scale, None,
+            kv[:, None, :], indices, positions, forward, inverse,
+        )  # fmt: skip
+        assert torch.equal(actual, expected)
+        assert torch.equal(query, q)
+
+
+@needs_gfx950
+def test_fp8_prefill_fused_rope_writes_the_callers_output_rows() -> None:
+    """GPU only: the backend hands a row slice of its output (out=); the fused
+    call fills exactly those rows, rotated, and q's other rows stay unread."""
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(89)
+    layout = prefill_batch_layout([(300, 200)], 128, 512, 2, device)
+    indices, positions = layout["indices"], layout["positions"]
+    tokens = indices.shape[0]
+    q = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device, generator=g)
+    kv8 = _fp8_rows((layout["workspace_rows"], 512), g, device)
+    sink = torch.randn(64, dtype=torch.float32, device=device, generator=g)
+    forward, inverse = _rope_tables(int(positions.max()) + 1, device)
+    whole = torch.full(
+        (tokens + 7, 64, 512), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    rows = slice(3, 3 + tokens)
+    result = dsv41.selected_attention_qo_rope(
+        q, None, None, None, None, None, None, sink, 512**-0.5, None,
+        kv8[:, None, :], indices, positions, forward, inverse, out=whole[rows],
+    )  # fmt: skip
+    expected = dsv41.rope_inplace(
+        dsv41.selected_attention(
+            dsv41.rope_inplace(q.clone(), positions, forward, None), None, None, None,
+            None, None, None, sink, 512**-0.5, None, tokens, None, kv8[:, None, :],
+            indices, lse=None,
+        ),
+        positions, inverse, None,
+    )  # fmt: skip
+    assert result.data_ptr() == whole[rows].data_ptr()
+    assert torch.equal(whole[rows], expected)
+    assert whole[:3].isnan().all() and whole[3 + tokens :].isnan().all()
+
+
+@needs_gfx950
+@pytest.mark.parametrize("fused", [False, True])
+def test_fp8_prefill_served_op_fuses_rope_on_the_switch(fused: bool) -> None:
+    """GPU only: main's served prefill op (dsv41.selected_prefill_attention_rope,
+    both tables) over the E4M3 workspace: with TOKENSPEED_DSV41_FUSED_ATTN_ROPE's
+    override on, the FP8 kernel's prologue and epilogue rotate (q left
+    unrotated); off, the op's separate launches run (q rotated in place, as
+    main's fallback does). Both bit-identical to the separate path."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(97)
+    layout = prefill_batch_layout([(4000, 64), (100, 37)], 128, 512, 2, device)
+    indices, positions = layout["indices"], layout["positions"]
+    tokens = indices.shape[0]
+    q = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device, generator=g)
+    kv8 = _fp8_rows((layout["workspace_rows"], 512), g, device)
+    sink = torch.randn(64, dtype=torch.float32, device=device, generator=g)
+    forward, inverse = _rope_tables(int(positions.max()) + 1, device)
+    rotated = dsv41.rope_inplace(q.clone(), positions, forward, None)
+    expected = dsv41.rope_inplace(
+        dsv41.selected_attention(
+            rotated, None, None, None, None, None, None, sink, 512**-0.5, None,
+            tokens, None, kv8[:, None, :], indices, lse=None,
+        ),
+        positions, inverse, None,
+    )  # fmt: skip
+    query = q.clone()
+    with selected.use_fused_prefill_rope(fused):
+        actual = dsv41.selected_prefill_attention_rope(
+            query, None, None, sink, 512**-0.5, None, tokens, kv8[:, None, :],
+            indices, positions, forward, inverse,
+        )  # fmt: skip
+    assert torch.equal(actual, expected)
+    assert torch.equal(query, q if fused else rotated)
+
+
+def test_fused_prefill_rope_switch_is_off_by_default() -> None:
+    if not is_cdna4():
+        pytest.skip("gfx950 FP8 prefill")
+    import os
+
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    value = os.environ.get("TOKENSPEED_DSV41_FUSED_ATTN_ROPE")
+    assert selected.fused_prefill_rope() is (value == "1")
+    with selected.use_fused_prefill_rope(True):
+        assert selected.fused_prefill_rope() is True
+    assert selected.fused_prefill_rope() is (value == "1")
