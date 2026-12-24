@@ -1710,3 +1710,66 @@ def test_grouped_bf16_projection_validates_against_the_einsum(
             _grouped_projection_request(validation={"runs": 1}, quantize_output=True),
             mi350_platform,
         )
+
+
+def _grouped_mxfp8_request(**updates) -> BenchmarkRequest:
+    parameters = {"groups": 8, "M": 426, "N": 1024, "K": 4096}
+    parameters.update(updates)
+    return BenchmarkRequest(
+        family="gemm",
+        mode="grouped_mxfp8_projection_fp8",
+        parameters=parameters,
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+
+
+@pytest.mark.parametrize(
+    ("updates", "match"),
+    [
+        ({"extra": 1}, "Unknown"),
+        ({"groups": 0}, "groups"),
+        ({"K": 4100}, "whole 32-wide"),
+        ({"validation": {"runs": 0}}, "runs must be positive"),
+        ({"validation": {"exact": True}}, "validation takes"),
+    ],
+)
+def test_grouped_mxfp8_projection_rejects_invalid_parameters(updates, match):
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_grouped_mxfp8_projection_fp8(
+            _grouped_mxfp8_request(**updates), None
+        )
+
+
+def test_grouped_mxfp8_projection_validation_defaults() -> None:
+    config = gemm_generator._grouped_mxfp8_validation_config({"runs": 2})
+    assert config == {"runs": 2, "atol": 2.0**-12, "rtol": 2.0**-3, "scale_atol": 1.0}
+    assert gemm_generator._grouped_mxfp8_validation_config(None) is None
+
+
+def test_grouped_mxfp8_projection_selection_matches_operation_api(monkeypatch):
+    """The generator selects with the traits main's operation selects with."""
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    captured = {}
+
+    def capture_operation(_family, mode, signature, *, traits, **_kwargs):
+        captured["operation"] = (mode, signature, traits)
+        raise RuntimeError("selection captured")
+
+    def capture_generator(request, _platform, signature, traits, _shape):
+        captured["generator"] = (request.mode, signature, traits)
+        raise RuntimeError("selection captured")
+
+    monkeypatch.setattr(gemm_ops, "select_kernel", capture_operation)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(gemm_generator, "_select_registration", capture_generator)
+    with pytest.raises(RuntimeError, match="selection captured"):
+        gemm_ops.has_grouped_mxfp8_projection(426, 8, 1024, 4096)
+    with pytest.raises(RuntimeError, match="selection captured"):
+        gemm_generator.prepare_grouped_mxfp8_projection_fp8(
+            _grouped_mxfp8_request(), None
+        )
+    assert captured["operation"] == captured["generator"]

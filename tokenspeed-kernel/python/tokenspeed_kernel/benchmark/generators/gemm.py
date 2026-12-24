@@ -87,6 +87,7 @@ __all__ = [
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
     "prepare_grouped_fp8_projection",
+    "prepare_grouped_mxfp8_projection_fp8",
     "prepare_linear_attnres_partials",
     "prepare_mm",
     "prepare_mxfp4_linear",
@@ -2042,6 +2043,196 @@ def prepare_grouped_fp8_projection(
             **({"decode_config": list(forced)} if forced is not None else {}),
             **({"b_preshuffled": True} if preshuffled else {}),
         },
+    )
+
+
+def _grouped_mxfp8_validation_config(value: object) -> dict[str, float | int] | None:
+    """``gemm.grouped_mxfp8_projection_fp8``'s ``validation``: ``runs``
+    (default 1), ``atol`` and ``rtol`` of the dequantized output against the
+    FP32 projection (defaults 2**-12 and 2**-3, the kernel test's bounds:
+    one E4M3 rounding of the BF16-rounded result, a group scale of at most
+    2**-4 at these inputs) and ``scale_atol`` of the UE8M0 exponents against
+    those of the reference quantized as the epilogue quantizes (default 1:
+    FP32 accumulation order may move a group's amax across a power of two)."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {
+        "runs",
+        "atol",
+        "rtol",
+        "scale_atol",
+    }:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_mxfp8_projection_fp8 validation takes runs, atol, rtol "
+            "and scale_atol",
+        )
+    runs = value.get("runs", 1)
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_mxfp8_projection_fp8 validation runs must be positive",
+        )
+    return {
+        "runs": runs,
+        "atol": float(value.get("atol", 2.0**-12)),
+        "rtol": float(value.get("rtol", 2.0**-3)),
+        "scale_atol": float(value.get("scale_atol", 1.0)),
+    }
+
+
+def prepare_grouped_mxfp8_projection_fp8(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare main's grouped MXFP8 wo_a, ``grouped_mxfp8_projection_fp8``.
+
+    The CDNA4 decode call of ``_project_output_mxfp8``: the attention's
+    group-32 E4M3 codes ``x[M, groups, K]`` with uint8 UE8M0 scales
+    ``[M, groups * K / 32]`` (those ``quantize_fp8`` writes for a seeded
+    standard-normal BF16 ``[M, groups * K]``, as the attention's epilogue
+    rounds its BF16 output), through ``grouped_mxfp8_projection_quantize_fp8``
+    on the weight ``prepare_grouped_mxfp8_projection`` makes from the BF16 wo_a
+    (a seeded weight cast to E4M3 with 32 x 32 power-of-two blocks 2**-9 ..
+    2**-4: exact in BF16, so the preparation keeps it); the output is wo_b's
+    group-32 E4M3 codes and UE8M0 scales. At eight groups the gfx950
+    registration needs ``TOKENSPEED_DSV41_WO_A_FP8=1``; without a kernel the
+    case is not applicable.
+
+    ``validation`` (``_grouped_mxfp8_validation_config``) checks the
+    dequantized codes against the FP32 projection of the dequantized
+    operands and the scales against that projection's own group-32 UE8M0
+    quantization (test_gluon_mxfp8_decode_gfx950.py's grouped reference).
+    """
+
+    _reject_unknown_parameters(request, {"groups", "M", "N", "K", "validation"})
+    groups = _positive_int(request.parameters.get("groups"), "groups")
+    M = _positive_int(request.parameters.get("M"), "M")
+    N = _positive_int(request.parameters.get("N"), "N")
+    K = _positive_int(request.parameters.get("K"), "K")
+    if K % 32 or N % 32:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "gemm.grouped_mxfp8_projection_fp8 N and K must hold whole 32-wide "
+            "scale groups",
+        )
+    validation_config = _grouped_mxfp8_validation_config(
+        request.parameters.get("validation")
+    )
+    shape = {"groups": groups, "M": M, "N": N, "K": K}
+    signature = format_signature(
+        x=dense_tensor_format(_MXFP8_DTYPE),
+        weight=dense_tensor_format(_MXFP8_DTYPE),
+    )
+    # Mirror the operation's selection traits (_grouped_mxfp8_projection_kernel).
+    traits = {"m": M, "batch": groups, "n": N, "k": K}
+    load_builtin_kernels()
+    spec, _ = _select_registration(request, platform, signature, traits, shape)
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+    from tokenspeed_kernel.ops import quantization as quantization_ops
+
+    def quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        codes, scales = quantization_ops.quantize_fp8(
+            rows,
+            granularity="token_group",
+            group_size=32,
+            scale_encoding="ue8m0",
+            enable_pdl=False,
+            override=None,
+            solution=None,
+        )
+        return codes, scales.view(torch.uint8)
+
+    def operands(seed: int):
+        rows, values = _random_tensors(
+            seed, torch.bfloat16, (M, groups * K), (groups * N, K)
+        )
+        codes, scales = quantize(rows)
+        generator = torch.Generator(device=values.device).manual_seed(seed)
+        blocks = torch.randint(
+            -9,
+            -3,
+            ((groups * N + 31) // 32, K // 32),
+            generator=generator,
+            device=values.device,
+        )
+        block_scales = torch.exp2(blocks.float()).repeat_interleave(32, 0)
+        block_scales = block_scales[: groups * N].repeat_interleave(32, 1)
+        weight = (values.to(_MXFP8_DTYPE).float() * block_scales).bfloat16()
+        prepared = gemm_ops.prepare_grouped_mxfp8_projection(weight.view(groups, N, K))
+        if prepared is None:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.NOT_APPLICABLE,
+                "no registered grouped MXFP8 projection prepares these weights",
+            )
+        return codes.view(M, groups, K), scales, weight, prepared
+
+    x, x_scales, _, (weight, weight_scales) = operands(request.seed)
+
+    def invoke() -> object:
+        return gemm_ops.grouped_mxfp8_projection_quantize_fp8(
+            x, x_scales, weight, weight_scales
+        )
+
+    validation = None
+    if validation_config is not None:
+
+        def prepare_validation_run(run_index: int) -> ValidationInvocation:
+            run_x, run_scales, run_weight, prepared = operands(
+                request.seed + run_index + 1
+            )
+
+            def candidate() -> tuple[torch.Tensor, torch.Tensor]:
+                codes, scales = gemm_ops.grouped_mxfp8_projection_quantize_fp8(
+                    run_x, run_scales, *prepared
+                )
+                group = torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
+                return codes.float() * group, scales.float()
+
+            def reference() -> tuple[torch.Tensor, torch.Tensor]:
+                activation = run_x.float() * torch.exp2(
+                    run_scales.float() - 127
+                ).repeat_interleave(32, 1).view(M, groups, K)
+                projected = torch.einsum(
+                    "mgk,gnk->mgn", activation, run_weight.float().view(groups, N, K)
+                ).reshape(M, groups * N)
+                _, scales = quantize(projected.bfloat16())
+                return projected, scales.float()
+
+            return ValidationInvocation(candidate=candidate, reference=reference)
+
+        validation = PreparedValidation(
+            output_specs=(
+                OutputValidationSpec(
+                    "close",
+                    {
+                        "atol": validation_config["atol"],
+                        "rtol": validation_config["rtol"],
+                    },
+                ),
+                OutputValidationSpec(
+                    "close", {"atol": validation_config["scale_atol"], "rtol": 0.0}
+                ),
+            ),
+            runs=validation_config["runs"],
+            prepare_run=prepare_validation_run,
+        )
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **shape,
+            "dtype": "float8_e4m3fn",
+            "x_layout": "MGK",
+            "weight_layout": "GNK (preshuffled)",
+            "out": "E4M3 [M, groups * N] + UE8M0 [M, groups * N / 32]",
+            **(
+                {"validation": validation_config}
+                if validation_config is not None
+                else {}
+            ),
+        },
+        validation=validation,
     )
 
 

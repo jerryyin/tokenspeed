@@ -568,10 +568,9 @@ def mhc(side: str) -> Cases:
 def wo_a(side: str) -> Cases:
     cases = Cases(f"dsv41_flash.dep8{side}", 10300)
     main = side == "main"
-    rows = [(m, None) for m in WO_A_DECODE_M] + [(m, "eager") for m in WO_A_MIX_M]
     if not main:
-        # dep8_wo_a_fp8.json (reused) holds 384/450/504/600 and 22,408/31,083.
-        rows = [(m, None) for m in DECODE_M] + [(MIX_M, "eager")]
+        return wo_a_port(cases)
+    rows = [(m, None) for m in WO_A_DECODE_M] + [(m, "eager") for m in WO_A_MIX_M]
     for m, timing in rows:
         suffix = "-eager" if timing else ""
         if main:
@@ -592,15 +591,34 @@ def wo_a(side: str) -> Cases:
                  "dtype": "bfloat16", "validation": VALIDATE},
                 None, timing,
             )  # fmt: skip
-        else:
-            # T2: the attention writes wo_a's E4M3 input; one grouped FP8
-            # launch quantizes wo_b's input in its epilogue.
+    return cases
+
+
+def wo_a_port(cases: Cases) -> Cases:
+    """T2 ported onto main (TOKENSPEED_DSV41_WO_A_FP8=1): at the decode rows
+    main's grouped MXFP8 GEMM at eight groups, whose epilogue writes wo_b's
+    input, and the decode attention that writes its E4M3 input in its own
+    epilogue (main's MXFP8-output call; against main's BF16 decode-attention
+    twins, it gives the epilogue's cost). The Mix rows keep main's BF16 path
+    on the port (its MXFP8 path is decode-only), so they have no case."""
+    for m in WO_A_DECODE_M:
+        cases.add(
+            "gemm", "grouped_mxfp8_projection_fp8",
+            f"wo_a-g8-m{m}-n1024-k4096",
+            {"groups": 8, "M": m, "N": 1024, "K": 4096, "validation": VALIDATE},
+        )  # fmt: skip
+    # DSV41_COMMON in each case: the file's GEMM cases take no model profile.
+    for name, batch, graph in DECODE_ROWS:
+        for ratio in RATIOS:
             cases.add(
-                "gemm", "grouped_fp8_projection",
-                f"wo_a-g8-m{m}-n1024-k4096{suffix}",
-                {"groups": 8, "M": m, "N": 1024, "K": 4096,
-                 "quantize_output": True, "quantize_input": False},
-                None, timing,
+                "attention", "dsv41_selected_attention",
+                f"{name}-b{batch}-g{graph}-{ratio_name(ratio)}-served-mxfp8",
+                {**DSV41_COMMON, "batch": batch, "q_len_per_req": Q_LEN,
+                 "context_lengths": contexts(batch), "graph_batch": graph,
+                 "compress_ratio": ratio, "output_rope": True,
+                 "query_rope": "prologue", "mxfp8_out": True,
+                 "validation": attention_validation("mxfp8")},
+                "gluon_dsv41_selected_attention_rope_mxfp8_gfx950",
             )  # fmt: skip
     return cases
 
@@ -647,8 +665,24 @@ AREAS = {
     "prefill-indexer": (prefill_indexer, ()),
     "dense-gemm": (dense_gemm, ("dep8_dense",)),
     "mhc": (mhc, ("dep8_mhc_seam",)),
-    "wo-a": (wo_a, ("dep8_wo_a_fp8",)),
+    "wo-a": (wo_a, ()),
     "router": (router, ("dep8_router",)),
+}
+# Areas whose final suite times the port of the final build's version onto
+# main (this branch) rather than the final build's registrations, with its
+# own description.
+PORT_DESCRIPTIONS = {
+    "wo-a": (
+        "DeepSeek V4.1 Flash DEP8 C=1024 wo-a at the served decode rows "
+        "(r5-hours-h1) for the port of the DEP8 final build's T2 onto main: "
+        "main's grouped MXFP8 quantizing GEMM at eight groups "
+        "(gluon_grouped_mxfp8_projection_fp8_gfx950, offered under "
+        "TOKENSPEED_DSV41_WO_A_FP8=1) and main's MXFP8-output decode attention "
+        "that writes its input (against the main decode-attention suite's BF16 "
+        "twins: the epilogue's cost), each case checked against its "
+        "reference. The Mix rows keep main's BF16 path on the port. Written by "
+        "dep8_served_cases.py."
+    ),
 }
 DESCRIPTIONS = {
     "main": (
@@ -701,16 +735,18 @@ def outputs() -> dict[str, str]:
                 if side == "final" and reused
                 else ""
             )
-            if side == "final" and area in PORTED_AREAS:
-                text = DESCRIPTIONS["port-indexer"]
+            if side == "final" and area in PORT_DESCRIPTIONS:
+                description = PORT_DESCRIPTIONS[area]
+            elif side == "final" and area in PORTED_AREAS:
+                description = DESCRIPTIONS["port-indexer"]
             elif side == "final" and area in PORT_AREAS:
-                text = DESCRIPTIONS["port"]
+                description = DESCRIPTIONS["port"]
             else:
-                text = DESCRIPTIONS[side]
+                description = DESCRIPTIONS[side]
             files[f"gfx950-dsv41-dep8-{side}-{area}.json"] = suite_text(
                 area,
                 side,
-                text.format(area=area, reuse=reuse),
+                description.format(area=area, reuse=reuse),
                 case_files,
             )
     return files
@@ -846,11 +882,15 @@ def parameter_names(text: str) -> set[str]:
 def check_final_parameters(generators: Path) -> list[str]:
     """Parameters of the final suites' new cases that no file of the final
     build's generators quotes (``"name"``): each would be a parameter its
-    generator does not read. The ``PORT_AREAS`` suites are for the ports
-    only and are not checked; the ``PORTED_AREAS``' ``PORT_PARAMETERS``
+    generator does not read. The ``PORT_AREAS`` and ``PORT_DESCRIPTIONS``
+    suites are for the ports only (the latter time main's kernels on this
+    branch) and are not checked; the ``PORTED_AREAS``' ``PORT_PARAMETERS``
     are this branch's and are not checked either."""
     source = "\n".join(p.read_text() for p in sorted(generators.glob("*.py")))
-    port_files = {f"/dep8_final_{area.replace('-', '_')}." for area in PORT_AREAS}
+    port_files = {
+        f"/dep8_final_{area.replace('-', '_')}."
+        for area in PORT_AREAS + tuple(PORT_DESCRIPTIONS)
+    }
     missing = []
     ported = {f"/dep8_final_{area.replace('-', '_')}." for area in PORTED_AREAS}
     for path, text in outputs().items():

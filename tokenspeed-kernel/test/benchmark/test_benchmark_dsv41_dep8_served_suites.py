@@ -71,7 +71,8 @@ _CASES = {
     ("final", "prefill-indexer"): 15,
     ("final", "dense-gemm"): 37 + 174,
     ("final", "mhc"): 8 + 110,
-    ("final", "wo-a"): 4 + 18,
+    # The port of T2 onto main: 7 grouped GEMM rows, 9 MXFP8-output attentions.
+    ("final", "wo-a"): 7 + 9,
     ("final", "router"): 8 + 24,
 }
 # Registrations of the DEP8 final build's kernels and the trees that carry
@@ -127,9 +128,14 @@ def _final_build_tree() -> bool:
 
 def _ported(area: str) -> bool:
     """Whether ``area``'s final suite is for a port onto main (the attention's
-    ``PORT_AREAS`` or the indexer's ``PORTED_AREAS``)."""
+    ``PORT_AREAS``, the indexer's ``PORTED_AREAS`` or wo_a's
+    ``PORT_DESCRIPTIONS``)."""
     maker = _maker()
-    return area in maker.PORT_AREAS or area in maker.PORTED_AREAS
+    return (
+        area in maker.PORT_AREAS
+        or area in maker.PORTED_AREAS
+        or area in maker.PORT_DESCRIPTIONS
+    )
 
 
 def _has_walk32() -> bool:
@@ -276,7 +282,9 @@ def test_dep8_served_contexts_follow_the_served_distribution() -> None:
 
 def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
     """Every final new case's shape has a main case of the same name, so the
-    two trees are timed at the same shapes (the reused files aside)."""
+    two trees are timed at the same shapes (the reused files aside). The
+    wo-a port's MXFP8-output attentions pair with main's BF16 decode
+    attentions (their difference is the epilogue's cost)."""
     for area in _AREAS:
         key = area.replace("-", "_")
         main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
@@ -287,7 +295,12 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
             name = case["id"].split("/", 1)[1]
             for suffix in _VARIANT_SUFFIXES:
                 name = name.removesuffix(suffix)
-            assert name in names, (key, name)
+            twins = names
+            if case["definition"]["parameters"].get("mxfp8_out"):
+                name = name.removesuffix("-mxfp8")
+                attention = _AMD / "gfx950-dsv41-dep8-main-decode-attention.json"
+                twins = {c.id.split("/", 1)[1] for c in load_suite(attention).cases}
+            assert name in twins, (key, name)
             if area in _maker().PORTED_AREAS:
                 # A port case times its main twin's inputs.
                 assert case["definition"]["seed"] == seeds[name], (key, name)
@@ -340,6 +353,63 @@ def test_dep8_port_switches_are_this_trees_switches() -> None:
         assert f'"{name}"' in source, name
         assert value in ("1", "8"), switch
     assert maker.main(["--port-switches", "dense-gemm"]) == 0
+
+
+@pytest.mark.parametrize("area", ["wo-a"])
+def test_dep8_port_cases_resolve_on_this_tree(
+    monkeypatch: pytest.MonkeyPatch, area: str
+) -> None:
+    """The final mHC and wo_a suites time the ports on this branch (T6's
+    fused post and apply-pre, T2 as main's grouped MXFP8 GEMM at eight
+    groups with the MXFP8-output attention): every case selects a registered
+    kernel here, with TOKENSPEED_DSV41_WO_A_FP8=1 for the eight groups, and
+    carries a reference, but the multi-seam layer cases, which the mHC
+    generator does not check. Selection only; a case then stops at its
+    first device tensor."""
+    if _final_build_tree():
+        pytest.skip("the ports' suites on this branch's tree")
+    from tokenspeed_kernel.benchmark.generators import dsv41, gemm, residual
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    monkeypatch.setenv("TOKENSPEED_DSV41_WO_A_FP8", "1")
+    KernelRegistry.get().clear_cache()
+    names = []
+
+    def recorded(module, attribute, pick):
+        real = getattr(module, attribute)
+
+        def call(*args, **kwargs):
+            result = real(*args, **kwargs)
+            names.append(pick(result))
+            return result
+
+        monkeypatch.setattr(module, attribute, call)
+
+    recorded(residual, "select_kernel", lambda selected: selected.name)
+    recorded(gemm, "_select_registration", lambda chosen: chosen[0].name)
+    recorded(dsv41, "_select", lambda chosen: chosen[0].name)
+    _load_builtin_generators()
+    suite = load_suite(_AMD / f"gfx950-dsv41-dep8-final-{area}.json")
+    for case in suite.cases:
+        request = case.request
+        generator = _BENCHMARK_GENERATORS[(request.family, request.mode)]
+        names.clear()
+        try:
+            generator(request, None)
+        except BenchmarkCaseError as error:
+            pytest.fail(f"{case.id}: {error}")
+        except RuntimeError as error:
+            assert "GPU" in str(error) or "CUDA" in str(error), (case.id, error)
+        parameters = request.parameters
+        if request.mode == "mhc_seam" and parameters.get("fused_input"):
+            assert "gluon_mhc_post_apply_pre_gfx950" in names, (case.id, names)
+        if request.mode == "grouped_mxfp8_projection_fp8":
+            assert names == ["gluon_grouped_mxfp8_projection_fp8_gfx950"], case.id
+        if parameters.get("mxfp8_out"):
+            assert names == ["gluon_dsv41_selected_attention_rope_mxfp8_gfx950"]
+        layer = parameters.get("consumer") == "layer"
+        assert (parameters.get("validation") is not None) != layer, case.id
+    KernelRegistry.get().clear_cache()
 
 
 class _Selected(Exception):

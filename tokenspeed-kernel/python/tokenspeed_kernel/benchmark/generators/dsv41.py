@@ -200,6 +200,8 @@ VALIDATION_TOLERANCES = {
     # every (token, head) row's cosine to the reference and the relative
     # Frobenius error of the whole output.
     "selected_attention_fp8": {"min_cosine": 0.99, "max_relative_error": 0.1},
+    # The BF16 output's tolerance plus one E4M3 rounding (2**-4 relative).
+    "selected_attention_mxfp8": {"atol": 0.004, "rtol": 0.075},
     "index_topk": {"atol": 2e-2, "rtol": 2e-2},
     "q_norm_swa_scatter": {"atol": 0.0, "rtol": 0.0},
 }
@@ -745,6 +747,14 @@ def prepare_dsv41_selected_attention(
     destination: the output as the FP8 wo_a's group-32 E4M3 codes and UE8M0
     bytes (``TOKENSPEED_DSV41_WO_A_FP8``), written in the kernel's epilogue
     where it can, else quantized after it, as the model's call runs.
+    ``mxfp8_out`` (boolean, default false; with ``output_rope`` and
+    ``query_rope`` ``"prologue"`` or unset) calls main's
+    ``dsv41_selected_attention_rope_mxfp8`` instead, whose gfx950 kernel
+    writes the output as group-32 E4M3 codes and UE8M0 scales in its
+    epilogue: the CDNA4 decode call whose codes the grouped MXFP8 wo_a reads
+    (``TOKENSPEED_DSV41_WO_A_FP8`` at eight groups); validation dequantizes
+    them against the same reference (``selected_attention_mxfp8``'s
+    tolerance: one more E4M3 rounding).
     ``context_lengths`` (one per request, a comma-separated string) gives
     each request its own context, as a served step's spread; every request
     then keeps its own compressed history (``context_length`` is ignored).
@@ -812,6 +822,14 @@ def prepare_dsv41_selected_attention(
         raise _invalid(
             "DSV4.1 out_group32 must be a boolean, true only with query_rope 'fused'"
         )
+    mxfp8_out = parameters.get("mxfp8_out", False)
+    if not isinstance(mxfp8_out, bool) or (
+        mxfp8_out and (not output_rope or query_rope not in (None, "prologue"))
+    ):
+        raise _invalid(
+            "DSV4.1 mxfp8_out must be a boolean, true only with output_rope and "
+            "query_rope 'prologue' or unset"
+        )
     cache_format = parameters.get("cache_format", "v41")
     if cache_format not in _SELECTED_CACHE_FORMATS or (
         cache_format != "v41" and selected_kernel != "fp8"
@@ -823,7 +841,11 @@ def prepare_dsv41_selected_attention(
         _no_reference(parameters, f"selected attention with query_rope {query_rope!r}")
     validation_config = _validation_config(
         parameters,
-        "selected_attention_fp8" if selected_kernel == "fp8" else "selected_attention",
+        (
+            "selected_attention_fp8"
+            if selected_kernel == "fp8"
+            else ("selected_attention_mxfp8" if mxfp8_out else "selected_attention")
+        ),
     )
     swa_format, global_format = _SELECTED_CACHE_FORMATS[cache_format]
     spec, kernel = _select(
@@ -833,7 +855,11 @@ def prepare_dsv41_selected_attention(
             "dsv41_selected_attention_qo_rope"
             if query_rope == "fused"
             else (
-                "dsv41_selected_attention_rope"
+                (
+                    "dsv41_selected_attention_rope_mxfp8"
+                    if mxfp8_out
+                    else "dsv41_selected_attention_rope"
+                )
                 if output_rope
                 else "dsv41_selected_attention"
             )
@@ -1029,10 +1055,18 @@ def prepare_dsv41_selected_attention(
                 ),
                 tensors["rope_cos_sin"],
             )
+            if mxfp8_out:
+                return (expected[:live_rows].float(),)
             return (expected[:live_rows],)
 
         def actual() -> tuple[object, ...]:
-            return (candidate()[:live_rows],)
+            out = candidate()
+            if mxfp8_out:
+                codes, scales = out
+                group = torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
+                values = codes.float() * group.view(codes.shape)
+                return (values[:live_rows],)
+            return (out[:live_rows],)
 
         return ValidationInvocation(candidate=actual, reference=reference)
 
@@ -1053,6 +1087,7 @@ def prepare_dsv41_selected_attention(
             "output_rope": output_rope,
             "query_rope": query_rope,
             **({"out_group32": True} if out_group32 else {}),
+            **({"mxfp8_out": True} if mxfp8_out else {}),
             "graph_batch": graph_batch,
             "selected_kernel": selected_kernel,
             "cache_format": cache_format,
