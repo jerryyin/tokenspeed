@@ -654,7 +654,8 @@ def test_apply_keeps_zero_token_rank_in_collective() -> None:
 
 @pytest.mark.parametrize("switch", [False, True])
 @pytest.mark.parametrize(
-    "ids_dtype,weights_dtype", [(torch.int32, torch.float32), (torch.int64, torch.float32)]
+    "ids_dtype,weights_dtype",
+    [(torch.int32, torch.float32), (torch.int64, torch.float32)],
 )
 def test_apply_hands_router_routes_to_stage1_when_switched(
     switch, ids_dtype, weights_dtype

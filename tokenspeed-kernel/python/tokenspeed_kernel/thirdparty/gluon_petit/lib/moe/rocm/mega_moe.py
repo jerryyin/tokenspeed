@@ -95,7 +95,6 @@ def _fused_stage2_max_tokens() -> int:
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
 
 
-
 def _pipelined_dispatch_max_tokens() -> int:
     """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
     at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
@@ -112,7 +111,9 @@ def _pipelined_dispatch_max_tokens() -> int:
     kernels."""
     value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
     if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}")
+        raise ValueError(
+            f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}"
+        )
     return value
 
 
@@ -153,9 +154,7 @@ def _stage2_share_w2_max_tokens() -> int:
     kernels."""
     value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "0") or 0)
     if value < 0:
-        raise ValueError(
-            f"TOKENSPEED_PETIT_STAGE2_SHARE_W2 must be >= 0; got {value}"
-        )
+        raise ValueError(f"TOKENSPEED_PETIT_STAGE2_SHARE_W2 must be >= 0; got {value}")
     return value
 
 
@@ -424,9 +423,7 @@ class MegaMoESolutionAdapter:
         weight-load cache policy from its expert's block count:
         ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count and a
         stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses."""
-        return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(
-            num_tokens
-        )
+        return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(num_tokens)
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch

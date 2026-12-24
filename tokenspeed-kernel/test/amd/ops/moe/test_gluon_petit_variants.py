@@ -41,9 +41,7 @@ def _petit_switches_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
 
 
-def _config(
-    world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs
-):
+def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
     # DSv4.1 Flash (384 experts, top 6) and its DSpark draft (128, top 3).
     return pk.MegaMoeConfig(
         world_size=world_size,
@@ -489,9 +487,7 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
             share = fused and w8
             assert adapter.ShareW2(n) == share, (ranks, experts, n)
             assert ops.mega_moe_stage2_share_w2(solution, n) == share
-            expected = (
-                keys[n][1].replace("/f12/", "/f12/w2/") if share else keys[n][1]
-            )
+            expected = keys[n][1].replace("/f12/", "/f12/w2/") if share else keys[n][1]
             assert config.variant_key(n, reduce_routes=True) == (
                 keys[n][0],
                 expected,
@@ -651,4 +647,6 @@ def test_weight_policy_switch(monkeypatch) -> None:
     b1, _, _ = adapter.Kernels(True, True, True, True, weight_policy=True)
     assert not getattr(b1, "kWeightPolicy", False) and not hasattr(b1, "Streamed")
     with pytest.raises(AssertionError):
-        module.MegaMoETwoStageCommComputeKernel(adapter.Config, True, kWeightPolicy=True)
+        module.MegaMoETwoStageCommComputeKernel(
+            adapter.Config, True, kWeightPolicy=True
+        )

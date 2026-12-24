@@ -786,9 +786,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                         # W13 tiles through the cache, so its concurrent
                         # blocks share them in L2; a lone block streams
                         # them non-temporally.
-                        tokens = self.Scheduler.ExpertTokens(
-                            scheduler, work.expert_idx
-                        )
+                        tokens = self.Scheduler.ExpertTokens(scheduler, work.expert_idx)
                         if tokens > self.Config.kGroupM:
                             self.RunStage1(
                                 workspace,

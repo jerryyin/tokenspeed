@@ -367,7 +367,9 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                 expert = amdgcn_ctz64(matches)
                 tokens = first(group_gather(lane_tokens, expert, 64))
                 block_base = first(group_gather(lane_base, expert, 64))
-                pair_in_expert = target_pair - first(group_gather(pair_base, expert, 64))
+                pair_in_expert = target_pair - first(
+                    group_gather(pair_base, expert, 64)
+                )
                 pool_block = block_base + 2 * pair_in_expert
                 return True, Work(
                     l.full((), 1, l.uint32),

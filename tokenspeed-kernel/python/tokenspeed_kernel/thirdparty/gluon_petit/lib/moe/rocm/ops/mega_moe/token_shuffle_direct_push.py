@@ -40,7 +40,9 @@ from tokenspeed_kernel._triton import tl
 
 
 @g.jit
-def _store_words_in_range(resource, voffset, values, width: l.constexpr, aux: l.constexpr, mask):
+def _store_words_in_range(
+    resource, voffset, values, width: l.constexpr, aux: l.constexpr, mask
+):
     """store_words without a branch: a lane outside ``mask`` stores at offset
     0xFFFFFFFF, past the resource's range, which the buffer store drops. No
     exec-masked block, so the compiler's wait counts stay exact across it."""
@@ -100,7 +102,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
     workspace's top-k id rows, which this mode leaves to the caller's ids.
     """
 
-    def __init__(self, Config, kExternalInputs, kInputBf16=False, kPipelinedDispatch=False):
+    def __init__(
+        self, Config, kExternalInputs, kInputBf16=False, kPipelinedDispatch=False
+    ):
         # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
         # every case and loads each row whole, one row ahead (its route two
         # ahead), before storing the previous one (PushRowsPipelined); the
@@ -536,9 +540,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 )
             required_bits = (max_abs * (1.0 / 6.0)).to(l.uint32, bitcast=True)
             scale_byte = (required_bits >> 23) & 0xFF
-            scale_byte += (
-                (scale_byte < 0xFF) & ((required_bits & 0x7FFFFF) != 0)
-            ).to(l.uint32)
+            scale_byte += ((scale_byte < 0xFF) & ((required_bits & 0x7FFFFF) != 0)).to(
+                l.uint32
+            )
             scale_byte = l.where(max_abs == 0, 0, scale_byte)
             scale_bits = l.where(max_abs == 0, 127, scale_byte) << 23
             scale = MxFp4Scale(scale_byte, scale_bits.to(l.float32, bitcast=True))
@@ -1029,8 +1033,13 @@ class DirectPushTokenShuffle(DeviceTemplate):
         rows = ordinal_end - ordinal_begin
         if self.kPipelinedDispatch:
             self.PushRowsPipelined(
-                state, destination, local_expert, pool_base, ordinal_begin,
-                ordinal_end, wtid,
+                state,
+                destination,
+                local_expert,
+                pool_base,
+                ordinal_begin,
+                ordinal_end,
+                wtid,
             )
         elif rows >= self.kThreads // 64 * 2:
             for ordinal in range(
@@ -1096,9 +1105,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         thread's kRouteLoadsAhead routes' experts are loaded at once, then
         counted, instead of one load and its wait a route. The counts are
         the same."""
-        for route_base in range(
-            0, route_count, self.kThreads * self.kRouteLoadsAhead
-        ):
+        for route_base in range(0, route_count, self.kThreads * self.kRouteLoadsAhead):
             experts = ()
             for u in l.static_range(self.kRouteLoadsAhead):
                 experts += (
@@ -1125,9 +1132,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         each claims its ordinal in its expert's list and stores its route
         there. Which ordinal a route gets may differ (it already depends on
         the waves' timing); every route is listed once, as before."""
-        for route_base in range(
-            0, route_count, group_threads * self.kRouteLoadsAhead
-        ):
+        for route_base in range(0, route_count, group_threads * self.kRouteLoadsAhead):
             experts = ()
             for u in l.static_range(self.kRouteLoadsAhead):
                 experts += (
@@ -1297,11 +1302,17 @@ class DirectPushTokenShuffle(DeviceTemplate):
         lanes = wtid < 64
         first_ordinal = ordinal_begin + wave_id()
         route = self.LoadRouteIndex(
-            state, destination, local_expert, first_ordinal,
+            state,
+            destination,
+            local_expert,
+            first_ordinal,
             lanes & (first_ordinal < ordinal_end),
         )
         next_route = self.LoadRouteIndex(
-            state, destination, local_expert, first_ordinal + kWaves,
+            state,
+            destination,
+            local_expert,
+            first_ordinal + kWaves,
             lanes & (first_ordinal + kWaves < ordinal_end),
         )
         row = self.LoadPayloadRow(
@@ -1309,7 +1320,10 @@ class DirectPushTokenShuffle(DeviceTemplate):
         )
         for ordinal in range(first_ordinal, ordinal_end, kWaves):
             later_route = self.LoadRouteIndex(
-                state, destination, local_expert, ordinal + 2 * kWaves,
+                state,
+                destination,
+                local_expert,
+                ordinal + 2 * kWaves,
                 lanes & (ordinal + 2 * kWaves < ordinal_end),
             )
             next_row = self.LoadPayloadRow(
