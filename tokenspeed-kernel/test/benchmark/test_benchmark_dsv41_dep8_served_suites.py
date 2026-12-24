@@ -514,10 +514,12 @@ def test_ported_indexer_cases_take_the_routes_paths() -> None:
     """With both routes auto, every served decode call takes the two-level path
     (dense rows from 444, the source above one one-level tile, consumers from
     72 rows) but the dense calls of 46 requests (276 rows), which keep main's
-    one-level path; and a served prefill chunk too, but the ratio-2 windows
-    after the 24,832- and 67,328-token prefixes (16,512 and 37,760 keys, below
-    the route's 49,152 at 2,048+ rows), which keep the one-level path with the
-    prefill32 scorer: the crossovers the timing has to cover on both sides."""
+    one-level path; and a served prefill chunk's dense and source windows too,
+    but the ratio-2 windows after the 24,832- and 67,328-token prefixes
+    (16,512 and 37,760 keys, below the route's 49,152 at 2,048+ rows), which
+    keep the one-level path with the prefill32 scorer; the prefill consumer
+    windows keep main's one-level path: the crossovers the timing has to
+    cover on both sides."""
     if not _has_walk32():
         pytest.skip("this tree has no walk32 / two-level indexer")
     decisions = dict(_maker().route_decisions())
@@ -534,7 +536,7 @@ def test_ported_indexer_cases_take_the_routes_paths() -> None:
     for case_id, path in decisions.items():
         if case_id in prefill32:
             assert path == "prefill32", case_id
-        elif case_id in one_level:
+        elif case_id in one_level or case_id.startswith(prefix + "prefill-reindex-"):
             assert path == "one-level", case_id
         else:
             assert path == "two-level", case_id

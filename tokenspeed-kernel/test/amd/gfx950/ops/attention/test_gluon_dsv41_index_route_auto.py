@@ -327,10 +327,11 @@ def test_prefill_route_through_two_level_route(clean_env, source):
             pages = -(-((start + rows) // ratio) // 64)
             shared = torch.zeros((1, pages), dtype=torch.int32).expand(rows, -1)
             assert _route(shared, kind) == (mark == "t"), (kind, rows, start)
-    # consumers: from 72 rows, whatever the history
+    # consumers: never (main's one-level path), whatever the rows and history
     for rows in (2, 64, 72, 128, 8192):
-        shared = torch.zeros((1, 300), dtype=torch.int32).expand(rows, -1)
-        assert _route(shared, "consumer") == (rows >= 72)
+        for pages in (300, 2048, 9341):
+            shared = torch.zeros((1, pages), dtype=torch.int32).expand(rows, -1)
+            assert not _route(shared, "consumer")
 
 
 # ----------------------------------------------------------------- GPU checks
@@ -570,7 +571,8 @@ _PREFILL_POINTS = [
     ("source", 512, 8192, "p"),
     ("source", 256, 8192, "o"),
     ("consumer", 64, 32768, "o"),
-    ("consumer", 128, 32768, "t"),
+    ("consumer", 128, 32768, "o"),
+    ("consumer", 8192, 133376, "o"),
     # block maxima past the one-level peak: the two-level path's row tiles
     ("dense", 4096, 1040384, "t"),
     ("source", 8192, 262144, "t"),

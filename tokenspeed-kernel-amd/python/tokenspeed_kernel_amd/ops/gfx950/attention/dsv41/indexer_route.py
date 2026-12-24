@@ -33,8 +33,9 @@ of the grid around it.
   live contexts (``decode_two_level``).
 - ``TOKENSPEED_DSV41_PREFILL_ROUTE=auto``: prefill windows (one request's
   rows sharing a page-table row as wide as its history): the two-level
-  selection (``prefill_two_level``) or, on the one-level path, the prefill32
-  scorer (``prefill_scorer32``) by rows and history keys.
+  selection (``prefill_two_level``; never for the candidate consumers) or,
+  on the one-level path, the prefill32 scorer (``prefill_scorer32``) by rows
+  and history keys.
 
 Each takes ``auto`` or ``off`` (``0`` and the empty value are ``off``, the
 one-level path of every call). Unset, a switch means what the caller's
@@ -228,7 +229,10 @@ def prefill_two_level(kind: str, rows: int, keys: int) -> bool:
     """Whether a prefill window of ``rows`` rows whose table holds ``keys``
     compressed keys (its width) takes the two-level selection:
 
-    - consumer: from CONSUMER_MIN_ROWS rows, as decode;
+    - consumer: never. Its window keeps main's one-level path (cand32's
+      scores and main's select inside the rows' best blocks), which was
+      1.10-1.21x faster than the two-level selection at the DEP8 served
+      8,192-row windows after 24,832-597,760 cached tokens;
     - dense: 8+ rows and 262,144+ keys, 16+ and 131,072+, 64+ and 65,536+, or
       2,048+ and 49,152+;
     - source: 8+ rows and 98,304+ keys, 32+ and 49,152+, or 64+ and 32,768+.
@@ -237,7 +241,7 @@ def prefill_two_level(kind: str, rows: int, keys: int) -> bool:
     if rows < 1:
         return False
     if kind == CONSUMER:
-        return rows >= CONSUMER_MIN_ROWS
+        return False
     return _at_corner(rows, keys, _PREFILL_TWO_LEVEL[kind])
 
 
