@@ -65,16 +65,23 @@ def _quantize_q(q: torch.Tensor) -> torch.Tensor:
     return codes.float() * scale
 
 
-def _attend(q32, kv8, indices, lens, sink, scale):
-    """Vectorized torch_dsv41_dense_attention over E4M3 rows, FP32: (out,
-    attention over |V|). Only the selected rows are widened."""
-    codes = kv8.reshape(-1, 512).view(torch.uint8)
-    rows = codes.shape[0]
+def _attend(q32, kv, indices, lens, sink, scale):
+    """Vectorized torch_dsv41_dense_attention, FP32: (out, attention over |V|).
+
+    ``kv`` flattens to [rows, 512]: the workspace's E4M3 codes (gathered as
+    bytes) or rows of a wider dtype (the BF16 rows the exact reference reads).
+    Only the selected rows are widened."""
+    kv = kv.reshape(-1, 512)
+    rows = kv.shape[0]
     width = indices.shape[1]
     idx = indices.long()
     valid = (idx >= 0) & (idx < rows)
     valid &= torch.arange(width, device=idx.device)[None, :] < lens[:, None]
-    keys = codes[idx.clamp(0, rows - 1)].view(torch.float8_e4m3fn).float()
+    picked = idx.clamp(0, rows - 1)
+    if kv.dtype == torch.float8_e4m3fn:
+        keys = kv.view(torch.uint8)[picked].view(torch.float8_e4m3fn).float()
+    else:
+        keys = kv[picked].float()
     logits = torch.einsum("thd,twd->thw", q32, keys) * scale
     logits = logits.masked_fill(~valid[:, None, :], float("-inf"))
     sinks = sink.float()[None, :, None].expand(q32.shape[0], -1, 1)
@@ -97,6 +104,37 @@ def _check(actual, q, kv8, indices, lens, sink, scale):
     # rows without a key come out exactly zero, as the BF16 kernel's
     assert torch.count_nonzero(actual[~live]).item() == 0
     return worst, cos[live].min().item()
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float8_e4m3fn, torch.bfloat16, torch.float32],
+    ids=["e4m3", "bf16", "fp32"],
+)
+def test_attend_reads_e4m3_codes_and_wider_rows(dtype: torch.dtype) -> None:
+    """CPU: the vectorized reference over rows of each dtype the tests pass it
+    (the E4M3 workspace, as [rows, 512] or [rows, 1, 512], and the BF16 or FP32
+    rows of the exact reference) equals the owner reference over the same
+    values, holes, rows past the end and per-token lengths included."""
+    g = torch.Generator().manual_seed(7)
+    tokens, heads, rows = 3, 2, 10
+    q = torch.randn((tokens, heads, 512), generator=g)
+    values = torch.randn((rows, 512), generator=g).to(torch.float8_e4m3fn).float()
+    kv = values.to(dtype)
+    indices = torch.tensor(
+        [[0, 3, -1, 9, 12, 5], [2, 2, 7, -2, 1, 0], [4, 8, 6, 3, 1, 0]],
+        dtype=torch.int32,
+    )
+    lens = torch.tensor([6, 3, 0], dtype=torch.int32)
+    sink = torch.tensor([-1.0, 2.0])
+    scale = 512**-0.5
+    owner, _ = torch_dsv41_dense_attention(q, values, indices, lens, sink, scale)
+    for layout in (kv, kv[:, None, :]):
+        out, attn_abs = _attend(q, layout, indices, lens, sink, scale)
+        assert out.shape == attn_abs.shape == (tokens, heads, 512)
+        assert out.dtype == torch.float32
+        torch.testing.assert_close(out, owner, atol=1e-5, rtol=1e-5)
+    assert torch.count_nonzero(out[2]).item() == 0
 
 
 def _fp8_rows(shape, generator, device):
@@ -426,7 +464,7 @@ def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
             kv8[:, None, :], indices, lse=None,
         )  # fmt: skip
         _check(actual, q, kv8, indices, lens, sink, scale)
-        exact, _ = _attend(q.float(), bf16_rows.float(), indices, lens, sink, scale)
+        exact, _ = _attend(q.float(), bf16_rows, indices, lens, sink, scale)
         results[name] = float((actual.float() - exact).norm() / exact.norm())
     assert results["e4m3"] <= results["v41"], results
     assert results["e4m3"] <= 0.1, results
