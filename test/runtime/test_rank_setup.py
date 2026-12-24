@@ -1602,6 +1602,59 @@ def test_the_long_prefill_cap_reaches_a_fused_servers_scheduler(tokens):
     assert cfg.max_scheduled_tokens == 32768
 
 
+def test_the_long_prefill_cap_takes_the_data_parallel_petit_scheduling_flags():
+    # Attention data parallel 8 with the experts over the same 8 ranks on
+    # Gluon Petit, a 32768-token chunk, mixed batches and the prefill gate:
+    # a cap of 8192 parses beside them and reaches the rank's scheduler.
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--attn-tp-size",
+            "1",
+            "--data-parallel-size",
+            "8",
+            "--dense-tp-size",
+            "1",
+            "--moe-tp-size",
+            "1",
+            "--ep-size",
+            "8",
+            "--dtype",
+            "bfloat16",
+            "--moe-backend",
+            "gluon_petit",
+            "--all2all-backend",
+            "gluon_petit",
+            "--max-num-seqs",
+            "1280",
+            "--chunked-prefill-size",
+            "32768",
+            "--max-prefill-tokens",
+            "32768",
+            "--enable-mixed-batch",
+            "--prefill-attempt-interval",
+            "16",
+            "--prefill-any-attempt-interval",
+            "16",
+            "--prefill-single-round",
+            "--enable-prefix-caching",
+            "--disable-kvstore",
+            "--kvstore-ratio",
+            "0",
+            "--long-prefill-token-threshold",
+            "8192",
+        ]
+    )
+    assert args.scheduler_long_prefill_token_threshold == 8192
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.long_prefill_token_threshold == 8192
+    assert cfg.max_scheduled_tokens == 32768
+    assert cfg.enable_mixed_prefill_decode
+
+
 def test_a_decode_server_takes_the_long_prefill_cap_as_a_no_op():
     # A decode server computes no prompt, so a PD launcher may pass the flag
     # to both roles; the scheduler would refuse it on the D role.
