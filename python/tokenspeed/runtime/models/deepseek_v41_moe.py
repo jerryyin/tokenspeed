@@ -66,11 +66,11 @@ from tokenspeed.runtime.layers.moe.topk import (
 from tokenspeed.runtime.layers.moe.utils import RoutingMethodType, get_moe_backend
 from tokenspeed.runtime.layers.quantization import Fp8Config, Mxfp4Config
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
-from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
+from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask, LayerExpertLoad
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 logger = logging.getLogger(__name__)
@@ -327,8 +327,9 @@ def check_v41_expert_placement(
     416 slots for 384 experts at EP8; under a static placement each route
     chooses a replica by ``dispatch_topk_ids_hashed``), static or rebalanced
     online (``--enable-eplb``: the routing launch before Petit maps and
-    counts the routes by MegaMoE's per-row hash, and the expert mover moves
-    Petit's repacked slots).
+    counts the routes by MegaMoE's per-row hash, or by the per-route hash
+    under ``TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1``, ``petit_eplb_route_hash``,
+    and the expert mover moves Petit's repacked slots).
 
     Args:
         placement: The ``ExpertLocationMetadata`` the layer is built under.
@@ -407,6 +408,34 @@ def petit_replica_dispatch(
     )
 
 
+def petit_eplb_route_hash(
+    dispatch: EplbDispatch, row_mask: ExpertLoadRowMask, *, layer_index: int
+) -> tuple[ExpertDispatch, int, LayerExpertLoad]:
+    """Gluon Petit's per-route replica choice under online EPLB.
+
+    ``TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1`` (``envs``; read when a layer is
+    built, off by default): under ``--enable-eplb`` each route takes a replica
+    of the live placement by vLLM's per-route hash
+    (``dispatch_topk_ids_hashed``, as ``petit_replica_dispatch`` for a static
+    placement) instead of MegaMoE's per-row hash (``dispatch_topk_ids_eplb``),
+    and is counted once at that slot. All three pieces are views of the
+    layer's ``EplbDispatch``: the replica tables the expert mover rewrites in
+    place (``ExpertLocationMetadata.switch_layer``), so a switch reaches the
+    next call and captured graphs, the counters and recording gate of this
+    layer's own placement (a DSpark draft's stay apart from the target's),
+    and the live-row mask that keeps a padded replay's filler rows uncounted.
+
+    Returns:
+        The live replica tables, this layer's and rank's salt, and the
+        layer's counters.
+    """
+    return (
+        ExpertDispatch(dispatch.replicas, dispatch.num_replicas),
+        replica_hash_salt(layer_index, dispatch.source_rank),
+        LayerExpertLoad(dispatch.physical_load, row_mask),
+    )
+
+
 SHARED_JOIN_MAIN_ENV = "TOKENSPEED_DSV41_SHARED_JOIN_MAIN"
 
 
@@ -476,6 +505,9 @@ def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Ten
 class DeepseekV4MoE(nn.Module):
     # Gluon Petit with redundant experts (petit_replica_dispatch), else None.
     replica_dispatch: tuple[ExpertDispatch, int] | None = None
+    # Gluon Petit under online EPLB with TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1
+    # (petit_eplb_route_hash), else None: main's per-row hash.
+    eplb_route_hash: tuple[ExpertDispatch, int, LayerExpertLoad] | None = None
     # TOKENSPEED_DSV41_SHARED_JOIN_MAIN on a Gluon Petit layer
     # (shared_join_main_enabled): the shared expert's branch forks before the
     # router.
@@ -535,6 +567,10 @@ class DeepseekV4MoE(nn.Module):
                     mapping.moe.ep_rank,
                 )
                 self.eplb_routing = dispatch, row_mask
+                if self.use_gluon_petit and envs.TOKENSPEED_PETIT_EPLB_ROUTE_HASH.get():
+                    self.eplb_route_hash = petit_eplb_route_hash(
+                        dispatch, row_mask, layer_index=layer_index
+                    )
             else:
                 self.static_dispatch = ExpertLocationDispatchInfo.init_new(
                     layer_id=layer_index,
@@ -709,7 +745,11 @@ class DeepseekV4MoE(nn.Module):
             else:
                 dispatch, _ = self.eplb_routing
                 warmup(self.experts.plan, self.experts, eplb_dispatch=dispatch)
-        if not self.use_mega_moe and self.eplb_routing is not None:
+        if (
+            not self.use_mega_moe
+            and self.eplb_routing is not None
+            and getattr(self, "eplb_route_hash", None) is None
+        ):
             # Gluon Petit's online-EPLB routing launch (_forward_routed_experts).
             warmup_dispatch_topk_ids_eplb(
                 self.eplb_routing[0], self.config.num_experts_per_tok
@@ -811,7 +851,16 @@ class DeepseekV4MoE(nn.Module):
         ``out_addend``.
         """
         routing_prepared = None
-        if self.eplb_routing is not None:
+        if (route_hash := getattr(self, "eplb_route_hash", None)) is not None:
+            # Gluon Petit under online EPLB, TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1:
+            # one launch clamps the filler rows' ids and gives each route a
+            # replica of the live tables by the per-route hash, a second counts
+            # the live rows' routes once at their slots.
+            replicas, salt, load = route_hash
+            ids = dispatch_topk_ids_hashed(topk_output.topk_ids, replicas, salt)
+            record_expert_load(load, ids)
+            topk_output = topk_output._replace(topk_ids=ids)
+        elif self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
             record_rows = row_mask.rows(topk_output.topk_ids.shape[0])
             if not self.use_mega_moe:
