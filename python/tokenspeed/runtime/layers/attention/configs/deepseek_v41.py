@@ -63,6 +63,13 @@ V41_INDEX_ROUTE_DECODE_PAGES = {
     V41_GLOBAL_R1_GROUP_ID: 16384,
 }
 V41_INDEX_ROUTE_MAX_DECODE_REQUESTS = 160
+# Whether a server resolves its unset routes by the rule above. Off: those
+# grids compared the two-level path and the prefill32 scorer with the
+# one-level path of the branch they were measured on, not with this tree's
+# one-level path (the request-grouped scorer, packed windows and block
+# selects), so a server here keeps the one-level path for every call unless
+# TOKENSPEED_DSV41_INDEX_ROUTE=auto / TOKENSPEED_DSV41_PREFILL_ROUTE=auto ask.
+V41_INDEX_ROUTE_SERVER_DEFAULT = False
 
 
 def v41_index_route_defaults(
@@ -79,9 +86,14 @@ def v41_index_route_defaults(
     capacity-wide tables, so ``auto`` only at the measured tables
     (``V41_INDEX_ROUTE_DECODE_PAGES``, ``v41_table_widths(context_len, 0)``)
     and at most ``V41_INDEX_ROUTE_MAX_DECODE_REQUESTS`` requests a rank
-    (``max_bs``).
+    (``max_bs``). With ``V41_INDEX_ROUTE_SERVER_DEFAULT`` False (this
+    tree's default) both are ``off`` everywhere.
     """
-    if not current_platform().is_cdna4 or server_args.mapping.attn.kvp_size > 1:
+    if (
+        not V41_INDEX_ROUTE_SERVER_DEFAULT
+        or not current_platform().is_cdna4
+        or server_args.mapping.attn.kvp_size > 1
+    ):
         return ("off", "off")
     widths = v41_table_widths(context_len, 0)
     decode = (

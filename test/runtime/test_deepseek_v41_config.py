@@ -536,6 +536,7 @@ def test_index_route_defaults_where_the_grids_measured(monkeypatch):
     monkeypatch.setattr(
         config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
     )
+    monkeypatch.setattr(config, "V41_INDEX_ROUTE_SERVER_DEFAULT", True)
     served = 1_048_558 + 18
     assert {
         gid: v41_table_widths(served, 0)[gid]
@@ -648,6 +649,7 @@ def test_served_dep8_server_takes_the_index_routes(monkeypatch):
     monkeypatch.setattr(
         config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
     )
+    monkeypatch.setattr(config, "V41_INDEX_ROUTE_SERVER_DEFAULT", True)
     args = _served_dep8_server_args()
     assert args.spec_context_pad == 18
     max_bs = args.max_num_seqs // args.mapping.attn.dp_size
@@ -657,6 +659,28 @@ def test_served_dep8_server_takes_the_index_routes(monkeypatch):
     assert config.v41_index_route_defaults(
         args, 65_536 + args.spec_context_pad, max_bs
     ) == ("off", "auto")
+
+
+def test_index_route_server_default_is_off_on_this_tree(monkeypatch):
+    """V41_INDEX_ROUTE_SERVER_DEFAULT is False here: a served gfx950 DEP8
+    server (1,048,576-token tables, 160 requests a rank) resolves both unset
+    routes to off, so its index calls keep the one-level path unless
+    TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE say auto."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    assert config.V41_INDEX_ROUTE_SERVER_DEFAULT is False
+    monkeypatch.setattr(
+        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
+    )
+    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    for context in (1_048_576, 65_536 + 18):
+        for max_bs in (1, 160):
+            assert config.v41_index_route_defaults(args, context, max_bs) == (
+                "off",
+                "off",
+            )
 
 
 if __name__ == "__main__":
