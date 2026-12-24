@@ -25,7 +25,9 @@ kernels on its tree only).
 
 The final-* tests also run on the final build's tree (a ``git archive`` of
 it with these suites, their case files, the maker and this file added): its
-loader, generators and registry then resolve every final case."""
+loader, generators and registry then resolve every final case, the indexer
+areas' aside (``PORTED_AREAS``: their cases carry the port's parameters and
+run on a tree with the indexer's port)."""
 
 from __future__ import annotations
 
@@ -71,10 +73,11 @@ _CASES = {
     ("final", "wo-a"): 4 + 18,
     ("final", "router"): 8 + 24,
 }
-# Registrations only the DEP8 final build's tree carries.
+# Registrations of the DEP8 final build's kernels: they resolve on a tree
+# that has the kernel (the final build's, or a port's onto main).
 _FINAL_BUILD_ONLY = {
-    "gluon_dsv41_selected_attention_qo_rope_gfx950",
-    "gluon_dsv41_index_topk_walk32_gfx950",
+    "gluon_dsv41_selected_attention_qo_rope_gfx950": lambda: _final_build_tree(),
+    "gluon_dsv41_index_topk_walk32_gfx950": lambda: _has_walk32(),
 }
 # Case kinds the generators have no correctness reference for (the reason is
 # the generator's refusal): main's cache gathers and its standalone q norm.
@@ -92,6 +95,18 @@ def _final_build_tree() -> bool:
     except ImportError:
         return False
     return hasattr(selected, "use_selected_fp8")
+
+
+def _has_walk32() -> bool:
+    """Whether this tree has the walk32 / two-level indexer (the final
+    build's, or its port onto main)."""
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (  # noqa: F401
+            indexer_walk32,
+        )
+    except ImportError:
+        return False
+    return True
 
 
 def _maker():
@@ -188,9 +203,15 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
         if name is not None:
             if side == "final" and name in _FINAL_BUILD_ONLY:
                 resolved = registry.get_by_name(name) is not None
-                assert resolved == _final_build_tree(), name
+                assert resolved == _FINAL_BUILD_ONLY[name](), name
             else:
                 assert registry.get_by_name(name) is not None, (case.id, name)
+        if side == "final" and area in _maker().PORTED_AREAS:
+            # The port's cases: main's reference, and decode's request
+            # metadata (the runtime's call).
+            assert request.parameters.get("validation") is not None, case.id
+            if request.parameters.get("shared_table") is not True:
+                assert request.parameters.get("request_metadata") is True, case.id
         if side == "main":
             kind = (request.mode, request.parameters.get("part"))
             has_reference = request.parameters.get("validation") is not None
@@ -219,12 +240,16 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
         key = area.replace("-", "_")
         main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
         names = {case.id.split("/", 1)[1] for case in main.cases}
+        seeds = {case.id.split("/", 1)[1]: case.request.seed for case in main.cases}
         final = _maker().AREAS[area][0]("final")
         for case in final.cases:
             name = case["id"].split("/", 1)[1].removesuffix("-walk32")
             if area == "decode-attention" and name.startswith("writer-"):
                 continue
             assert name in names, (key, name)
+            if area in _maker().PORTED_AREAS:
+                # A port case times its main twin's inputs.
+                assert case["definition"]["seed"] == seeds[name], (key, name)
 
 
 class _Selected(Exception):
@@ -242,6 +267,8 @@ def test_dep8_served_cases_pass_their_generators_checks(
     On the final build's tree this runs the final build's generators."""
     if side == "main" and _final_build_tree():
         pytest.skip("main's suites run main's generators")
+    if side == "final" and _final_build_tree() and area in _maker().PORTED_AREAS:
+        pytest.skip("the ported areas' cases take this branch's parameters")
     from tokenspeed_kernel.benchmark import harness
     from tokenspeed_kernel.benchmark.generators import (
         dsv41,

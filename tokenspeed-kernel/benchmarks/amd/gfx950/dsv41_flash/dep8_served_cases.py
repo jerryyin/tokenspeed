@@ -38,8 +38,20 @@ experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
   tree and, later, for the ports of those kernels onto main. Where the final
   build's own ``dep8_*`` case files already sit at the served rows (dense
   GEMM, mHC, wo_a, router) its suite reuses them and adds the served rows
-  below; its DSV4.1 attention and indexer generators refuse ``validation``,
-  so those cases carry none.
+  below; its DSV4.1 attention generators refuse ``validation``, so those
+  cases carry none.
+- The final suites of the decode and prefill indexer (``PORTED_AREAS``) are
+  the cases of the indexer's port onto main (the walk32 / two-level path,
+  prefill32 and their routes: this branch's
+  ``gluon_dsv41_index_topk_walk32_gfx950`` and, with
+  ``TOKENSPEED_DSV41_INDEX_ROUTE`` / ``TOKENSPEED_DSV41_PREFILL_ROUTE`` set
+  to auto in the bench's environment, ``gluon_dsv41_index_topk_gfx950``'s
+  routed call). The final build is not timed again, so those cases carry
+  this branch's parameters: ``validation`` (main's reference, as their main
+  twins) and, for decode, ``request_metadata`` (the call the runtime makes,
+  so a call the route keeps on the one-level path runs main's grouped
+  scorer). Each takes its main twin's seed: a case and its twin time the
+  same inputs.
 
 The served shapes (the C=1024 campaign's final hour ``r5-hours-h1``):
 decode-only rows a rank p10/p50/p90 46/74/86, 6 query rows each (DSpark), the
@@ -182,14 +194,16 @@ class Cases:
         self.common = common
         self.cases: list[dict] = []
 
-    def add(self, family, mode, name, parameters, registration=None, timing=None):
+    def add(
+        self, family, mode, name, parameters, registration=None, timing=None, seed=None
+    ):
         definition = {"family": family, "mode": mode, "parameters": parameters}
         if registration is not None:
             definition["registration"] = registration
         if timing is not None:
             definition["timing_mode"] = timing
         definition["cold_cache"] = True
-        definition["seed"] = self.seed + len(self.cases)
+        definition["seed"] = self.seed + len(self.cases) if seed is None else seed
         self.cases.append(
             {
                 "id": f"{self.prefix}.{mode}/{name}",
@@ -344,9 +358,18 @@ def _index_kinds():
     )
 
 
+# Areas whose final suites time the port of the final build's kernels onto
+# main (this branch's parameters; see the module docstring).
+PORTED_AREAS = ("decode-indexer", "prefill-indexer")
+# Parameters the ported areas' final cases take that the final build's
+# generators do not read.
+PORT_PARAMETERS = {"request_metadata"}
+
+
 def decode_indexer(side: str) -> Cases:
     cases = Cases(f"dsv41_flash.dep8{side}", 9500, DSV41_COMMON)
     main = side == "main"
+    shape = 0  # the main twin's index: its seed
     registrations = (
         (("", "gluon_dsv41_index_topk_gfx950"),)
         if main
@@ -366,16 +389,15 @@ def decode_indexer(side: str) -> Cases:
                         "batch": batch, "q_len_per_req": Q_LEN, **ctx,
                         "compress_ratio": ratio, "selection": selection,
                         "table_pages": table_pages, "query_chunk_size": 256,
+                        "request_metadata": True, "validation": VALIDATE,
                     }  # fmt: skip
-                    if main:
-                        parameters["request_metadata"] = True
-                        parameters["validation"] = VALIDATE
                     cases.add(
                         "attention", "dsv41_index_topk",
                         f"decode-{kind}-{ratio_name(ratio)}-{name}-b{batch}-"
                         f"t{Q_LEN}-{ctx_name}{suffix}",
-                        parameters, registration,
+                        parameters, registration, seed=cases.seed + shape,
                     )  # fmt: skip
+                shape += 1
     if main:
         # The p50 rows without the request metadata: every row scored alone.
         for kind, ratio, selection, table_pages in _index_kinds():
@@ -404,8 +426,7 @@ def prefill_indexer(side: str) -> Cases:
                 "table_pages": -(-(context // ratio) // 64),
                 "query_chunk_size": PREFILL_CHUNK, "shared_table": True,
             }  # fmt: skip
-            if main:
-                parameters["validation"] = {"runs": 1, "query_rows": 64}
+            parameters["validation"] = {"runs": 1, "query_rows": 64}
             cases.add(
                 "attention", "dsv41_index_topk",
                 f"prefill-{kind}-{ratio_name(ratio)}-c{PREFILL_CHUNK}-s{start}",
@@ -585,6 +606,16 @@ DESCRIPTIONS = {
         "with only parameters its generators read{reuse}. Written by "
         "dep8_served_cases.py."
     ),
+    "port": (
+        "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes "
+        "(r5-hours-h1) for the port of the DEP8 final build's "
+        "(5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) indexer onto main: the "
+        "final build's registrations (walk32: the two-level path; the "
+        "indexer's own: its routed call with TOKENSPEED_DSV41_INDEX_ROUTE / "
+        "TOKENSPEED_DSV41_PREFILL_ROUTE=auto in the environment, main's path "
+        "without), each case checked against main's reference and seeded as "
+        "its main twin. Written by dep8_served_cases.py."
+    ),
 }
 
 
@@ -602,10 +633,13 @@ def outputs() -> dict[str, str]:
                 if side == "final" and reused
                 else ""
             )
+            text = DESCRIPTIONS[
+                "port" if side == "final" and area in PORTED_AREAS else side
+            ]
             files[f"gfx950-dsv41-dep8-{side}-{area}.json"] = suite_text(
                 area,
                 side,
-                DESCRIPTIONS[side].format(area=area, reuse=reuse),
+                text.format(area=area, reuse=reuse),
                 case_files,
             )
     return files
@@ -623,13 +657,18 @@ def parameter_names(text: str) -> set[str]:
 def check_final_parameters(generators: Path) -> list[str]:
     """Parameters of the final suites' new cases that no file of the final
     build's generators quotes (``"name"``): each would be a parameter its
-    generator does not read."""
+    generator does not read. The ported areas' ``PORT_PARAMETERS`` are this
+    branch's and are not checked."""
     source = "\n".join(p.read_text() for p in sorted(generators.glob("*.py")))
     missing = []
+    ported = {f"/dep8_final_{area.replace('-', '_')}." for area in PORTED_AREAS}
     for path, text in outputs().items():
         if "/dep8_final_" not in path:
             continue
+        port = any(key in path for key in ported)
         for name in sorted(parameter_names(text)):
+            if port and name in PORT_PARAMETERS:
+                continue
             if f'"{name}"' not in source:
                 missing.append(f"{path}: {name}")
     return missing
