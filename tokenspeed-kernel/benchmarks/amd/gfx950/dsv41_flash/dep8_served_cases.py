@@ -38,8 +38,9 @@ experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
   tree and, later, for the ports of those kernels onto main. Where the final
   build's own ``dep8_*`` case files already sit at the served rows (dense
   GEMM, mHC, wo_a, router) its suite reuses them and adds the served rows
-  below; its DSV4.1 attention generators refuse ``validation``, so those
-  cases carry none.
+  below. The attention and indexer areas' final suites are for the
+  ports onto main (below): their cases carry ``validation``, which the
+  final build's DSV4.1 attention and indexer generators refuse.
 - The final suites of the decode and prefill indexer (``PORTED_AREAS``) are
   the cases of the indexer's port onto main (the walk32 / two-level path,
   prefill32 and their routes: this branch's
@@ -52,6 +53,15 @@ experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
   so a call the route keeps on the one-level path runs main's grouped
   scorer). Each takes its main twin's seed: a case and its twin time the
   same inputs.
+- The attention areas' final suites (``PORT_AREAS``) are for the ports onto
+  main only (the final build is not timed again; its kept benchmarks give its
+  times): each case pairs with its main twin by name (the served per-row
+  contexts and the uniform context, the served SWA writer, main's fused
+  q-norm launch writing E4M3 rows), carries ``validation`` (the FP8 kernels
+  held to their tests' bound), and two variants a port tree can time beside
+  them: the FP8 eight-wave decode attention over main's V4.1 rows
+  (``-v41rows``) and #5091's FP8 prefill with main's separate RoPE launches
+  (``-pr5091``).
 
 The served shapes (the C=1024 campaign's final hour ``r5-hours-h1``):
 decode-only rows a rank p10/p50/p90 46/74/86, 6 query rows each (DSpark), the
@@ -261,7 +271,7 @@ def decode_attention(side: str) -> Cases:
     main = side == "main"
     rows = [(n, b, g) for n, b, g in DECODE_ROWS] + [("mix", MIX_DECODE_ROWS, None)]
     for name, batch, graph in rows:
-        context_modes = (("served", {"context_lengths": contexts(batch)}),) * main
+        context_modes = (("served", {"context_lengths": contexts(batch)}),)
         context_modes += (("uniform", {"context_length": UNIFORM_CONTEXT}),)
         for ratio in RATIOS:
             for ctx_name, ctx in context_modes:
@@ -283,39 +293,50 @@ def decode_attention(side: str) -> Cases:
                         "gluon_dsv41_selected_attention_rope_gfx950", timing,
                     )  # fmt: skip
                 else:
+                    # The final build's served decode attention: the FP8
+                    # eight-wave kernel over E4M3 rows, early loads on.
                     cases.add(
                         "attention", "dsv41_selected_attention", label,
                         {**shape, "compress_ratio": ratio, "output_rope": True,
                          "query_rope": "fused", "selected_kernel": "fp8",
                          "fp8_early_loads": True, "fp8_branch_dma": False,
-                         "cache_format": "e4m3"},
+                         "cache_format": "e4m3", "validation": VALIDATE},
+                        "gluon_dsv41_selected_attention_qo_rope_gfx950", timing,
+                    )  # fmt: skip
+                    # The same kernel over main's V4.1 rows (its FP8 mode's
+                    # steps as the final build ran them there).
+                    cases.add(
+                        "attention", "dsv41_selected_attention",
+                        f"{label}-v41rows",
+                        {**shape, "compress_ratio": ratio, "output_rope": True,
+                         "query_rope": "fused", "selected_kernel": "fp8",
+                         "fp8_early_loads": True, "fp8_branch_dma": True,
+                         "cache_format": "v41", "validation": VALIDATE},
                         "gluon_dsv41_selected_attention_qo_rope_gfx950", timing,
                     )  # fmt: skip
         launched = (graph or batch) * Q_LEN
         live = batch * Q_LEN
         label = f"{name}-rows{launched}-live{live}"
         timing = None if graph else "eager"
-        if main:
-            cases.add(
-                "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
-                f"writer-{label}",
-                {"rows": launched, "live_rows": live,
-                 "page_stride": SWA_PAGE_STRIDE["v41"], "validation": VALIDATE},
-                "triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter", timing,
-            )  # fmt: skip
-            cases.add(
-                "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
-                f"q-norm-{label}",
-                {"rows": launched, "live_rows": live, "part": "q_norm"},
-                "triton_rmsnorm_fp8_group32_ue8m0", timing,
-            )  # fmt: skip
-        else:
-            cases.add(
-                "attention", "dsv41_cache_insert", f"writer-{label}",
-                {"writer": "swa", "rows": live, "cache_format": "e4m3",
-                 "page_stride": SWA_PAGE_STRIDE["e4m3"]},
-                "triton_dsv41_swa_rope_scatter", timing,
-            )  # fmt: skip
+        # The SWA rows' writer: main's fused q-norm launch, which writes the
+        # E4M3 rows too where the backend's SWA format is theirs (the final
+        # build wrote them with swa_rope_scatter, a launch main folds into
+        # the q norm); and the q norm's share of it, the same on both sides.
+        cache_format = {} if main else {"cache_format": "e4m3"}
+        cases.add(
+            "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            f"writer-{label}",
+            {"rows": launched, "live_rows": live, **cache_format,
+             "page_stride": SWA_PAGE_STRIDE["v41" if main else "e4m3"],
+             "validation": VALIDATE},
+            "triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter", timing,
+        )  # fmt: skip
+        cases.add(
+            "attention", "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            f"q-norm-{label}",
+            {"rows": launched, "live_rows": live, "part": "q_norm"},
+            "triton_rmsnorm_fp8_group32_ue8m0", timing,
+        )  # fmt: skip
     return cases
 
 
@@ -334,11 +355,22 @@ def prefill_attention(side: str) -> Cases:
                     "gluon_dsv41_selected_prefill_attention_rope_gfx950", "eager",
                 )  # fmt: skip
             else:
+                # The final build's: the FP8 kernel with both RoPEs fused.
                 cases.add(
                     "attention", "dsv41_dense_prefill", label,
                     {"requests": requests, "compress_ratio": ratio,
-                     "kv_dtype": "fp8", "selection": "shared", "qo_rope": "fused"},
+                     "kv_dtype": "fp8", "selection": "shared", "qo_rope": "fused",
+                     "validation": VALIDATE},
                     "gluon_dsv41_selected_attention_qo_rope_gfx950", "eager",
+                )  # fmt: skip
+                # #5091 as main serves it (TOKENSPEED_DSV41_PREFILL_FP8=1):
+                # the FP8 kernel between main's separate RoPE launches.
+                cases.add(
+                    "attention", "dsv41_dense_prefill", f"{label}-pr5091",
+                    {"requests": requests, "compress_ratio": ratio,
+                     "kv_dtype": "fp8", "selection": "shared",
+                     "qo_rope": "op_mixed", "validation": VALIDATE},
+                    "gluon_dsv41_selected_prefill_attention_rope_gfx950", "eager",
                 )  # fmt: skip
         for ratio in (1, 2):
             gather = (
@@ -585,6 +617,8 @@ def router(side: str) -> Cases:
     return cases
 
 
+# The final suites for the ports onto main only (see the module docstring).
+PORT_AREAS = ("decode-attention", "prefill-attention")
 AREAS = {
     "decode-attention": (decode_attention, ()),
     "prefill-attention": (prefill_attention, ()),
@@ -612,6 +646,15 @@ DESCRIPTIONS = {
     ),
     "port": (
         "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes "
+        "(r5-hours-h1) for the DEP8 final build's kernels as ported onto "
+        "main (the final build, 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755, "
+        "is not timed again): its registrations and switches, each case "
+        "paired with its main twin by name and checked against its "
+        "reference (the FP8 kernels held to their tests' bound). Written by "
+        "dep8_served_cases.py."
+    ),
+    "port-indexer": (
+        "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes "
         "(r5-hours-h1) for the port of the DEP8 final build's "
         "(5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) indexer onto main: the "
         "final build's registrations (walk32: the two-level path; the "
@@ -637,9 +680,12 @@ def outputs() -> dict[str, str]:
                 if side == "final" and reused
                 else ""
             )
-            text = DESCRIPTIONS[
-                "port" if side == "final" and area in PORTED_AREAS else side
-            ]
+            if side == "final" and area in PORTED_AREAS:
+                text = DESCRIPTIONS["port-indexer"]
+            elif side == "final" and area in PORT_AREAS:
+                text = DESCRIPTIONS["port"]
+            else:
+                text = DESCRIPTIONS[side]
             files[f"gfx950-dsv41-dep8-{side}-{area}.json"] = suite_text(
                 area,
                 side,
@@ -749,13 +795,15 @@ def parameter_names(text: str) -> set[str]:
 def check_final_parameters(generators: Path) -> list[str]:
     """Parameters of the final suites' new cases that no file of the final
     build's generators quotes (``"name"``): each would be a parameter its
-    generator does not read. The ported areas' ``PORT_PARAMETERS`` are this
-    branch's and are not checked."""
+    generator does not read. The ``PORT_AREAS`` suites are for the ports
+    only and are not checked; the ``PORTED_AREAS``' ``PORT_PARAMETERS``
+    are this branch's and are not checked either."""
     source = "\n".join(p.read_text() for p in sorted(generators.glob("*.py")))
+    port_files = {f"/dep8_final_{area.replace('-', '_')}." for area in PORT_AREAS}
     missing = []
     ported = {f"/dep8_final_{area.replace('-', '_')}." for area in PORTED_AREAS}
     for path, text in outputs().items():
-        if "/dep8_final_" not in path:
+        if "/dep8_final_" not in path or any(name in path for name in port_files):
             continue
         port = any(key in path for key in ported)
         for name in sorted(parameter_names(text)):

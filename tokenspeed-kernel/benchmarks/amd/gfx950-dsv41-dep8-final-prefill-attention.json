@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "amd-gfx950-dsv41-dep8-final-prefill-attention",
-  "description": "DeepSeek V4.1 Flash DEP8 C=1024 prefill-attention at the served shapes (r5-hours-h1) for the DEP8 final build's tree (5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) and, later, for the ports of its kernels onto main: the final build's registrations, with only parameters its generators read. Written by dep8_served_cases.py.",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 prefill-attention at the served shapes (r5-hours-h1) for the DEP8 final build's kernels as ported onto main (the final build, 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755, is not timed again): its registrations and switches, each case paired with its main twin by name and checked against its reference (the FP8 kernels held to their tests' bound). Written by dep8_served_cases.py.",
   "environment": {
     "vendor": "amd",
     "arch": "9.5"

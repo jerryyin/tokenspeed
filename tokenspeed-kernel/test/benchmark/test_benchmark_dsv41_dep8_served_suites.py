@@ -25,9 +25,10 @@ kernels on its tree only).
 
 The final-* tests also run on the final build's tree (a ``git archive`` of
 it with these suites, their case files, the maker and this file added): its
-loader, generators and registry then resolve every final case, the indexer
-areas' aside (``PORTED_AREAS``: their cases carry the port's parameters and
-run on a tree with the indexer's port)."""
+loader, generators and registry then resolve every final case but the
+ported areas' (``PORT_AREAS``, the attention's, and ``PORTED_AREAS``, the
+indexer's: their cases carry the ports' parameters and run on a tree that
+carries the ports)."""
 
 from __future__ import annotations
 
@@ -64,8 +65,8 @@ _CASES = {
     ("main", "mhc"): 30,
     ("main", "wo-a"): 20,
     ("main", "router"): 28,
-    ("final", "decode-attention"): 16,
-    ("final", "prefill-attention"): 15,
+    ("final", "decode-attention"): 56,
+    ("final", "prefill-attention"): 24,
     ("final", "decode-indexer"): 36,
     ("final", "prefill-indexer"): 15,
     ("final", "dense-gemm"): 37 + 174,
@@ -73,12 +74,16 @@ _CASES = {
     ("final", "wo-a"): 4 + 18,
     ("final", "router"): 8 + 24,
 }
-# Registrations of the DEP8 final build's kernels: they resolve on a tree
-# that has the kernel (the final build's, or a port's onto main).
-_FINAL_BUILD_ONLY = {
-    "gluon_dsv41_selected_attention_qo_rope_gfx950": lambda: _final_build_tree(),
-    "gluon_dsv41_index_topk_walk32_gfx950": lambda: _has_walk32(),
+# Registrations of the DEP8 final build's kernels and the trees that carry
+# them: the eight-wave selected attention's op (the final build's tree and the
+# attention's port onto main) and walk32 (the final build's tree and the
+# indexer's port onto main).
+_FINAL_BUILD_KERNELS = {
+    "gluon_dsv41_selected_attention_qo_rope_gfx950": "eight_wave",
+    "gluon_dsv41_index_topk_walk32_gfx950": "walk32",
 }
+# Variants a final suite adds beside a case named as its main twin.
+_VARIANT_SUFFIXES = ("-walk32", "-v41rows", "-pr5091")
 # Case kinds the generators have no correctness reference for (the reason is
 # the generator's refusal): main's cache gathers and its standalone q norm.
 _UNCHECKED_MAIN = {
@@ -87,14 +92,44 @@ _UNCHECKED_MAIN = {
 }
 
 
-def _final_build_tree() -> bool:
-    """Whether this tree has the final build's kernels (the eight-wave
-    selected attention's FP8 switch)."""
+def _tree_has(kernel: str) -> bool:
+    """Whether this tree carries ``kernel``: ``"eight_wave"`` the eight-wave
+    selected attention's FP8 switch (the final build's tree, or main with its
+    port), ``"walk32"`` the walk32 indexer (the final build's tree, or main
+    with its port)."""
+    import importlib
+
+    module, name = {
+        "eight_wave": ("selected", "use_selected_fp8"),
+        "walk32": ("indexer_walk32", "gluon_dsv41_index_walk32_gfx950"),
+    }[kernel]
     try:
-        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+        owner = importlib.import_module(
+            f"tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.{module}"
+        )
     except ImportError:
         return False
-    return hasattr(selected, "use_selected_fp8")
+    return hasattr(owner, name)
+
+
+def _final_build_tree() -> bool:
+    """Whether this is the DEP8 final build's tree (not main, nor main with
+    the ports of its kernels): it has the final build's ``group32`` module,
+    which main and the ports lack (walk32 and the eight-wave attention are
+    on main with the ports too)."""
+    return (
+        importlib.util.find_spec(
+            "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.group32"
+        )
+        is not None
+    )
+
+
+def _ported(area: str) -> bool:
+    """Whether ``area``'s final suite is for a port onto main (the attention's
+    ``PORT_AREAS`` or the indexer's ``PORTED_AREAS``)."""
+    maker = _maker()
+    return area in maker.PORT_AREAS or area in maker.PORTED_AREAS
 
 
 def _has_walk32() -> bool:
@@ -190,6 +225,8 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
 
     if side == "main" and _final_build_tree():
         pytest.skip("main's suites name main's registrations")
+    if side == "final" and _final_build_tree() and _ported(area):
+        pytest.skip("the ported areas' final suites are for the ports onto main")
     suite = load_suite(_AMD / f"gfx950-dsv41-dep8-{side}-{area}.json")
     assert suite.suite_id == f"amd-gfx950-dsv41-dep8-{side}-{area}"
     assert len(suite.cases) == _CASES[(side, area)]
@@ -201,9 +238,9 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
         assert (request.family, request.mode) in _BENCHMARK_GENERATORS, case.id
         name = request.registration
         if name is not None:
-            if side == "final" and name in _FINAL_BUILD_ONLY:
+            if side == "final" and name in _FINAL_BUILD_KERNELS:
                 resolved = registry.get_by_name(name) is not None
-                assert resolved == _FINAL_BUILD_ONLY[name](), name
+                assert resolved == _tree_has(_FINAL_BUILD_KERNELS[name]), name
             else:
                 assert registry.get_by_name(name) is not None, (case.id, name)
         if side == "final" and area in _maker().PORTED_AREAS:
@@ -212,11 +249,15 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
             assert request.parameters.get("validation") is not None, case.id
             if request.parameters.get("shared_table") is not True:
                 assert request.parameters.get("request_metadata") is True, case.id
+        kind = (request.mode, request.parameters.get("part"))
+        has_reference = request.parameters.get("validation") is not None
         if side == "main":
-            kind = (request.mode, request.parameters.get("part"))
-            has_reference = request.parameters.get("validation") is not None
             assert has_reference != (kind in _UNCHECKED_MAIN), case.id
             assert name is None or "walk32" not in name and "qo_rope" not in name
+        elif area in _maker().PORT_AREAS:
+            # Every port case is checked but the cache gathers and the q
+            # norm's share, as main's twins.
+            assert has_reference != (kind in _UNCHECKED_MAIN), case.id
 
 
 def test_dep8_served_contexts_follow_the_served_distribution() -> None:
@@ -243,13 +284,24 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
         seeds = {case.id.split("/", 1)[1]: case.request.seed for case in main.cases}
         final = _maker().AREAS[area][0]("final")
         for case in final.cases:
-            name = case["id"].split("/", 1)[1].removesuffix("-walk32")
-            if area == "decode-attention" and name.startswith("writer-"):
-                continue
+            name = case["id"].split("/", 1)[1]
+            for suffix in _VARIANT_SUFFIXES:
+                name = name.removesuffix(suffix)
             assert name in names, (key, name)
             if area in _maker().PORTED_AREAS:
                 # A port case times its main twin's inputs.
                 assert case["definition"]["seed"] == seeds[name], (key, name)
+    # The ports' attention suites pair one to one with main's (each variant
+    # beside its twin).
+    for area in _maker().PORT_AREAS:
+        main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
+        final = load_suite(_AMD / f"gfx950-dsv41-dep8-final-{area}.json")
+        twins = {
+            case.id.split("/", 1)[1]
+            for case in final.cases
+            if not case.id.endswith(_VARIANT_SUFFIXES)
+        }
+        assert twins == {case.id.split("/", 1)[1] for case in main.cases}, area
 
 
 class _Selected(Exception):
@@ -267,8 +319,8 @@ def test_dep8_served_cases_pass_their_generators_checks(
     On the final build's tree this runs the final build's generators."""
     if side == "main" and _final_build_tree():
         pytest.skip("main's suites run main's generators")
-    if side == "final" and _final_build_tree() and area in _maker().PORTED_AREAS:
-        pytest.skip("the ported areas' cases take this branch's parameters")
+    if side == "final" and _final_build_tree() and _ported(area):
+        pytest.skip("the ported areas' final suites are for the ports onto main")
     from tokenspeed_kernel.benchmark import harness
     from tokenspeed_kernel.benchmark.generators import (
         dsv41,
