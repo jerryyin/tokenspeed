@@ -85,6 +85,13 @@ _SPLIT_SELECT_WIDTH = 65536
 # this many rows at every context (the cost is the candidate width's, 2,048
 # blocks, not the context's).
 CONSUMER_MIN_ROWS = 72
+# Dense (ratio-2) decode calls take the two-level path from this many rows
+# (74 requests of 6): against main's one-level path (the request-grouped
+# scorer and block selects) at the DEP8 C=1024 served contexts, the
+# two-level call was slower at 276 rows (46 requests: 231.9 -> 240.8 us,
+# 1.038x) and faster at 444 and 516 (74 and 86 requests: 0.867x and 0.788x).
+# Rows between were not measured, so they keep main's path.
+DENSE_MIN_ROWS = 444
 
 
 # What an unset switch means: "off" unless a caller's unset_defaults says
@@ -181,11 +188,13 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
     - source: one request's 6 rows at a table wider than 65,536 keys, where
       the one-level select splits each row, or more rows than one one-level
       tile holds;
-    - dense: whenever the two-level path's short rows are on
-      (``two_level_short_keys``): rows of up to 16,384 keys then select from
-      the walk's token logits, and the path is no slower than the one-level
-      one at 1-160 requests and contexts 1k-1M. Without them it
-      lost 1.2-1.6x at contexts up to 32k tokens, so: never.
+    - dense: from DENSE_MIN_ROWS rows, when the two-level path's short rows
+      are on (``two_level_short_keys``): rows of up to 16,384 keys then
+      select from the walk's token logits. Against the final build's
+      one-level path that was no slower at 1-160 requests and contexts
+      1k-1M; against main's it lost at 46 requests (DENSE_MIN_ROWS). Without
+      the short rows it lost 1.2-1.6x at contexts up to 32k tokens, so:
+      never.
     """
     rows = int(rows)
     if rows < 1:
@@ -196,7 +205,7 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
         return (
             rows == _ONE_REQUEST_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
         ) or rows > int(tile_rows)
-    return two_level_short_keys() >= SHORT_MAX
+    return rows >= DENSE_MIN_ROWS and two_level_short_keys() >= SHORT_MAX
 
 
 # Prefill windows: (fewest rows, fewest history keys) corners from which a
