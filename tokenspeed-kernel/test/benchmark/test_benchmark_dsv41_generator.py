@@ -359,6 +359,18 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
             {"output_rope": True, "query_rope": "fused", "out_group32": 1},
             "out_group32 must be a boolean, true only with query_rope 'fused'",
         ),
+        (
+            {"mxfp8_out": True},
+            "mxfp8_out must be a boolean, true only with output_rope",
+        ),
+        (
+            {"output_rope": True, "query_rope": "fused", "mxfp8_out": True},
+            "mxfp8_out must be a boolean, true only with output_rope",
+        ),
+        (
+            {"output_rope": True, "query_rope": "prologue", "mxfp8_out": 1},
+            "mxfp8_out must be a boolean, true only with output_rope",
+        ),
     ],
 )
 def test_dsv41_selected_attention_rejects_inconsistent_serving_options(
@@ -1074,3 +1086,34 @@ def test_fp8_attention_validator_holds_rows_to_cosine_and_relative_error():
         spec, [ValidationDatum(leak.bfloat16(), expected.bfloat16())]
     )
     assert not outcome.passed and "without a key" in outcome.diagnostic
+
+
+def test_dsv41_selected_attention_mxfp8_out_selects_mains_mxfp8_op(monkeypatch):
+    """``mxfp8_out`` selects ``dsv41_selected_attention_rope_mxfp8`` (main's
+    CDNA4 decode call whose epilogue writes the grouped MXFP8 wo_a's input),
+    validated at its own tolerance."""
+    selected = []
+
+    def select(_request, _platform, mode, *_args, **_kwargs):
+        selected.append(mode)
+        raise RuntimeError("selection captured")
+
+    monkeypatch.setattr(dsv41_generator, "_select", select)
+    request = _request(
+        "dsv41_selected_attention",
+        {
+            "batch": 74,
+            "q_len_per_req": 6,
+            "context_length": 196608,
+            "compress_ratio": 2,
+            "output_rope": True,
+            "query_rope": "prologue",
+            "mxfp8_out": True,
+            "validation": {"runs": 1},
+        },
+    )
+    with pytest.raises(RuntimeError, match="selection captured"):
+        dsv41_generator.prepare_dsv41_selected_attention(request, None)
+    assert selected == ["dsv41_selected_attention_rope_mxfp8"]
+    tolerance = dsv41_generator.VALIDATION_TOLERANCES["selected_attention_mxfp8"]
+    assert tolerance == {"atol": 0.004, "rtol": 0.075}
