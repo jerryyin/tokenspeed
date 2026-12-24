@@ -25,6 +25,7 @@
 #include "integration_test_helper.h"
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -323,6 +324,51 @@ TEST(LongPrefillCapConfig, ValidationRefusesWhatCannotRun) {
         EXPECT_THROW(cfg.ValidateCapacityInputs(), std::invalid_argument);
         cfg.long_prefill_token_threshold = 16;
         EXPECT_NO_THROW(cfg.ValidateCapacityInputs());
+    }
+}
+
+// DeepSeek V4.1 Flash at DEP8 as main serves it: --chunked-prefill-size 32768
+// (max_scheduled_tokens) with the final configuration's
+// --long-prefill-token-threshold 8192. main's cache recipe
+// (kv_cache/recipes/deepseek_v41.py; test_deepseek_v41_cache.py pins these
+// numbers) declares four groups of block granularity 64, 128, 64 and 2 under a
+// 256-token prefix page: v41.swa a replayable 128-token window,
+// v41.compressor_tail_r2 a replayable 2-token window, the two global groups
+// full history, and no State group. The cap's floor is then
+// 128 + max(128, 256) = 384 tokens and no checkpoint segment applies.
+TEST(LongPrefillCapConfig, DeepSeekV41FlashGroupsTakeTheFinalConfigurationsCap) {
+    auto dep8 = [](std::int32_t cap) {
+        SchedulerConfig cfg{};
+        cfg.prefix_granularity = 256;
+        cfg.max_scheduled_tokens = 32768;
+        cfg.max_batch_size = 160;
+        cfg.max_resident_requests = 160;
+        cfg.device_allocator.total_pages = 4096;
+        const auto group = [](const char* id, std::int32_t granularity, AttnKind kind,
+                              std::optional<std::int32_t> window) {
+            return CacheGroupConfig{
+                .group_id = id,
+                .block_granularity = granularity,
+                .total_pages = 4096,
+                .attn_kind = kind,
+                .sliding_window_tokens = window,
+                .replayable = window.has_value(),
+            };
+        };
+        cfg.cache_groups = {
+            group("v41.swa", 64, AttnKind::kSlidingWindow, 128),
+            group("v41.global_r2", 128, AttnKind::kFull, std::nullopt),
+            group("v41.global_r1", 64, AttnKind::kFull, std::nullopt),
+            group("v41.compressor_tail_r2", 2, AttnKind::kSlidingWindow, 2),
+        };
+        cfg.long_prefill_token_threshold = cap;
+        return cfg;
+    };
+    for (const std::int32_t cap : {0, 384, 8192, 32768}) {
+        EXPECT_NO_THROW(dep8(cap).ValidateCapacityInputs()) << cap;
+    }
+    for (const std::int32_t cap : {383, 32769}) {
+        EXPECT_THROW(dep8(cap).ValidateCapacityInputs(), std::invalid_argument) << cap;
     }
 }
 
