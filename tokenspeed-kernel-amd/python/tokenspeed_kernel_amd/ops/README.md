@@ -2546,9 +2546,11 @@ does not fit does the selector fall back to a three-pass MSD radix select and
 a column-order compaction. Candidate columns map to logical rows; their picks
 are ranked when the candidate list is not ascending.
 
-The gfx950 one-read radix select (`radix_select_kernel`) takes, by default,
-the unsplit calls of 288+ rows of candidate rows (the consumers) or of more
-than 512 picks (the block select): a 16-warp workgroup reads its row once and
+The gfx950 one-read radix select (`radix_select_kernel`) takes, with
+`TOKENSPEED_DSV41_RADIX_SELECT=auto`, the unsplit calls of 288+ rows of
+candidate rows (the consumers) or of more than 512 picks (the block select);
+unset, only the two-level path's consumer select (below) takes it by that
+rule, and the selects above are unchanged. A 16-warp workgroup reads its row once and
 keeps the order keys on chip, in registers up to 16K columns
 (`gluon_dsv41_index_topk_radix_gfx950`) or in LDS up to 36,864
 (`gluon_dsv41_index_topk_radix_lds_gfx950`, 16 KiB chunks), finds the exact

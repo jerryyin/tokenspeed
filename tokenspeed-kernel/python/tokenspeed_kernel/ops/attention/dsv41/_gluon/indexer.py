@@ -1267,6 +1267,11 @@ def run_dsv41_csa2_index_topk_two_level(
     rows (``next_n`` a request, request-major) read each key once per
     request.
     """
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
+        _launch_radix_select,
+        radix_select_acts,
+        radix_select_mode,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
         dsv41_index_two_level_select_gfx950,
         two_level_short_keys,
@@ -1340,7 +1345,21 @@ def run_dsv41_csa2_index_topk_two_level(
         dsv41_index_cand32_gfx950(
             values, scales, folded, cache_2d, table, visible, cand, logits
         )
-        select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
+        # The consumers' select as on the branch this path was measured on:
+        # the one-read radix select where its rule takes the call (unsplit:
+        # at most 64K columns or more than 6 rows; 288+ candidate rows;
+        # TOKENSPEED_DSV41_RADIX_SELECT, unset "auto" here), else the row
+        # select.
+        mode = radix_select_mode(two_level=True)
+        width = int(logits.shape[1])
+        if (width <= 65536 or tokens > 6) and radix_select_acts(
+            tokens, width, int(topk), True, mode
+        ):
+            _launch_radix_select(
+                logits, cand, None, row_out, row_lens, int(topk), int(topk), mode
+            )
+        else:
+            select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
     else:
         columns = int(table.shape[1]) * _PAGE_SIZE
         blocks = columns // 8

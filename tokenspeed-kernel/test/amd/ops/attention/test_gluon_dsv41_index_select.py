@@ -459,6 +459,30 @@ def test_radix_select_window_rows(monkeypatch):
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
+def test_radix_select_mode_unset_keeps_the_one_level_select(monkeypatch):
+    """TOKENSPEED_DSV41_RADIX_SELECT unset: the one-level path's selects keep
+    the row select ("0"), the two-level path's consumer select takes the rule
+    ("auto"); set, both read its value."""
+    import os
+
+    if "TOKENSPEED_DSV41_RADIX_SELECT" not in os.environ:
+        assert gfx950_indexer._RADIX_ENV is None
+        assert gfx950_indexer._RADIX_MODE == "0"
+    k = gfx950_indexer.radix_select_kernel
+    mode = gfx950_indexer.radix_select_mode
+    monkeypatch.setattr(gfx950_indexer, "_RADIX_REG_CHUNKS", 4)
+    monkeypatch.setattr(gfx950_indexer, "_RADIX_ENV", None)
+    monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", "0")
+    assert mode() == "0" and mode(two_level=True) == "auto"
+    assert k(540, 16384, 512, True) is None
+    assert k(540, 16384, 512, True, mode(two_level=True)) == "regs"
+    for value in ("0", "1", "auto"):
+        monkeypatch.setattr(gfx950_indexer, "_RADIX_ENV", value)
+        monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", value)
+        assert mode() == mode(two_level=True) == value
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
 def test_radix_select_route(monkeypatch):
     """Which select an unsplit call takes: by default (auto) the radix select
     for 288+ rows of candidates or more than 512 picks while its keys fit

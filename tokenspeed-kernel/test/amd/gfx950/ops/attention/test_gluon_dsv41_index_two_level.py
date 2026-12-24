@@ -337,6 +337,55 @@ def test_fused_select_is_exact(ratio, shape):
     print(shape, ratio, check_fused_exact(x, 0 if ratio == 2 else 2048))
 
 
+def test_consumer_select_takes_the_radix_select(monkeypatch):
+    """The two-level path's consumers (cand32, then the select) take the
+    one-read radix select at 288+ candidate rows while
+    TOKENSPEED_DSV41_RADIX_SELECT is unset (the one-level path's selects keep
+    the row select then), and select the same rows as the row select."""
+    _gpu()
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer as amd
+
+    w = _walk_tests()
+    # 48 requests x 6 rows = 288 consumer rows over 2,048 candidate blocks.
+    x = w.make_inputs(_SMALL * 8, 1, "reindex")
+    rows = x["values"].shape[0]
+    assert rows == 288
+    calls = []
+    launch = amd._launch_radix_select
+
+    def spy(*args, **kwargs):
+        calls.append(tuple(args[0].shape))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(amd, "_launch_radix_select", spy)
+
+    def run():
+        out = (
+            torch.empty((rows, 512), dtype=torch.int32, device="cuda"),
+            torch.empty((rows,), dtype=torch.int32, device="cuda"),
+            torch.empty((rows, 0), dtype=torch.int32, device="cuda"),
+            torch.empty((rows,), dtype=torch.int32, device="cuda"),
+        )
+        gi.run_dsv41_csa2_index_topk_two_level(
+            x["index_q"], x["weights"], x["index_cache"], x["page_table"],
+            x["visible"], x["candidate_blocks"], 512, 0, 8, 256, 256, None, out,
+            None, next_n=_NEXT_N,
+        )  # fmt: skip
+        return out
+
+    monkeypatch.setattr(amd, "_RADIX_ENV", None)
+    monkeypatch.setattr(amd, "_RADIX_MODE", "0")
+    radix = run()
+    assert calls == [(rows, x["candidate_blocks"].shape[1] * 8)]
+    calls.clear()
+    monkeypatch.setattr(amd, "_RADIX_ENV", "0")
+    row_select = run()
+    assert not calls
+    assert torch.equal(radix[1], row_select[1])
+    assert torch.equal(radix[0], row_select[0])
+
+
 def test_prefill_windows_take_eight_waves():
     """two_level_warps: a prefill window's shared page-table row (stride 0)
     takes _PREFILL_WARPS (8) waves a row, per-row tables (decode, verify)
