@@ -404,6 +404,7 @@ def test_topk_generator_gate_and_num_warps(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @requires("tokenspeed_kernel.ops.moe", "replica_hash_salt")
+@requires("tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk", "TOPK_PRIORITY")
 def test_topk_generator_splitk_gate_feeds_its_partials_to_the_top_k(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
