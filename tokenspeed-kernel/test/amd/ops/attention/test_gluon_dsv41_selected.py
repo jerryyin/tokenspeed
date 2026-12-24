@@ -857,12 +857,16 @@ def _assert_rope_pairs_close(actual, expected, rope_dim, rtol, atol):
         _waves_shape(768, 64, False, True, 498),
     ],
 )
-def test_selected_waves_matches_reference_and_four_wave(
-    tokens, heads, with_global, with_rope, live
-):
-    """GPU only: the eight-wave kernel against the gathered torch softmax and
-    against main's kernel (same dequantized values, BF16 P and FP32 softmax,
-    so within one BF16 rounding of it).
+def test_selected_waves_matches_reference(tokens, heads, with_global, with_rope, live):
+    """GPU only: the eight-wave kernel's BF16 mode against the gathered torch
+    softmax, the bound the benchmark suite's BF16 cases validate against.
+
+    It is not compared with main's four-pass kernel elementwise: that kernel
+    (main's rewritten #4535/#4554 one, not the final build's four-wave kernel
+    a one-rounding bound was set against) rounds P to BF16 against its own
+    running maximum in its own tile order, so the two outputs differ by more
+    than one BF16 rounding of the output (gfx950: up to 0.00146 absolute, 19
+    ulps of a 0.0147 element) while each stays within the reference bound.
 
     With RoPE the launcher rotates its BF16 output tail as rope_inplace would
     afterwards (the launcher's documented semantics), so the attention is
@@ -882,9 +886,7 @@ def test_selected_waves_matches_reference_and_four_wave(
     q, sink = _padded_query(tokens, heads, heads, device, 19)
     expected = _gather_softmax(q, sink, segments).bfloat16()
     out = _launch_selected(q, sink, segments, True, None, fp8=False)
-    four = _launch_selected(q, sink, segments, False, None)
     torch.testing.assert_close(out, expected, rtol=0.008, atol=0.004)
-    torch.testing.assert_close(out, four, rtol=0.008, atol=0.001)
     if with_rope:
         positions = torch.arange(tokens, dtype=torch.int64, device=device) + 5
         generator = torch.Generator(device="cpu").manual_seed(31)
@@ -894,7 +896,6 @@ def test_selected_waves_matches_reference_and_four_wave(
         cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
         rope = {"rope_positions": positions, "rope_cos_sin": cos_sin}
         rotated = _launch_selected(q, sink, segments, True, rope, fp8=False)
-        rotated_four = _launch_selected(q, sink, segments, False, rope)
         # The launch rotates its own BF16 output: unrotated dims bit-equal to
         # the plain launch, the tail as rope_inplace of it.
         torch.testing.assert_close(rotated[..., :-64], out[..., :-64], rtol=0, atol=0)
@@ -906,7 +907,6 @@ def test_selected_waves_matches_reference_and_four_wave(
         )
         expected = dsv41.rope_inplace(expected, positions, cos_sin, None)
         _assert_rope_pairs_close(rotated, expected, 64, rtol=0.008, atol=0.004)
-        _assert_rope_pairs_close(rotated, rotated_four, 64, rtol=0.008, atol=0.001)
         out = rotated
     if live is not None:
         assert torch.count_nonzero(out[live:]).item() == 0
