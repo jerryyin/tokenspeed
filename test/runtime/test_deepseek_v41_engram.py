@@ -2486,3 +2486,33 @@ def test_ascend_two_ranks_read_one_host_engram(tmp_path):
     if not engram.current_platform().is_ascend_950 or torch.npu.device_count() < 2:
         pytest.skip("requires two Ascend 950 devices")
     mp.spawn(_ascend_shared_host_table_worker, args=(tmp_path,), nprocs=2)
+
+
+@pytest.mark.parametrize("value,on", [(None, False), ("0", False), ("1", True)])
+def test_engram_iris_shards_switch_is_opt_in(monkeypatch, value, on):
+    """TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS is off unless set to "1"."""
+    if value is None:
+        monkeypatch.delenv(engram.ENGRAM_IRIS_SHARDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(engram.ENGRAM_IRIS_SHARDS_ENV, value)
+    assert engram.engram_iris_shards_enabled() is on
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+def test_engram_iris_shards_serve_only_under_the_switch(monkeypatch, switch):
+    """Where the Iris row shards could serve (AMD, attention DP, one Iris
+    heap mapping the world), a model without --engram-host-table takes them
+    only under TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1; off, main's layout."""
+    if switch is None:
+        monkeypatch.delenv(engram.ENGRAM_IRIS_SHARDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(engram.ENGRAM_IRIS_SHARDS_ENV, switch)
+    monkeypatch.setattr(
+        engram, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+    monkeypatch.setattr(engram, "iris_maps_world", lambda: True, raising=False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=True))
+    assert engram.EngramIrisShards.serves(mapping) is (switch == "1")
+    mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=False))
+    assert not engram.EngramIrisShards.serves(mapping)

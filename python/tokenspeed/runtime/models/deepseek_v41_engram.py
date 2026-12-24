@@ -866,6 +866,23 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     )
 
 
+ENGRAM_IRIS_SHARDS_ENV = "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS"
+
+
+def engram_iris_shards_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1`` (off unless set to
+    "1"; read when the model is built) lets a model without
+    ``--engram-host-table`` (and without an Engram group) row-shard its Engram
+    tables over the node in a dedicated Iris heap (``EngramIrisShards``,
+    #4375's piece the DEP8 campaigns served as PR 1). Off, such a model keeps
+    main's layout: every attention-TP rank holds its tables' rows on its GPU
+    (the whole tables at attention TP 1). main's DEP8 recipe passes
+    ``--engram-host-table --engram-host-table-layout sharded``, which takes
+    precedence either way; the switch's on side drops that flag.
+    """
+    return os.environ.get(ENGRAM_IRIS_SHARDS_ENV) == "1"
+
+
 class EngramIrisShards:
     """Row shards of every Engram table over the node's ranks in one Iris heap.
 
@@ -901,11 +918,13 @@ class EngramIrisShards:
 
     @staticmethod
     def serves(mapping: Mapping) -> bool:
-        """Whether the tables shard this way: on AMD under attention DP, where
-        every DP rank would otherwise hold whole tables, when one Iris heap
-        maps the world."""
+        """Whether the tables shard this way: under
+        ``TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1`` on AMD under attention DP,
+        where every DP rank would otherwise hold whole tables, when one Iris
+        heap maps the world."""
         return (
-            current_platform().is_amd
+            engram_iris_shards_enabled()
+            and current_platform().is_amd
             and mapping.attn.has_dp
             and torch.distributed.is_initialized()
             and bool(iris_maps_world())
