@@ -1278,6 +1278,12 @@ def run_dsv41_csa2_index_topk_two_level(
     )
 
     del index_metadata
+    # The query forms run_dsv41_csa2_index_topk takes: an IndexQueryInput is
+    # packed by _pack_index_q with its RoPE and weight scale; a
+    # PreparedIndexQuery is used as packed.
+    rope = index_q if isinstance(index_q, _inputs.IndexQueryInput) else None
+    if rope is not None:
+        index_q = rope.values
     out = _index_topk_outputs(
         index_q,
         weights,
@@ -1310,9 +1316,20 @@ def run_dsv41_csa2_index_topk_two_level(
     cache_2d = index_cache.flatten(1)
     if cache_2d.stride(1) != 1 or cache_2d.stride(0) % 16:
         cache_2d = cache_2d.contiguous()
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
     make_blocks = bool(candidate_topk)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    if isinstance(index_q, _inputs.PreparedIndexQuery):
+        if weights.dtype != torch.float32:
+            raise ValueError("Prepared index queries need FP32 head weights")
+        values = index_q.data.contiguous()
+        scales = index_q.scales.contiguous()
+        folded = weights.contiguous()
+        if not make_blocks:
+            block_lens.zero_()
+    else:
+        q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        values, scales, folded = _pack_index_q(
+            q, w, None if make_blocks else block_lens, rope
+        )
     visible = visible_lens.to(torch.int32).contiguous()
     table = page_table if page_table.stride(1) == 1 else page_table.contiguous()
     if candidate_blocks is not None:

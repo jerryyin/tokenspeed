@@ -1203,3 +1203,44 @@ def test_index_topk_deferred_query_graph_replay(candidate_topk):
         )
         for got, want in zip(captured, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "tokens,visible,candidate_topk", [(6, 5000, 0), (48, 20000, 0), (48, 20000, 2048)]
+)
+@_requires_gfx950
+def test_index_topk_two_level_takes_every_query_form(
+    monkeypatch, tokens, visible, candidate_topk
+):
+    # With TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 the call runs the two-level
+    # path, which must take the query forms main's one-level path takes: a
+    # rotated BF16 query, an IndexQueryInput (rotated and scaled by the pack)
+    # and a PreparedIndexQuery, with the same selections.
+    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    routed = []
+    two_level = gluon_indexer.run_dsv41_csa2_index_topk_two_level
+
+    def spy(*args, **kwargs):
+        routed.append(type(args[0]).__name__)
+        return two_level(*args, **kwargs)
+
+    monkeypatch.setattr(gluon_indexer, "run_dsv41_csa2_index_topk_two_level", spy)
+    q, weights, positions, table, scale = _fused_query(tokens)
+    cache, _, _, topk = _fused_topk_case(tokens, visible, candidate_topk)
+    rotated, scaled = _fused_runtime_rotated(q, weights, positions, table, scale)
+    expected = topk(rotated, scaled)
+    query = dsv41.IndexQueryInput(q, positions, table, scale)
+    deferred = topk(query, weights)
+    prepared = topk(
+        *dsv41.prepare_index_query(
+            query,
+            weights,
+            cache,
+            candidate_consumer=bool(candidate_topk),
+            num_live_rows=None,
+        )
+    )
+    assert routed == ["Tensor", "IndexQueryInput", "PreparedIndexQuery"]
+    for result in (deferred, prepared):
+        for got, want in zip(result, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
