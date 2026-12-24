@@ -67,7 +67,11 @@ Run ``python3 dep8_served_cases.py`` to write the files (into
 ``tokenspeed-kernel/benchmarks/amd`` beside this directory), ``--check`` to
 compare them with what it writes, ``--final-generators DIR`` to check that
 every parameter of the final suites' new cases is one the final build's
-generators (``DIR``: its ``tokenspeed_kernel/benchmark/generators``) read.
+generators (``DIR``: its ``tokenspeed_kernel/benchmark/generators``) read,
+``--routes`` to print the path this tree's indexer takes for each ported
+case's call under the shape routes (``route_decisions``; it imports
+TokenSpeed, so run it where the tree's packages import without a device,
+e.g. under the toolkit's run_cpu_tests.sh CPU_TESTS_SCRIPT).
 
 ``main``'s selected attention is validated at the served tolerance
 (``SERVED_TOLERANCE``, ``--no-served-tolerance`` for the generator's own
@@ -645,6 +649,94 @@ def outputs() -> dict[str, str]:
     return files
 
 
+ROUTE_SWITCHES = {
+    "TOKENSPEED_DSV41_INDEX_ROUTE": "auto",
+    "TOKENSPEED_DSV41_PREFILL_ROUTE": "auto",
+    "TOKENSPEED_DSV41_INDEX_TWO_LEVEL": None,
+    "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL": None,
+    "TOKENSPEED_DSV41_PREFILL_SCORER": None,
+    "TOKENSPEED_DSV41_TWO_LEVEL_SHORT": None,
+}
+
+
+def route_decisions() -> list[tuple[str, str]]:
+    """``(case id, path)`` for each ported area's final case of
+    ``gluon_dsv41_index_topk_gfx950`` with both routes ``auto`` and no forcing
+    switch (``ROUTE_SWITCHES``, restored after): ``two-level`` when this
+    tree's ``run_dsv41_csa2_index_topk`` route (``_two_level_route``, asked
+    with meta tensors of the case's shapes: its page table, a 68-byte index
+    cache, candidate blocks) takes the call; otherwise a prefill window's
+    one-level scorer at the window's rows and keys (``prefill32`` or
+    ``qtile``, ``indexer_route.prefill_scorer32``) and ``one-level`` for
+    decode. A window the one-level path splits into tiles picks its scorer a
+    tile at a time; at these windows every tile is at least 1,024 rows."""
+    import os
+
+    import torch
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    saved = {name: os.environ.get(name) for name in ROUTE_SWITCHES}
+    for name, value in ROUTE_SWITCHES.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    out = []
+    try:
+        for make in (decode_indexer, prefill_indexer):
+            for case in make("final").cases:
+                definition = case["definition"]
+                if definition["registration"] != "gluon_dsv41_index_topk_gfx950":
+                    continue
+                p = definition["parameters"]
+                shared = p.get("shared_table", False)
+                rows = p["batch"] * p["q_len_per_req"]
+                pages = p["table_pages"]
+                meta = {"dtype": torch.int32, "device": "meta"}
+                table = torch.empty((1 if shared else rows, pages), **meta)
+                if shared:
+                    table = table.expand(rows, -1)
+                cache = torch.empty(
+                    (pages + 1, 64, 68), dtype=torch.uint8, device="meta"
+                )
+                selection = p["selection"]
+                blocks = (
+                    torch.empty((rows, DSV41_COMMON["candidate_topk_blocks"]), **meta)
+                    if selection == "reindex"
+                    else None
+                )
+                topk_blocks = (
+                    DSV41_COMMON["candidate_topk_blocks"]
+                    if selection == "full_candidates"
+                    else 0
+                )
+                two_level = gi._two_level_route(
+                    table,
+                    cache,
+                    blocks,
+                    DSV41_COMMON["index_topk"],
+                    None,
+                    gi.launch_gfx950_logits,
+                    topk_blocks,
+                )
+                if two_level:
+                    path = "two-level"
+                elif shared and blocks is None:
+                    scorer32 = indexer_route.prefill_scorer32(rows, pages * 64)
+                    path = "prefill32" if scorer32 else "qtile"
+                else:
+                    path = "one-level"
+                out.append((case["id"], path))
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    return out
+
+
 def parameter_names(text: str) -> set[str]:
     names = set()
     case_file = json.loads(text)
@@ -712,7 +804,16 @@ def main(argv: list[str] | None = None) -> int:
         help="with --out: every case without its validation (timing "
         "repetitions after a validated one)",
     )
+    parser.add_argument(
+        "--routes",
+        action="store_true",
+        help="print the indexer path each ported case's call takes under the routes",
+    )
     args = parser.parse_args(argv)
+    if args.routes:
+        for case_id, path in route_decisions():
+            print(f"{path:9} {case_id}")
+        return 0
     if args.no_validation and args.out is None:
         parser.error("--no-validation writes only under --out")
     _SERVED["on"] = args.served_tolerance

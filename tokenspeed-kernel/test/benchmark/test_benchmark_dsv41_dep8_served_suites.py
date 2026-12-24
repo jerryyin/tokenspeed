@@ -348,3 +348,22 @@ def test_main_served_calls_match_this_trees_kernel_signatures() -> None:
     ):
         assert callable(function)
     assert "request_indices" in inspect.signature(dsv41.new_index_metadata).parameters
+
+
+def test_ported_indexer_cases_take_the_routes_paths() -> None:
+    """With both routes auto, every served decode call takes the two-level path
+    (dense rows always, the source above one one-level tile, consumers from 72
+    rows), and a served prefill chunk too, but the ratio-2 windows after the
+    24,832- and 67,328-token prefixes (16,512 and 37,760 keys, below the
+    route's 49,152 at 2,048+ rows), which keep the one-level path with the
+    prefill32 scorer: the crossovers the timing has to cover on both sides."""
+    if not _has_walk32():
+        pytest.skip("this tree has no walk32 / two-level indexer")
+    decisions = dict(_maker().route_decisions())
+    assert len(decisions) == 18 + 15
+    one_level = {
+        "dsv41_flash.dep8final.dsv41_index_topk/prefill-full-csa2-c8192-s24832",
+        "dsv41_flash.dep8final.dsv41_index_topk/prefill-full-csa2-c8192-s67328",
+    }
+    for case_id, path in decisions.items():
+        assert path == ("prefill32" if case_id in one_level else "two-level"), case_id
