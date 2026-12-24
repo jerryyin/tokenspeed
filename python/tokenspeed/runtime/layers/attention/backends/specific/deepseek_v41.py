@@ -43,6 +43,7 @@ holds (``V41Metadata.global_write_floor``).
 """
 
 import logging
+import os
 import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -518,7 +519,27 @@ def _copy_rows(
         dst.index_copy_(0, target, rows)
 
 
+MIX_PREFILL_IN_PLACE_ENV = "TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE"
+
+
+def mix_prefill_in_place_enabled() -> bool:
+    """Whether ``TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE=1`` (off unless set to
+    "1"; read when a backend is built) has a MIXED ``forward_v41`` hand its
+    prompt rows' call their rows of the mixed BF16 output (``bf16_out``), so
+    their attention writes it in place instead of a fresh tensor that is then
+    copied into it (``out[rows] = result``: 64 heads x 512 x 2 B = 65,536 B a
+    row, read and written, a layer). Same kernels, same output bytes. The DEP8
+    C=1024 campaign's T4 (``a1300e03``), there unconditional; off here until a
+    served measurement shows it faster.
+    """
+    return os.environ.get(MIX_PREFILL_IN_PLACE_ENV) == "1"
+
+
 class DeepseekV41AttentionBackend(AttentionBackend):
+    # TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE (mix_prefill_in_place_enabled),
+    # read when the backend is built.
+    mix_prefill_in_place: bool = False
+
     # Decode uses fixed-capacity rows and refresh-time history validation. The
     # CED decoder runs on a per-request tail of the prefill rows, so the model
     # is a NarrowingPrefillModel: the prefill graph captures the encoder and
@@ -531,6 +552,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
     def __init__(self, config: AttnConfig, spec: DeepseekV41Config) -> None:
         super().__init__(config, spec)
+        self.mix_prefill_in_place = mix_prefill_in_place_enabled()
         self._attention_exchange_layers: set[int] = set()
         self.prefill_stage: V41PrefillStage | None = None
         self._prefill_storage: V41PrefillStage | None = None
@@ -4240,10 +4262,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
                 # The prefill rows' BF16 attention writes its rows of out
                 # directly: a copy of [rows, heads, 512] BF16 otherwise, the
-                # largest device copy of a Mix pass.
+                # largest device copy of a Mix pass
+                # (TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE).
                 child_bf16_out = (
                     out[rows]
-                    if fused_decode_groups is None
+                    if self.mix_prefill_in_place
+                    and fused_decode_groups is None
                     and mode.is_extend()
                     and isinstance(rows, slice)
                     else None
