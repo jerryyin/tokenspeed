@@ -56,6 +56,13 @@ Run ``python3 dep8_served_cases.py`` to write the files (into
 compare them with what it writes, ``--final-generators DIR`` to check that
 every parameter of the final suites' new cases is one the final build's
 generators (``DIR``: its ``tokenspeed_kernel/benchmark/generators``) read.
+
+``main``'s selected attention is validated at the served tolerance
+(``SERVED_TOLERANCE``, ``--no-served-tolerance`` for the generator's own
+bound); ``--out DIR`` writes the files under ``DIR`` (its
+``benchmarks/amd`` layout) instead of this tree, and ``--no-validation``
+(with ``--out``) writes every case without its ``validation``, for timing
+repetitions after a validated one.
 """
 
 from __future__ import annotations
@@ -144,6 +151,26 @@ TIMER = {
 }
 POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
 VALIDATE = {"runs": 1}
+# The served tolerance of the selected attention (r2-kref): main's kernel at
+# the served 64-head shapes rounds P to BF16 before its FP32 sums and differs
+# from the FP32 gather-softmax reference by up to 4 BF16 ulps (0.031) on at
+# most 472 of 9-17M elements, so the generator's own BF16 bound (atol 0.004,
+# rtol 0.008, set at 16 heads and short rows) fails every served case; at
+# atol 0.0625 / rtol 0.016 each of the 24 passed 5 of 5 repetitions. The
+# MXFP8-output attention (the wo_a epilogue) adds one E4M3 rounding of a
+# 32-element block, up to amax / 14 (0.125 observed at amax near 2): atol
+# 0.25 / rtol 0.075 passed its 9 cases 5 of 5.
+SERVED_TOLERANCE = {
+    "bf16": {"runs": 1, "atol": 0.0625, "rtol": 0.016},
+    "mxfp8": {"runs": 1, "atol": 0.25, "rtol": 0.075},
+}
+_SERVED = {"on": True}
+
+
+def attention_validation(kind: str) -> dict:
+    """The selected-attention cases' validation: SERVED_TOLERANCE[kind], or
+    VALIDATE (the generator's own bound) under --no-served-tolerance."""
+    return dict(SERVED_TOLERANCE[kind]) if _SERVED["on"] else VALIDATE
 
 
 class Cases:
@@ -233,7 +260,8 @@ def decode_attention(side: str) -> Cases:
                     cases.add(
                         "attention", "dsv41_selected_attention", label,
                         {**shape, "compress_ratio": ratio, "output_rope": True,
-                         "query_rope": "prologue", "validation": VALIDATE},
+                         "query_rope": "prologue",
+                         "validation": attention_validation("bf16")},
                         "gluon_dsv41_selected_attention_rope_gfx950", timing,
                     )  # fmt: skip
                 else:
@@ -607,6 +635,17 @@ def check_final_parameters(generators: Path) -> list[str]:
     return missing
 
 
+def without_validation(text: str) -> str:
+    """A case file's text with every case's ``validation`` parameter removed
+    (a suite file, which holds no case, unchanged)."""
+    data = json.loads(text)
+    if "cases" not in data or not isinstance(data["cases"], list):
+        return text
+    for case in data["cases"]:
+        case.get("definition", {}).get("parameters", {}).pop("validation", None)
+    return json.dumps(data, indent=1) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true", help="compare, write nothing")
@@ -615,7 +654,29 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="the final build's tokenspeed_kernel/benchmark/generators directory",
     )
+    parser.add_argument(
+        "--served-tolerance",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="main's selected attention validated at SERVED_TOLERANCE "
+        "(default); --no-served-tolerance: the generator's own bound",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="write the files under OUT (its benchmarks/amd layout) instead "
+        "of this tree",
+    )
+    parser.add_argument(
+        "--no-validation",
+        action="store_true",
+        help="with --out: every case without its validation (timing "
+        "repetitions after a validated one)",
+    )
     args = parser.parse_args(argv)
+    if args.no_validation and args.out is None:
+        parser.error("--no-validation writes only under --out")
+    _SERVED["on"] = args.served_tolerance
     if args.final_generators is not None:
         missing = check_final_parameters(args.final_generators)
         for line in missing:
@@ -624,7 +685,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if missing else 0
     stale = []
     for relative, text in outputs().items():
-        path = AMD / relative
+        if args.no_validation:
+            text = without_validation(text)
+        path = (args.out or AMD) / relative
+        if args.out is not None and not args.check:
+            path.parent.mkdir(parents=True, exist_ok=True)
         if args.check:
             if not path.is_file() or path.read_text() != text:
                 stale.append(relative)

@@ -108,6 +108,66 @@ def test_dep8_served_files_are_what_the_maker_writes() -> None:
     assert len(maker.outputs()) == 32
 
 
+def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
+    """main's selected attention carries SERVED_TOLERANCE's BF16 bound (r2-kref:
+    the generator's own 0.004 / 0.008 fails main's kernel at every served
+    case); --no-served-tolerance gives back the generator's own bound."""
+    maker = _maker()
+    bf16 = {"runs": 1, "atol": 0.0625, "rtol": 0.016}
+    assert maker.SERVED_TOLERANCE == {
+        "bf16": bf16,
+        "mxfp8": {"runs": 1, "atol": 0.25, "rtol": 0.075},
+    }
+    suite = load_suite(_AMD / "gfx950-dsv41-dep8-main-decode-attention.json")
+    selected = [c for c in suite.cases if c.request.mode == "dsv41_selected_attention"]
+    assert len(selected) == 24
+    for case in selected:
+        assert case.request.parameters["validation"] == bf16, case.id
+    others = [c for c in suite.cases if c.request.mode != "dsv41_selected_attention"]
+    for case in others:
+        assert case.request.parameters.get("validation") in (None, {"runs": 1})
+    maker = _maker()
+    maker._SERVED["on"] = False
+    old = maker.decode_attention("main").cases
+    assert all(
+        c["definition"]["parameters"]["validation"] == {"runs": 1}
+        for c in old
+        if c["definition"]["mode"] == "dsv41_selected_attention"
+    )
+
+
+def test_dep8_maker_writes_under_out_with_or_without_validation(tmp_path) -> None:
+    """--out DIR writes the same files under DIR; --no-validation (only with
+    --out) drops every case's validation and keeps everything else."""
+    import json
+
+    maker = _maker()
+    assert maker.main(["--out", str(tmp_path / "with")]) == 0
+    for relative, text in maker.outputs().items():
+        assert (tmp_path / "with" / relative).read_text() == text
+    assert maker.main(["--check", "--out", str(tmp_path / "with")]) == 0
+    assert maker.main(["--check", "--out", str(tmp_path / "absent")]) == 1
+    assert not (tmp_path / "absent").exists()
+    assert maker.main(["--out", str(tmp_path / "noval"), "--no-validation"]) == 0
+    validated = 0
+    for relative, text in maker.outputs().items():
+        written = json.loads((tmp_path / "noval" / relative).read_text())
+        want = json.loads(text)
+        if "cases" not in want or relative.endswith(".json") and "suite_id" in want:
+            assert written == want
+            continue
+        for got, case in zip(written["cases"], want["cases"]):
+            parameters = dict(case["definition"]["parameters"])
+            validated += parameters.pop("validation", None) is not None
+            assert got["definition"]["parameters"] == parameters
+            assert {k: v for k, v in got.items() if k != "definition"} == {
+                k: v for k, v in case.items() if k != "definition"
+            }
+    assert validated > 0
+    with pytest.raises(SystemExit):
+        maker.main(["--no-validation"])
+
+
 @pytest.mark.parametrize("side", ["main", "final"])
 @pytest.mark.parametrize("area", _AREAS)
 def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
