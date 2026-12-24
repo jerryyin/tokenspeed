@@ -923,9 +923,21 @@ def test_dsv41_reference_index_scores_maps_pages_and_candidate_blocks() -> None:
                 "requests": "0:64",
                 "compress_ratio": 1,
                 "kv_dtype": "fp8",
-                "qo_rope": "op",
+                "qo_rope": "separate",
+                "validation": {"runs": 1},
             },
-            "take the BF16 workspace",
+            "no correctness reference",
+        ),
+        (
+            "dsv41_dense_prefill",
+            dsv41_generator.prepare_dsv41_dense_prefill,
+            {
+                "requests": "0:64",
+                "compress_ratio": 1,
+                "kv_dtype": "fp8",
+                "validation": {"runs": 1, "atol": 0.01},
+            },
+            "takes max_relative_error, min_cosine, runs",
         ),
         (
             "dsv41_cache_gather",
@@ -1028,3 +1040,37 @@ def test_dsv41_index_validation_takes_query_rows_only_for_the_indexer() -> None:
         dsv41_generator._validation_config(
             {"validation": {"query_rows": 0}}, "index_topk"
         )
+
+
+def test_fp8_attention_validator_holds_rows_to_cosine_and_relative_error():
+    """The FP8 kernels' bound (dsv41_fp8_attention): every nonzero reference
+    row's cosine and the relative Frobenius error; rows the reference leaves
+    zero must stay zero."""
+    from tokenspeed_kernel.benchmark.validation import (
+        OutputValidationSpec,
+        ValidationDatum,
+        validate_output,
+    )
+
+    spec = OutputValidationSpec(
+        "dsv41_fp8_attention", {"min_cosine": 0.99, "max_relative_error": 0.1}
+    )
+    generator = torch.Generator().manual_seed(5)
+    expected = torch.randn((6, 4, 512), generator=generator)
+    expected[5] = 0.0
+    close = expected + 0.03 * torch.randn((6, 4, 512), generator=generator)
+    close[5] = 0.0
+    assert validate_output(
+        spec, [ValidationDatum(close.bfloat16(), expected.bfloat16())]
+    ).passed
+    far = expected + 0.3 * torch.randn((6, 4, 512), generator=generator)
+    far[5] = 0.0
+    assert not validate_output(
+        spec, [ValidationDatum(far.bfloat16(), expected.bfloat16())]
+    ).passed
+    leak = close.clone()
+    leak[5, 0, 0] = 1.0
+    outcome = validate_output(
+        spec, [ValidationDatum(leak.bfloat16(), expected.bfloat16())]
+    )
+    assert not outcome.passed and "without a key" in outcome.diagnostic

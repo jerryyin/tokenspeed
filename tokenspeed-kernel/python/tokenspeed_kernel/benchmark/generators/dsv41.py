@@ -194,6 +194,12 @@ def _common_parameters(config: _DSV41Config) -> dict[str, object]:
 #   test_rmsnorm_fp8_group32.py).
 VALIDATION_TOLERANCES = {
     "selected_attention": {"atol": 0.004, "rtol": 0.008},
+    # FP8 operands (the eight-wave kernel's FP8 mode, the E4M3 prefill
+    # workspace): q, P (and V4.1 rows' K, V) rounded to E4M3, so an
+    # elementwise BF16 bound does not apply; their kernel tests' bound instead:
+    # every (token, head) row's cosine to the reference and the relative
+    # Frobenius error of the whole output.
+    "selected_attention_fp8": {"min_cosine": 0.99, "max_relative_error": 0.1},
     "index_topk": {"atol": 2e-2, "rtol": 2e-2},
     "q_norm_swa_scatter": {"atol": 0.0, "rtol": 0.0},
 }
@@ -202,8 +208,9 @@ VALIDATION_TOLERANCES = {
 def _validation_config(
     parameters: dict[str, Any], kind: str
 ) -> dict[str, float | int] | None:
-    """The case's ``validation`` (``runs``, default 1; ``atol`` and ``rtol``
-    default the kind's ``VALIDATION_TOLERANCES``; for the indexer
+    """The case's ``validation`` (``runs``, default 1; the kind's tolerances,
+    ``atol`` and ``rtol`` or for the FP8 attention ``min_cosine`` and
+    ``max_relative_error``, default its ``VALIDATION_TOLERANCES``; for the indexer
     ``query_rows``, checking only the last that many query rows, the ones
     that see the most history, where scoring every row of a prefill chunk's
     whole history in the reference would be too large), or None without
@@ -211,8 +218,10 @@ def _validation_config(
     raw = parameters.get("validation")
     if raw is None:
         return None
-    keys = {"runs", "atol", "rtol"} | (
-        {"query_rows"} if kind == "index_topk" else set()
+    keys = (
+        {"runs"}
+        | set(VALIDATION_TOLERANCES[kind])
+        | ({"query_rows"} if kind == "index_topk" else set())
     )
     if not isinstance(raw, dict) or set(raw) - keys:
         raise _invalid(f"DSV4.1 validation takes {', '.join(sorted(keys))}")
@@ -225,8 +234,8 @@ def _validation_config(
         if not isinstance(rows, int) or isinstance(rows, bool) or rows < 1:
             raise _invalid("DSV4.1 validation query_rows must be a positive integer")
         config["query_rows"] = rows
-    for name in ("atol", "rtol"):
-        value = raw.get(name, VALIDATION_TOLERANCES[kind][name])
+    for name, default in VALIDATION_TOLERANCES[kind].items():
+        value = raw.get(name, default)
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise _invalid(f"DSV4.1 validation {name} must be a nonnegative number")
         config[name] = float(value)
@@ -246,12 +255,16 @@ def _prepared_validation(
 ) -> PreparedValidation | None:
     if config is None:
         return None
+    tolerances = {
+        name: value
+        for name, value in config.items()
+        if name not in ("runs", "query_rows")
+    }
+    if "min_cosine" in tolerances:
+        validators = ("dsv41_fp8_attention",) * len(validators)
     return PreparedValidation(
         output_specs=tuple(
-            OutputValidationSpec(
-                validator, {"atol": config["atol"], "rtol": config["rtol"]}
-            )
-            for validator in validators
+            OutputValidationSpec(validator, tolerances) for validator in validators
         ),
         runs=int(config["runs"]),
         prepare_run=prepare_run,
@@ -368,6 +381,59 @@ def _validate_topk_scores(spec: OutputValidationSpec, data: tuple) -> Validation
 
 
 set_output_validator("dsv41_topk_scores", _validate_topk_scores)
+
+
+def _validate_fp8_attention(
+    spec: OutputValidationSpec, data: tuple
+) -> ValidationOutcome:
+    """An FP8-operand attention output against its reference, as the FP8
+    kernels' tests hold it: every (token, head) row's cosine at least
+    ``min_cosine`` where the reference row is nonzero, rows the reference
+    leaves zero (no key) zero, and the whole output's relative Frobenius error
+    at most ``max_relative_error``."""
+    min_cosine = float(spec.kwargs["min_cosine"])
+    max_relative = float(spec.kwargs["max_relative_error"])
+    worst_cosine, worst_relative = 1.0, 0.0
+    for run_index, datum in enumerate(data):
+        actual, expected = datum.actual, datum.expected
+        if not isinstance(actual, torch.Tensor) or not isinstance(
+            expected, torch.Tensor
+        ):
+            return ValidationOutcome(False, f"run={run_index} needs tensor outputs")
+        if actual.shape != expected.shape:
+            return ValidationOutcome(
+                False,
+                f"run={run_index} shape {tuple(actual.shape)} != "
+                f"{tuple(expected.shape)}",
+            )
+        a = actual.double().reshape(-1, actual.shape[-1])
+        e = expected.double().reshape(-1, expected.shape[-1])
+        if not bool(torch.isfinite(a).all()):
+            return ValidationOutcome(False, f"run={run_index} non-finite output")
+        e_norm = e.norm(dim=-1)
+        a_norm = a.norm(dim=-1)
+        live = e_norm > 0
+        if bool((a_norm[~live] > 0).any()):
+            return ValidationOutcome(
+                False, f"run={run_index} rows without a key are not zero"
+            )
+        if bool(live.any()):
+            cosine = (a[live] * e[live]).sum(-1) / (
+                a_norm[live] * e_norm[live]
+            ).clamp_min(1e-300)
+            worst_cosine = min(worst_cosine, float(cosine.min()))
+        total = float(e.norm())
+        if total > 0:
+            worst_relative = max(worst_relative, float((a - e).norm()) / total)
+    passed = worst_cosine >= min_cosine and worst_relative <= max_relative
+    return ValidationOutcome(
+        passed,
+        f"worst_row_cosine={worst_cosine:.6f} (>= {min_cosine}) "
+        f"relative_error={worst_relative:.6f} (<= {max_relative})",
+    )
+
+
+set_output_validator("dsv41_fp8_attention", _validate_fp8_attention)
 
 
 def _select(
@@ -683,10 +749,13 @@ def prepare_dsv41_selected_attention(
     each request its own context, as a served step's spread; every request
     then keeps its own compressed history (``context_length`` is ignored).
     ``validation`` (``runs``, ``atol``, ``rtol``) checks the live rows'
-    output against ``reference_selected_attention`` (not with
-    ``out_group32`` or ``query_rope`` ``"fused"``, whose ops this tree's
-    reference does not model, nor ``"separate"``, which rotates the query in
-    place).
+    output against ``reference_selected_attention``, the query rotated by
+    its table first with ``query_rope`` ``"prologue"`` or ``"fused"`` (not
+    with ``out_group32``, whose output the reference does not model, nor
+    ``"separate"``, which rotates the query in place); with
+    ``selected_kernel`` ``"fp8"`` it holds the FP8 mode to its tests' bound
+    instead (``runs``, ``min_cosine``, ``max_relative_error``:
+    ``VALIDATION_TOLERANCES["selected_attention_fp8"]``).
     """
 
     config = _resolve_config(request)
@@ -750,9 +819,12 @@ def prepare_dsv41_selected_attention(
         raise _invalid(
             "DSV4.1 cache_format must be 'v41', or 'e4m3' with selected_kernel 'fp8'"
         )
-    if query_rope in ("fused", "separate") or out_group32:
+    if query_rope == "separate" or out_group32:
         _no_reference(parameters, f"selected attention with query_rope {query_rope!r}")
-    validation_config = _validation_config(parameters, "selected_attention")
+    validation_config = _validation_config(
+        parameters,
+        "selected_attention_fp8" if selected_kernel == "fp8" else "selected_attention",
+    )
     swa_format, global_format = _SELECTED_CACHE_FORMATS[cache_format]
     spec, kernel = _select(
         request,
@@ -950,7 +1022,11 @@ def prepare_dsv41_selected_attention(
                 tensors["attn_sink"],
                 config.softmax_scale,
                 tensors["positions"],
-                tensors["query_cos_sin"] if query_rope == "prologue" else None,
+                (
+                    tensors["query_cos_sin"]
+                    if query_rope in ("prologue", "fused")
+                    else None
+                ),
                 tensors["rope_cos_sin"],
             )
             return (expected[:live_rows],)
@@ -1110,14 +1186,17 @@ def _prefill_requests_case(
     qo_rope = request.parameters.get("qo_rope")
     if qo_rope not in (None, "separate", "fused", "op", "op_mixed"):
         raise _invalid("DSV4.1 qo_rope must be 'separate', 'fused', 'op' or 'op_mixed'")
-    if qo_rope in ("op", "op_mixed") and kv_dtype != "bf16":
-        raise _invalid("DSV4.1 qo_rope 'op' and 'op_mixed' take the BF16 workspace")
-    if qo_rope in ("separate", "fused") or kv_dtype != "bf16":
-        _no_reference(
-            request.parameters, f"prefill with qo_rope {qo_rope!r}, kv_dtype {kv_dtype}"
-        )
-    validation_config = _validation_config(request.parameters, "selected_attention")
     out_group32 = request.parameters.get("out_group32", False)
+    if qo_rope == "separate" or out_group32 is True:
+        _no_reference(
+            request.parameters,
+            f"prefill with qo_rope {qo_rope!r}"
+            + (" and out_group32" if out_group32 is True else ""),
+        )
+    validation_config = _validation_config(
+        request.parameters,
+        "selected_attention_fp8" if kv_dtype == "fp8" else "selected_attention",
+    )
     if not isinstance(out_group32, bool) or (out_group32 and qo_rope != "fused"):
         raise _invalid(
             "DSV4.1 out_group32 must be a boolean, true only with qo_rope 'fused'"
@@ -1279,6 +1358,9 @@ def _prefill_requests_case(
         run_generator = _generator(request.seed + run_index + 1)
         run_q = _randn(tuple(q.shape), generator=run_generator)
         run_kv = _randn(tuple(kv.shape), generator=run_generator)
+        if kv_dtype == "fp8":
+            # The E4M3 workspace; the reference attends its exact values.
+            run_kv = run_kv.to(torch.float8_e4m3fn)
         run_sink = _randn(
             tuple(attn_sink.shape), generator=run_generator, dtype=torch.float32
         )
@@ -1303,7 +1385,12 @@ def _prefill_requests_case(
             if tables is not None:
                 dsv41.rope_inplace(query, positions, tables[0], None)
             expected, _ = torch_dsv41_dense_attention(
-                query, run_kv, indices, lens, run_sink, config.softmax_scale
+                query,
+                run_kv.to(torch.bfloat16),
+                indices,
+                lens,
+                run_sink,
+                config.softmax_scale,
             )
             if tables is not None:
                 dsv41.rope_inplace(expected, positions, tables[1], None)
@@ -1320,6 +1407,14 @@ def _prefill_requests_case(
                         q=query, kv=run_kv, indices=indices, lens=lens,
                         attn_sink=run_sink, softmax_scale=config.softmax_scale,
                         out=run_out, lse=None, override=spec.name, solution=None,
+                    ),
+                )  # fmt: skip
+            if qo_rope == "fused":
+                return (
+                    dsv41.selected_attention_qo_rope(
+                        query, None, None, None, None, None, None, run_sink,
+                        config.softmax_scale, None, run_kv, indices, positions,
+                        tables[0], tables[1], out=run_out,
                     ),
                 )  # fmt: skip
             if qo_rope == "op_mixed":
@@ -1547,6 +1642,16 @@ def prepare_dsv41_dense_prefill(
     (``prefill_batch_layout``). ``kv_dtype: fp8`` (with ``requests``) times the
     opt-in E4M3 workspace: the call also casts the SWA keys into it, as the
     backend does each layer.
+
+    With ``requests``, ``qo_rope`` adds the query's RoPE before and the
+    output's inverse RoPE after: ``"separate"`` as ``rope_inplace`` launches,
+    ``"fused"`` through ``dsv41_selected_attention_qo_rope``, ``"op"`` /
+    ``"op_mixed"`` through main's ``selected_prefill_attention_rope`` (both
+    tables, or the output's only after the model's query rotation), over
+    either workspace. ``validation`` checks the output against the torch
+    attention over the workspace's values (not with ``"separate"`` or
+    ``out_group32``); over the E4M3 workspace with the FP8 kernels' bound
+    (``VALIDATION_TOLERANCES["selected_attention_fp8"]``).
     """
 
     config = _resolve_config(request)
@@ -2098,6 +2203,9 @@ def prepare_dsv41_q_norm_swa_scatter(
     ``prepare_dsv41_cache_insert`` takes it). ``q_lora_rank`` (default
     1280) is the latent's width; ``scale_layout`` (default ``"canonical"``)
     and ``return_normalized`` (default false) are the model's arguments.
+    ``cache_format`` ``"v41"`` (default) writes the V4.1 SWA rows, ``"e4m3"``
+    the E4M3 rows at unit scale (``TOKENSPEED_DSV41_KV_E4M3=1``'s format,
+    which the same launch writes when the backend's SWA format is it).
 
     ``validation`` (``"fused"`` only) checks the codes, the scales and every
     cache byte against the separate ``rmsnorm_quantize_fp8_group32`` and
@@ -2121,7 +2229,11 @@ def prepare_dsv41_q_norm_swa_scatter(
     return_normalized = parameters.get("return_normalized", False)
     if not isinstance(return_normalized, bool):
         raise _invalid("DSV4.1 return_normalized must be a boolean")
-    page_bytes = _PAGE_ROWS * _ROW_BYTES["swa"]
+    cache_format = parameters.get("cache_format", "v41")
+    if cache_format not in _SELECTED_CACHE_FORMATS:
+        raise _invalid("DSV4.1 cache_format must be 'v41' or 'e4m3'")
+    swa_format = _SELECTED_CACHE_FORMATS[cache_format][0]
+    page_bytes = _PAGE_ROWS * _ROW_BYTES[swa_format]
     page_stride = parameters.get("page_stride", page_bytes)
     if (
         not isinstance(page_stride, int)
@@ -2174,8 +2286,8 @@ def prepare_dsv41_q_norm_swa_scatter(
             "cache": torch.zeros(
                 pages * page_stride, dtype=torch.uint8, device="cuda"
             ).as_strided(
-                (pages, _PAGE_ROWS, _ROW_BYTES["swa"]),
-                (page_stride, _ROW_BYTES["swa"], 1),
+                (pages, _PAGE_ROWS, _ROW_BYTES[swa_format]),
+                (page_stride, _ROW_BYTES[swa_format], 1),
             ),
             "slots": slots.masked_fill(logical >= live, -1),
             "norm_weight": _randn((_HEAD_DIM,), generator=generator),
@@ -2193,7 +2305,7 @@ def prepare_dsv41_q_norm_swa_scatter(
         return lambda: kernel(
             t["values"], t["weight"], eps, scale_layout, return_normalized,
             t["swa"], t["positions"], t["cos_sin"], t["cache"], t["slots"],
-            "swa", t["norm_weight"], eps,
+            swa_format, t["norm_weight"], eps,
         )  # fmt: skip
 
     def prepare_validation_run(run_index: int) -> ValidationInvocation:
@@ -2223,7 +2335,7 @@ def prepare_dsv41_q_norm_swa_scatter(
             )
             dsv41.swa_rope_scatter(
                 t["swa"], t["positions"], t["cos_sin"], reference_cache,
-                t["slots"], "swa", None, t["norm_weight"], eps,
+                t["slots"], swa_format, None, t["norm_weight"], eps,
             )  # fmt: skip
             return as_bytes(codes, scales, reference_cache)
 
@@ -2244,6 +2356,7 @@ def prepare_dsv41_q_norm_swa_scatter(
             "q_lora_rank": width,
             "scale_layout": scale_layout,
             "return_normalized": return_normalized,
+            "cache_format": cache_format,
             "page_stride": page_stride,
             **(
                 {"validation": validation_config}
