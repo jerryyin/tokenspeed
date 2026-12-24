@@ -1922,6 +1922,7 @@ def prepare_dsv41_index_topk(
             selection,
             table_pages,
             request.seed + run_index + 1,
+            shared_table=shared_table,
         )
         rows = run["visible"].numel()
         run_out = (
@@ -1937,15 +1938,23 @@ def prepare_dsv41_index_topk(
         last = slice(max(0, rows - checked), rows)
 
         def actual() -> tuple[object, ...]:
+            # The timed call's table and metadata (invoke): a shared table is
+            # one prefill window.
             metadata = (
                 new_index_metadata(
-                    run["page_table"],
-                    run["visible"],
-                    run["requests"].to(torch.int32).contiguous(),
-                    history_rows=None,
+                    run["page_table"], run["visible"], None, history_rows=(rows,)
                 )
-                if request_metadata
-                else None
+                if shared_table
+                else (
+                    new_index_metadata(
+                        run["page_table"],
+                        run["visible"],
+                        run["requests"].to(torch.int32).contiguous(),
+                        history_rows=None,
+                    )
+                    if request_metadata
+                    else None
+                )
             )
             kernel(
                 run["index_q"], run["weights"], run["index_cache"],
