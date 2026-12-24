@@ -386,6 +386,12 @@ def _run(x, env, monkeypatch):
         select_rows=gi.select_rows_gfx950,
         select_blocks=gi.select_blocks_gfx950,
         legacy_tiles=False,
+        rows_within_blocks=True,
+        group_requests=True,
+        packed_logits=True,
+        split_rows=gi.split_rows_gfx950,
+        block_maxima=gi.block_maxima_gfx950,
+        gather_blocks=True,
     )
     return [t.clone() for t in out]
 
@@ -438,13 +444,13 @@ def _prefill_logits(x, row):
     reference; a row at a time keeps the launch's int32 offsets in range)."""
     gi = _gi()
     r = slice(row, row + 1)
-    values, scales, folded = gi._pack_index_q(x["index_q"][r], x["weights"][r])
+    values, scales, folded = gi._pack_index_q(x["index_q"][r], x["weights"][r], None, None)
     out = torch.full((1, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_ROUTE", None)
     gi.launch_gfx950_logits(
         values, scales, folded, x["index_cache"].flatten(1), x["page_table"][r],
-        x["visible"][r], None, out, 256,
+        x["visible"][r], None, out, 256, None,
     )
     return out[0]
 

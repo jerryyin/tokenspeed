@@ -374,6 +374,12 @@ def _call(x, rows, out, env, monkeypatch, gi):
         select_rows=gi.select_rows_gfx950,
         select_blocks=gi.select_blocks_gfx950,
         legacy_tiles=False,
+        rows_within_blocks=True,
+        group_requests=True,
+        packed_logits=True,
+        split_rows=gi.split_rows_gfx950,
+        block_maxima=gi.block_maxima_gfx950,
+        gather_blocks=True,
     )
     return [t.clone() for t in out]
 

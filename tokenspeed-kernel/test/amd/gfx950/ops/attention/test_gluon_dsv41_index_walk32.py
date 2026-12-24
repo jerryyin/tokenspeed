@@ -183,7 +183,7 @@ def make_inputs(contexts, ratio, selection="full", seed=7101):
     x = gen.index_topk_inputs(
         config, list(contexts), _NEXT_N, ratio, selection, table_pages, seed
     )
-    values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"])
+    values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"], None, None)
     x.update(values=values, scales=scales, folded=folded)
     x["cache_2d"] = x["index_cache"].flatten(1)
     return x
@@ -322,6 +322,12 @@ def one_and_two_level(x, candidates):
                 select_rows=gi.select_rows_gfx950,
                 select_blocks=gi.select_blocks_gfx950,
                 legacy_tiles=False,
+                rows_within_blocks=True,
+                group_requests=True,
+                packed_logits=True,
+                split_rows=gi.split_rows_gfx950,
+                block_maxima=gi.block_maxima_gfx950,
+                gather_blocks=True,
             )
         else:
             gi.run_dsv41_csa2_index_topk_two_level(*args, next_n=_NEXT_N)
@@ -351,7 +357,7 @@ def check_topk(x, candidates=0):
         x["visible"],
         None if cand is None else cand.to(torch.int32).contiguous(),
         scored,
-        256,
+        256, None,
     )
     col = torch.arange(width, device="cuda")
     if cand is None:

@@ -141,7 +141,7 @@ def make_window(start, chunk, ratio, selection="full", seed=7401):
         config, [start + chunk], chunk, ratio, selection, table_pages, seed,
         shared_table=True,
     )
-    values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"])
+    values, scales, folded = gi._pack_index_q(x["index_q"], x["weights"], None, None)
     x.update(values=values, scales=scales, folded=folded)
     x["cache_2d"] = x["index_cache"].flatten(1)
     return x
@@ -198,7 +198,7 @@ def score(x, scorer, monkeypatch, rows=slice(None)):
     )
     gi.launch_gfx950_logits(
         values, x["scales"][rows], x["folded"][rows], x["cache_2d"],
-        x["page_table"][rows], x["visible"][rows], None, out, 256,
+        x["page_table"][rows], x["visible"][rows], None, out, 256, None,
     )
     return out
 
@@ -227,6 +227,12 @@ def select(x, scorer, candidates, monkeypatch):
         select_rows=gi.select_rows_gfx950,
         select_blocks=gi.select_blocks_gfx950,
         legacy_tiles=False,
+        rows_within_blocks=True,
+        group_requests=True,
+        packed_logits=True,
+        split_rows=gi.split_rows_gfx950,
+        block_maxima=gi.block_maxima_gfx950,
+        gather_blocks=True,
     )
     return [t.clone() for t in out]
 
