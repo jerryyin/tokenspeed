@@ -41,10 +41,12 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
+    MIX_PREFILL_IN_PLACE_ENV,
     V41_INDEXER_MAX_QUERY_CHUNK,
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
     V41PrefillSpan,
+    mix_prefill_in_place_enabled,
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import DeepseekV41Config
@@ -3612,14 +3614,24 @@ def test_gpu_mixed_swa_matches_separate_extend_and_decode(canonical):
 
 
 def _check_mixed_swa_matches_separate(
-    backend, tables, *, layer, rope, canonical, heads=None, query_rope=None
+    backend,
+    tables,
+    *,
+    layer,
+    rope,
+    canonical,
+    heads=None,
+    query_rope=None,
+    out_rope=None,
 ):
     """Compare mixed attention and cache writes with separate extend and decode.
 
     ``heads`` overrides the backend's head count; ``query_rope`` (forward and
     inverse tables) hands q before its RoPE with the output's inverse RoPE, as
     the served prefill does (each call then gets its own copy of q, which the
-    kernels may rotate in place). Returns the mixed output.
+    kernels may rotate in place); ``out_rope`` alone (the inverse table) hands
+    a rotated q with the output's inverse RoPE, as main's Mix pass does.
+    Returns the mixed output.
     """
     heads = heads or backend.spec.num_attention_heads
     torch.manual_seed(9)
@@ -3652,12 +3664,16 @@ def _check_mixed_swa_matches_separate(
             fused_decode_groups=heads // 8 if rope is not None else None,
             key_rows=None,
             **(
-                {}
-                if query_rope is None
-                else {
-                    "query_rope_cache": query_rope[0],
-                    "out_rope_cache": query_rope[1],
-                }
+                {"out_rope_cache": out_rope}
+                if query_rope is None and out_rope is not None
+                else (
+                    {}
+                    if query_rope is None
+                    else {
+                        "query_rope_cache": query_rope[0],
+                        "out_rope_cache": query_rope[1],
+                    }
+                )
             ),
         )
 
@@ -3769,6 +3785,7 @@ def test_gpu_mixed_prefill_rows_attend_in_place(canonical, monkeypatch):
     to their attention (``bf16_out``), which writes it in place: the copy of
     [rows, heads, 512] BF16 after it is gone. The output and cache bytes stay
     those of separate extend and decode calls."""
+    monkeypatch.setenv(MIX_PREFILL_IN_PLACE_ENV, "1")
     backend = _backend("cuda", 2)
     children = _spy_mixed_children(backend, monkeypatch)
     mixed = _check_mixed_swa_matches_separate(
@@ -3777,19 +3794,26 @@ def test_gpu_mixed_prefill_rows_attend_in_place(canonical, monkeypatch):
     _assert_prefill_rows_in_place(children, mixed, canonical)
 
 
+def _inverse_rope_table(rows, device):
+    """The inverse [rows, 64] RoPE table (cosine then negated sine halves)."""
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
+    angles = torch.arange(rows, dtype=torch.float64)[:, None] * inv_freq[None, :]
+    return torch.cat((angles.cos(), -angles.sin()), dim=1).float().to(device)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not current_platform().is_cdna4,
-    reason="the E4M3 prefill and fused query RoPE kernels are gfx950 only",
+    reason="the prefill kernels' output RoPE is gfx950 only",
 )
 @pytest.mark.parametrize("canonical", [False, True])
-def test_gpu_mixed_prefill_fp8_rows_attend_in_place(canonical, monkeypatch):
-    """The served Mix pass's attention call (TOKENSPEED_DSV41_PREFILL_FP8=1,
-    64 heads, q before its RoPE and the output's inverse RoPE inside the E4M3
-    prefill kernel): the prefill rows are written into the mixed output in
-    place, bit-identical to separate extend and decode calls."""
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+def test_gpu_mixed_prefill_served_rows_attend_in_place(canonical, monkeypatch):
+    """main's served Mix pass's attention call (64 heads, BF16 workspace, q
+    rotated by the model, the output's inverse RoPE in the prefill op): with
+    TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE=1 the prefill rows are written into
+    the mixed output in place, bit-identical to separate extend and decode
+    calls."""
+    monkeypatch.setenv(MIX_PREFILL_IN_PLACE_ENV, "1")
     backend = _backend("cuda", 2)
-    assert backend._prefill_kv_fp8 is not None
     children = _spy_mixed_children(backend, monkeypatch)
     mixed = _check_mixed_swa_matches_separate(
         backend,
@@ -3798,9 +3822,37 @@ def test_gpu_mixed_prefill_fp8_rows_attend_in_place(canonical, monkeypatch):
         rope=None,
         canonical=canonical,
         heads=64,
-        query_rope=_query_rope_tables(256, "cuda"),
+        out_rope=_inverse_rope_table(256, "cuda"),
     )
     _assert_prefill_rows_in_place(children, mixed, canonical)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("value", [None, "0"])
+def test_gpu_mixed_prefill_rows_copied_without_switch(value, monkeypatch):
+    """Without TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE=1 a canonical MIXED call
+    hands its prefill rows no destination and copies their result, as main
+    does."""
+    if value is None:
+        monkeypatch.delenv(MIX_PREFILL_IN_PLACE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MIX_PREFILL_IN_PLACE_ENV, value)
+    backend = _backend("cuda", 2)
+    assert not backend.mix_prefill_in_place
+    children = _spy_mixed_children(backend, monkeypatch)
+    mixed = _check_mixed_swa_matches_separate(
+        backend, _tables("cuda"), layer=0, rope=None, canonical=True
+    )
+    _assert_prefill_rows_in_place(children, mixed, canonical=False)
+
+
+@pytest.mark.parametrize("value,on", [(None, False), ("0", False), ("1", True)])
+def test_mix_prefill_in_place_switch_is_opt_in(value, on, monkeypatch):
+    if value is None:
+        monkeypatch.delenv(MIX_PREFILL_IN_PLACE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MIX_PREFILL_IN_PLACE_ENV, value)
+    assert mix_prefill_in_place_enabled() is on
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
