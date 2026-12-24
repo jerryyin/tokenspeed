@@ -1602,57 +1602,56 @@ def test_the_long_prefill_cap_reaches_a_fused_servers_scheduler(tokens):
     assert cfg.max_scheduled_tokens == 32768
 
 
+# main's engine argv at DEP8 C=1024 on Gluon Petit (the toolkit recipe
+# tokenspeed-dspark5-dp8ep8-petit.sh with the gate-16 serving configuration,
+# the final-build-only settings unset), with the checkpoint path, ports and the
+# gateway's own flags (--tool-call-parser, --disable-health-check, routing and
+# timeouts, which the engine never parses) left out.
+_MAIN_DEP8_ENGINE_ARGV = (
+    "--model x --served-model-name deepseek-ai/DeepSeek-V4.1-Flash"
+    " --attn-tp-size 1 --data-parallel-size 8 --dense-tp-size 1 --moe-tp-size 1"
+    " --ep-size 8 --dtype bfloat16 --max-model-len 1048558 --max-num-seqs 1280"
+    " --max-prefill-tokens 32768 --chunked-prefill-size 32768 --enable-mixed-batch"
+    " --prefill-attempt-interval 16 --prefill-any-attempt-interval 16"
+    " --prefill-single-round --decode-log-interval 1 --gpu-memory-utilization 0.9"
+    " --language-model-only --max-cudagraph-capture-size 160 --trust-remote-code"
+    " --attention-use-fp4-indexer-cache --moe-backend gluon_petit"
+    " --draft-moe-backend gluon_petit --all2all-backend gluon_petit"
+    " --engram-host-table --engram-host-table-layout sharded --kv-cache-dtype fp8"
+    ' --speculative-config {"method":"dspark","num_speculative_tokens":5}'
+    " --speculative-eagle-topk 1 --sampling-backend greedy"
+    " --synthetic-acceptance-length 3.51 --enable-metrics"
+    " --enable-prefix-caching --disable-kvstore --kvstore-ratio 0"
+    " --reasoning-parser deepseek_v41"
+).split() + ["--cudagraph-capture-sizes", *map(str, range(1, 161))]
+
+
 def test_the_long_prefill_cap_takes_the_data_parallel_petit_scheduling_flags():
     # Attention data parallel 8 with the experts over the same 8 ranks on
-    # Gluon Petit, a 32768-token chunk, mixed batches and the prefill gate:
-    # a cap of 8192 parses beside them and reaches the rank's scheduler.
+    # Gluon Petit, a 32768-token chunk, mixed batches, the prefill gate and
+    # DSpark: the final configuration's cap of 8192 parses beside main's whole
+    # DEP8 engine argv and reaches the rank's scheduler.
     args = prepare_server_args(
-        [
-            "--model",
-            "x",
-            "--attn-tp-size",
-            "1",
-            "--data-parallel-size",
-            "8",
-            "--dense-tp-size",
-            "1",
-            "--moe-tp-size",
-            "1",
-            "--ep-size",
-            "8",
-            "--dtype",
-            "bfloat16",
-            "--moe-backend",
-            "gluon_petit",
-            "--all2all-backend",
-            "gluon_petit",
-            "--max-num-seqs",
-            "1280",
-            "--chunked-prefill-size",
-            "32768",
-            "--max-prefill-tokens",
-            "32768",
-            "--enable-mixed-batch",
-            "--prefill-attempt-interval",
-            "16",
-            "--prefill-any-attempt-interval",
-            "16",
-            "--prefill-single-round",
-            "--enable-prefix-caching",
-            "--disable-kvstore",
-            "--kvstore-ratio",
-            "0",
-            "--long-prefill-token-threshold",
-            "8192",
-        ]
+        _MAIN_DEP8_ENGINE_ARGV + ["--long-prefill-token-threshold", "8192"]
     )
     assert args.scheduler_long_prefill_token_threshold == 8192
+    assert args.chunked_prefill_size == 32768
+    assert args.speculative_algorithm == "DSPARK"
     cfg = _config(
         args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
     )
     assert cfg.long_prefill_token_threshold == 8192
     assert cfg.max_scheduled_tokens == 32768
     assert cfg.enable_mixed_prefill_decode
+
+
+@pytest.mark.parametrize("tokens", ["-1", "32769"])
+def test_main_dep8_refuses_a_cap_outside_its_chunk(tokens):
+    # Above --chunked-prefill-size 32768, or negative, the server refuses it.
+    with pytest.raises(ValueError, match="--long-prefill-token-threshold"):
+        prepare_server_args(
+            _MAIN_DEP8_ENGINE_ARGV + ["--long-prefill-token-threshold", tokens]
+        )
 
 
 def test_a_decode_server_takes_the_long_prefill_cap_as_a_no_op():
