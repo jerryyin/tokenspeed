@@ -514,8 +514,14 @@ class KernelBenchmarkHarness:
         profile_invocation: (
             Callable[[ProfilePhase, int | None], AbstractContextManager[None]] | None
         ) = None,
+        validate: bool = True,
     ) -> KernelBenchmarkResult:
-        """Run one request for the requested sample count and return its result."""
+        """Run one request for the requested sample count and return its result.
+
+        With ``validate=False`` the case's correctness validation is not run
+        (its ``correctness`` is None, as for a case without a reference) and
+        the case is timed: for repetitions after one that validated.
+        """
 
         started = time.perf_counter()
         try:
@@ -569,7 +575,7 @@ class KernelBenchmarkHarness:
         setup_time_ms = (time.perf_counter() - started) * 1000.0
         correctness: dict[str, Any] | None = None
         correctness_time_ms = 0.0
-        if prepared.validation is not None:
+        if prepared.validation is not None and validate:
             correctness_started = time.perf_counter()
             try:
                 correctness = self._run_validation(prepared.validation)

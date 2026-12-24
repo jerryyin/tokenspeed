@@ -515,8 +515,14 @@ def run_suite(
     harness_factory: Callable[[GraphBenchmarkConfig], KernelBenchmarkHarness],
     environment_provider: Callable[[], dict[str, Any]],
     profiler: BenchmarkProfiler | None = None,
+    validate: bool = True,
 ) -> dict[str, Any]:
-    """Run a validated suite and return its coordinator-facing envelope."""
+    """Run a validated suite and return its coordinator-facing envelope.
+
+    With ``validate=False`` no case's correctness validation runs (each
+    case's ``correctness`` is None) and the envelope records
+    ``"validation": "off"``; the default envelope is unchanged.
+    """
 
     try:
         environment = dict(environment_provider())
@@ -562,6 +568,8 @@ def run_suite(
                 run_options: dict[str, Any] = {
                     "measurement_blocks": case.measurement_blocks
                 }
+                if not validate:
+                    run_options["validate"] = False
                 if profiler is not None:
                     run_options["profile_invocation"] = (
                         lambda phase, index, case_id=case.id: profiler.profile(
@@ -590,7 +598,7 @@ def run_suite(
             }
         )
 
-    return {
+    payload = {
         "schema_version": _SCHEMA_VERSION,
         "suite_id": suite.suite_id,
         "revision": revision,
@@ -598,6 +606,9 @@ def run_suite(
         "timer": _timer_payload(suite.timer, suite.default_measurement_blocks),
         "cases": case_payloads,
     }
+    if not validate:
+        payload["validation"] = "off"
+    return payload
 
 
 def _write_output(payload: dict[str, Any], path: str | Path) -> None:
@@ -698,6 +709,15 @@ def main(argv: list[str] | None = None) -> int:
         "the loader skips it. Recorded in the environment as "
         "hipblaslt_tuned_file (path, sha256, rows)",
     )
+    parser.add_argument(
+        "--validate",
+        choices=("all", "off"),
+        default="all",
+        help="all (default): every case with a reference is validated before "
+        "it is timed, and a case that fails is not timed; off: no case is "
+        'validated (correctness null, the envelope\'s validation "off"), for '
+        "the repetitions after a first one that validated",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -709,6 +729,9 @@ def main(argv: list[str] | None = None) -> int:
                 _environment_with, {"hipblaslt_tuned_file": tuned}, _collect_environment
             )
         profiler = _create_profiler(args.profiler)
+        run_options: dict[str, Any] = {}
+        if args.validate == "off":
+            run_options["validate"] = False
         with profiler:
             payload = run_suite(
                 suite,
@@ -716,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
                 harness_factory=_create_harness,
                 environment_provider=environment_provider,
                 profiler=None if isinstance(profiler, NullProfiler) else profiler,
+                **run_options,
             )
         _attach_profiles(payload, profiler.profiles)
         _write_output(payload, args.output)

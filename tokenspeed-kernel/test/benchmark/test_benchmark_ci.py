@@ -780,6 +780,74 @@ def test_run_suite_uses_one_harness_for_mixed_measurement_blocks(tmp_path):
     assert [case["measurement_blocks"] for case in payload["cases"]] == [5, 30]
 
 
+def test_run_suite_validate_off_skips_each_cases_validation(tmp_path):
+    """validate=False reaches every harness run and marks the envelope; the
+    default passes no validate option and keeps the envelope's keys."""
+    suite = load_suite(_write_suite(tmp_path, _suite_payload()))
+    calls = []
+
+    class Harness:
+        def run(self, request, **options):
+            calls.append(options)
+            return _success_result(request)
+
+    default = run_suite(
+        suite,
+        _REVISION,
+        harness_factory=lambda _config: Harness(),
+        environment_provider=lambda: _ENVIRONMENT,
+    )
+    off = run_suite(
+        suite,
+        _REVISION,
+        harness_factory=lambda _config: Harness(),
+        environment_provider=lambda: _ENVIRONMENT,
+        validate=False,
+    )
+
+    assert calls == [
+        {"measurement_blocks": 5},
+        {"measurement_blocks": 5, "validate": False},
+    ]
+    assert "validation" not in default
+    assert off["validation"] == "off"
+    assert {k: v for k, v in off.items() if k != "validation"} == default
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"), [([], {}), (["--validate", "off"], {"validate": False})]
+)
+def test_main_validate_option_reaches_run_suite(tmp_path, monkeypatch, argv, expected):
+    suite_path = _write_suite(tmp_path, _suite_payload())
+    seen = []
+
+    def fake_run_suite(_suite, _revision, **options):
+        seen.append(
+            {
+                k: v
+                for k, v in options.items()
+                if k not in ("harness_factory", "environment_provider", "profiler")
+            }
+        )
+        return {"schema_version": 1, "cases": []}
+
+    monkeypatch.setattr(benchmark_ci, "run_suite", fake_run_suite)
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BENCHMARK_PROFILER", "none")
+    output = tmp_path / "result.json"
+    exit_code = main(
+        ["--suite", str(suite_path), "--revision", _REVISION, "--output", str(output)]
+        + argv
+    )
+
+    assert exit_code == 0
+    assert seen == [expected]
+    with pytest.raises(SystemExit):
+        main(
+            ["--suite", str(suite_path), "--revision", _REVISION, "--output", "-"]
+            + ["--validate", "first"]
+        )
+
+
 def test_run_suite_binds_profiler_to_case_id(tmp_path):
     suite = load_suite(_write_suite(tmp_path, _suite_payload()))
     regions = []

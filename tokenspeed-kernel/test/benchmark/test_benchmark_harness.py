@@ -311,6 +311,53 @@ def test_correctness_failure_skips_timing() -> None:
     assert timer.calls == 0
 
 
+def test_validate_false_times_a_case_without_its_validation() -> None:
+    """validate=False runs no validation (a failing reference included): the
+    case is timed and its correctness is None, as for a case without one."""
+    calls = []
+
+    def failing(_spec, _data):
+        calls.append("validated")
+        return ValidationOutcome(False, "values differ")
+
+    set_output_validator("unit_skipped", failing)
+
+    def generator(request, platform):
+        prepared = _prepared(request, platform)
+        validation = PreparedValidation(
+            (OutputValidationSpec("unit_skipped", {}),),
+            1,
+            lambda _index: ValidationInvocation(
+                candidate=lambda: (2,),
+                reference=lambda: (1,),
+            ),
+        )
+        return PreparedBenchmark(
+            prepared.registration,
+            prepared.invocation,
+            prepared.parameters,
+            validation,
+        )
+
+    timer = FakeTimer()
+    set_benchmark_generator("unit_validate_off", "test", generator)
+    harness = KernelBenchmarkHarness(timer, platform_provider=_platform)
+    result = harness.run(
+        _request("unit_validate_off"), measurement_blocks=3, validate=False
+    )
+
+    assert result.status is BenchmarkStatus.SUCCESS
+    assert result.correctness is None
+    assert result.correctness_time_ms == 0.0
+    assert calls == []
+    assert timer.calls == 1
+
+    validated = harness.run(_request("unit_validate_off"), measurement_blocks=3)
+    assert validated.status is BenchmarkStatus.CORRECTNESS_FAILURE
+    assert calls == ["validated"]
+    assert timer.calls == 1
+
+
 def test_correctness_exception_skips_timing() -> None:
     set_output_validator(
         "unit_exception",
