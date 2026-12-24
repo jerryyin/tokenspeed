@@ -446,6 +446,9 @@ struct FakeDevice {
     ep_rank: usize,
     /// EPLB: the placement the experts sit in, as the routing tables say.
     placement: Arc<Mutex<Vec<Vec<i32>>>>,
+    /// EPLB: the counters keep the step kinds apart (vector_lpt): the
+    /// snapshot carries expert 0's load as decode, the rest as prefill.
+    split_load: bool,
     /// The forwards committed so far.
     commits: Arc<Mutex<usize>>,
     /// Each prefill row run: its plan's index, its request and the prefix
@@ -1478,8 +1481,24 @@ impl DataPlane for FakeDevice {
                 }
                 row
             })
-            .collect();
-        Ok((counts, placement, logical))
+            .collect::<Vec<Vec<i64>>>();
+        let by_kind = if self.split_load {
+            let kind = |decode: bool| -> Vec<Vec<i64>> {
+                logical
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .map(|(e, &n)| if (e == 0) == decode { n } else { 0 })
+                            .collect()
+                    })
+                    .collect()
+            };
+            vec![kind(true), kind(false)]
+        } else {
+            Vec::new()
+        };
+        Ok((counts, placement, logical, by_kind))
     }
 
     fn set_expert_recording(&mut self, enabled: bool) -> Result<(), DataPlaneError> {
@@ -2669,6 +2688,9 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         fail_memory_resume: setup.memory_resume_failure_rank == Some(rank),
         // The trivial initial placement: slot p holds expert p % 4.
         placement: Arc::new(Mutex::new(vec![vec![0, 1, 2, 3, 0, 1]; 2])),
+        split_load: setup
+            .eplb
+            .is_some_and(|config| config(world, rank).algorithm == Algorithm::VectorLpt),
         ..Default::default()
     }
 }
@@ -6307,6 +6329,70 @@ async fn expert_parallel_ranks_rebalance_to_the_same_placement() {
         assert_eq!(row, expected[layers[0]]);
     }
     assert!(rows_hold_expert_zero_thrice(rank0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expert_parallel_ranks_rebalance_both_step_kinds_with_vector_lpt() {
+    fn vector_lpt_config(ep_size: usize, ep_rank: usize) -> EplbConfig {
+        EplbConfig {
+            algorithm: Algorithm::VectorLpt,
+            ..eplb_config(ep_size, ep_rank)
+        }
+    }
+    let engine = start_ranks_with(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            eplb: Some(vector_lpt_config),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let requests = (0..4)
+        .map(|i| TokenizedGenerateReqInput {
+            data_parallel_rank: Some(i % 2),
+            ..request(&format!("r{i}"), 20, budget(12))
+        })
+        .collect();
+    run_all(&engine.client, requests).await;
+    let applied: Vec<_> = engine
+        .ranks
+        .iter()
+        .map(|rank| rank.applied.clone())
+        .collect();
+    let chunks = |rank: usize| applied[rank].lock().unwrap().len();
+    for _ in 0..200 {
+        if chunks(0) >= 2 && chunks(1) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(engine);
+    let (rank0, rank1) = (
+        applied[0].lock().unwrap().clone(),
+        applied[1].lock().unwrap().clone(),
+    );
+    assert_eq!(
+        rank0, rank1,
+        "every EP rank applies the broadcast placement"
+    );
+    assert!(rank0.len() >= 2, "{rank0:?}");
+    // The group load summed over both ranks, each step kind apart: decode
+    // holds expert 0's 380 routes, prefill the others' 4, 2 and 2. Each kind
+    // is planned as its own objective and the plan keeps the old slots.
+    let decode = vec![vec![380.0, 0.0, 0.0, 0.0]; 2];
+    let prefill = vec![vec![0.0, 4.0, 2.0, 2.0]; 2];
+    let planned = ts_control::eplb::vector_lpt(&[decode, prefill], 6, 2).unwrap();
+    for (layers, rows) in &rank0[..2] {
+        let row: Vec<usize> = rows[0].iter().map(|&e| e as usize).collect();
+        let kept = ts_control::eplb::keep_old_slots(&[0, 1, 2, 3, 0, 1], &planned[layers[0]], 2);
+        assert_eq!(row, kept, "layer {layers:?}");
+        // Expert 0 (all decode) and expert 1 (the prefill peak) on both ranks.
+        for block in row.chunks(3) {
+            assert!(block.contains(&0) && block.contains(&1), "{row:?}");
+        }
+    }
 }
 
 #[test]

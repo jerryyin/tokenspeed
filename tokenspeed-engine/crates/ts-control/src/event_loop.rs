@@ -3850,7 +3850,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let eplb_error = |error: String| LoopError::Control(format!("expert rebalance: {error}"));
         match op {
             InternalOp::Snapshot => {
-                let (mut physical, old_map, mut logical) =
+                let (mut physical, old_map, mut logical, mut by_kind) =
                     self.data_plane.snapshot_expert_load()?;
                 let all_to_all = self
                     .eplb
@@ -3859,11 +3859,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some(ep) = &self.ranks.ep {
                     if all_to_all {
                         // Each rank counted its own tokens: the load is the sum.
-                        let flat: Vec<i64> =
-                            physical.iter().chain(&logical).flatten().copied().collect();
+                        let flat: Vec<i64> = physical
+                            .iter()
+                            .chain(&logical)
+                            .chain(by_kind.iter().flatten())
+                            .flatten()
+                            .copied()
+                            .collect();
                         let summed = self.ranks.mesh.all_reduce(ep, &flat, Reduce::Sum)?;
                         let mut offset = 0;
-                        for row in physical.iter_mut().chain(&mut logical) {
+                        for row in physical
+                            .iter_mut()
+                            .chain(&mut logical)
+                            .chain(by_kind.iter_mut().flatten())
+                        {
                             let end = offset + row.len();
                             row.copy_from_slice(&summed[offset..end]);
                             offset = end;
@@ -3872,7 +3881,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         // Every rank routed every token through the same
                         // tables: the counters already are the group's load,
                         // and must agree.
-                        let digest = fnv1a(physical.iter().chain(&logical).flatten());
+                        let digest = fnv1a(
+                            physical
+                                .iter()
+                                .chain(&logical)
+                                .chain(by_kind.iter().flatten())
+                                .flatten(),
+                        );
                         let reduced =
                             self.ranks
                                 .mesh
@@ -3889,7 +3904,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
                 self.eplb_controller()?
-                    .on_snapshot(physical, old_map, logical)
+                    .on_snapshot(physical, old_map, logical, by_kind)
                     .map_err(eplb_error)?;
             }
             InternalOp::Commit => {

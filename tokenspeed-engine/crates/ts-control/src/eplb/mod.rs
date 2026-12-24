@@ -37,14 +37,22 @@ mod moves;
 
 use std::{collections::VecDeque, ops::Range, sync::Arc, thread};
 
-pub use algorithm::{rebalance_experts, Algorithm};
+pub use algorithm::{keep_old_slots, rebalance_experts, vector_lpt, Algorithm};
 pub use moves::{plan_slot_moves, SlotMoves};
 
 /// Forwards between a snapshot and its commit (`COMMIT_DELAY_FORWARDS`).
 pub const COMMIT_DELAY_FORWARDS: u64 = 200;
 
-/// Physical counts, current slot map and version-correct logical counts per layer.
-pub type ExpertLoad = (Vec<Vec<i64>>, Vec<Vec<i32>>, Vec<Vec<i64>>);
+/// Physical counts, current slot map and version-correct logical counts per
+/// layer, and the logical counts per step kind (`[kinds][layers][logical]`,
+/// decode-only then prefill-carrying steps, summing to the third item) when
+/// the counters keep the kinds apart, else empty.
+pub type ExpertLoad = (
+    Vec<Vec<i64>>,
+    Vec<Vec<i32>>,
+    Vec<Vec<i64>>,
+    Vec<Vec<Vec<i64>>>,
+);
 
 /// The placement geometry and this rank's place in it
 /// (`ExpertRebalanceSpecs`).
@@ -189,24 +197,50 @@ fn summary(values: &[f64]) -> (f64, f64) {
     (min, mean)
 }
 
-/// The solver's work: the placement for a logical load.
+fn doubles(rows: &[Vec<i64>]) -> Vec<Vec<f64>> {
+    rows.iter()
+        .map(|row| row.iter().map(|&count| count as f64).collect())
+        .collect()
+}
+
+/// The solver's work: the placement for a logical load. `logical_by_kind`
+/// (`[kinds][layers][logical]`, possibly empty) holds the same load per step
+/// kind; `vector_lpt` balances those kinds as objectives (the total when
+/// there are none) and keeps as many of `old_placement`'s slots as its plan
+/// allows (`keep_old_slots`); the DeepSeek variants plan the total as main
+/// does.
 fn solve(
     logical_count: &[Vec<i64>],
+    logical_by_kind: &[&[Vec<i64>]],
+    old_placement: &[Vec<i32>],
     specs: &EplbSpecs,
     algorithm: Algorithm,
 ) -> Result<Vec<Vec<i32>>, String> {
-    let weight: Vec<Vec<f64>> = logical_count
-        .iter()
-        .map(|row| row.iter().map(|&count| count as f64).collect())
-        .collect();
-    let map = rebalance_experts(
-        &weight,
-        specs.num_physical_experts,
-        specs.num_groups,
-        specs.num_nodes,
-        specs.ep_size,
-        algorithm,
-    )?;
+    let map = match algorithm {
+        Algorithm::VectorLpt => {
+            let objectives: Vec<Vec<Vec<f64>>> = if logical_by_kind.is_empty() {
+                vec![doubles(logical_count)]
+            } else {
+                logical_by_kind.iter().map(|kind| doubles(kind)).collect()
+            };
+            vector_lpt(&objectives, specs.num_physical_experts, specs.ep_size)?
+                .into_iter()
+                .zip(old_placement)
+                .map(|(new, old)| {
+                    let old: Vec<usize> = old.iter().map(|&e| e as usize).collect();
+                    keep_old_slots(&old, &new, specs.ep_size)
+                })
+                .collect()
+        }
+        _ => rebalance_experts(
+            &doubles(logical_count),
+            specs.num_physical_experts,
+            specs.num_groups,
+            specs.num_nodes,
+            specs.ep_size,
+            algorithm,
+        )?,
+    };
     Ok(map
         .into_iter()
         .map(|row| row.into_iter().map(|e| e as i32).collect())
@@ -217,6 +251,8 @@ fn solve(
 struct Snapshot {
     placement: Vec<Vec<i32>>,
     logical_count: Vec<Vec<i64>>,
+    /// `[kinds][layers][logical]`, empty unless the counters split the kinds.
+    logical_by_kind: Vec<Vec<Vec<i64>>>,
 }
 
 /// Decides when a rebalance starts and what each step carries.
@@ -378,13 +414,16 @@ impl Controller {
         InternalOp::Snapshot
     }
 
-    /// Consume the physical and version-correct logical load. The current
-    /// placement seeds move planning. Rank 0 starts the solver.
+    /// Consume the physical and version-correct logical load, and that
+    /// logical load per step kind when the counters split it (empty
+    /// otherwise). The current placement seeds move planning. Rank 0 starts
+    /// the solver.
     pub fn on_snapshot(
         &mut self,
         physical_count: Vec<Vec<i64>>,
         placement: Vec<Vec<i32>>,
         logical_count: Vec<Vec<i64>>,
+        logical_by_kind: Vec<Vec<Vec<i64>>>,
     ) -> Result<(), String> {
         if self.phase != Phase::Computing || self.snapshot.is_some() {
             return Err(format!(
@@ -400,8 +439,27 @@ impl Controller {
         if physical_count.len() != layers
             || placement.len() != layers
             || logical_count.len() != layers
+            || logical_by_kind.iter().any(|kind| kind.len() != layers)
         {
             return Err("expert load has the wrong shape (layer count)".into());
+        }
+        // Each kind's logical load is a non-negative split of the total's.
+        for (layer, total) in logical_count.iter().enumerate() {
+            if logical_by_kind.is_empty() {
+                break;
+            }
+            for (expert, &count) in total.iter().enumerate() {
+                let mut sum = 0i64;
+                for kind in &logical_by_kind {
+                    match kind[layer].get(expert) {
+                        Some(&c) if c >= 0 && kind[layer].len() == total.len() => sum += c,
+                        _ => return Err("expert load per step kind has the wrong shape".into()),
+                    }
+                }
+                if sum != count {
+                    return Err("expert load per step kind does not sum to the total".into());
+                }
+            }
         }
         for (model, specs, range) in self.config.models() {
             for i in range.clone() {
@@ -432,6 +490,7 @@ impl Controller {
         let snapshot = Arc::new(Snapshot {
             placement,
             logical_count,
+            logical_by_kind,
         });
         if self.config.specs.ep_rank == 0 {
             let snapshot = Arc::clone(&snapshot);
@@ -443,7 +502,18 @@ impl Controller {
                         let mut placement = Vec::with_capacity(layers);
                         let counts = &snapshot.logical_count;
                         for (_, specs, range) in config.models() {
-                            let mut rows = solve(&counts[range.clone()], specs, config.algorithm)?;
+                            let by_kind: Vec<&[Vec<i64>]> = snapshot
+                                .logical_by_kind
+                                .iter()
+                                .map(|kind| &kind[range.clone()])
+                                .collect();
+                            let mut rows = solve(
+                                &counts[range.clone()],
+                                &by_kind,
+                                &snapshot.placement[range.clone()],
+                                specs,
+                                config.algorithm,
+                            )?;
                             // Idle draft stages (e.g. a prefill-only interval) have no
                             // observations from which to improve their live placement.
                             for (row, layer) in rows.iter_mut().zip(range) {
@@ -639,7 +709,7 @@ mod tests {
     /// A load under the trivial placement whose expert 3, in one slot, is hot.
     fn snapshot(controller: &mut Controller) -> Result<(), String> {
         let load = vec![vec![1, 1, 1, 40, 1, 1]; 3];
-        controller.on_snapshot(load, trivial_map(), vec![vec![2, 2, 1, 40]; 3])
+        controller.on_snapshot(load, trivial_map(), vec![vec![2, 2, 1, 40]; 3], vec![])
     }
 
     fn apply_all(controller: &mut Controller) {
@@ -670,7 +740,9 @@ mod tests {
         controller.request_snapshot().unwrap();
         let mut logical = vec![vec![2, 40, 1, 2]; 3];
         logical.extend([vec![80, 1], vec![0, 0]]);
-        controller.on_snapshot(load, old.clone(), logical).unwrap();
+        controller
+            .on_snapshot(load, old.clone(), logical, vec![])
+            .unwrap();
         let ops = rounds(&mut controller, 3, true);
         let new_map = controller.placement_for_commit().unwrap().unwrap();
         assert_eq!(new_map[0].iter().filter(|&&id| id == 1).count(), 3);
@@ -767,7 +839,12 @@ mod tests {
         assert!(controller.placement_for_commit().is_err());
         assert!(controller.chunk_payload(&[0, 1]).is_err());
         let wrong_shape = controller
-            .on_snapshot(vec![vec![1; 6]; 2], trivial_map()[..2].to_vec(), vec![])
+            .on_snapshot(
+                vec![vec![1; 6]; 2],
+                trivial_map()[..2].to_vec(),
+                vec![],
+                vec![],
+            )
             .unwrap_err();
         assert!(wrong_shape.contains("shape"), "{wrong_shape}");
         snapshot(&mut controller).unwrap();
@@ -782,6 +859,124 @@ mod tests {
         assert_eq!(controller.phase(), Phase::Idle);
         assert_eq!(controller.note_round(true), []);
         assert_eq!(controller.note_round(true), [InternalOp::Snapshot]);
+    }
+
+    /// Per rank of a layer's row, each objective's load split evenly over
+    /// the expert's replicas.
+    fn rank_loads(row: &[i32], load: &[i64], ep_size: usize) -> Vec<f64> {
+        let mut replicas = vec![0usize; load.len()];
+        row.iter().for_each(|&e| replicas[e as usize] += 1);
+        row.chunks(row.len() / ep_size)
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|&e| load[e as usize] as f64 / replicas[e as usize] as f64)
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vector_lpt_plans_the_step_kinds_live_and_moves_nothing_it_need_not() {
+        // Two layers, eight experts on twelve slots over four ranks. Decode
+        // loads experts 0 and 1, the prefill-carrying steps experts 6 and 7.
+        let config = EplbConfig {
+            specs: EplbSpecs {
+                num_layers: 2,
+                num_logical_experts: 8,
+                num_physical_experts: 12,
+                ep_size: 4,
+                ep_rank: 0,
+                ep_rank_nodes: vec![0; 4],
+                all_to_all_ep: true,
+                num_groups: None,
+                num_nodes: 1,
+            },
+            draft_specs: None,
+            rebalance_num_iterations: 5,
+            window_size: 5,
+            layers_per_chunk: 2,
+            algorithm: Algorithm::VectorLpt,
+            commit_delay_forwards: 3,
+        };
+        let decode = vec![vec![300, 200, 10, 10, 10, 10, 1, 1]; 2];
+        let prefill = vec![vec![1, 1, 10, 10, 10, 10, 500, 400]; 2];
+        let total: Vec<Vec<i64>> = decode
+            .iter()
+            .zip(&prefill)
+            .map(|(d, p)| d.iter().zip(p).map(|(a, b)| a + b).collect())
+            .collect();
+        let old: Vec<Vec<i32>> = vec![(0..12).map(|p| p % 8).collect(); 2];
+        // Per slot, only the sum is checked against the logical load.
+        let physical: Vec<Vec<i64>> = total
+            .iter()
+            .map(|row| {
+                let mut slots = vec![0; 12];
+                slots[0] = row.iter().sum();
+                slots
+            })
+            .collect();
+        let rebalance = |old: &Vec<Vec<i32>>| {
+            let mut c = Controller::new(config.clone()).unwrap();
+            c.request_snapshot().unwrap();
+            // A split that does not sum to the total is refused.
+            let mut wrong = vec![decode.clone(), prefill.clone()];
+            wrong[0][1][0] += 1;
+            assert!(c
+                .on_snapshot(physical.clone(), old.clone(), total.clone(), wrong)
+                .unwrap_err()
+                .contains("sum"));
+            c.on_snapshot(
+                physical.clone(),
+                old.clone(),
+                total.clone(),
+                vec![decode.clone(), prefill.clone()],
+            )
+            .unwrap();
+            rounds(&mut c, 3, true);
+            let new_map = c.placement_for_commit().unwrap().unwrap();
+            c.on_commit(new_map.clone()).unwrap();
+            let moved: usize = (0..4)
+                .map(|rank| {
+                    (0..2)
+                        .map(|l| {
+                            plan_slot_moves(&old[l], &new_map[l], rank, &[0; 4], 3)
+                                .unwrap()
+                                .recv
+                                .len()
+                        })
+                        .sum::<usize>()
+                })
+                .sum();
+            (new_map, moved)
+        };
+        let (new_map, moved) = rebalance(&old);
+        assert!(moved > 0);
+        // The offline planner on the same counts gives the same rank loads,
+        // decode and prefill each, in another rank order and slot order.
+        let objectives: Vec<Vec<Vec<f64>>> = [&decode, &prefill]
+            .iter()
+            .map(|kind| doubles(kind))
+            .collect();
+        let offline = vector_lpt(&objectives, 12, 4).unwrap();
+        for layer in 0..2 {
+            let offline: Vec<i32> = offline[layer].iter().map(|&e| e as i32).collect();
+            for load in [&decode[layer], &prefill[layer]] {
+                let mut live = rank_loads(&new_map[layer], load, 4);
+                let mut planned = rank_loads(&offline, load, 4);
+                live.sort_by(f64::total_cmp);
+                planned.sort_by(f64::total_cmp);
+                assert_eq!(live, planned, "layer {layer}");
+                // Each kind within the planner's reach: no rank above 1.25x
+                // the mean (the hottest expert alone is 0.5 of a rank's share).
+                let mean = live.iter().sum::<f64>() / 4.0;
+                assert!(live[3] <= 1.25 * mean, "layer {layer}: {live:?}");
+            }
+        }
+        // The same load again: the plan is the placement already live.
+        let (again, moved) = rebalance(&new_map);
+        assert_eq!(again, new_map);
+        assert_eq!(moved, 0);
     }
 
     #[test]

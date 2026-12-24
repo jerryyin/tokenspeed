@@ -1409,9 +1409,17 @@ fn run(
                 .map_err(python)?;
         }
         Op::SnapshotExpertLoad { reply } => {
+            // Three items, or a fourth with the logical load per step kind
+            // when the counters keep the kinds apart.
+            type Total = (Vec<Vec<i64>>, Vec<Vec<i32>>, Vec<Vec<i64>>);
             let done = plane
                 .call_method0("snapshot_expert_load")
-                .and_then(|load| load.extract())
+                .and_then(|load| match load.len()? {
+                    3 => load
+                        .extract::<Total>()
+                        .map(|(physical, map, logical)| (physical, map, logical, Vec::new())),
+                    _ => load.extract::<ExpertLoad>(),
+                })
                 .map_err(python);
             answer(reply, done)?;
         }

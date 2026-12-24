@@ -239,6 +239,15 @@ every `--eplb-rebalance-num-iterations N` forwards using the most recent `W`
 forwards. By default, `W = N`. Real and DP-idle forwards both count. The
 runtime derives a new placement from those routes, and the weights move.
 
+`--eplb-algorithm` names the live planner: `auto`, `deepseek` or
+`deepseek_hierarchical` (DeepSeek's EPLB on the summed load), or
+`vector_lpt`, which keeps the decode-only and prefill-carrying steps' loads
+apart and balances, per GPU, the larger of its two normalised loads (each
+kind's load of a layer sums to 1). The live `vector_lpt` keeps every new GPU
+block on the old GPU that already holds the most of its experts, and each
+kept expert in its slot, so a plan moves no more weights than its balance
+needs.
+
 `--eplb-rebalance-layers-per-chunk L` bounds the stall that each scheduling
 round pays. The rebalance switches the model's MoE layers `L` per round,
 moving each layer's weights first and its routing tables immediately after.

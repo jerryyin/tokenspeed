@@ -26,7 +26,9 @@ frontend sends, the request id, the array after the engine's ingress
 (decode, ``resolve_seed``, ``normalize``), and ``ok`` or ``invalid`` for
 ``verify``. ``kv_events.hex`` is one ``KVEventBatch`` payload as the ZMQ KV
 event publisher sends it. ``eplb.json`` holds expert loads with the placement
-the EPLB solver derives for them and every rank's slot moves into it.
+the EPLB solver derives for them and every rank's slot moves into it;
+``eplb_vector_lpt.json`` holds several loads of the same layers (step kinds)
+with the placement ``vector_lpt`` derives for them as objectives.
 ``ts-control``'s ``sampling``, ``kv_events`` and ``eplb`` modules must
 reproduce them;
 ``test/runtime/test_ts_control_fixtures.py`` checks the file still matches
@@ -44,7 +46,7 @@ from pathlib import Path
 import msgspec
 import torch
 
-from tokenspeed.runtime.moe.eplb_algorithms import EplbAlgorithm
+from tokenspeed.runtime.moe.eplb_algorithms import EplbAlgorithm, vector_lpt
 from tokenspeed.runtime.moe.expert_rebalance import plan_slot_moves
 from tokenspeed.runtime.moe.placement_maps import compute_placement_maps
 from tokenspeed.runtime.pd.kv_events import (
@@ -226,6 +228,50 @@ def _eplb_cases() -> list[dict]:
     return cases
 
 
+#: vector_lpt geometries: (layers, logical, physical, ep_size, objectives,
+#: whether one objective is empty).
+_VECTOR_LPT_CASES = [
+    (3, 16, 24, 4, 2, False),
+    (2, 16, 16, 4, 2, False),
+    (2, 12, 18, 3, 1, False),
+    (2, 16, 20, 4, 3, True),
+    (4, 64, 72, 8, 2, False),
+]
+
+
+def _vector_lpt_cases() -> list[dict]:
+    rng = random.Random(13)
+    cases = []
+    for layers, logical, physical, ep_size, kinds, empty in _VECTOR_LPT_CASES:
+        # Skewed integer loads with ties, a different hot set per kind.
+        objectives = [
+            [
+                [
+                    rng.choice([0, 1, 5, 5, 40, 300, rng.randrange(1000)])
+                    for _ in range(logical)
+                ]
+                for _ in range(layers)
+            ]
+            for _ in range(kinds)
+        ]
+        if empty:
+            objectives[-1] = [[0] * logical for _ in range(layers)]
+        new_map, _, _ = vector_lpt.rebalance_experts(
+            torch.tensor(objectives, dtype=torch.int64),
+            num_replicas=physical,
+            num_gpus=ep_size,
+        )
+        cases.append(
+            {
+                "objectives": objectives,
+                "num_physical": physical,
+                "ep_size": ep_size,
+                "new_map": new_map.tolist(),
+            }
+        )
+    return cases
+
+
 def build_fixtures() -> dict[str, str]:
     """Each fixture file's expected content, keyed by file name."""
     lines = []
@@ -236,6 +282,7 @@ def build_fixtures() -> dict[str, str]:
         "sampling.hex": "".join(lines),
         "kv_events.hex": msgspec.msgpack.encode(_KV_EVENT_BATCH).hex() + "\n",
         "eplb.json": json.dumps(_eplb_cases()) + "\n",
+        "eplb_vector_lpt.json": json.dumps(_vector_lpt_cases()) + "\n",
     }
 
 

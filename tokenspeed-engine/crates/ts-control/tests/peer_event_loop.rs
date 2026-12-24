@@ -576,7 +576,7 @@ impl DataPlane for HookedDevice {
         Ok(Vec::new())
     }
     fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
-        Ok((Vec::new(), Vec::new(), Vec::new()))
+        Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
     }
     fn set_expert_recording(&mut self, _: bool) -> Result<(), DataPlaneError> {
         Ok(())
