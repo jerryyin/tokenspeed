@@ -8066,19 +8066,37 @@ def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
 
 
 @pytest.fixture
-def e4m3_rows(monkeypatch):
-    """The backend tests' fixtures with TOKENSPEED_DSV41_KV_E4M3=1's rows:
-    the SWA and global caches hold E4M3 codes at unit scale (gfx950 only)."""
-    if not torch.cuda.is_available() or not current_platform().is_cdna4:
-        pytest.skip("E4M3 attention KV rows are gfx950 only")
+def e4m3_config(monkeypatch):
+    """_config with TOKENSPEED_DSV41_KV_E4M3=1's rows: the SWA and global
+    caches hold E4M3 codes at unit scale. It keeps _config's signature (the
+    recipe passes the disaggregation role)."""
     original = _config
 
-    def config(device):
-        attn = original(device)
+    def config(device, *, role="null"):
+        attn = original(device, role=role)
         spec = attn.component(DeepseekV41Config)
         return replace(attn, components=(replace(spec, cache_format="v41_e4m3"),))
 
     monkeypatch.setitem(globals(), "_config", config)
+
+
+@pytest.fixture
+def e4m3_rows(e4m3_config):
+    """The backend tests' fixtures with E4M3 rows (gfx950 only)."""
+    if not torch.cuda.is_available() or not current_platform().is_cdna4:
+        pytest.skip("E4M3 attention KV rows are gfx950 only")
+    assert _backend("cpu", 2).swa_format == "swa_e4m3"
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+def test_e4m3_rows_config_keeps_the_role(e4m3_config, role):
+    """CPU: the E4M3 rows' config, called as the recipe calls _config, keeps
+    the role and changes only the cache format; the backend reads E4M3 rows."""
+    attn = _recipe("cpu", role=role).attn_config
+    spec = attn.component(DeepseekV41Config)
+    assert spec.cache_format == "v41_e4m3"
+    assert spec.disaggregation_mode == role
+    assert attn.pd_disaggregation_enabled == (role != "null")
     assert _backend("cpu", 2).swa_format == "swa_e4m3"
 
 
