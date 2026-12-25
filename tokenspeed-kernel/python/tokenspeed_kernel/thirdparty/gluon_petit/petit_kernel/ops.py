@@ -2,6 +2,7 @@
 
 from lib.moe.rocm.mega_moe import GetMegaMoEWorkspaceInfo as mega_moe_workspace_info
 from lib.moe.rocm.mega_moe import MegaMoEComputeInterDim as mega_moe_compute_inter_dim
+from lib.moe.rocm.mega_moe import MegaMoEDecodeModes as mega_moe_decode_modes
 from lib.moe.rocm.mega_moe import MegaMoELiveRows as mega_moe_live_rows
 from lib.moe.rocm.mega_moe import (
     MegaMoEPipelinedDispatch as mega_moe_pipelined_dispatch,

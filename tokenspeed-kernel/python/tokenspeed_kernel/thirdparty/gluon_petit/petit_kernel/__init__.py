@@ -297,8 +297,8 @@ class MegaMoeConfig:
     # Rows one rank may send per call; sizes the symmetric heap.
     max_tokens_per_rank: int = field(kw_only=True)
     # The model's intermediate width when the weights are zero-padded to
-    # inter_dim (0: inter_dim). Calls TOKENSPEED_PETIT_LOGICAL_INTER covers
-    # compute only it, rounded up to 256 columns.
+    # inter_dim (0: inter_dim). Calls the decode modes cover compute only it,
+    # rounded up to 256 columns.
     logical_inter_dim: int = field(default=0, kw_only=True)
     _solution_id: int = field(init=False, repr=False, compare=False)
 
@@ -449,8 +449,8 @@ class MegaMoeConfig:
         )
         solution_id = self._solution_id_for_tokens(num_tokens)
         tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
-        # TOKENSPEED_PETIT_FUSED_STAGE2 runs stage two in the stage-1 launch:
-        # its own stage-1 kernel.
+        # The decode modes run stage two in the stage-1 launch: its own
+        # stage-1 kernel.
         if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
             tile += "/f12"
             # TOKENSPEED_PETIT_STAGE2_SHARE_W2: the fused launch's own stage-1
@@ -461,11 +461,11 @@ class MegaMoeConfig:
             # kernel, whose tickets pick their weight loads' cache policy.
             if ops.mega_moe_weight_policy(solution_id, num_tokens):
                 tile += "/wp"
-        # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
+        # The decode modes' pipelined dispatch: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"
-        # TOKENSPEED_PETIT_LOGICAL_INTER: stage-1 and stage-2 kernels of their
-        # own, computing only the logical intermediate columns.
+        # The decode modes' logical width: stage-1 and stage-2 kernels of
+        # their own, computing only the logical intermediate columns.
         if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(
             solution_id, num_tokens, self.logical_inter_dim
         ):
@@ -553,6 +553,18 @@ class MegaMoeConfig:
     @property
     def compute_model_dim(self) -> int:
         return ((self.model_dim + 511) // 512) * 512
+
+    def decode_modes(self, num_tokens: int) -> bool:
+        """Whether one rank's call of ``num_tokens`` rows runs Petit's
+        decode modes (``PETIT_DECODE_REGIONS`` or its forcing switch,
+        TOKENSPEED_PETIT_DECODE_MODES): the fused stage two, the pipelined
+        dispatch and the logical intermediate width in the launch."""
+        num_tokens = int(num_tokens)
+        return num_tokens > 0 and bool(
+            ops.mega_moe_decode_modes(
+                self._solution_id_for_tokens(num_tokens), num_tokens
+            )
+        )
 
     def _solution_id_for_tokens(self, num_tokens: int) -> int:
         return _with_mega_moe_producer_geometry(

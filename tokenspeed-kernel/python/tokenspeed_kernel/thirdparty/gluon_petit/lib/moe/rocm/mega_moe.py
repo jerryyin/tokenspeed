@@ -37,6 +37,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
+from tokenspeed_kernel.regions import MAIN, RegionKey, RegionRow, RegionTable, Span
 
 
 @dataclass
@@ -62,12 +63,12 @@ class MegaMoEParams:
     reduce_routes: bool
     stream: object = None
     # input_tokens holds BF16 rows that stage 1's producer blocks quantize
-    # into the workspace's input rows (TOKENSPEED_PETIT_FUSED_QUANT) instead
-    # of MXFP4-packed rows; it needs external top-k ids and weights.
+    # into the workspace's input rows (the decode modes' fused quantization)
+    # instead of MXFP4-packed rows; it needs external top-k ids and weights.
     input_bf16: bool = False
     # The model's logical intermediate width when the weights are padded to
-    # inter_dim (0: inter_dim); TOKENSPEED_PETIT_LOGICAL_INTER computes only
-    # it (rounded up to 256 columns) on the calls it covers.
+    # inter_dim (0: inter_dim); the decode modes compute only it (rounded up
+    # to 256 columns) on the calls they cover.
     logical_inter_dim: int = 0
 
 
@@ -76,69 +77,66 @@ class MegaMoEParams:
 DSV41_FLASH_REPLICATED_SLOTS = 416
 
 
-def _fused_stage2_max_tokens() -> int:
-    """``TOKENSPEED_PETIT_FUSED_STAGE2=N`` (read once at import): calls of at
-    most N rows a rank run stage two inside the stage-1 launch
-    (``MegaMoEStage12``): after a CTA's last stage-1 ticket it takes stage
-    two's tickets block-major, each waiting only for its own block's
-    stage-1 tiles, so a layer launches one kernel fewer and W2 tiles and
-    their returns run beside the last stage-1 tiles. With an eight-wave
-    stage-1 tile a ticket is one 32-row block by two W2 tiles. Outputs are
-    bit-identical. Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_FUSED_STAGE2", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_FUSED_STAGE2 must be >= 0; got {value}")
-    return value
-
-
-kFusedStage2MaxTokens = _fused_stage2_max_tokens()
-
-
-def _pipelined_dispatch_max_tokens() -> int:
-    """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
-    at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
-    MegaMoEStage12) whose dispatch producer blocks
-    copy one payload row a wave and load each row whole one row ahead (its
-    route two rows ahead) of the previous row's stores, so no wave waits for
-    a store to a peer to complete before its next load, and split an expert
-    of 64 rows or more over the destination's producers at every producer
-    count; and whose owner block loads its route experts four a thread and
-    every source rank's counts at once before counting, planning and listing
-    them, instead of one load and its wait at a time. Outputs are
-    bit-identical (the same bytes to the same pool rows' sets, the same
-    arrival bits). Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
-    if value < 0:
-        raise ValueError(
-            f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}"
+# Petit's decode modes, one decision for a call of num_tokens rows a rank
+# (MegaMoESolutionAdapter.DecodeModes). Each launches exactly the kernels of
+# main's path when off, and changes no output bit when on:
+# - fused stage two: stage two runs inside the stage-1 launch
+#   (MegaMoEStage12): after a CTA's last stage-1 ticket it takes stage two's
+#   tickets block-major, each waiting only for its own block's stage-1
+#   tiles, so a layer launches one kernel fewer and W2 tiles and their
+#   returns run beside the last stage-1 tiles; with an eight-wave stage-1
+#   tile a ticket is one 32-row block by two W2 tiles;
+# - pipelined dispatch: the stage-1 kernel's dispatch producer blocks copy
+#   one payload row a wave and load each row whole one row ahead (its route
+#   two rows ahead) of the previous row's stores, so no wave waits for a
+#   store to a peer before its next load, and split an expert of 64 rows or
+#   more over the destination's producers; its owner block loads its route
+#   experts four a thread and every source rank's counts at once;
+# - logical intermediate width: weights padded past the model's logical
+#   intermediate width (MegaMoEParams.logical_inter_dim; DeepSeek V4.1
+#   Flash: 2,304 of 2,560) compute only that width rounded up to 256
+#   columns (MegaMoEComputeInterConfig: 9 stage-1 tiles a block and 9
+#   stage-2 K steps instead of 10); weights, scales and workspace keep their
+#   padded layout.
+# By default they run in PETIT_DECODE_REGIONS: gfx950 (the only target
+# MegaMoECompute launches on), EP8, DeepSeek V4.1 Flash's Petit geometries
+# (the target's 384 slots, its 416-slot replicated placement, the DSpark
+# draft's 128), 1-1,024 rows a rank: the decode calls the DEP8 C=1024 screens
+# served them at. Its forcing switch, TOKENSPEED_PETIT_DECODE_MODES (read
+# once at import): unset, the table; "1", every call of at least one row;
+# "0", main's kernels everywhere.
+_DECODE_MODES_EVIDENCE = (
+    "dsv41-mi355-dep8-rebuild-on-main r2c-screens-s2: screen pr5-b x1.02426 "
+    "(-0.718 ms per output token against ref-a) with the five decode-mode "
+    "switches at their served 1,024-row bounds, process-wide (target, "
+    "replicated placement and DSpark draft alike); the largest graph replayed "
+    "762 rows a rank (r1-shapes); outputs bit-identical "
+    "(test_distributed_petit_decode_variants_bit_exact)"
+)
+# (slots, top-k, hidden, padded intermediate) of DeepSeek V4.1 Flash's Petit
+# calls: the target, its 32-replica placement, the DSpark draft.
+DSV41_FLASH_PETIT_GEOMETRIES = (
+    (384, 6, 5120, 2560),
+    (DSV41_FLASH_REPLICATED_SLOTS, 6, 5120, 2560),
+    (128, 3, 5120, 2560),
+)
+PETIT_DECODE_REGIONS = RegionTable(
+    name="petit_decode_modes",
+    switch="TOKENSPEED_PETIT_DECODE_MODES",
+    rows=tuple(
+        RegionRow(
+            impl="decode_modes",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=Span(1, 1024),
+            shape=geometry,
+            evidence=_DECODE_MODES_EVIDENCE,
         )
-    return value
-
-
-kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
-
-
-def _logical_inter_max_tokens() -> int:
-    """``TOKENSPEED_PETIT_LOGICAL_INTER=N`` (read once at import): calls of at
-    most N rows a rank whose weights are padded past the model's logical
-    intermediate width (``MegaMoEParams.logical_inter_dim``; DeepSeek V4.1
-    Flash: 2,304 of 2,560) compute only that width rounded up to 256 columns
-    (``MegaMoEComputeInterConfig``): 9 stage-1 tiles a block instead of 10 and
-    9 stage-2 K steps instead of 10, so the zero padding of W13 and W2 is no
-    longer streamed or multiplied. The weights, scales and workspace keep
-    their padded layout (prefill's calls share them). Outputs are
-    bit-identical (the padded columns contributed exact zeros, added last).
-    It applies to whichever stage-1, stage-2 or fused launch the call makes.
-    Unset or 0 (the default) launches exactly the old kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_LOGICAL_INTER", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_LOGICAL_INTER must be >= 0; got {value}")
-    return value
-
-
-kLogicalInterMaxTokens = _logical_inter_max_tokens()
+        for geometry in DSV41_FLASH_PETIT_GEOMETRIES
+    ),
+)
+kDecodeModesForced = PETIT_DECODE_REGIONS.forced()
 
 
 def _stage2_share_w2_max_tokens() -> int:
@@ -341,7 +339,7 @@ class MegaMoESolutionAdapter:
         # each ticket's weight loads cached or streamed by its expert's blocks.
         # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
-        # compute_inter (TOKENSPEED_PETIT_LOGICAL_INTER): stage one and two
+        # compute_inter (a decode mode, the logical width): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
         Config = (
             self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
@@ -400,18 +398,41 @@ class MegaMoESolutionAdapter:
         C = self.Config
         return num_tokens >= C.kM64MinTokens, num_tokens >= C.kM64W8MinTokens
 
+    def RegionKey(self, num_tokens):
+        """This solution's key in Petit's region tables for a call of
+        ``num_tokens`` rows a rank (the padded rows of a captured graph): its
+        EP size and geometry (slots, top-k, hidden, padded intermediate)."""
+        C = self.Config
+        return RegionKey(
+            platform="gfx950",
+            model="any",
+            layout=f"ep{C.kNumRanks}",
+            rows=int(num_tokens),
+            shape=(C.kNumExperts, C.kTopK, C.kHiddenSize, C.kInterDim),
+        )
+
+    def DecodeModes(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank runs Petit's decode
+        modes (fused stage two, pipelined dispatch, the logical intermediate
+        width, direct routes and fused quantization): where
+        ``PETIT_DECODE_REGIONS`` or its forcing switch selects them, never
+        for an empty call."""
+        if num_tokens <= 0:
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_DECODE_REGIONS.resolve(key, kDecodeModesForced) != MAIN
+
     def FusedStage2(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank runs stage two inside
-        the stage-1 launch: ``TOKENSPEED_PETIT_FUSED_STAGE2`` set to at least
-        that count (decode)."""
-        return 0 < num_tokens <= kFusedStage2MaxTokens
+        the stage-1 launch (a decode mode)."""
+        return self.DecodeModes(num_tokens)
 
     def ShareW2(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank shares W2 across two
         blocks of an expert in its fused stage two:
         ``TOKENSPEED_PETIT_STAGE2_SHARE_W2`` set to at least that count, a
-        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses, and an eight-wave
-        stage-1 tile (the fused tickets of two W2 tiles)."""
+        stage two the decode modes fuse, and an eight-wave stage-1 tile (the
+        fused tickets of two W2 tiles)."""
         return (
             0 < num_tokens <= kStage2ShareW2MaxTokens
             and self.FusedStage2(num_tokens)
@@ -422,30 +443,29 @@ class MegaMoESolutionAdapter:
         """Whether a call of ``num_tokens`` rows a rank picks each ticket's
         weight-load cache policy from its expert's block count:
         ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count and a
-        stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses."""
+        stage two the decode modes fuse."""
         return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(num_tokens)
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
-        rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
-        that count."""
-        return 0 < num_tokens <= kPipelinedDispatchMaxTokens
+        rows pipelined (a decode mode)."""
+        return self.DecodeModes(num_tokens)
 
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
-        computes when narrower than ``kInterDim``, else 0 (all of them):
-        ``TOKENSPEED_PETIT_LOGICAL_INTER`` set to at least that count and the
-        weights' logical width ``logical_inter_dim`` (rounded up to the
-        256-column tile) below ``kInterDim``."""
+        computes when narrower than ``kInterDim``, else 0 (all of them): a
+        call the decode modes cover and the weights' logical width
+        ``logical_inter_dim`` (rounded up to the 256-column tile) below
+        ``kInterDim``."""
         C = self.Config
-        if not (0 < num_tokens <= kLogicalInterMaxTokens) or logical_inter_dim <= 0:
+        if not self.DecodeModes(num_tokens) or logical_inter_dim <= 0:
             return 0
         compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
         return compute if compute < C.kInterDim else 0
 
     def Invoke(self, params, compile_only):
-        """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
-        fused stage two), or with ``compile_only`` only compile them.
+        """Launch the three kernels (two with the decode modes' fused stage
+        two), or with ``compile_only`` only compile them.
 
         ``compile_only`` builds exactly the specializations a launch with the
         same params would (tile, producer geometry, rank, Triton's integer
@@ -614,12 +634,21 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
 
 def MegaMoEStage2Tile(solution_id, num_tokens):
     """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
-    ``fused`` (stage two inside the stage-1 launch,
-    TOKENSPEED_PETIT_FUSED_STAGE2) or ``m32``."""
+    ``fused`` (stage two inside the stage-1 launch, a decode mode) or
+    ``m32``."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoEDecodeModes(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows runs Petit's decode
+    modes (``MegaMoESolutionAdapter.DecodeModes``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.DecodeModes(int(num_tokens))
 
 
 def MegaMoEStage2ShareW2(solution_id, num_tokens):
@@ -644,7 +673,7 @@ def MegaMoEWeightPolicy(solution_id, num_tokens):
 
 def MegaMoEPipelinedDispatch(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows pushes its dispatch rows
-    pipelined (TOKENSPEED_PETIT_PIPELINED_DISPATCH)."""
+    pipelined (a decode mode)."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
@@ -653,8 +682,8 @@ def MegaMoEPipelinedDispatch(solution_id, num_tokens):
 
 def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
     """The intermediate columns one rank's call of ``num_tokens`` rows
-    computes with weights of logical width ``logical_inter_dim``
-    (TOKENSPEED_PETIT_LOGICAL_INTER), or 0 when it computes all of them."""
+    computes with weights of logical width ``logical_inter_dim`` (a decode
+    mode), or 0 when it computes all of them."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
