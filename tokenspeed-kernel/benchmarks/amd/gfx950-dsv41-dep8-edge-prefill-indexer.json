@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "suite_id": "amd-gfx950-dsv41-dep8-edge-prefill-indexer",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 prefill-indexer at the served shapes the strict regions of the dispatch rework leave on main's path (r3-rw-spec section 6, E1-E3): main's served calls, each checked against main's reference; main's side times them with the area's forcing switches at 0 (dep8_served_cases.py --main-switches prefill-indexer), the port's with them at 1 (--port-switches prefill-indexer). Written by dep8_served_cases.py.",
+  "environment": {
+    "vendor": "amd",
+    "arch": "9.5"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "cases": [],
+  "case_files": [
+    "gfx950/dsv41_flash/dep8_edge_prefill_indexer.json"
+  ]
+}

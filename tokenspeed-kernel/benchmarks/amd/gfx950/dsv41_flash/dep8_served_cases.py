@@ -93,11 +93,12 @@ repetitions after a validated one.
 The ports of the final build's kernels onto main time the final-* suite of
 their area on the port's tree with the area's forcing switches on
 (``PORT_SWITCHES``; unset, a port runs only in its measured region;
-``--port-switches AREA`` prints them as one
-``VAR=VALUE ...`` line, e.g. for ``bench-lease.py --bench-env``), each case
-against its main-* twin: ``--pairs AREA`` prints every pair of case IDs (main,
-final; tab-separated, the IDs as the case files hold them) and then each
-final case without a twin (``final-only`` lines).
+``--port-switches AREA`` prints them as one ``VAR=VALUE ...`` line, e.g. for
+``bench-lease.py --bench-env``; ``--main-switches AREA`` the same switches at
+0, main's path at every shape), each case against its main-* twin:
+``--pairs AREA`` prints every pair of case IDs (main, final; tab-separated,
+the IDs as the case files hold them) and then each final case without a twin
+(``final-only`` lines).
 """
 
 from __future__ import annotations
@@ -192,6 +193,16 @@ POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
 # and quadrant stores (T5b).
 PORT_SWITCHES = {
     "dense-gemm": ("TOKENSPEED_DSV41_MXFP8_DEP8=1",),
+    # The indexer's ports, by their forcing switches (the edge suites below
+    # time main's call with each at 0 and the port's with it at 1).
+    "decode-indexer": ("TOKENSPEED_DSV41_DECODE_INDEX=1",),
+    "prefill-indexer": ("TOKENSPEED_DSV41_PREFILL_INDEX=1",),
+}
+# The same switches at 0: main's path at every shape, the side main's call is
+# timed with beside the port's.
+MAIN_SWITCHES = {
+    area: tuple(switch.split("=", 1)[0] + "=0" for switch in switches)
+    for area, switches in PORT_SWITCHES.items()
 }
 VALIDATE = {"runs": 1}
 # The served tolerance of the selected attention (r2-kref): main's kernel at
@@ -644,6 +655,128 @@ def router(side: str) -> Cases:
     return cases
 
 
+# ----------------------------------------------------------------- edges
+# The served shapes the strict regions of the dispatch rework leave on main's
+# path until timed (r3-rw-spec section 6, E1-E3). Each edge suite makes
+# main's served call, checked against main's reference; main's side runs it
+# with its area's MAIN_SWITCHES and the port's with its PORT_SWITCHES, so a
+# case times both sides.
+# E2: decode-only graphs of 16-32 requests (graph-row bins [16,32) and
+# [32,48)) and 100-127 (the [96,112) and [112,128) bins, max 127), at the
+# served table widths.
+EDGE_DECODE_REQUESTS = (16, 24, 32, 100, 110, 127)
+# E1: prefill windows (rows, cached prefixes): the short chunks (under 8,192
+# tokens: 0.418 of computed tokens) at the chunk-start p10 (0) / p25 / p50 /
+# p90 and at 8,192; full chunks before the region's first prefix (0, 8,192)
+# and beyond its last (800,000: between the p99 597,760 and the max 950,272).
+EDGE_PREFILL_WINDOWS = (
+    (1024, (0, 8192, 24832, 67328, 238080)),
+    (2048, (0, 8192, 24832, 67328, 238080)),
+    (4096, (0, 8192, 24832, 67328, 238080)),
+    (8192, (0, 8192, 800000)),
+)
+# E3: the GEMM buckets 257-384 (graphs of 48, 56 and 64 requests x 6) and
+# 769-1,024 rows (the decode 1,024 bucket).
+EDGE_DENSE_M = (288, 336, 384, 800, 960, 1024)
+
+
+def served_contexts(rows: int) -> list[int]:
+    """``rows`` per-row contexts of the served decode-step distribution: the
+    SERVED_CONTEXTS list when it has one, else the weighted quantiles at
+    (k + 0.5) / rows interpolated linearly in the quantile between the 278
+    quantiles the SERVED_CONTEXTS lists hold (one distribution, so they are
+    monotone together), clamped to the first and last outside them."""
+    if rows in SERVED_CONTEXTS:
+        return list(SERVED_CONTEXTS[rows])
+    points = sorted(
+        ((k + 0.5) / len(values), context)
+        for values in SERVED_CONTEXTS.values()
+        for k, context in enumerate(values)
+    )
+    out = []
+    for k in range(rows):
+        q = (k + 0.5) / rows
+        if q <= points[0][0]:
+            out.append(points[0][1])
+            continue
+        if q >= points[-1][0]:
+            out.append(points[-1][1])
+            continue
+        hi = next(i for i, (pq, _) in enumerate(points) if pq >= q)
+        (q0, c0), (q1, c1) = points[hi - 1], points[hi]
+        out.append(round(c0 + (c1 - c0) * (q - q0) / (q1 - q0)) if q1 > q0 else c1)
+    return out
+
+
+def decode_indexer_edges() -> Cases:
+    cases = Cases("dsv41_flash.dep8edge", 10700, DSV41_COMMON)
+    for batch in EDGE_DECODE_REQUESTS:
+        ctx = ",".join(str(c) for c in served_contexts(batch))
+        for kind, ratio, selection, table_pages in _index_kinds():
+            cases.add(
+                "attention", "dsv41_index_topk",
+                f"decode-{kind}-{ratio_name(ratio)}-b{batch}-t{Q_LEN}-served",
+                {"batch": batch, "q_len_per_req": Q_LEN, "context_lengths": ctx,
+                 "compress_ratio": ratio, "selection": selection,
+                 "table_pages": table_pages, "query_chunk_size": 256,
+                 "request_metadata": True, "validation": VALIDATE},
+                "gluon_dsv41_index_topk_gfx950",
+            )  # fmt: skip
+    return cases
+
+
+def prefill_indexer_edges() -> Cases:
+    """The dense and source layers' windows only: the consumers' windows are
+    main's path on the port at every shape (indexer_route.prefill_two_level)."""
+    cases = Cases("dsv41_flash.dep8edge", 10800, DSV41_COMMON)
+    for rows, starts in EDGE_PREFILL_WINDOWS:
+        for start in starts:
+            context = start + rows
+            for kind, ratio, selection, _ in _index_kinds():
+                if selection == "reindex":
+                    continue
+                cases.add(
+                    "attention", "dsv41_index_topk",
+                    f"prefill-{kind}-{ratio_name(ratio)}-c{rows}-s{start}",
+                    {"batch": 1, "q_len_per_req": rows,
+                     "context_lengths": str(context), "compress_ratio": ratio,
+                     "selection": selection,
+                     "table_pages": -(-(context // ratio) // 64),
+                     "query_chunk_size": rows, "shared_table": True,
+                     "validation": {"runs": 1, "query_rows": 64}},
+                    "gluon_dsv41_index_topk_gfx950", "eager",
+                )  # fmt: skip
+    return cases
+
+
+def dense_gemm_edges() -> Cases:
+    cases = Cases("dsv41_flash.dep8edge", 10900)
+    for name, n, k, _mix in PROJECTIONS:
+        for m in EDGE_DENSE_M:
+            cases.add(
+                "gemm", "mm", f"{name}-m{m}-n{n}-k{k}-mxfp8",
+                {"M": m, "N": n, "K": k, "quant": "mxfp8",
+                 "block_size": [[1, 32]], "out_dtype": "bfloat16",
+                 "validation": VALIDATE, "weight_preparation": "served"},
+            )  # fmt: skip
+    return cases
+
+
+EDGE_AREAS = {
+    "decode-indexer": decode_indexer_edges,
+    "prefill-indexer": prefill_indexer_edges,
+    "dense-gemm": dense_gemm_edges,
+}
+EDGE_DESCRIPTION = (
+    "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes the strict "
+    "regions of the dispatch rework leave on main's path (r3-rw-spec section "
+    "6, E1-E3): main's served calls, each checked against main's reference; "
+    "main's side times them with the area's forcing switches at 0 "
+    "(dep8_served_cases.py --main-switches {area}), the port's with them at "
+    "1 (--port-switches {area}). Written by dep8_served_cases.py."
+)
+
+
 # The final suites for the ports onto main only (see the module docstring).
 PORT_AREAS = ("decode-attention", "prefill-attention")
 AREAS = {
@@ -739,6 +872,12 @@ def outputs() -> dict[str, str]:
                 description.format(area=area, reuse=reuse),
                 case_files,
             )
+    for area, make in EDGE_AREAS.items():
+        name = f"dep8_edge_{area.replace('-', '_')}"
+        files[f"{CASE_DIR}/{name}.json"] = make().text()
+        files[f"gfx950-dsv41-dep8-edge-{area}.json"] = suite_text(
+            area, "edge", EDGE_DESCRIPTION.format(area=area), (name,)
+        )
     return files
 
 
@@ -755,7 +894,8 @@ def route_decisions() -> list[tuple[str, str]]:
     one-level scorer at the window's rows and keys (``prefill32`` or
     ``qtile``, ``indexer_route.prefill_scorer32``) and ``one-level`` for
     decode. A window the one-level path splits into tiles picks its scorer a
-    tile at a time; at these windows every tile is at least 1,024 rows."""
+    tile at a time; at these windows every tile is at least 1,024 rows. The
+    edge suites' indexer cases (``EDGE_AREAS``, main's call) follow."""
     import torch
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
@@ -764,8 +904,13 @@ def route_decisions() -> list[tuple[str, str]]:
     indexer_route.PREFILL_FORCED = indexer_route.DECODE_FORCED = True
     out = []
     try:
-        for make in (decode_indexer, prefill_indexer):
-            for case in make("final").cases:
+        for made in (
+            decode_indexer("final"),
+            prefill_indexer("final"),
+            decode_indexer_edges(),
+            prefill_indexer_edges(),
+        ):
+            for case in made.cases:
                 definition = case["definition"]
                 if definition["registration"] != "gluon_dsv41_index_topk_gfx950":
                     continue
@@ -931,6 +1076,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=tuple(PORT_SWITCHES),
         help="print the switches a port of the area's final kernels runs with",
     )
+    parser.add_argument(
+        "--main-switches",
+        choices=tuple(MAIN_SWITCHES),
+        help="print the area's forcing switches at 0 (main's path everywhere)",
+    )
     args = parser.parse_args(argv)
     if args.routes:
         for case_id, path in route_decisions():
@@ -938,6 +1088,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.port_switches is not None:
         print(" ".join(PORT_SWITCHES[args.port_switches]))
+        return 0
+    if args.main_switches is not None:
+        print(" ".join(MAIN_SWITCHES[args.main_switches]))
         return 0
     if args.pairs is not None:
         paired, alone = pairs(args.pairs)

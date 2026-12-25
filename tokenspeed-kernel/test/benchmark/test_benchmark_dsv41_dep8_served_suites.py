@@ -161,7 +161,8 @@ def _maker():
 def test_dep8_served_files_are_what_the_maker_writes() -> None:
     maker = _maker()
     assert maker.main(["--check"]) == 0
-    assert len(maker.outputs()) == 32
+    # 8 areas x 2 sides x (suite, case file), and 3 edge suites with theirs.
+    assert len(maker.outputs()) == 32 + 6
 
 
 def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
@@ -467,7 +468,11 @@ def test_ported_indexer_cases_take_the_routes_paths() -> None:
     cover on both sides."""
     if not _has_walk32():
         pytest.skip("this tree has no walk32 / two-level indexer")
-    decisions = dict(_maker().route_decisions())
+    decisions = {
+        case_id: path
+        for case_id, path in _maker().route_decisions()
+        if ".dep8final." in case_id
+    }
     assert len(decisions) == 18 + 15
     prefix = "dsv41_flash.dep8final.dsv41_index_topk/"
     prefill32 = {
@@ -482,6 +487,84 @@ def test_ported_indexer_cases_take_the_routes_paths() -> None:
         if case_id in prefill32:
             assert path == "prefill32", case_id
         elif case_id in one_level or case_id.startswith(prefix + "prefill-reindex-"):
+            assert path == "one-level", case_id
+        else:
+            assert path == "two-level", case_id
+
+
+# The edge suites (E1-E3): main's served calls at the shapes the strict
+# regions leave on main's path, timed with each area's forcing switches at 0
+# (main) and 1 (the port).
+_EDGE_CASES = {"prefill-indexer": 36, "decode-indexer": 18, "dense-gemm": 54}
+
+
+@pytest.mark.parametrize("area", tuple(_EDGE_CASES))
+def test_dep8_edge_suite_loads_and_resolves(area: str) -> None:
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    if _final_build_tree():
+        pytest.skip("the edge suites name main's registrations")
+    suite = load_suite(_AMD / f"gfx950-dsv41-dep8-edge-{area}.json")
+    assert suite.suite_id == f"amd-gfx950-dsv41-dep8-edge-{area}"
+    assert len(suite.cases) == _EDGE_CASES[area]
+    _load_builtin_generators()
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    for case in suite.cases:
+        request = case.request
+        assert (request.family, request.mode) in _BENCHMARK_GENERATORS, case.id
+        assert request.parameters.get("validation") is not None, case.id
+        name = request.registration
+        assert name is None or registry.get_by_name(name) is not None, case.id
+
+
+def test_dep8_switches_force_each_port_on_and_off() -> None:
+    """--port-switches / --main-switches give each area's forcing switch at 1
+    and 0 (the indexers' are indexer_route's), the edge suites' two sides."""
+    if _final_build_tree():
+        pytest.skip("the final build's tree has the changes on, without these switches")
+    maker = _maker()
+    route = (
+        Path(__file__).parents[2].parent
+        / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950"
+        / "attention/dsv41/indexer_route.py"
+    ).read_text()
+    assert maker.PORT_SWITCHES["decode-indexer"] == ("TOKENSPEED_DSV41_DECODE_INDEX=1",)
+    assert maker.PORT_SWITCHES["prefill-indexer"] == (
+        "TOKENSPEED_DSV41_PREFILL_INDEX=1",
+    )
+    assert set(maker.MAIN_SWITCHES) == set(maker.PORT_SWITCHES) >= set(_EDGE_CASES)
+    for area, switches in maker.PORT_SWITCHES.items():
+        names = [switch.split("=")[0] for switch in switches]
+        assert maker.MAIN_SWITCHES[area] == tuple(f"{n}=0" for n in names), area
+        if area.endswith("-indexer"):
+            assert all(f'"{name}"' in route for name in names), area
+        assert maker.main(["--main-switches", area]) == 0
+        assert maker.main(["--port-switches", area]) == 0
+
+
+def test_edge_indexer_cases_take_the_routes_paths() -> None:
+    """With both ports forced, every edge prefill window (dense and source
+    layers) runs a port path, prefill32 or two-level; the edge decode calls
+    take the two-level path but the dense calls of 16-32 requests (96-192
+    rows) and the source call of 16 (96 rows), which keep main's one-level
+    path below the kind floors."""
+    if not _has_walk32():
+        pytest.skip("this tree has no walk32 / two-level indexer")
+    prefix = "dsv41_flash.dep8edge.dsv41_index_topk/"
+    decisions = {
+        case_id: path
+        for case_id, path in _maker().route_decisions()
+        if case_id.startswith(prefix)
+    }
+    assert len(decisions) == 36 + 18
+    one_level = {
+        prefix + f"decode-full-csa2-b{batch}-t6-served" for batch in (16, 24, 32)
+    } | {prefix + "decode-full-candidates-csa1-b16-t6-served"}
+    for case_id, path in decisions.items():
+        if case_id.startswith(prefix + "prefill-"):
+            assert path in ("prefill32", "two-level"), case_id
+        elif case_id in one_level:
             assert path == "one-level", case_id
         else:
             assert path == "two-level", case_id
