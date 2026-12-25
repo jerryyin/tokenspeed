@@ -513,10 +513,10 @@ def test_mxfp8_gemm_async_scales_accept_row_padding() -> None:
     "m,n,k,selected",
     [
         # wq_a_wkv: the decode kernel serves up to 1,024 rows with the DEP8
-        # tables forced (its 1,024 bucket; TOKENSPEED_DSV41_MXFP8_DEP8=1), up
-        # to 768 by default (the region's 768 bucket), to 512 with "0" (main's),
-        # the large tile above.
-        (1024, 1792, 5120, dep8_regions.FORCED is not True),
+        # tables forced (TOKENSPEED_DSV41_MXFP8_DEP8=1) and by default (the
+        # region's 768 and 1,024 buckets), to 512 with "0" (main's), the large
+        # tile above.
+        (1024, 1792, 5120, dep8_regions.FORCED is False),
         (1025, 1792, 5120, True),
         (8175, 1152, 5120, True),
         (641, 5120, 576, True),

@@ -40,9 +40,11 @@ run: ``TABLES`` (this module's tile entry, with the launch options),
 ``LAUNCH`` (main's tile with the launch options: T1c and T5a where the decode
 kernel runs, T5b where the 256x256 tile does) or ``MAIN`` (main's tile and
 launch). Each row's range is a range r2-kref timed (rows 426, 492, 570 and
-32,768; a tile entry's range holds a timed row and stops at 768, the largest
-graph C=1,024 replays), so the entries outside them stay in the tables
-without running by default. ``TOKENSPEED_DSV41_MXFP8_DEP8`` (``SWITCH``,
+32,768) or the triage round's edge timings found faster beyond their
+repetitions' spread (r3-gputests E3: 288, 336, 384, 800, 960 and 1,024
+rows), bridging untimed rows only between faster timed rows; a row a timed
+case left unresolved or slower runs main's, so the entries outside the rows
+stay in the tables without running by default. ``TOKENSPEED_DSV41_MXFP8_DEP8`` (``SWITCH``,
 read once at import) forces the tables: unset, the regions; "1", ``TABLES``
 at every shape and row (every entry, the launch options wherever a launch
 allows them); "0", main everywhere.
@@ -177,6 +179,62 @@ _T5B = (
     "(overlap), 1.050 at 32,768; main -> port 0.954 [0.948, 0.962] at 32,768"
 )
 _SCREEN = "; screen gemm-b x1.02079 (r2c-screens-s2)"
+# r3-gputests E3: each projection alone at the edge rows, the port
+# (TOKENSPEED_DSV41_MXFP8_DEP8=1) against main (=0), 5 repetitions
+# round-robin on one GPU; port / main of the medians [the repetitions'
+# bounds]. Rows between a timed row and the next faster one are bridged.
+_E3 = "r3-gputests E3"
+_WQ_A_LOW = (
+    f"{_E3}: 288 rows 0.967 [0.957, 0.989], 336 0.958 [0.948, 0.997]; 384 "
+    "unresolved 0.982 [0.962, 1.003] (main's)"
+)
+_WQ_A_HIGH = (
+    f"{_E3}: 800 rows 0.574 [0.567, 0.588], 960 0.580 [0.569, 0.590], 1,024 "
+    "0.608 [0.604, 0.622] (769-799 bridged)"
+)
+_WQ_B_LOW = (
+    f"{_E3}: 288 rows 0.956 [0.928, 0.981], 336 0.946 [0.931, 0.964], 384 "
+    "0.951 [0.938, 0.971] (385-425 bridged to r2-kref's 426)"
+)
+_WO_B = (
+    f"{_E3}: 288 rows 0.774 [0.761, 0.801], 336 0.779 [0.750, 0.801], 384 "
+    "0.770 [0.734, 0.795]; 800 0.812 [0.795, 0.868], 960 0.790 [0.777, "
+    "0.844], 1,024 0.706 [0.684, 0.806] (769-799 bridged)"
+)
+_IDX_WQ_B_LOW = (
+    f"{_E3}: 288 rows 0.977 [0.942, 1.039], 336 0.975 [0.950, 1.026], 384 "
+    "0.963 [0.954, 1.018] unresolved (257-425 main's)"
+)
+_IDX_WQ_B_HIGH = (
+    f"{_E3}: 800 rows 0.636 [0.625, 0.668], 960 0.649 [0.638, 0.671], 1,024 "
+    "0.642 [0.632, 0.672] (769-799 bridged)"
+)
+_GATE_UP = (
+    f"{_E3}: 288 rows 0.754 [0.751, 0.771], 336 0.755 [0.745, 0.767], 384 "
+    "0.761 [0.755, 0.777]; 800 0.672 [0.662, 0.687], 960 0.614 [0.603, "
+    "0.640], 1,024 0.630 [0.612, 0.667] (769-799 bridged)"
+)
+_DOWN = (
+    f"{_E3}: 288 rows 0.497 [0.488, 0.508], 336 0.531, 384 0.569; 800 0.691 "
+    "[0.683, 0.702], 960 0.699 [0.688, 0.707], 1,024 0.698 [0.687, 0.713] "
+    "(769-799 bridged)"
+)
+_CONTEXT_HIGH = (
+    f"{_E3}: 800 rows 0.629 [0.625, 0.644], 960 0.635 [0.621, 0.654], 1,024 "
+    "0.674 [0.662, 0.687] (769-799 bridged)"
+)
+_ENGRAM_HIGH = (
+    f"{_E3}: 800 rows 0.978 [0.957, 0.997], 960 0.982 [0.957, 0.999]; 1,024 "
+    "unresolved 0.992 [0.939, 1.023] (main's)"
+)
+_MAIN_PROJ_LOW = (
+    f"{_E3}: 288 rows 0.840 [0.826, 0.869], 336 0.847 [0.815, 0.878], 384 "
+    "0.887 [0.863, 0.897]"
+)
+_MAIN_PROJ_HIGH = (
+    f"{_E3}: 800 rows 0.940 [0.917, 0.950], 960 0.967 [0.950, 0.995]; 1,024 "
+    "unresolved 0.986 [0.968, 1.004] (main's)"
+)
 
 
 def _row(impl: str, shape: tuple[int, int], lo: int, hi: int, evidence: str):
@@ -197,38 +255,66 @@ DEP8_MXFP8_REGIONS = RegionTable(
     switch=SWITCH,
     forced_impl=TABLES,
     rows=(
-        # wq_a_wkv: main's 512 bucket with LDS scales; the 768 bucket;
-        # main's 256x256 tile with T5b above.
-        _row(LAUNCH, (1792, 5120), 257, 512, _SCALES_512),
-        _row(TABLES, (1792, 5120), 513, 768, _TILE_768),
-        _row(LAUNCH, (1792, 5120), 769, 32768, _T5B),
+        # wq_a_wkv: main's 512 bucket with LDS scales (384 rows main's); the
+        # 768 and 1,024 buckets; main's 256x256 tile with T5b above.
+        _row(LAUNCH, (1792, 5120), 257, 383, f"{_SCALES_512}; {_WQ_A_LOW}"),
+        _row(LAUNCH, (1792, 5120), 385, 512, f"{_SCALES_512}; {_WQ_A_LOW}"),
+        _row(TABLES, (1792, 5120), 513, 1024, f"{_TILE_768}; {_WQ_A_HIGH}"),
+        _row(LAUNCH, (1792, 5120), 1025, 32768, _T5B),
         # wq_b: 128x256 split 1 at 513-768; the 256x256 tile with T5b.
-        _row(LAUNCH, (32768, 1280), 426, 512, _T5B),
+        _row(LAUNCH, (32768, 1280), 288, 512, f"{_T5B}; {_WQ_B_LOW}"),
         _row(TABLES, (32768, 1280), 513, 768, _TILE_768),
         _row(LAUNCH, (32768, 1280), 769, 32768, _T5B),
-        # wo_b: 128x256 split 3 at 385-512, the decode 768 bucket.
-        _row(TABLES, (5120, 8192), 385, 768, f"{_NATIVE_385}; {_TILE_768}"),
-        _row(LAUNCH, (5120, 8192), 769, 32768, _T5B),
-        # Indexer wq_b: main's 512 bucket with LDS scales; 128x64 at 513-768.
-        _row(LAUNCH, (4096, 1280), 257, 512, _SCALES_512),
-        _row(TABLES, (4096, 1280), 513, 768, _TILE_768),
-        _row(LAUNCH, (4096, 1280), 769, 32768, _T5B),
-        # Shared expert gate_up: 128x256 split 3 and split 2.
-        _row(TABLES, (4608, 5120), 385, 768, f"{_NATIVE_385}; {_TILE_768}"),
-        _row(LAUNCH, (4608, 5120), 769, 32768, _T5B),
-        # Shared expert down: the decode 512 bucket; 128x256 at 513-768.
-        _row(TABLES, (5120, 2304), 257, 768, f"{_DECODE_512}; {_TILE_768}"),
-        _row(LAUNCH, (5120, 2304), 769, 32768, _T5B),
-        # DSpark context_wkv: the decode 512 bucket; 128x64 split 2 at 513-640.
+        # wo_b: 128x256 split 4 and 3 at 288-512, the decode 768 bucket,
+        # 128x256 split 1 at 769-1,024.
+        _row(
+            TABLES,
+            (5120, 8192),
+            288,
+            1024,
+            f"{_NATIVE_385}; {_TILE_768}; {_WO_B}",
+        ),
+        _row(LAUNCH, (5120, 8192), 1025, 32768, _T5B),
+        # Indexer wq_b: main's 512 bucket with LDS scales at 426-512; 128x64
+        # at 513-1,024.
+        _row(LAUNCH, (4096, 1280), 426, 512, f"{_SCALES_512}; {_IDX_WQ_B_LOW}"),
+        _row(TABLES, (4096, 1280), 513, 1024, f"{_TILE_768}; {_IDX_WQ_B_HIGH}"),
+        _row(LAUNCH, (4096, 1280), 1025, 32768, _T5B),
+        # Shared expert gate_up: 128x256 split 4, 3 and 2; 128x128 and
+        # 128x256 split 1 at 769-1,024.
+        _row(
+            TABLES,
+            (4608, 5120),
+            288,
+            1024,
+            f"{_NATIVE_385}; {_TILE_768}; {_GATE_UP}",
+        ),
+        _row(LAUNCH, (4608, 5120), 1025, 32768, _T5B),
+        # Shared expert down: the decode 512 bucket; 128x256 at 513-1,024.
+        _row(
+            TABLES,
+            (5120, 2304),
+            257,
+            1024,
+            f"{_DECODE_512}; {_TILE_768}; {_DOWN}",
+        ),
+        _row(LAUNCH, (5120, 2304), 1025, 32768, _T5B),
+        # DSpark context_wkv: the decode 512 bucket; 128x64 split 2 at
+        # 513-640; the decode 1,024 bucket at 769-1,024.
         _row(TABLES, (1536, 5120), 257, 640, f"{_DECODE_512}; {_TILE_640}"),
-        _row(LAUNCH, (1536, 5120), 641, 32768, _T5B),
-        # Engram wkv: 128x256 split 1 at 513-640.
+        _row(LAUNCH, (1536, 5120), 641, 768, _T5B),
+        _row(TABLES, (1536, 5120), 769, 1024, _CONTEXT_HIGH),
+        _row(LAUNCH, (1536, 5120), 1025, 32768, _T5B),
+        # Engram wkv: 128x256 split 1 at 513-640 (1,024 rows main's).
         _row(LAUNCH, (25600, 6144), 426, 512, _T5B),
         _row(TABLES, (25600, 6144), 513, 640, _TILE_640),
-        _row(LAUNCH, (25600, 6144), 641, 32768, _T5B),
-        # DSpark main_proj: 128x256 split 3 at 385-512.
-        _row(TABLES, (5120, 15360), 385, 512, _NATIVE_385),
-        _row(LAUNCH, (5120, 15360), 513, 32768, _T5B),
+        _row(LAUNCH, (25600, 6144), 641, 1023, f"{_T5B}; {_ENGRAM_HIGH}"),
+        _row(LAUNCH, (25600, 6144), 1025, 32768, f"{_T5B}; {_ENGRAM_HIGH}"),
+        # DSpark main_proj: 128x256 split 4 and 3 at 288-512 (1,024 rows
+        # main's).
+        _row(TABLES, (5120, 15360), 288, 512, f"{_NATIVE_385}; {_MAIN_PROJ_LOW}"),
+        _row(LAUNCH, (5120, 15360), 513, 1023, f"{_T5B}; {_MAIN_PROJ_HIGH}"),
+        _row(LAUNCH, (5120, 15360), 1025, 32768, f"{_T5B}; {_MAIN_PROJ_HIGH}"),
     ),
 )
 

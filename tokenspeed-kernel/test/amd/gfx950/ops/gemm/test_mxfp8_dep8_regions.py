@@ -39,18 +39,39 @@ TABLES, LAUNCH = dep8_regions.TABLES, dep8_regions.LAUNCH
 # The served decode rows a rank (C=1,024 p10 / p50 / p90) and the largest
 # prompt-carrying step (r2-kref's timed rows).
 SERVED_ROWS = (426, 492, 570, 32768)
-# (N, K) -> the rows (inside 1-32,768) main keeps by default, the spec's
-# "rows left to main" below the region (r3-rw-spec PR 5').
+# (N, K) -> the rows (inside 1-32,768) main keeps by default: the spec's
+# "rows left to main" below the region (r3-rw-spec PR 5'), moved to the edge
+# rows r3-gputests E3 timed faster (288 rows) or not faster (idx_wq_b's
+# 288-384), and the rows E3 left unresolved inside it (wq_a_wkv's 384,
+# Engram wkv's and DSpark main_proj's 1,024).
 MAIN_SPANS = {
-    (1792, 5120): [Span(1, 256)],
-    (32768, 1280): [Span(1, 425)],
-    (5120, 8192): [Span(1, 384)],
-    (4096, 1280): [Span(1, 256)],
-    (4608, 5120): [Span(1, 384)],
+    (1792, 5120): [Span(1, 256), Span(384, 384)],
+    (32768, 1280): [Span(1, 287)],
+    (5120, 8192): [Span(1, 287)],
+    (4096, 1280): [Span(1, 425)],
+    (4608, 5120): [Span(1, 287)],
     (5120, 2304): [Span(1, 256)],
     (1536, 5120): [Span(1, 256)],
-    (25600, 6144): [Span(1, 425)],
-    (5120, 15360): [Span(1, 384)],
+    (25600, 6144): [Span(1, 425), Span(1024, 1024)],
+    (5120, 15360): [Span(1, 287), Span(1024, 1024)],
+}
+# r3-gputests E3's edge rows by (N, K): the implementation the table runs at
+# each with nothing set (main's where the port was unresolved).
+E3_EDGES = {
+    (1792, 5120): {288: LAUNCH, 336: LAUNCH, 384: MAIN}
+    | {800: TABLES, 960: TABLES, 1024: TABLES},
+    (32768, 1280): {288: LAUNCH, 336: LAUNCH, 384: LAUNCH}
+    | {800: LAUNCH, 960: LAUNCH, 1024: LAUNCH},
+    (5120, 8192): dict.fromkeys((288, 336, 384, 800, 960, 1024), TABLES),
+    (4096, 1280): {288: MAIN, 336: MAIN, 384: MAIN}
+    | {800: TABLES, 960: TABLES, 1024: TABLES},
+    (4608, 5120): dict.fromkeys((288, 336, 384, 800, 960, 1024), TABLES),
+    (5120, 2304): dict.fromkeys((288, 336, 384, 800, 960, 1024), TABLES),
+    (1536, 5120): dict.fromkeys((288, 336, 384, 800, 960, 1024), TABLES),
+    (25600, 6144): {288: MAIN, 336: MAIN, 384: MAIN}
+    | {800: LAUNCH, 960: LAUNCH, 1024: MAIN},
+    (5120, 15360): {288: TABLES, 336: TABLES, 384: TABLES}
+    | {800: LAUNCH, 960: LAUNCH, 1024: MAIN},
 }
 
 
@@ -109,6 +130,15 @@ def test_outside_spans_are_the_rows_left_to_main(shape):
     assert dep8_regions.resolve(*shape, 32769) == MAIN
 
 
+@pytest.mark.parametrize("shape", sorted(E3_EDGES))
+def test_e3_edge_rows_run_what_was_measured_faster(shape):
+    """At r3-gputests E3's edge rows the table runs the port where it was
+    faster beyond the repetitions' spread and main's where it was not."""
+    assert {
+        rows: dep8_regions.resolve(*shape, rows) for rows in E3_EDGES[shape]
+    } == E3_EDGES[shape]
+
+
 @pytest.mark.parametrize("shape", sorted(MAIN_SPANS))
 def test_served_rows_are_inside(shape):
     for rows in SERVED_ROWS:
@@ -123,8 +153,8 @@ def test_served_rows_are_inside(shape):
 def test_tables_rows_hold_an_entry_at_every_row(row):
     """A TABLES row runs a DEP8 entry at each of its rows: a decode bucket of
     dep8_regions.DEP8_DECODE_CONFIGS or a large-tile range. (A LAUNCH row runs
-    main's tile; the entries it covers, 769-1,024 rows and context_wkv's
-    641-768, run under "1" only.)"""
+    main's tile; the entries it covers, context_wkv's 641-768, run under "1"
+    only.)"""
     buckets = (16, 32, 64, 128, 256, 512, 768, 1024)
     decode = dep8_regions.DEP8_DECODE_CONFIGS.get(row.shape, {})
     native = dep8_regions.DEP8_NATIVE_CONFIGS.get(row.shape, ())
@@ -168,8 +198,8 @@ def test_resolve_reads_the_switch_once(monkeypatch):
     assert not dep8_regions.uses_launch_options(5120, 8192, 600)
     monkeypatch.setattr(dep8_regions, "FORCED", None)
     assert dep8_regions.uses_tables(5120, 8192, 600)
-    assert dep8_regions.uses_launch_options(5120, 8192, 900)
-    assert not dep8_regions.uses_tables(5120, 8192, 900)
+    assert dep8_regions.uses_launch_options(5120, 8192, 1100)
+    assert not dep8_regions.uses_tables(5120, 8192, 1100)
 
 
 def test_cli_lists_the_rows_and_probes(capsys):
