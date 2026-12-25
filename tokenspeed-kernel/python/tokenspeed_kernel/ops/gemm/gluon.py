@@ -22,8 +22,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel.ops.activation.triton import silu_and_mul
 from tokenspeed_kernel.ops.gemm import (
@@ -58,22 +56,6 @@ from tokenspeed_kernel.signature import (
     tensor_format,
 )
 from tokenspeed_kernel.workspace import add_state_region_setter, zeroed_state
-
-DSV41_WO_A_FP8_ENV = "TOKENSPEED_DSV41_WO_A_FP8"
-
-
-def dsv41_wo_a_fp8_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_WO_A_FP8=1`` (off unless set to "1"; read
-    when a row count's selection is first made: the registry caches it) offers DeepSeek V4.1's
-    eight-group wo_a (attention TP 1, DEP8) to the gfx950 grouped MXFP8
-    quantizing decode GEMM (``grouped_mxfp8_projection_fp8``). On, the model's
-    CDNA4 decode then takes its MXFP8 path at eight groups as it does at TP4's
-    two: the attention returns group-32 E4M3 codes and one grouped launch
-    writes wo_b's group-32 input (the DEP8 C=1024 campaign's T2 at decode
-    rows). Off, eight groups keep the BF16 bmm and its quantize.
-    """
-    return os.environ.get(DSV41_WO_A_FP8_ENV) == "1"
-
 
 platform = current_platform()
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -852,8 +834,6 @@ if platform.is_amd:
         return _grouped_decode_impl(x, weight, counters=counters, quantize=True)
 
     def _supports_grouped_mxfp8_quant_problem(m: int, batch: int, n: int, k: int):
-        if batch == 8 and not dsv41_wo_a_fp8_enabled():
-            return False
         return _supports_grouped_mxfp8_quant(m, batch, n, k)
 
     @register_kernel(
@@ -872,9 +852,8 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            # Shapes with configs: V4.1 wo_a at TP4 (two groups) and, under
-            # TOKENSPEED_DSV41_WO_A_FP8, at attention TP 1 (eight groups).
-            "batch": frozenset({2, 8}),
+            # Shapes with measured configs (V4.1 wo_a TP4).
+            "batch": frozenset({2}),
             "n": frozenset({1024}),
             "k": frozenset({4096}),
             "problem_filter": frozenset(

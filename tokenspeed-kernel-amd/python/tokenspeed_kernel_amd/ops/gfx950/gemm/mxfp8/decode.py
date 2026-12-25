@@ -2289,18 +2289,6 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
 # Grouped quantizing-epilogue configs keyed by (groups, N, K), then M bucket;
 # the weight is read preshuffled. Swept on MI355X under graph replay with cold
 # weights (DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups).
-#
-# (8, 1024, 4096) is DeepSeek V4.1's wo_a at attention TP 1 (DEP8): eight
-# 1024 x 4096 groups. Its tiles are the DEP8 C=1024 campaign's grouped wo_a
-# table (T2) as it served the preshuffled weight: the one-wave-row 64 x 128 x
-# 256 tile at the 512 and 768 buckets, elsewhere the tiles taken from
-# amd_kernels' mxfp8_grouped_g8_n1024_k4096 row windows. Not yet swept on this
-# kernel. Its DEP8 decode rows (graph rows x 6, 426-570 a rank at C=1024) reach
-# past MAX_M, so this shape alone also keys the 768 and 1,024 buckets
-# (GROUPED_QUANT_M_BUCKETS); every other kernel keeps MAX_M. The registration
-# offers the eight-group shape only under TOKENSPEED_DSV41_WO_A_FP8
-# (tokenspeed_kernel.ops.gemm.gluon).
-GROUPED_QUANT_M_BUCKETS = DECODE_M_BUCKETS + (768, 1024)
 _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
     (2, 1024, 4096): {
         16: (16, 32, 256, 1, 1, 4, 2, 8),
@@ -2310,23 +2298,13 @@ _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = 
         256: (32, 64, 512, 1, 4, 4, 1, 8),
         512: (32, 64, 512, 1, 4, 3, 1, 8),
     },
-    (8, 1024, 4096): {
-        16: (16, 32, 256, 1, 2, 5, 1, 8),
-        32: (32, 32, 256, 1, 2, 5, 1, 8),
-        64: (64, 32, 128, 4, 1, 5, 1, 8),
-        128: (64, 64, 256, 2, 2, 3, 1, 8),
-        256: (64, 128, 256, 1, 4, 3, 1, 8),
-        512: (64, 128, 256, 1, 4, 3, 1, 8),
-        768: (64, 128, 256, 1, 4, 3, 1, 8),
-        1024: (128, 256, 128, 1, 4, 3, 1, 8),
-    },
 }
 
 
 def _choose_grouped_quant_config(M: int, G: int, N: int, K: int) -> _Config | None:
-    if not 1 <= M <= GROUPED_QUANT_M_BUCKETS[-1]:
+    if not 1 <= M <= MAX_M:
         return None
-    bucket = next(bound for bound in GROUPED_QUANT_M_BUCKETS if M <= bound)
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
     return _GROUPED_QUANT_DECODE_CONFIGS.get((G, N, K), {}).get(bucket)
 
 
