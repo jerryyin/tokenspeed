@@ -20,8 +20,8 @@
 
 """Compile the gfx950 UE8M0 MXFP8 large-tile GEMM's tiles without a GPU.
 
-Each tile is installed for one row count as a _NATIVE_TUNED_CONFIGS entry and
-the launcher runs with its kernel launch replaced by ``warmup`` (compile only)
+Each tile is installed for one row count as a _NATIVE_TUNED_CONFIGS entry (with
+the DEP8 tables forced, TOKENSPEED_DSV41_MXFP8_DEP8=1) and the launcher runs with its kernel launch replaced by ``warmup`` (compile only)
 on CPU tensors the device check sees as device tensors. The smaller tiles are
 the GPU test's (test_gluon_mxfp8_gfx950.py), at its shapes.
 """
@@ -38,6 +38,9 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+dep8_regions = importlib.import_module(
+    "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions"
+)
 
 
 class _DeviceTensor(torch.Tensor):
@@ -75,6 +78,8 @@ def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
         "growing_stream_scratch",
         lambda key, numel, dtype, device: torch.empty((numel,), dtype=dtype),
     )
+    # The entry applies where the DEP8 tables run: everywhere under "1".
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     monkeypatch.setitem(
         mm._NATIVE_TUNED_CONFIGS,
         (n, k),

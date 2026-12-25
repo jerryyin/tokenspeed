@@ -42,7 +42,11 @@ from tokenspeed_kernel.ops.quantization import (  # noqa: E402
 )
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
 from tokenspeed_kernel_amd._triton import triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import (  # noqa: E402
+    decode,
+    dep8_regions,
+    mm,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950,
     gluon_mm_mxfp8_decode_gfx950,
@@ -473,11 +477,18 @@ def _inside(bucket: int) -> int:
     return max(bucket * 3 // 4, below + 1)
 
 
-# The DEP8 tables (TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1) hold every tuned
-# config of the default table and the DEP8 buckets.
+# The DEP8 tables (TOKENSPEED_DSV41_MXFP8_DEP8=1) hold every tuned config of
+# main's table and the DEP8 buckets over it.
+_DEP8_DECODE_CONFIGS = {
+    shape: {
+        **decode._DECODE_CONFIGS.get(shape, {}),
+        **dep8_regions.DEP8_DECODE_CONFIGS.get(shape, {}),
+    }
+    for shape in {**decode._DECODE_CONFIGS, **dep8_regions.DEP8_DECODE_CONFIGS}
+}
 _TUNED_CASES = [
     (_inside(bucket), n, k)
-    for (n, k), buckets in decode._DSV41_DEP8_DECODE_CONFIGS.items()
+    for (n, k), buckets in _DEP8_DECODE_CONFIGS.items()
     for bucket in buckets
 ]
 
@@ -485,9 +496,9 @@ _TUNED_CASES = [
 @pytest.fixture
 def ported_switches_on(monkeypatch):
     """The ported decode changes in force, as the final build served them:
-    TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1, TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1
-    and TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8 (all off by default)."""
-    monkeypatch.setattr(decode, "_DECODE_CONFIGS", decode._DSV41_DEP8_DECODE_CONFIGS)
+    TOKENSPEED_DSV41_MXFP8_DEP8=1, TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1 and
+    TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8."""
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
     monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
 
@@ -559,8 +570,8 @@ _CHUNK_CASES = [
 ] + [
     # chunk None: the rule decides (a tuned config the rule gives no chunk
     # skips).
-    (m, n, k, decode._DSV41_DEP8_DECODE_CONFIGS[(n, k)][bucket], None)
-    for (n, k), buckets in decode._DSV41_DEP8_DECODE_CONFIGS.items()
+    (m, n, k, _DEP8_DECODE_CONFIGS[(n, k)][bucket], None)
+    for (n, k), buckets in _DEP8_DECODE_CONFIGS.items()
     for bucket in buckets
     for m in (_inside(bucket),)
 ]

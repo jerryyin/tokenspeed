@@ -42,6 +42,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
 cdna4 = gl.amd.cdna4
@@ -1748,7 +1749,8 @@ def _launch(
 # Tile configuration: (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
 # NUM_BUFFERS, SPLIT_K, NUM_XCDS). A call uses the config of the smallest M
 # bucket covering its M, so M stays a runtime argument within a bucket.
-# Buckets above 256 rows serve only the shapes that list them.
+# Buckets above 256 rows serve only the shapes that list them (above 512,
+# only dep8_regions.DEP8_DECODE_CONFIGS does).
 DECODE_M_BUCKETS = (16, 32, 64, 128, 256, 512, 768, 1024)
 MAX_M = DECODE_M_BUCKETS[-1]
 _Config = tuple[int, int, int, int, int, int, int, int]
@@ -1800,9 +1802,6 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         128: (64, 32, 256, 2, 1, 6, 2, 8),
         256: (128, 32, 128, 2, 1, 4, 2, 8),
         512: (128, 64, 256, 2, 1, 2, 2, 8),
-        # DSV41_DEP8_DECODE_BUCKETS (wq_a_wkv at DEP8, scale chunks).
-        768: (128, 64, 128, 2, 2, 4, 1, 8),
-        1024: (128, 64, 128, 2, 2, 4, 1, 8),
     },
     (4096, 1280): {
         16: (16, 16, 256, 1, 1, 6, 1, 8),
@@ -1812,24 +1811,13 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         256: (64, 64, 256, 2, 2, 4, 1, 8),
         512: (128, 64, 256, 4, 1, 3, 1, 8),
     },
-    # DEP8 shared expert down (DSV41_DEP8_DECODE_BUCKETS, below): only the
-    # 512 bucket; up to 256 rows the heuristic configs as before.
-    (5120, 2304): {
-        512: (128, 64, 128, 2, 1, 3, 1, 8),
-    },
     (1536, 5120): {
         16: (16, 32, 256, 1, 1, 6, 4, 8),
         32: (32, 32, 256, 1, 1, 4, 5, 8),
         64: (32, 32, 256, 1, 2, 3, 5, 8),
         128: (64, 32, 256, 2, 1, 3, 5, 8),
         256: (32, 64, 128, 1, 1, 4, 2, 8),
-        # DSV41_DEP8_DECODE_BUCKETS (DSpark context_wkv at DEP8).
-        512: (128, 64, 256, 2, 1, 3, 2, 8),
-        1024: (128, 64, 128, 2, 2, 4, 1, 8),
-    },
-    # DSV41_DEP8_DECODE_BUCKETS: wo_b at DEP8, 513-768 rows only.
-    (5120, 8192): {
-        768: (128, 128, 128, 2, 4, 4, 1, 8),
+        512: (32, 64, 128, 1, 1, 3, 2, 8),
     },
     (25600, 6144): {
         16: (16, 64, 256, 1, 2, 2, 1, 8),
@@ -1843,78 +1831,10 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     },
 }
 
-# DSV41_DEP8_DECODE_BUCKETS: the 512 bucket of the shared expert down
-# (5120, 2304) and of the DSpark context_wkv (1536, 5120: a 128x64x256 tile
-# on two waves, split 2, with its scales staged through LDS; the decode-tile
-# sweep, gfx950-dsv41-dep8-decode-tiles.json, found it faster than the
-# 32x64x128 one-wave tile at every row of the bucket in two leases), for
-# DeepSeek V4.1 Flash at DEP8, whose decode pass pads its
-# rows to 257-1,024 (mostly 513-768). Swept with the UE8M0 large-tile
-# alternatives on MI355X under HIP graph replay after the benchmark's 256 MiB
-# cache clear; it is faster than the large-tile kernel (and its smaller tiles,
-# mm._NATIVE_TUNED_CONFIGS) at every row measured in its bucket. The indexer
-# wq_b's 768 and 1,024 buckets gave way to the large-tile kernel's 128x64
-# tile (mm._NATIVE_TUNED_CONFIGS), faster at every row of both buckets.
-# With the UE8M0 scales copied in chunks of K tiles (SCALE_CHUNK) the same
-# sweep picked (decode_floor.py --gemm-pick: faster than the served
-# large-tile kernel at every row of the bucket, disjoint repetitions, by at
-# least 0.5 us) wq_a_wkv's 768 and 1,024 buckets and DSpark context_wkv's
-# 1,024 bucket on a 128x64x128 tile of 2x2 waves, and wo_b's 768 bucket on
-# a 128x128x128 tile of 2x4 waves (dsv41-mi355-dep8-token-time r3-mxfp8).
-
-# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES (read once at import): "1" keeps the
-# DeepSeek V4.1 DEP8 tables (the DSV41_DEP8 entries above and
-# mm._NATIVE_TUNED_CONFIGS); unset or "0", the default on this branch, drops
-# them, so the decode kernel and the large-tile kernel select as main does:
-# the entries the DSV41_DEP8_DECODE_BUCKETS added go, DSpark context_wkv's
-# 512 bucket keeps its one-wave 32x64x128 tile, and the large-tile kernel
-# runs the 256x256 tile with the cost model's splits at every row. The
-# tables with the DEP8 entries stay importable as _DSV41_DEP8_DECODE_CONFIGS
-# (and mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS) for the tests and benchmarks.
-DSV41_MXFP8_DEP8_TABLES_ENV = "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
-
-
-def dsv41_mxfp8_dep8_tables_from_env(environ=os.environ) -> bool:
-    """Whether the DeepSeek V4.1 DEP8 MXFP8 tables are on
-    (``TOKENSPEED_DSV41_MXFP8_DEP8_TABLES``; off unless "1")."""
-    return environ.get(DSV41_MXFP8_DEP8_TABLES_ENV, "0") == "1"
-
-
-DSV41_MXFP8_DEP8_TABLES = dsv41_mxfp8_dep8_tables_from_env()
-
-# Each DSV41_DEP8_DECODE_BUCKETS entry of _DECODE_CONFIGS and the config its
-# bucket held before it (None: the bucket had no entry).
-_DSV41_DEP8_DECODE_PRIOR: dict[tuple[int, int], dict[int, _Config | None]] = {
-    (1792, 5120): {768: None, 1024: None},
-    (5120, 2304): {512: None},
-    (1536, 5120): {512: (32, 64, 128, 1, 1, 3, 2, 8), 1024: None},
-    (5120, 8192): {768: None},
-}
-
-
-def _without_dsv41_dep8_decode_buckets(
-    configs: dict[tuple[int, int], dict[int, _Config]],
-) -> dict[tuple[int, int], dict[int, _Config]]:
-    """``configs`` with each DSV41_DEP8_DECODE_BUCKETS entry replaced by the
-    config before it, or removed (and a shape left with no bucket removed)."""
-    table = {shape: dict(buckets) for shape, buckets in configs.items()}
-    for shape, prior in _DSV41_DEP8_DECODE_PRIOR.items():
-        buckets = table.get(shape, {})
-        for bucket, config in prior.items():
-            if config is None:
-                buckets.pop(bucket, None)
-            else:
-                buckets[bucket] = config
-        if buckets:
-            table[shape] = buckets
-        else:
-            table.pop(shape, None)
-    return table
-
-
-_DSV41_DEP8_DECODE_CONFIGS = _DECODE_CONFIGS
-if not DSV41_MXFP8_DEP8_TABLES:
-    _DECODE_CONFIGS = _without_dsv41_dep8_decode_buckets(_DECODE_CONFIGS)
+# DeepSeek V4.1 DEP8's decode buckets above 256 rows (the shared expert down,
+# DSpark context_wkv, wq_a_wkv, wo_b) are dep8_regions.DEP8_DECODE_CONFIGS,
+# laid over this table where dep8_regions.DEP8_MXFP8_REGIONS runs its tables
+# (_tuned_decode_configs).
 
 # The FP32 block-scale contract's own sweeps, which take precedence for it:
 # GLM-5.3 q_b / wq_b / o_proj at TP8 and TP4 on MI355X under graph replay
@@ -2017,11 +1937,22 @@ def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
     ) in _PRESHUFFLED_SWIGLU_DECODE_CONFIGS
 
 
+def _tuned_decode_configs(M: int, N: int, K: int) -> dict[int, _Config]:
+    """The tuned configs by M bucket of an ``[M, K] x [N, K]`` launch:
+    ``_DECODE_CONFIGS``' and, where ``dep8_regions`` runs the DEP8 tables at
+    these rows (``TOKENSPEED_DSV41_MXFP8_DEP8``), its buckets over them."""
+    table = _DECODE_CONFIGS.get((N, K), {})
+    dep8 = dep8_regions.DEP8_DECODE_CONFIGS.get((N, K))
+    if dep8 and dep8_regions.uses_tables(N, K, M):
+        return {**table, **dep8}
+    return table
+
+
 def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
     tuned = (_FP32_DECODE_CONFIGS if fp32_scales else {}).get((N, K), {}).get(bucket)
     if tuned is None:
-        tuned = _DECODE_CONFIGS.get((N, K), {}).get(bucket)
+        tuned = _tuned_decode_configs(M, N, K).get(bucket)
     if tuned is not None:
         return tuned
     return _heuristic_config(M, N, K, bucket)
@@ -2051,14 +1982,14 @@ def supports_gluon_mm_mxfp8_decode_gfx950(m: int, n: int, k: int) -> bool:
     """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem.
 
     Up to 256 rows every shape; above, only an ``(n, k)`` with a tuned config
-    for the bucket covering ``m``.
+    for the bucket covering ``m`` (``_tuned_decode_configs``).
     """
     return (
         1 <= m <= MAX_M
         and (
             m <= 256
             or next(bound for bound in DECODE_M_BUCKETS if m <= bound)
-            in _DECODE_CONFIGS.get((n, k), {})
+            in _tuned_decode_configs(m, n, k)
         )
         and n >= 16
         and k >= 128

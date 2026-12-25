@@ -345,7 +345,9 @@ def test_dep8_port_switches_are_this_trees_switches() -> None:
         Path(__file__).parents[2].parent
         / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8"
     )
-    source = (mxfp8 / "decode.py").read_text() + (mxfp8 / "mm.py").read_text()
+    source = "".join(
+        (mxfp8 / name).read_text() for name in ("decode.py", "mm.py", "dep8_regions.py")
+    )
     switches = maker.PORT_SWITCHES["dense-gemm"]
     assert len(switches) == 5
     for switch in switches:

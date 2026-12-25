@@ -34,23 +34,33 @@ if not is_cdna4():
 
 decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
 mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+dep8_regions = importlib.import_module(
+    "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions"
+)
 
 
 @pytest.fixture
-def dep8_tables(monkeypatch):
-    """The DeepSeek V4.1 DEP8 tables in force, as
-    TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 loads them (off by default)."""
-    monkeypatch.setattr(decode, "_DECODE_CONFIGS", decode._DSV41_DEP8_DECODE_CONFIGS)
-    monkeypatch.setattr(
-        mm, "_NATIVE_TUNED_CONFIGS", mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS
-    )
+def forced(monkeypatch):
+    """Set the DEP8 tables' forcing switch as TOKENSPEED_DSV41_MXFP8_DEP8 does
+    at import: None (unset, the regions), True ("1") or False ("0")."""
+
+    def force(value):
+        monkeypatch.setattr(dep8_regions, "FORCED", value)
+
+    return force
 
 
-def test_decode_rows_above_256_need_their_bucket(monkeypatch):
+@pytest.fixture
+def dep8_tables(forced):
+    """The DeepSeek V4.1 DEP8 tables at every row, as
+    TOKENSPEED_DSV41_MXFP8_DEP8=1 forces them."""
+    forced(True)
+
+
+def test_decode_rows_above_256_need_their_bucket(monkeypatch, forced):
+    forced(False)
     shape = (1792, 5120)
     configs = dict(decode._DECODE_CONFIGS[shape])
-    configs.pop(768, None)
-    configs.pop(1024, None)
     monkeypatch.setitem(decode._DECODE_CONFIGS, shape, configs)
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, *shape)
     assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, *shape)
@@ -72,7 +82,7 @@ def test_native_large_tile_defaults_to_256_tiles_and_the_cost_model(monkeypatch)
         )
 
 
-def test_native_override_applies_inside_its_rows_only(monkeypatch):
+def test_native_override_applies_inside_its_rows_only(monkeypatch, dep8_tables):
     override = mm._NativeLaunchConfig(128, 256, 2)
     monkeypatch.setattr(
         mm, "_NATIVE_TUNED_CONFIGS", {(5120, 8192): ((513, 768, override),)}
@@ -83,7 +93,7 @@ def test_native_override_applies_inside_its_rows_only(monkeypatch):
     assert mm._native_launch_config(600, 5120, 2304).block_m == 256
 
 
-def test_native_tiles_below_256_columns_and_their_waves(monkeypatch):
+def test_native_tiles_below_256_columns_and_their_waves(monkeypatch, dep8_tables):
     sides = (32, 64, 128, 256)
     supported = {
         (bm, bn) for bm in sides for bn in sides if mm.supports_native_tile(bm, bn)
@@ -231,8 +241,8 @@ def test_dsv41_dep8_rows_outside_257_to_1024_keep_the_old_configs(dep8_tables):
         for first, last, config in ranges:
             assert 257 <= first <= last <= 1024
             assert mm.supports_native_tile(config.block_m, config.block_n)
-    assert set(decode._DECODE_CONFIGS[(5120, 2304)]) == {512}
-    assert max(decode._DECODE_CONFIGS[(4096, 1280)]) == 512
+    assert set(decode._tuned_decode_configs(512, 5120, 2304)) == {512}
+    assert max(decode._tuned_decode_configs(512, 4096, 1280)) == 512
     assert decode._choose_config(200, 5120, 2304, False) == decode._heuristic_config(
         200, 5120, 2304, 256
     )
@@ -255,8 +265,8 @@ def test_dsv41_dep8_shared_down_keeps_few_workgroups_beside_petit(dep8_tables):
 
 # The decode table of TokenSpeed b6949c1e (before the DEP8 tables) at the DEP8
 # shapes it lists; wq_b, wo_b and the shared expert's gate_up and down had no
-# entry. main (2e9b2d76) holds the same entries at these shapes.
-# TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0 restores it.
+# entry. main (2e9b2d76) holds the same entries at these shapes, and so does
+# decode._DECODE_CONFIGS (TOKENSPEED_DSV41_MXFP8_DEP8=0 selects from it alone).
 _B6949C1E_DECODE_CONFIGS = {
     (1792, 5120): {
         16: (16, 16, 256, 1, 1, 4, 4, 8),
@@ -326,41 +336,29 @@ _MAIN_DECODE_SHAPES = {
 }
 
 
-def test_dsv41_dep8_tables_switch_reads_the_environment():
-    """TOKENSPEED_DSV41_MXFP8_DEP8_TABLES: off (main's tables) unless "1", read
-    once at import by decode.py, whose flag mm.py takes; on, the tables are
-    the DEP8 ones the tests above pin (_DSV41_DEP8_*, importable either way)."""
-    env = decode.DSV41_MXFP8_DEP8_TABLES_ENV
-    assert env == "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES"
-    assert not decode.dsv41_mxfp8_dep8_tables_from_env({})
-    assert decode.dsv41_mxfp8_dep8_tables_from_env({env: "1"})
-    assert not decode.dsv41_mxfp8_dep8_tables_from_env({env: "0"})
-    assert decode.DSV41_MXFP8_DEP8_TABLES == decode.dsv41_mxfp8_dep8_tables_from_env()
-    assert mm.DSV41_MXFP8_DEP8_TABLES is decode.DSV41_MXFP8_DEP8_TABLES
-    dep8 = decode._DSV41_DEP8_DECODE_CONFIGS
+def test_decode_table_is_mains_and_the_dep8_entries_are_the_regions():
+    """decode._DECODE_CONFIGS is main's table; the DEP8 buckets and large-tile
+    ranges live in dep8_regions (the entries the tests above pin), read
+    through its table (TOKENSPEED_DSV41_MXFP8_DEP8, read once at import)."""
+    assert set(decode._DECODE_CONFIGS) == _MAIN_DECODE_SHAPES
+    for shape, buckets in _B6949C1E_DECODE_CONFIGS.items():
+        assert decode._DECODE_CONFIGS[shape] == buckets
+    dep8 = dep8_regions.DEP8_DECODE_CONFIGS
     assert dep8[(1792, 5120)][768] == _DECODE_2X2_128X64
     assert dep8[(1536, 5120)][512] == _CONTEXT_DECODE_512
     assert dep8[(5120, 2304)] == {512: _DOWN_DECODE_512}
     assert dep8[(5120, 8192)] == {768: _WO_B_DECODE_768}
-    assert len(mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS) == 8
-    if decode.DSV41_MXFP8_DEP8_TABLES:
-        assert decode._DECODE_CONFIGS is dep8
-        assert mm._NATIVE_TUNED_CONFIGS is mm._DSV41_DEP8_NATIVE_TUNED_CONFIGS
-    else:
-        assert decode._DECODE_CONFIGS == decode._without_dsv41_dep8_decode_buckets(dep8)
-        assert set(decode._DECODE_CONFIGS) == _MAIN_DECODE_SHAPES
-        assert mm._NATIVE_TUNED_CONFIGS == {}
+    assert len(dep8_regions.DEP8_NATIVE_CONFIGS) == 8
+    assert mm._NATIVE_TUNED_CONFIGS.keys() == dep8_regions.DEP8_NATIVE_CONFIGS.keys()
+    assert dep8_regions.FORCED == dep8_regions.DEP8_MXFP8_REGIONS.forced()
 
 
-def test_dsv41_dep8_tables_off_keep_mains_other_decode_selections(monkeypatch):
-    """With the tables off the 768 and 1,024 buckets serve nothing: above 512
-    rows main's preshuffled (#4688), SwiGLU (#4578) and grouped (#4815)
-    selections find no config, as main's (whose buckets stop at 512) did."""
-    monkeypatch.setattr(
-        decode,
-        "_DECODE_CONFIGS",
-        decode._without_dsv41_dep8_decode_buckets(decode._DSV41_DEP8_DECODE_CONFIGS),
-    )
+def test_dsv41_dep8_tables_off_keep_mains_other_decode_selections(forced):
+    """With the tables forced off the 768 and 1,024 buckets serve nothing:
+    above 512 rows main's preshuffled (#4688), SwiGLU (#4578) and grouped
+    (#4815) selections find no config, as main's (whose buckets stop at 512)
+    did."""
+    forced(False)
     for m in range(513, 1100):
         for n, k in decode._PRESHUFFLED_DECODE_CONFIGS:
             assert decode._choose_preshuffled_config(m, n, k) is None
@@ -371,30 +369,34 @@ def test_dsv41_dep8_tables_off_keep_mains_other_decode_selections(monkeypatch):
         )
 
 
-def test_dsv41_dep8_tables_off_select_as_before_them(monkeypatch):
-    """With the tables off (TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=0's tables) the
-    decode table equals b6949c1e's at the DEP8 shapes and is unchanged at
-    every other, and the kernel, decode config and large tile at 1-1,099 rows
-    of each DEP8 shape are b6949c1e's."""
-    default = decode._DECODE_CONFIGS
-    monkeypatch.setattr(
-        decode,
-        "_DECODE_CONFIGS",
-        decode._without_dsv41_dep8_decode_buckets(default),
-    )
-    monkeypatch.setattr(mm, "_NATIVE_TUNED_CONFIGS", {})
-    for shape, buckets in default.items():
-        if shape not in decode._DSV41_DEP8_DECODE_PRIOR:
-            assert decode._DECODE_CONFIGS[shape] == buckets
+def test_dsv41_dep8_tables_off_select_as_before_them(forced):
+    """TOKENSPEED_DSV41_MXFP8_DEP8=0: the kernel, decode config and large tile
+    at 1-1,099 rows of each DEP8 shape are b6949c1e's (main's)."""
+    forced(False)
     for name, (n, k) in _DSV41_DEP8.items():
-        assert decode._DECODE_CONFIGS.get((n, k)) == _B6949C1E_DECODE_CONFIGS.get(
-            (n, k)
-        ), name
         for m in range(1, 1100):
             assert _selection(m, n, k) == _b6949c1e_selection(m, n, k), (name, m)
-    assert decode._without_dsv41_dep8_decode_buckets(decode._DECODE_CONFIGS) == (
-        decode._DECODE_CONFIGS
-    )
+
+
+def test_dsv41_dep8_regions_select_the_tables_inside_and_main_outside(forced):
+    """Unset: at every row of 1-1,099 of each DEP8 shape the selection is the
+    forced tables' where dep8_regions runs them (TABLES) and main's
+    (b6949c1e's) elsewhere, the LAUNCH rows (main's tile with the launch
+    options) and the rows no region covers."""
+    selections = {}
+    for value in (None, True):
+        forced(value)
+        selections[value] = {
+            (n, k, m): _selection(m, n, k)
+            for n, k in _DSV41_DEP8.values()
+            for m in range(1, 1100)
+        }
+    forced(None)
+    for (n, k, m), actual in selections[None].items():
+        if dep8_regions.resolve(n, k, m) == dep8_regions.TABLES:
+            assert actual == selections[True][(n, k, m)], (n, k, m)
+        else:
+            assert actual == _b6949c1e_selection(m, n, k), (n, k, m)
 
 
 def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
