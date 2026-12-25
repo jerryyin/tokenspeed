@@ -177,7 +177,7 @@ def MegaMoe(
     launched (no collective) and ``out`` is left unwritten.
     ``logical_inter_dim`` (0: the weights' width) is the model's intermediate
     width when the weights are zero-padded past it; calls that
-    TOKENSPEED_PETIT_LOGICAL_INTER covers compute only that width.
+    Petit's decode modes cover compute only that width.
     """
     info = LookupSolution(heap, solution_id)
     device = heap.device_index

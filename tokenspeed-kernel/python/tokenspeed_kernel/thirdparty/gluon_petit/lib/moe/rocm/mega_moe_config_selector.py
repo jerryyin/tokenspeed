@@ -259,7 +259,7 @@ class MegaMoEStreamWeightsConfig(DeviceTemplate):
 
 class MegaMoEComputeInterConfig(DeviceTemplate):
     """Stage one and two computing only an expert's first kComputeInterDim
-    intermediate columns (opt-in, decode: TOKENSPEED_PETIT_LOGICAL_INTER).
+    intermediate columns (Petit's decode modes).
 
     A model whose logical intermediate width is below the registered
     kInterDim (DeepSeek V4.1 Flash: 2,304 of 2,560) has its weights padded
