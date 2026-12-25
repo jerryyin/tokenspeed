@@ -453,7 +453,7 @@ class MegaMoeConfig:
         # stage-1 kernel.
         if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
             tile += "/f12"
-            # TOKENSPEED_PETIT_STAGE2_SHARE_W2: the fused launch's own stage-1
+            # PR 6's shared W2 tickets: the fused launch's own stage-1
             # kernel, whose stage-two tickets share W2 across two blocks.
             if ops.mega_moe_stage2_share_w2(solution_id, num_tokens):
                 tile += "/w2"

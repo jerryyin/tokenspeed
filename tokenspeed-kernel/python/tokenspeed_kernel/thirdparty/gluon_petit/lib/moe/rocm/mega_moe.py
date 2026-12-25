@@ -144,24 +144,60 @@ PETIT_DECODE_REGIONS = RegionTable(
 kDecodeModesForced = PETIT_DECODE_REGIONS.forced()
 
 
-def _stage2_share_w2_max_tokens() -> int:
-    """``TOKENSPEED_PETIT_STAGE2_SHARE_W2=N`` (read once at import): calls of
-    at most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
-    into an eight-wave stage-1 launch take two adjacent 32-row blocks of one
-    expert (one 64-row stage-1 tile's rows) by two W2 tiles a ticket and load
-    each W2 K stage once for both blocks, so an expert's W2 tiles are
-    streamed once per 64 of its rows instead of once per 32, as vLLM's fused
-    EP kernel's 64- and 128-row GEMM2 blocks stream them once per block. An
-    expert's last single block runs the one-block ticket. Outputs are
-    bit-identical. Unset or 0 (the default) launches exactly the old
-    kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_STAGE2_SHARE_W2 must be >= 0; got {value}")
-    return value
+# Petit's shared W2 tickets (PR 6), on top of the decode modes' fused stage
+# two (MegaMoESolutionAdapter.SharedW2): a call whose stage two the decode
+# modes fuse into an eight-wave stage-1 launch takes two adjacent 32-row
+# blocks of one expert (one 64-row stage-1 tile's rows) by two W2 tiles a
+# ticket and loads each W2 K stage once for both blocks, so an expert's W2
+# tiles are streamed once per 64 of its rows instead of once per 32, as vLLM's
+# fused EP kernel's 64- and 128-row GEMM2 blocks stream them once per block;
+# an expert's last single block runs the one-block ticket. Outputs are
+# bit-identical, and off launches exactly the decode modes' kernels. By
+# default it runs in PETIT_SHARE_W2_REGIONS, the decode modes' region
+# (PETIT_DECODE_REGIONS' rows), where the DEP8 C=1024 screens served it. Its
+# forcing switch, TOKENSPEED_PETIT_SHARE_W2 (read once at import): unset, the
+# table; "1", wherever the decode modes run (refused with them forced off);
+# "0", nowhere.
+_SHARE_W2_EVIDENCE = (
+    "dsv41-mi355-dep8-rebuild-on-main r2c-screens-s2: screen pr56-b against "
+    "pr5-b x1.01032 (-0.310 ms per output token), pr56-b against ref-a "
+    "x1.03454, with TOKENSPEED_PETIT_STAGE2_SHARE_W2 and "
+    "TOKENSPEED_PETIT_WEIGHT_POLICY at their served 1,024-row bounds beside "
+    "the decode modes; outputs bit-identical "
+    "(test_distributed_petit_decode_variants_bit_exact)"
+)
+PETIT_SHARE_W2_REGIONS = RegionTable(
+    name="petit_share_w2",
+    switch="TOKENSPEED_PETIT_SHARE_W2",
+    rows=tuple(
+        RegionRow(
+            impl="share_w2",
+            platform=row.platform,
+            model=row.model,
+            layout=row.layout,
+            rows=row.rows,
+            shape=row.shape,
+            evidence=_SHARE_W2_EVIDENCE,
+        )
+        for row in PETIT_DECODE_REGIONS.rows
+    ),
+)
 
 
-kStage2ShareW2MaxTokens = _stage2_share_w2_max_tokens()
+def _share_w2_forced(decode_modes_forced, environ=os.environ):
+    """``PETIT_SHARE_W2_REGIONS``' forcing switch, read from ``environ``;
+    forcing it on with the decode modes forced off (whose fused stage two it
+    needs) is refused."""
+    forced = PETIT_SHARE_W2_REGIONS.forced(environ)
+    if forced and decode_modes_forced is False:
+        raise ValueError(
+            f"{PETIT_SHARE_W2_REGIONS.switch}=1 needs Petit's decode modes, "
+            f"which {PETIT_DECODE_REGIONS.switch}=0 turns off"
+        )
+    return forced
+
+
+kShareW2Forced = _share_w2_forced(kDecodeModesForced)
 
 
 def _weight_policy_max_tokens() -> int:
@@ -172,7 +208,7 @@ def _weight_policy_max_tokens() -> int:
     hot experts (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``,
     ``kernel.py`` 528-533 and 716-727): a stage-1 ticket of an expert with
     more rows than one stage-1 tile, and a stage-2 ticket of an expert with
-    more rows than one ticket (64 with TOKENSPEED_PETIT_STAGE2_SHARE_W2's
+    more rows than one ticket (64 with the shared W2 tickets'
     pairs, else 32), loads its W13 or W2 tiles through the cache, so the
     concurrent blocks of a hot expert share them in L2; a lone block streams
     them non-temporally, so it does not evict them. Outputs are
@@ -342,7 +378,7 @@ class MegaMoESolutionAdapter:
     ):
         # weight_policy (TOKENSPEED_PETIT_WEIGHT_POLICY, with fuse_stage2):
         # each ticket's weight loads cached or streamed by its expert's blocks.
-        # share_w2 (TOKENSPEED_PETIT_STAGE2_SHARE_W2, with fuse_stage2 and w8):
+        # share_w2 (PR 6's shared W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
         # compute_inter (a decode mode, the logical width): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
@@ -432,17 +468,20 @@ class MegaMoESolutionAdapter:
         the stage-1 launch (a decode mode)."""
         return self.DecodeModes(num_tokens)
 
+    def SharedW2(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank runs PR 6's shared
+        W2 options on its fused stage two: where the decode modes run and
+        ``PETIT_SHARE_W2_REGIONS`` or its forcing switch selects them."""
+        if not self.DecodeModes(num_tokens):
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_SHARE_W2_REGIONS.resolve(key, kShareW2Forced) != MAIN
+
     def ShareW2(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank shares W2 across two
-        blocks of an expert in its fused stage two:
-        ``TOKENSPEED_PETIT_STAGE2_SHARE_W2`` set to at least that count, a
-        stage two the decode modes fuse, and an eight-wave stage-1 tile (the
-        fused tickets of two W2 tiles)."""
-        return (
-            0 < num_tokens <= kStage2ShareW2MaxTokens
-            and self.FusedStage2(num_tokens)
-            and self.Stage1Tile(num_tokens)[1]
-        )
+        blocks of an expert in its fused stage two: the shared W2 options and
+        an eight-wave stage-1 tile (the fused tickets of two W2 tiles)."""
+        return self.SharedW2(num_tokens) and self.Stage1Tile(num_tokens)[1]
 
     def WeightPolicy(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank picks each ticket's
@@ -658,8 +697,7 @@ def MegaMoEDecodeModes(solution_id, num_tokens):
 
 def MegaMoEStage2ShareW2(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows shares W2 across two
-    blocks of an expert in its fused stage two
-    (TOKENSPEED_PETIT_STAGE2_SHARE_W2)."""
+    blocks of an expert in its fused stage two (PR 6's shared W2)."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
