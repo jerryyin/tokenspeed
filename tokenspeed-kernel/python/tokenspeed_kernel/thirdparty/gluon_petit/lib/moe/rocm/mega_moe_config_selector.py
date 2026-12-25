@@ -231,7 +231,7 @@ class MegaMoEStage1M64W8Config(DeviceTemplate):
 
 class MegaMoEStreamWeightsConfig(DeviceTemplate):
     """A tile config whose weight tiles stream non-temporally (opt-in,
-    decode: TOKENSPEED_PETIT_WEIGHT_POLICY).
+    decode: PR 6's weight policy).
 
     The base's fields, with ``kWeightLoadAux`` the non-temporal policy
     (``BufferResource.kNTBit``, CDNA4's TargetWeightLoadPolicy) instead of
