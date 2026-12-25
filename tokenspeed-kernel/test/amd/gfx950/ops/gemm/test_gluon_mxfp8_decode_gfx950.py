@@ -495,12 +495,10 @@ _TUNED_CASES = [
 
 @pytest.fixture
 def ported_switches_on(monkeypatch):
-    """The ported decode changes in force, as the final build served them:
-    TOKENSPEED_DSV41_MXFP8_DEP8=1, TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1 and
-    TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8."""
+    """The ported decode changes in force at every row, as the final build
+    served them (its tables, LDS-staged scales, chunks up to 8 K tiles):
+    TOKENSPEED_DSV41_MXFP8_DEP8=1."""
     monkeypatch.setattr(dep8_regions, "FORCED", True)
-    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
-    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
 
 
 @pytest.mark.parametrize("m,n,k", _TUNED_CASES)

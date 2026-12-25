@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 import importlib
-import os
 
 import pytest
 import torch
+from tokenspeed_kernel.regions import MAIN
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -399,42 +399,151 @@ def test_dsv41_dep8_regions_select_the_tables_inside_and_main_outside(forced):
             assert actual == _b6949c1e_selection(m, n, k), (n, k, m)
 
 
-def test_decode_lds_scales_switch_keeps_register_scales_when_off(monkeypatch):
-    """TOKENSPEED_MXFP8_DECODE_LDS_SCALES (read once at import, off unless
-    "1"): on, a UE8M0 launch with no K tail and dword-aligned scales stages
-    them through LDS; off, none does (LDS_SCALES False: register scales, so
-    one K tile's scales a stage)."""
-    assert decode._DECODE_LDS_SCALES == (
-        os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "0") == "1"
-    )
-    assert decode._MAX_SCALE_CHUNK == int(
-        os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "1")
-    )
+def test_decode_lds_scales_need_native_aligned_scales():
+    """A UE8M0 launch with no K tail and dword-aligned scales can stage them
+    through LDS; the launch stages them where the DEP8 launch options run
+    (below). Without staged scales no chunk."""
     n, k = 1792, 5120
     config = decode._DECODE_CONFIGS[(n, k)][512]
     a_scales = torch.zeros((600, k // 32), dtype=torch.uint8)
     b_scales = torch.zeros((n, k // 32), dtype=torch.uint8)
-    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
     assert decode._lds_scales(config, k, a_scales, b_scales, 0)
-    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", False)
-    assert not decode._lds_scales(config, k, a_scales, b_scales, 0)
+    odd = torch.zeros((600, k // 32 + 1), dtype=torch.uint8)[:, : k // 32]
+    assert not decode._lds_scales(config, k, odd, b_scales, 0)
+    assert not decode._lds_scales(config, k, a_scales.float(), b_scales, 0)
     assert decode._scale_chunk(config, k, False) == 1
 
 
-@pytest.mark.parametrize(
-    "name,flag",
-    [
-        ("TOKENSPEED_MXFP8_DESC_WALK", "MXFP8_DESC_WALK"),
-        ("TOKENSPEED_MXFP8_QUADRANT_STORE", "MXFP8_QUADRANT_STORE"),
-    ],
+class _DeviceTensor(torch.Tensor):
+    """A CPU tensor the launchers' device checks accept (nothing launches)."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+def _tensor(shape, dtype):
+    return torch.empty(shape, dtype=dtype).as_subclass(_DeviceTensor)
+
+
+class _Recorder:
+    """A kernel stand-in recording each launch's keyword arguments."""
+
+    def __init__(self):
+        self.kwargs = None
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.kwargs = kwargs
+
+        return launch
+
+
+def _value(constant):
+    return getattr(constant, "value", constant)
+
+
+def _launch_options(monkeypatch, m, n, k):
+    """What the served selection launches for an ``[m, k] x [n, k]`` UE8M0
+    call: ("decode", config, LDS_SCALES, SCALE_CHUNK) or ("large", tile and
+    splits, DESC_WALK_ALLOWED, QUADRANT_STORE_ALLOWED); nothing runs."""
+    kind, config = _selection(m, n, k)
+    recorder = _Recorder()
+    a = _tensor((m, k), torch.float8_e4m3fn)
+    b = _tensor((n, k), torch.float8_e4m3fn)
+    a_s = _tensor((m, k // 32), torch.uint8)
+    b_s = _tensor((n, k // 32), torch.uint8)
+    if kind == "decode":
+        monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", recorder)
+        monkeypatch.setattr(
+            decode,
+            "_get_partial_scratch",
+            lambda device, numel: _tensor((1,), torch.float32),
+        )
+        out = _tensor((m, n), torch.bfloat16)
+        counters = _tensor((1 << 16,), torch.int32)
+        decode._launch(a, b, a_s, b_s, out, config, counters, None, None)
+        options = (
+            _value(recorder.kwargs["LDS_SCALES"]),
+            _value(recorder.kwargs["SCALE_CHUNK"]),
+        )
+    else:
+        monkeypatch.setattr(mm, "gluon_mm_mxfp8_gfx950", recorder)
+        monkeypatch.setattr(mm, "gluon_mm_mxfp8_reduce_gfx950", _Recorder())
+        monkeypatch.setattr(
+            mm,
+            "growing_stream_scratch",
+            lambda key, numel, dtype, device: _tensor((numel,), dtype),
+        )
+        mm.launch_gluon_mm_mxfp8_gfx950(
+            a, b, a_s, b_s, torch.bfloat16, alpha=None, block_size=[1, 32], out=None
+        )
+        options = tuple(
+            _value(recorder.kwargs.get(name, True))
+            for name in ("DESC_WALK_ALLOWED", "QUADRANT_STORE_ALLOWED")
+        )
+    return (kind, config) + options
+
+
+# Rows at and beside every DEP8 region edge below 1,100 and the served rows.
+_PROBE_ROWS = sorted(
+    {
+        m
+        for row in dep8_regions.DEP8_MXFP8_REGIONS.rows
+        for m in (row.rows.lo - 1, row.rows.lo, row.rows.hi, row.rows.hi + 1)
+        if 1 <= m < 1100
+    }
+    | {1, 64, 200, 426, 492, 570, 22408, 32768}
 )
-def test_large_tile_walk_and_store_switches_read_the_environment(name, flag):
-    """The 256x256 tile's descriptor K walk and quadrant stores are off (main's
-    walk and store) unless their switch is "1" (read once at import); off,
-    the launcher passes DESC_WALK_ALLOWED / QUADRANT_STORE_ALLOWED False, the
-    base-pointer walk and the [WARPS_M, WARPS_N] store layout
-    (test_gluon_mxfp8_tiles_compile.py compiles both forms)."""
-    assert not mm._mxfp8_switch(name, {})
-    assert mm._mxfp8_switch(name, {name: "1"})
-    assert not mm._mxfp8_switch(name, {name: "0"})
-    assert getattr(mm, flag) == (os.environ.get(name, "0") == "1")
+
+
+def test_launch_options_run_in_the_region_only(monkeypatch, forced):
+    """Unset: the decode kernel stages its scales through LDS (in chunks
+    where the chunk rule allows) and the 256x256 tile walks K through
+    descriptors and stores quadrants from every wave exactly where the region
+    table runs the DEP8 launch options (TABLES or LAUNCH); elsewhere, and
+    everywhere under "0", main's launch. Under "1" everywhere a launch can."""
+    for value in (None, False, True):
+        forced(value)
+        for n, k in _DSV41_DEP8.values():
+            for m in _PROBE_ROWS:
+                kind, config, *options = _launch_options(monkeypatch, m, n, k)
+                on = value is True or (
+                    value is None and dep8_regions.resolve(n, k, m) != MAIN
+                )
+                if kind == "decode":
+                    lds, chunk = options
+                    # Every DEP8 shape's K is a whole number of K tiles and
+                    # the stand-in's scales are aligned: the launch stages
+                    # them wherever the options run (the kernel then keeps
+                    # register loads on one wave or a small tile, LDS_STAGE).
+                    assert lds == on, (value, n, k, m, config)
+                    assert chunk == (
+                        decode._scale_chunk(config, k, True) if lds else 1
+                    ) or (
+                        (n, k, tuple(config)) in decode._PER_STAGE_SCALE_CONFIGS
+                        and chunk == 1
+                    ), (
+                        value,
+                        n,
+                        k,
+                        m,
+                        config,
+                    )
+                elif config[:2] == (256, 256):
+                    assert options == [on, on], (value, n, k, m)
+
+
+def test_unset_switch_serves_the_screened_selection_at_the_served_rows(
+    monkeypatch, forced
+):
+    """With nothing set, every DEP8 shape at the served rows (426, 492, 570
+    decode rows a rank, 22,408 and 32,768 prompt-carrying rows) launches what
+    the screens served with the five switches on: the kernel, tile, splits
+    and launch options TOKENSPEED_DSV41_MXFP8_DEP8=1 gives."""
+    for n, k in _DSV41_DEP8.values():
+        for m in (426, 492, 570, 22408, 32768):
+            forced(True)
+            served = _launch_options(monkeypatch, m, n, k)
+            forced(None)
+            assert _launch_options(monkeypatch, m, n, k) == served, (n, k, m)

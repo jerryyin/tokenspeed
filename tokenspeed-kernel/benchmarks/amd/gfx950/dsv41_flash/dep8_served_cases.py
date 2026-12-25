@@ -183,18 +183,13 @@ TIMER = {
     "measurement_blocks": 30,
 }
 POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
-# The switches that put a port of the final build's kernels onto main in force
-# (each off by default on main's branch), by area: the MXFP8 dense GEMM's
-# DEP8 tables (T1b), LDS-staged scales (T1c), scale chunks (T5a, the final
-# build's 8) and the 256x256 tile's descriptor walk and quadrant stores (T5b).
+# The switches that force a port of the final build's kernels onto main on at
+# every shape (by default each runs in its measured region), by area: the
+# MXFP8 dense GEMM's DEP8 tables (T1b) with its LDS-staged scales (T1c), scale
+# chunks (T5a, the final build's 8) and the 256x256 tile's descriptor walk
+# and quadrant stores (T5b).
 PORT_SWITCHES = {
-    "dense-gemm": (
-        "TOKENSPEED_DSV41_MXFP8_DEP8=1",
-        "TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1",
-        "TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8",
-        "TOKENSPEED_MXFP8_DESC_WALK=1",
-        "TOKENSPEED_MXFP8_QUADRANT_STORE=1",
-    ),
+    "dense-gemm": ("TOKENSPEED_DSV41_MXFP8_DEP8=1",),
 }
 VALIDATE = {"runs": 1}
 # The served tolerance of the selected attention (r2-kref): main's kernel at

@@ -336,8 +336,8 @@ def test_dep8_dense_gemm_pairs_every_main_case_with_a_final_twin() -> None:
 
 
 def test_dep8_port_switches_are_this_trees_switches() -> None:
-    """--port-switches dense-gemm names the switches the MXFP8 decode and
-    large-tile modules read (off by default on main's branch)."""
+    """--port-switches dense-gemm names the forcing switch of the MXFP8 decode
+    and large-tile kernels' DEP8 region table (dep8_regions.py)."""
     if _final_build_tree():
         pytest.skip("the final build's tree has the changes on, without these switches")
     maker = _maker()
@@ -349,11 +349,11 @@ def test_dep8_port_switches_are_this_trees_switches() -> None:
         (mxfp8 / name).read_text() for name in ("decode.py", "mm.py", "dep8_regions.py")
     )
     switches = maker.PORT_SWITCHES["dense-gemm"]
-    assert len(switches) == 5
+    assert len(switches) == 1
     for switch in switches:
         name, value = switch.split("=")
         assert f'"{name}"' in source, name
-        assert value in ("1", "8"), switch
+        assert value == "1", switch
     assert maker.main(["--port-switches", "dense-gemm"]) == 0
 
 
