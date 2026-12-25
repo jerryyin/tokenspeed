@@ -44,10 +44,11 @@ experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
 - The final suites of the decode and prefill indexer (``PORTED_AREAS``) are
   the cases of the indexer's port onto main (the walk32 / two-level path,
   prefill32 and their routes: this branch's
-  ``gluon_dsv41_index_topk_walk32_gfx950`` and, with
-  ``TOKENSPEED_DSV41_INDEX_ROUTE`` / ``TOKENSPEED_DSV41_PREFILL_ROUTE`` set
-  to auto in the bench's environment, ``gluon_dsv41_index_topk_gfx950``'s
-  routed call). The final build is not timed again, so those cases carry
+  ``gluon_dsv41_index_topk_walk32_gfx950`` and, with the forcing switch
+  ``TOKENSPEED_DSV41_DECODE_INDEX`` / ``TOKENSPEED_DSV41_PREFILL_INDEX`` set
+  to 1 in the bench's environment, ``gluon_dsv41_index_topk_gfx950``'s
+  routed call; unset, outside a server, that call is main's path). The
+  final build is not timed again, so those cases carry
   this branch's parameters: ``validation`` (main's reference, as their main
   twins) and, for decode, ``request_metadata`` (the call the runtime makes,
   so a call the route keeps on the one-level path runs main's grouped
@@ -90,8 +91,9 @@ bound); ``--out DIR`` writes the files under ``DIR`` (its
 repetitions after a validated one.
 
 The ports of the final build's kernels onto main time the final-* suite of
-their area on the port's tree with the area's switches on (``PORT_SWITCHES``,
-off by default on main's branch; ``--port-switches AREA`` prints them as one
+their area on the port's tree with the area's forcing switches on
+(``PORT_SWITCHES``; unset, a port runs only in its measured region;
+``--port-switches AREA`` prints them as one
 ``VAR=VALUE ...`` line, e.g. for ``bench-lease.py --bench-env``), each case
 against its main-* twin: ``--pairs AREA`` prints every pair of case IDs (main,
 final; tab-separated, the IDs as the case files hold them) and then each
@@ -578,12 +580,15 @@ def wo_a(side: str) -> Cases:
 
 
 def wo_a_port(cases: Cases) -> Cases:
-    """T2 ported onto main (TOKENSPEED_DSV41_WO_A_FP8=1): at the decode rows
-    main's grouped MXFP8 GEMM at eight groups, whose epilogue writes wo_b's
-    input, and the decode attention that writes its E4M3 input in its own
-    epilogue (main's MXFP8-output call; against main's BF16 decode-attention
-    twins, it gives the epilogue's cost). The Mix rows keep main's BF16 path
-    on the port (its MXFP8 path is decode-only), so they have no case."""
+    """T2 ported onto main: at the decode rows main's grouped MXFP8 GEMM at
+    eight groups, whose epilogue writes wo_b's input, and the decode
+    attention that writes its E4M3 input in its own epilogue (main's
+    MXFP8-output call; against main's BF16 decode-attention twins, it gives
+    the epilogue's cost). This branch does not carry the eight-group GEMM
+    (FP8 wo_a dropped: main's grouped kernel takes TP4's two groups only),
+    so here the GEMM cases select no kernel; they stay for a tree that
+    carries it. The Mix rows keep main's BF16 path on the port (its MXFP8
+    path is decode-only), so they have no case."""
     for m in WO_A_DECODE_M:
         cases.add(
             "gemm", "grouped_mxfp8_projection_fp8",
@@ -659,12 +664,13 @@ PORT_DESCRIPTIONS = {
         "DeepSeek V4.1 Flash DEP8 C=1024 wo-a at the served decode rows "
         "(r5-hours-h1) for the port of the DEP8 final build's T2 onto main: "
         "main's grouped MXFP8 quantizing GEMM at eight groups "
-        "(gluon_grouped_mxfp8_projection_fp8_gfx950, offered under "
-        "TOKENSPEED_DSV41_WO_A_FP8=1) and main's MXFP8-output decode attention "
-        "that writes its input (against the main decode-attention suite's BF16 "
-        "twins: the epilogue's cost), each case checked against its "
-        "reference. The Mix rows keep main's BF16 path on the port. Written by "
-        "dep8_served_cases.py."
+        "(gluon_grouped_mxfp8_projection_fp8_gfx950; this branch does not "
+        "carry the eight-group registration, FP8 wo_a dropped, so these "
+        "cases select no kernel here) and main's MXFP8-output decode "
+        "attention that writes its input (against the main decode-attention "
+        "suite's BF16 twins: the epilogue's cost), each case checked against "
+        "its reference. The Mix rows keep main's BF16 path on the port. "
+        "Written by dep8_served_cases.py."
     ),
 }
 DESCRIPTIONS = {
@@ -696,10 +702,11 @@ DESCRIPTIONS = {
         "(r5-hours-h1) for the port of the DEP8 final build's "
         "(5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) indexer onto main: the "
         "final build's registrations (walk32: the two-level path; the "
-        "indexer's own: its routed call with TOKENSPEED_DSV41_INDEX_ROUTE / "
-        "TOKENSPEED_DSV41_PREFILL_ROUTE=auto in the environment, main's path "
-        "without), each case checked against main's reference and seeded as "
-        "its main twin. Written by dep8_served_cases.py."
+        "indexer's own: its routed call with the forcing switch "
+        "TOKENSPEED_DSV41_DECODE_INDEX / TOKENSPEED_DSV41_PREFILL_INDEX=1 in "
+        "the environment, main's path unset or =0), each case checked against "
+        "main's reference and seeded as its main twin. Written by "
+        "dep8_served_cases.py."
     ),
 }
 

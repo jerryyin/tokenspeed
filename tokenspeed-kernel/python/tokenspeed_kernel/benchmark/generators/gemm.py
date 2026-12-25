@@ -1937,8 +1937,9 @@ def prepare_grouped_fp8_projection(
     is that of a seeded BF16 weight cast to E4M3 with 32 x 32 checkpoint
     bytes 118..123 expanded to one a row and 32 K, prepared by
     ``prepare_grouped_fp8_projection`` (the model's load). As in the model, no
-    ``out`` is passed. The registrations take uint8 scales (gfx950 unless
-    ``TOKENSPEED_DSV41_WO_A_FP8=0``); without one the case is not applicable.
+    ``out`` is passed. The registrations take uint8 scales (none on gfx950
+    on this branch, which does not carry the DEP8 final build's eight-group
+    FP8 wo_a); without one the case is not applicable.
 
     - ``quantize_output``: time ``grouped_fp8_projection_quantize_fp8`` (the
       E4M3 codes and bytes wo_b reads) instead of the BF16 projection.
@@ -2124,9 +2125,10 @@ def prepare_grouped_mxfp8_projection_fp8(
     on the weight ``prepare_grouped_mxfp8_projection`` makes from the BF16 wo_a
     (a seeded weight cast to E4M3 with 32 x 32 power-of-two blocks 2**-9 ..
     2**-4: exact in BF16, so the preparation keeps it); the output is wo_b's
-    group-32 E4M3 codes and UE8M0 scales. At eight groups the gfx950
-    registration needs ``TOKENSPEED_DSV41_WO_A_FP8=1``; without a kernel the
-    case is not applicable.
+    group-32 E4M3 codes and UE8M0 scales. The gfx950 registration (main's)
+    takes TP4's two groups only: at eight groups (the DEP8 final build's
+    wo_a, not on this branch) no kernel takes the case, which is then not
+    applicable.
 
     ``validation`` (``_grouped_mxfp8_validation_config``) checks the
     dequantized codes against the FP32 projection of the dequantized

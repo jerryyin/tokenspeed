@@ -682,14 +682,16 @@ def prepare_dsv41_selected_attention(
     ``out_group32`` (boolean, default false; with ``query_rope`` ``"fused"``)
     calls ``dsv41.selected_attention_qo_rope`` with an ``out_group32``
     destination: the output as the FP8 wo_a's group-32 E4M3 codes and UE8M0
-    bytes (``TOKENSPEED_DSV41_WO_A_FP8``), written in the kernel's epilogue
-    where it can, else quantized after it, as the model's call runs.
+    bytes (the DEP8 final build's eight-group FP8 wo_a, which this branch
+    does not carry), written in the kernel's epilogue where it can, else
+    quantized after it, as the model's call runs.
     ``mxfp8_out`` (boolean, default false; with ``output_rope`` and
     ``query_rope`` ``"prologue"`` or unset) calls main's
     ``dsv41_selected_attention_rope_mxfp8`` instead, whose gfx950 kernel
     writes the output as group-32 E4M3 codes and UE8M0 scales in its
     epilogue: the CDNA4 decode call whose codes the grouped MXFP8 wo_a reads
-    (``TOKENSPEED_DSV41_WO_A_FP8`` at eight groups); validation dequantizes
+    (main's at TP4's two groups; the eight-group DEP8 wo_a is not on this
+    branch); validation dequantizes
     them against the same reference (``selected_attention_mxfp8``'s
     tolerance: one more E4M3 rounding).
     ``context_lengths`` (one per request, a comma-separated string) gives
@@ -1248,8 +1250,9 @@ def _prefill_requests_case(
                 )  # fmt: skip
 
         elif out_group32:
-            # The FP8 wo_a's input (TOKENSPEED_DSV41_WO_A_FP8): group-32
-            # E4M3 codes and UE8M0 bytes in place of the BF16 rows.
+            # The FP8 wo_a's input (the DEP8 final build's eight-group wo_a,
+            # not on this branch): group-32 E4M3 codes and UE8M0 bytes in
+            # place of the BF16 rows.
             group32 = (
                 torch.empty(
                     (tokens, q.shape[1] * _HEAD_DIM),

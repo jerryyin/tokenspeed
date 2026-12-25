@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "amd-gfx950-dsv41-dep8-final-decode-indexer",
-  "description": "DeepSeek V4.1 Flash DEP8 C=1024 decode-indexer at the served shapes (r5-hours-h1) for the port of the DEP8 final build's (5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) indexer onto main: the final build's registrations (walk32: the two-level path; the indexer's own: its routed call with TOKENSPEED_DSV41_INDEX_ROUTE / TOKENSPEED_DSV41_PREFILL_ROUTE=auto in the environment, main's path without), each case checked against main's reference and seeded as its main twin. Written by dep8_served_cases.py.",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 decode-indexer at the served shapes (r5-hours-h1) for the port of the DEP8 final build's (5eb31db62738c0ecc9a75b2633cf76dcd1e5d755) indexer onto main: the final build's registrations (walk32: the two-level path; the indexer's own: its routed call with the forcing switch TOKENSPEED_DSV41_DECODE_INDEX / TOKENSPEED_DSV41_PREFILL_INDEX=1 in the environment, main's path unset or =0), each case checked against main's reference and seeded as its main twin. Written by dep8_served_cases.py.",
   "environment": {
     "vendor": "amd",
     "arch": "9.5"
