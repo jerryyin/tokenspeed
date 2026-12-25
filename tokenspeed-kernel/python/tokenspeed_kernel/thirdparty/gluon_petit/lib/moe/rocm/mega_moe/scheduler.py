@@ -330,7 +330,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
     @device_method
     def GetStage2WidePairWork(self, state, wtid, stage2_id):
         """Map a stage-two ticket of the eight-wave fused launch that shares
-        W2 across an expert's blocks (TOKENSPEED_PETIT_STAGE2_SHARE_W2) to up
+        W2 across an expert's blocks (PR 6's shared W2 options) to up
         to two adjacent 32-row blocks of one expert by two adjacent W2 column
         tiles (``tile`` the first, even).
 

@@ -36,7 +36,6 @@ def _petit_switches_off(monkeypatch):
     # sets it.
     monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
     monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
-    monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
@@ -528,14 +527,16 @@ def test_petit_share_w2_follows_its_region(monkeypatch, decode, share) -> None:
             assert adapter.DecodeModes(n) is decoding, (ranks, experts, n)
             assert adapter.SharedW2(n) is shared, (ranks, experts, n)
             assert adapter.ShareW2(n) == (shared and adapter.Stage1Tile(n)[1])
+            assert adapter.WeightPolicy(n) is shared
 
 
 def test_stage2_share_w2_switch(monkeypatch) -> None:
-    # The shared W2 tickets: calls whose stage two the decode modes fuse into
+    # The shared W2 options: calls whose stage two the decode modes fuse into
     # an eight-wave stage-1 tile take tickets of two blocks of one expert by
-    # two W2 tiles, a stage-1 kernel of its own (/w2) that startup must
-    # compile; every other call, and every call with the switch off, keeps
-    # its kernels.
+    # two W2 tiles (/w2), and at every tile pick their weight loads' cache
+    # policy (/wp): stage-1 kernels of their own that startup must compile;
+    # every other call, and every call with the switch off, keeps its
+    # kernels.
     module = _launch_module()
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
@@ -556,7 +557,11 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
             share = fused and w8
             assert adapter.ShareW2(n) == share, (ranks, experts, n)
             assert ops.mega_moe_stage2_share_w2(solution, n) == share
-            expected = keys[n][1].replace("/f12/", "/f12/w2/") if share else keys[n][1]
+            expected = keys[n][1]
+            if fused:
+                expected = expected.replace(
+                    "/f12/", "/f12/w2/wp/" if w8 else "/f12/wp/"
+                )
             assert config.variant_key(n, reduce_routes=True) == (
                 keys[n][0],
                 expected,
@@ -599,24 +604,16 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
 
 
 def test_weight_policy_switch(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_WEIGHT_POLICY=N: calls of 1..N rows a rank whose stage
-    # two TOKENSPEED_PETIT_FUSED_STAGE2 fuses pick each ticket's weight-load
-    # cache policy from its expert's block count, a stage-1 kernel of its
-    # own (/wp) that startup must compile; every other call, and every call
-    # with the switch off, keeps its kernels.
+    # The weight policy (one of the shared W2 options): calls whose stage two
+    # the decode modes fuse pick each ticket's weight-load cache policy from
+    # its expert's block count, at every stage-1 tile, a stage-1 kernel of
+    # its own (/wp) that startup must compile; every other call, and every
+    # call with the switch off, keeps its kernels.
     module = _launch_module()
     from lib.gemm.rocm.intrinsics import BufferResource
     from lib.tal.device import _CompileTimeView
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
-    monkeypatch.delenv("TOKENSPEED_PETIT_WEIGHT_POLICY", raising=False)
-    assert module._weight_policy_max_tokens() == 0
-    for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
-        monkeypatch.setenv("TOKENSPEED_PETIT_WEIGHT_POLICY", value)
-        assert module._weight_policy_max_tokens() == rows
-    monkeypatch.setenv("TOKENSPEED_PETIT_WEIGHT_POLICY", "-1")
-    with pytest.raises(ValueError):
-        module._weight_policy_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
     # the decode modes by their table (EP8, 1-1,024 rows a rank)
     monkeypatch.setattr(module, "kDecodeModesForced", None)
@@ -625,32 +622,26 @@ def test_weight_policy_switch(monkeypatch) -> None:
         solution = config._solution_id_for_tokens(466)
         adapter = module._MegaMoESolution(solution)
         keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
-        monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 1024)
+        monkeypatch.setattr(module, "kShareW2Forced", None)
         for n in counts:
             # the decode modes fuse (and pipeline) 1..1,024 rows at EP8 (their
-            # table), at every stage-1 tile
+            # table), at every stage-1 tile; the eight-wave tile adds /w2
             on = ranks == 8 and 0 < n <= 1024
             assert adapter.WeightPolicy(n) == on, (ranks, experts, n)
             assert ops.mega_moe_weight_policy(solution, n) == on
-            expected = keys[n][1].replace("/pd", "/wp/pd") if on else keys[n][1]
+            w2 = "/w2" if adapter.Stage1Tile(n)[1] else ""
+            expected = keys[n][1].replace("/pd", f"{w2}/wp/pd") if on else keys[n][1]
             assert config.variant_key(n, reduce_routes=True) == (
                 keys[n][0],
                 expected,
                 *keys[n][2:],
             )
             assert module.MegaMoEStage2Tile(solution, n) == ("fused" if on else "m32")
-        # with the shared W2 tickets too
-        monkeypatch.setattr(module, "kShareW2Forced", None)
-        if ranks == 8:
-            key = config.variant_key(582, reduce_routes=True)[1]
-            w2 = "/w2" if adapter.Stage1Tile(582)[1] else ""
-            assert f"/f12{w2}/wp/pd" in key, key
-        monkeypatch.setattr(module, "kShareW2Forced", False)
         # off with the decode modes (the fused stage two) off
         monkeypatch.setattr(module, "kDecodeModesForced", False)
         assert not adapter.WeightPolicy(466)
         monkeypatch.setattr(module, "kDecodeModesForced", None)
-        monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 0)
+        monkeypatch.setattr(module, "kShareW2Forced", False)
         assert {n: config.variant_key(n, reduce_routes=True) for n in counts} == keys
     # The kernels: only the fused stage-1 kernel changes, and its streamed
     # copy differs from it in the weight tiles' cache bits only.

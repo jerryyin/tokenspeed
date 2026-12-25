@@ -2228,12 +2228,11 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     ticket; the dispatch's producer blocks pushing one row a wave, each row
     loaded ahead of the previous row's stores; stages one and two computing
     only the logical 2,304 intermediate columns of the zero-padded 2,560) and
-    the shared W2 tickets (PETIT_SHARE_W2_REGIONS, forced on here: the fused
+    the shared W2 options (PETIT_SHARE_W2_REGIONS, forced on here: the fused
     eight-wave tickets take two blocks of one expert and load W2 once for
-    both) and
-    TOKENSPEED_PETIT_WEIGHT_POLICY (each fused ticket's weight loads cached
-    for an expert with several blocks, non-temporal for a lone one), alone
-    and together, must equal the default path bit for bit: eager,
+    both, and each fused ticket's weight loads are cached for an expert with
+    several blocks, non-temporal for a lone one) must equal the default path
+    bit for bit: eager,
     deferred routes, a captured graph replayed at (1, 1) and as a padded
     decode replay with the live pair. Served decode shapes (466 and 582 rows a
     rank, the mean live and DP-maximum rows of r2-trace5) are drawn from the
@@ -2272,27 +2271,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         # The served set f12pdli (r5-trace4): the decode modes.
         "decode_modes": f12pdli,
     }
-    # ... and the shared W2 tickets forced (off above): the fused eight-wave
-    # tickets of two blocks of one expert sharing W2.
+    # ... and the shared W2 options forced (off above): the fused eight-wave
+    # tickets of two blocks of one expert sharing W2, and each fused ticket's
+    # weight-load cache policy from its expert's block count (the served set
+    # since r6-w2).
     variants = {name: value + (False,) for name, value in variants.items()}
-    variants.update(
-        {
-            # the served set with it
-            "f12pdli_w2": f12pdli
-            + (True,),
-        }
-    )
-    # ... and the TOKENSPEED_PETIT_WEIGHT_POLICY row bound (off above): each
-    # fused ticket's weight-load cache policy from its expert's block count.
-    variants = {name: value + (0,) for name, value in variants.items()}
-    variants.update(
-        {
-            # the served set with it
-            "f12pdli_wp": f12pdli + (False, capacity),
-            # ... with the shared W2 tickets (the served set since r6-w2)
-            "f12pdli_w2_wp": f12pdli + (True, capacity),
-        }
-    )
+    variants["f12pdli_w2_wp"] = f12pdli + (True,)
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
     selected = os.environ.get("PETIT_DECODE_VARIANTS", "")
     if selected:
@@ -2303,7 +2287,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     initial = (
         module.kDecodeModesForced,
         module.kShareW2Forced,
-        module.kWeightPolicyMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
@@ -2350,10 +2333,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 workspace = petit._get_workspace(
                     device, layer._moe_backend_state.profile
                 )
-                for name, (decode, share, policy) in variants.items():
+                for name, (decode, share) in variants.items():
                     module.kDecodeModesForced = decode
                     module.kShareW2Forced = share
-                    module.kWeightPolicyMaxTokens = policy
                     if count:
                         # The variant takes its path at this count.
                         solution = workspace.config._solution_id_for_tokens(count)
@@ -2371,7 +2353,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                             and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
                         )
                         assert module.MegaMoEWeightPolicy(solution, count) == (
-                            bool(policy) and decode
+                            share and decode
                         )
                         # The weights are padded from the logical 2,304 columns
                         # to 2,560; the decode modes compute the 2,304 only.
@@ -2473,6 +2455,5 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         (
             module.kDecodeModesForced,
             module.kShareW2Forced,
-            module.kWeightPolicyMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]

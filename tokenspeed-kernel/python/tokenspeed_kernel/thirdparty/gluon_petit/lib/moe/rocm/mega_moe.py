@@ -144,15 +144,25 @@ PETIT_DECODE_REGIONS = RegionTable(
 kDecodeModesForced = PETIT_DECODE_REGIONS.forced()
 
 
-# Petit's shared W2 tickets (PR 6), on top of the decode modes' fused stage
-# two (MegaMoESolutionAdapter.SharedW2): a call whose stage two the decode
-# modes fuse into an eight-wave stage-1 launch takes two adjacent 32-row
-# blocks of one expert (one 64-row stage-1 tile's rows) by two W2 tiles a
-# ticket and loads each W2 K stage once for both blocks, so an expert's W2
-# tiles are streamed once per 64 of its rows instead of once per 32, as vLLM's
-# fused EP kernel's 64- and 128-row GEMM2 blocks stream them once per block;
-# an expert's last single block runs the one-block ticket. Outputs are
-# bit-identical, and off launches exactly the decode modes' kernels. By
+# Petit's shared W2 tickets and weight policy (PR 6), on top of the decode
+# modes' fused stage two (MegaMoESolutionAdapter.SharedW2):
+# - a call whose stage two the decode modes fuse into an eight-wave stage-1
+#   launch takes two adjacent 32-row blocks of one expert (one 64-row
+#   stage-1 tile's rows) by two W2 tiles a ticket and loads each W2 K stage
+#   once for both blocks, so an expert's W2 tiles are streamed once per 64 of
+#   its rows instead of once per 32, as vLLM's fused EP kernel's 64- and
+#   128-row GEMM2 blocks stream them once per block; an expert's last single
+#   block runs the one-block ticket;
+# - each fused ticket picks its weight-load cache policy from its expert's
+#   block count, as vLLM's fused EP kernel does for its hot experts
+#   (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``, ``kernel.py``
+#   528-533 and 716-727): a stage-1 ticket of an expert with more rows than
+#   one stage-1 tile, and a stage-2 ticket of an expert with more rows than
+#   one ticket (64 with the shared tickets' pairs, else 32), loads its W13 or
+#   W2 tiles through the cache, so the concurrent blocks of a hot expert
+#   share them in L2; a lone block streams them non-temporally.
+# Outputs are bit-identical, and off launches exactly the decode modes'
+# kernels. By
 # default it runs in PETIT_SHARE_W2_REGIONS, the decode modes' region
 # (PETIT_DECODE_REGIONS' rows), where the DEP8 C=1024 screens served it. Its
 # forcing switch, TOKENSPEED_PETIT_SHARE_W2 (read once at import): unset, the
@@ -198,29 +208,6 @@ def _share_w2_forced(decode_modes_forced, environ=os.environ):
 
 
 kShareW2Forced = _share_w2_forced(kDecodeModesForced)
-
-
-def _weight_policy_max_tokens() -> int:
-    """``TOKENSPEED_PETIT_WEIGHT_POLICY=N`` (read once at import): calls of at
-    most N rows a rank whose stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses
-    into the stage-1 launch pick each ticket's weight-load cache policy
-    from its expert's block count, as vLLM's fused EP kernel does for its
-    hot experts (amd-kernels ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``,
-    ``kernel.py`` 528-533 and 716-727): a stage-1 ticket of an expert with
-    more rows than one stage-1 tile, and a stage-2 ticket of an expert with
-    more rows than one ticket (64 with the shared W2 tickets'
-    pairs, else 32), loads its W13 or W2 tiles through the cache, so the
-    concurrent blocks of a hot expert share them in L2; a lone block streams
-    them non-temporally, so it does not evict them. Outputs are
-    bit-identical (only the loads' cache bits differ). Unset or 0 (the
-    default) launches exactly the old kernels."""
-    value = int(os.environ.get("TOKENSPEED_PETIT_WEIGHT_POLICY", "0") or 0)
-    if value < 0:
-        raise ValueError(f"TOKENSPEED_PETIT_WEIGHT_POLICY must be >= 0; got {value}")
-    return value
-
-
-kWeightPolicyMaxTokens = _weight_policy_max_tokens()
 
 
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
@@ -376,7 +363,7 @@ class MegaMoESolutionAdapter:
         share_w2=False,
         weight_policy=False,
     ):
-        # weight_policy (TOKENSPEED_PETIT_WEIGHT_POLICY, with fuse_stage2):
+        # weight_policy (PR 6's weight policy, with fuse_stage2):
         # each ticket's weight loads cached or streamed by its expert's blocks.
         # share_w2 (PR 6's shared W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
@@ -485,10 +472,9 @@ class MegaMoESolutionAdapter:
 
     def WeightPolicy(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank picks each ticket's
-        weight-load cache policy from its expert's block count:
-        ``TOKENSPEED_PETIT_WEIGHT_POLICY`` set to at least that count and a
-        stage two the decode modes fuse."""
-        return 0 < num_tokens <= kWeightPolicyMaxTokens and self.FusedStage2(num_tokens)
+        weight-load cache policy from its expert's block count: the shared
+        W2 options (at every stage-1 tile)."""
+        return self.SharedW2(num_tokens)
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
@@ -707,7 +693,7 @@ def MegaMoEStage2ShareW2(solution_id, num_tokens):
 def MegaMoEWeightPolicy(solution_id, num_tokens):
     """Whether one rank's call of ``num_tokens`` rows picks each ticket's
     weight-load cache policy from its expert's block count
-    (TOKENSPEED_PETIT_WEIGHT_POLICY)."""
+    (PR 6's weight policy)."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")

@@ -76,12 +76,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # row a wave, each row loaded ahead of the previous row's stores, and
         # its owner block loads routes and counts ahead of their use.
         # kShareW2 (opt-in, with kFuseStage2 and an eight-wave stage-1 tile;
-        # TOKENSPEED_PETIT_STAGE2_SHARE_W2): a fused stage-two ticket takes
+        # PR 6's shared W2 options): a fused stage-two ticket takes
         # two adjacent 32-row blocks of one expert by two W2 tiles and loads
         # each W2 K stage once for both blocks (RunStage2FusedPair).
         assert kFuseStage2 or not kShareW2
         # kWeightPolicy (opt-in, with kFuseStage2;
-        # TOKENSPEED_PETIT_WEIGHT_POLICY): each stage-1 and fused stage-2
+        # PR 6's shared W2 options): each stage-1 and fused stage-2
         # ticket picks its weight loads' cache policy from its expert's
         # block count: cached for an expert with several blocks of the
         # ticket's rows, non-temporal for a lone one (``Streamed``).
