@@ -718,12 +718,12 @@ instruction's scalar offset. The loop then keeps one K counter instead of
 four 64-bit base pointers and builds no buffer resource per copy: at wo_b
 (`5120 x 8192`) its iteration of two K tiles issues 68 instead of 108 scalar
 ALU instructions. The copies, their order and the MFMAs are unchanged, so the
-output is bitwise the base-pointer walk's (`MXFP8_DESC_WALK = False`). The
+output is bitwise the base-pointer walk's (`DESC_WALK_ALLOWED=False`). The
 smaller tiles keep the base-pointer walk.
 
 Each `128 x 128` output quadrant goes through LDS into a row-major store
 layout. The `256 x 256` tile's store layout puts its eight waves on the
-quadrant's rows, 16 rows a wave (`MXFP8_QUADRANT_STORE`): every wave stores
+quadrant's rows, 16 rows a wave (`QUADRANT_STORE_ALLOWED`): every wave stores
 four 16-byte rows a quadrant. The layout the smaller tiles keep spans
 `[32, 512]` with the warps on `[WARPS_M, WARPS_N]`, which on this tile's
 quadrant holds every column four times: four times the LDS reads, and the
@@ -926,24 +926,18 @@ main's selection everywhere. `python -m tokenspeed_kernel.regions
 tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions:DEP8_MXFP8_REGIONS`
 lists the rows and their evidence (`--probes`: the keys at their edges).
 
-Switches of the other DeepSeek V4.1 DEP8 changes (each read once at import,
-off by default: unset or "0" keeps main's path, "1" turns the change on):
-
-- `TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1` stages the UE8M0 scales of every
-  launch that reads the weight through LDS in row order (no K tail,
-  dword-aligned scale rows) through LDS; off, each K tile's scales load into
-  registers beside its values. The preshuffled weight (#4688) keeps its own
-  scale prologue either way.
-- `TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8` (or 4, 2) copies those staged scales
-  several K tiles at a time; 1 (the default) or 0 one K tile's a stage. It
-  acts only with the LDS-staged scales.
-
-The large-tile MXFP8 GEMM above reads two switches the same way (`mm.py`):
-`TOKENSPEED_MXFP8_DESC_WALK=1` (`MXFP8_DESC_WALK = True`) walks the
-`256 x 256` tile's K through buffer descriptors and
-`TOKENSPEED_MXFP8_QUADRANT_STORE=1` (`MXFP8_QUADRANT_STORE = True`) stores
-its quadrants from all eight waves; off, the base-pointer K walk and the
-`[WARPS_M, WARPS_N]` store layout.
+The same table runs the DEP8 launch options (its `TABLES` and `LAUNCH` rows:
+257-768 rows on the decode kernel, 426-32,768 on the `256 x 256` tile, by
+shape): the decode kernel stages the UE8M0 scales of a launch that reads the
+weight through LDS in row order (no K tail, dword-aligned scale rows) through
+LDS, copied up to 8 K tiles at a time where the chunk rule allows
+(`_scale_chunk`; the preshuffled weight, #4688, keeps its own scale
+prologue), and the large-tile kernel walks the `256 x 256` tile's K through
+buffer descriptors and stores its quadrants from all eight waves. Elsewhere
+each K tile's scales load into registers beside its values, and the
+`256 x 256` tile keeps the base-pointer K walk and the `[WARPS_M, WARPS_N]`
+store layout (`DESC_WALK_ALLOWED=False`, `QUADRANT_STORE_ALLOWED=False`),
+main's launches.
 
 ### gfx950 FP8 block-scale decode projection
 

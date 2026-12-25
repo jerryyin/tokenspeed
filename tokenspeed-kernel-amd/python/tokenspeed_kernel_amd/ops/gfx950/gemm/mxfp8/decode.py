@@ -36,8 +36,6 @@ partial.
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import stream_scratch
@@ -1542,26 +1540,20 @@ def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
-# UE8M0 scales staged through LDS (``LDS_SCALES``) where a launch allows it;
-# read once. Off by default on this branch (main's path): only "1" stages
-# them; unset or "0" keeps every launch's scales in registers, loaded beside
-# each K tile's values (the kernel's path before LDS_SCALES; the scale chunks
-# need the staged scales, so they go too).
-_DECODE_LDS_SCALES = os.environ.get("TOKENSPEED_MXFP8_DECODE_LDS_SCALES", "0") == "1"
-
-
 def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
-    """Whether a launch stages its UE8M0 scales through LDS (``LDS_SCALES``).
+    """Whether a launch can stage its UE8M0 scales through LDS
+    (``LDS_SCALES``).
 
     Native UE8M0 scales whose K walk has no tail and whose scale rows, group
     stride and bases are dword-aligned (the direct-to-LDS copy moves one
-    dword a lane); the FP32 block-scale contract keeps its register loads,
-    and so does every launch unless ``TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1``.
+    dword a lane); the FP32 block-scale contract keeps its register loads.
+    ``_launch`` stages them only where ``dep8_regions`` runs the DEP8 launch
+    options (main's launches keep every scale in registers, loaded beside
+    each K tile's values).
     """
     block_k = config[2]
     return (
-        _DECODE_LDS_SCALES
-        and A_scales.dtype == torch.uint8
+        A_scales.dtype == torch.uint8
         and K % block_k == 0
         and all(
             scale.stride(0) % 4 == 0 and scale.data_ptr() % 4 == 0
@@ -1571,13 +1563,6 @@ def _lds_scales(config, K, A_scales, B_scales, stride_asg) -> bool:
     )
 
 
-# UE8M0 scales copied several K tiles at a time (``SCALE_CHUNK``) where the
-# kernel stages them and B through LDS: the largest chunk in K tiles (8, 4
-# or 2; read once). "0" or "1" keeps one K tile's scales a stage, the
-# default on this branch (the final build's was 8).
-_MAX_SCALE_CHUNK = int(os.environ.get("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK", "1"))
-if _MAX_SCALE_CHUNK not in (0, 1, 2, 4, 8):
-    raise ValueError("TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK takes 0, 1, 2, 4 or 8")
 # LDS a workgroup may allocate on gfx950.
 _LDS_BYTES = 160 * 1024
 
@@ -1614,8 +1599,8 @@ def _scale_chunk(config, K, lds_scales: bool) -> int:
     ``NUM_BUFFERS - 1`` tiles a chunk (the next chunk's copy rides in a
     stage that completes before its first tile), at most 64 dwords a chunk
     row (a wave instruction covers whole rows) and the two chunk slots in
-    LDS beside the value ring. The largest of 8, 4 and 2 that qualifies and
-    is at most ``TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK`` (default 1: none).
+    LDS beside the value ring: the largest of 8, 4 and 2 that qualifies
+    (the final build's served chunk, 8, where it does).
     """
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, _ = config
     if not lds_scales:
@@ -1627,8 +1612,7 @@ def _scale_chunk(config, K, lds_scales: bool) -> int:
     )
     for chunk in (8, 4, 2):
         if (
-            chunk <= _MAX_SCALE_CHUNK
-            and tiles % chunk == 0
+            tiles % chunk == 0
             and chunk >= num_buffers - 1
             and chunk * groups // 4 <= 64
             and values + 2 * (block_m + block_n) * chunk * groups <= _LDS_BYTES
@@ -1676,12 +1660,15 @@ def _launch(
     if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
     stride_asg = K // MXFP8_SCALE_GROUP if group_n else 0
-    # The LDS-staged scales act where B goes through LDS in row order: the
-    # preshuffled weight keeps its scale prologue and SwiGLU its register
-    # scale loads (the kernel's LDS_STAGE).
+    # The LDS-staged scales (in chunks of K tiles) are DEP8 launch options:
+    # they run where dep8_regions says so at these rows (TABLES or LAUNCH;
+    # TOKENSPEED_DSV41_MXFP8_DEP8), and act where B goes through LDS in row
+    # order: the preshuffled weight keeps its scale prologue and SwiGLU its
+    # register scale loads (the kernel's LDS_STAGE).
     lds_scales = (
         B_preshuffled is None
         and swiglu is None
+        and dep8_regions.uses_launch_options(N, K, M)
         and _lds_scales(config, K, A_scales, B_scales, stride_asg)
     )
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](

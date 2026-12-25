@@ -55,7 +55,9 @@ def _value(constant):
     return getattr(constant, "value", constant)
 
 
-def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
+def _compile(monkeypatch, m, n, k, block_m, block_n, splits, launch_options=True):
+    """Compile the launch of one tile; ``launch_options`` False launches it
+    with main's K walk and store (outside the DEP8 launch options' rows)."""
     kernel = mm.gluon_mm_mxfp8_gfx950
     compiled = {}
 
@@ -80,6 +82,12 @@ def _compile(monkeypatch, m, n, k, block_m, block_n, splits):
     )
     # The entry applies where the DEP8 tables run: everywhere under "1".
     monkeypatch.setattr(dep8_regions, "FORCED", True)
+    if not launch_options:
+        monkeypatch.setattr(
+            mm,
+            "_large_tile_launch_options",
+            lambda m, n, k: mm._MAIN_LARGE_TILE_OPTIONS,
+        )
     monkeypatch.setitem(
         mm._NATIVE_TUNED_CONFIGS,
         (n, k),
@@ -168,15 +176,14 @@ def _lds_copy_soffsets(amdgcn):
 )
 def test_256x256_tile_walks_k_through_buffer_descriptors(monkeypatch, m, n, k, splits):
     # The descriptor walk puts each copy's K position in the scalar offset;
-    # the base-pointer walk (MXFP8_DESC_WALK=False) builds a resource per copy
-    # and leaves the scalar offset 0 (off by default: main's walk).
-    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", True)
+    # the base-pointer walk (DESC_WALK_ALLOWED=False: main's walk, outside the
+    # DEP8 launch options' rows) builds a resource per copy and leaves the
+    # scalar offset 0.
     compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
     walk = _lds_copy_soffsets(compiled.asm["amdgcn"])
     assert "DESC_WALK_ALLOWED" not in kwargs
     monkeypatch.undo()
-    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", False)
-    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits, False)
     pointer = _lds_copy_soffsets(compiled.asm["amdgcn"])
     assert _value(kwargs["DESC_WALK_ALLOWED"]) is False
     assert len(walk) == len(pointer) > 0
@@ -187,13 +194,11 @@ def test_256x256_tile_walks_k_through_buffer_descriptors(monkeypatch, m, n, k, s
 @pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
 def test_other_tiles_keep_the_pointer_walk(monkeypatch, block_m, block_n):
     # The descriptor walk acts on the 256x256 tile only: the decode-row tiles
-    # compile the same instructions whichever MXFP8_DESC_WALK says.
-    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", True)
+    # compile the same instructions with and without the launch options.
     compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
     walk = compiled.asm["amdgcn"]
     monkeypatch.undo()
-    monkeypatch.setattr(mm, "MXFP8_DESC_WALK", False)
-    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2, False)
     assert set(_lds_copy_soffsets(walk)) == {"0"}
     assert _instructions(walk) == _instructions(compiled.asm["amdgcn"])
 
@@ -212,14 +217,12 @@ def test_256x256_tile_stores_quadrants_from_every_wave(monkeypatch, m, n, k, spl
     # Each wave stores 16 rows of each 128x128 BF16 quadrant: 4 x 16-byte
     # stores a quadrant. The [WARPS_M, WARPS_N] layout holds each quadrant
     # four times over its N warps: 16 stores a quadrant, three in four out
-    # of bounds (off by default: main's store).
-    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", True)
+    # of bounds (main's store, outside the DEP8 launch options' rows).
     compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
     quadrant = compiled.asm["amdgcn"]
     assert "QUADRANT_STORE_ALLOWED" not in kwargs
     monkeypatch.undo()
-    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", False)
-    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits)
+    compiled, kwargs = _compile(monkeypatch, m, n, k, 256, 256, splits, False)
     assert _value(kwargs["QUADRANT_STORE_ALLOWED"]) is False
     assert _stores(quadrant) == 16
     assert _stores(compiled.asm["amdgcn"]) == 64
@@ -227,12 +230,10 @@ def test_256x256_tile_stores_quadrants_from_every_wave(monkeypatch, m, n, k, spl
 
 @pytest.mark.parametrize("block_m,block_n", [(128, 256), (128, 128), (128, 64)])
 def test_other_tiles_keep_their_store_layout(monkeypatch, block_m, block_n):
-    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", True)
     compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
     quadrant = compiled.asm["amdgcn"]
     monkeypatch.undo()
-    monkeypatch.setattr(mm, "MXFP8_QUADRANT_STORE", False)
-    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2)
+    compiled, _ = _compile(monkeypatch, 600, 5120, 8192, block_m, block_n, 2, False)
     assert _instructions(quadrant) == _instructions(compiled.asm["amdgcn"])
 
 
@@ -259,9 +260,8 @@ decode = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.de
         ((128, 256, 128, 1, 4, 3, 1, 8), 5120, 2),
     ],
 )
-def test_decode_scale_chunk_rules(monkeypatch, config, k, chunk):
-    # TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8 (the default is 1: no chunks).
-    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
+def test_decode_scale_chunk_rules(config, k, chunk):
+    # Chunks of up to 8 K tiles (the final build's), where the scales stage.
     assert decode._scale_chunk(config, k, True) == chunk
     # Register-path scales (FP32 scales, a K tail, unaligned rows) never chunk.
     assert decode._scale_chunk(config, k, False) == 1
@@ -315,9 +315,8 @@ def _compile_decode(monkeypatch, m, n, k, config):
 def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
     # The chunked pipeline compiles within the LDS the launcher allows for it,
     # and its K loop copies a chunk's scales once every SCALE_CHUNK tiles
-    # (TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1, TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8).
-    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
-    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
+    # (the DEP8 launch options at every row: TOKENSPEED_DSV41_MXFP8_DEP8=1).
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config)
     chunk = _value(kwargs["SCALE_CHUNK"])
     assert chunk == decode._scale_chunk(config, k, True) > 1
@@ -330,8 +329,7 @@ def test_decode_scale_chunks_compile(monkeypatch, m, n, k, config):
 def test_decode_per_stage_scales_where_chunks_were_slower(monkeypatch, n, k, config):
     # These served launches keep one K tile's scales a stage (their measured
     # rows were slower with chunks); the rule still allows a chunk there.
-    monkeypatch.setattr(decode, "_DECODE_LDS_SCALES", True)
-    monkeypatch.setattr(decode, "_MAX_SCALE_CHUNK", 8)
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     assert decode._scale_chunk(config, k, True) > 1
     m = config[0] * 3
     _, kwargs = _compile_decode(monkeypatch, m, n, k, config)

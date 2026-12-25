@@ -259,6 +259,21 @@ DESC_WALK_SHAPES = [
 ]
 
 
+# The 256x256 tile's launch options (mm._large_tile_launch_options): the
+# descriptor walk and quadrant stores (the DEP8 launch options), and each with
+# the other part main's.
+def _BOTH_ON(m, n, k):
+    return {}
+
+
+def _POINTER_WALK(m, n, k):
+    return {"DESC_WALK_ALLOWED": False}
+
+
+def _WARP_GRID_STORE(m, n, k):
+    return {"QUADRANT_STORE_ALLOWED": False}
+
+
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("m", [8192, 16384, 22408, 32768])
 @pytest.mark.parametrize("n,k", DESC_WALK_SHAPES)
@@ -271,10 +286,9 @@ def test_mxfp8_gemm_descriptor_walk_is_bitwise_the_pointer_walk(
     # row-major weight scales and with #4563's shuffled ones (main's served
     # call).
     assert mxfp8_mm._native_launch_config(m, n, k) == (256, 256, 1)
-    # TOKENSPEED_MXFP8_DESC_WALK=1 and TOKENSPEED_MXFP8_QUADRANT_STORE=1, as
-    # the final build served them (both off by default).
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
+    # The descriptor walk and quadrant stores, as the final build served them
+    # (the DEP8 launch options; TOKENSPEED_DSV41_MXFP8_DEP8=1 everywhere).
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _BOTH_ON)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     if shuffled:
@@ -283,7 +297,7 @@ def test_mxfp8_gemm_descriptor_walk_is_bitwise_the_pointer_walk(
     actual = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", False)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _POINTER_WALK)
     expected = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
@@ -311,14 +325,13 @@ def test_mxfp8_gemm_descriptor_walk_edges_are_bitwise_the_pointer_walk(
         (n, k),
         ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _BOTH_ON)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     actual = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", False)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _POINTER_WALK)
     expected = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
@@ -336,8 +349,7 @@ def test_mxfp8_gemm_quadrant_store_is_bitwise_the_warp_grid_store(
     # BF16 values reach the same addresses as through the [WARPS_M, WARPS_N]
     # store layout (also with #4563's shuffled weight scales, main's served
     # call). Both switches on, as the final build served them.
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _BOTH_ON)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     if shuffled:
@@ -346,7 +358,7 @@ def test_mxfp8_gemm_quadrant_store_is_bitwise_the_warp_grid_store(
     actual = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", False)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _WARP_GRID_STORE)
     expected = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
@@ -375,14 +387,13 @@ def test_mxfp8_gemm_quadrant_store_edges_are_bitwise_the_warp_grid_store(
         (n, k),
         ((m, m, mxfp8_mm._NativeLaunchConfig(256, 256, splits)),),
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_DESC_WALK", True)
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", True)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _BOTH_ON)
     a, b, a_scales, b_scales = _inputs(m, n, k)
     kwargs = dict(alpha=None, block_size=[1, 32], out=None)
     actual = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )
-    monkeypatch.setattr(mxfp8_mm, "MXFP8_QUADRANT_STORE", False)
+    monkeypatch.setattr(mxfp8_mm, "_large_tile_launch_options", _WARP_GRID_STORE)
     expected = launch_gluon_mm_mxfp8_gfx950(
         a, b, a_scales, b_scales, torch.bfloat16, **kwargs
     )

@@ -37,7 +37,6 @@ See the ops README for the contract and routing.
 
 from __future__ import annotations
 
-import os
 from typing import Callable, NamedTuple
 
 import torch
@@ -95,22 +94,21 @@ MXFP8_REDUCE_BLOCK_M = 16
 MXFP8_REDUCE_BLOCK_N = 256
 MXFP8_K_UNROLL = 2 * MXFP8_BLOCK_K
 
+# main's 256x256 UE8M0 tile: the base-pointer K walk and the [WARPS_M,
+# WARPS_N] store layout (DESC_WALK and QUADRANT_STORE in gluon_mm_mxfp8_gfx950
+# off; both bitwise equal to theirs).
+_MAIN_LARGE_TILE_OPTIONS = {"DESC_WALK_ALLOWED": False, "QUADRANT_STORE_ALLOWED": False}
 
-def _mxfp8_switch(name: str, environ=os.environ) -> bool:
-    """A switch of this module, read once at import: off (main's path) unless
-    ``name`` is "1"; "0" is off as well."""
-    return environ.get(name, "0") == "1"
 
+def _large_tile_launch_options(m: int, n: int, k: int) -> dict[str, bool]:
+    """The 256x256 UE8M0 tile's K walk through buffer descriptors and its
+    per-quadrant stores (the kernel's defaults) where ``dep8_regions`` runs
+    the DEP8 launch options at these rows (TOKENSPEED_DSV41_MXFP8_DEP8),
+    else main's walk and store. The other tiles compile the same either way."""
+    if dep8_regions.uses_launch_options(n, k, m):
+        return {}
+    return _MAIN_LARGE_TILE_OPTIONS
 
-# The 256x256 UE8M0 tile walks K through buffer descriptors (DESC_WALK in
-# gluon_mm_mxfp8_gfx950) with TOKENSPEED_MXFP8_DESC_WALK=1; False, the
-# default, keeps its base-pointer walk (bitwise equal).
-MXFP8_DESC_WALK = _mxfp8_switch("TOKENSPEED_MXFP8_DESC_WALK")
-# The 256x256 UE8M0 tile stores each output quadrant from all eight waves
-# (QUADRANT_STORE in gluon_mm_mxfp8_gfx950) with
-# TOKENSPEED_MXFP8_QUADRANT_STORE=1; False, the default, keeps the [WARPS_M,
-# WARPS_N] store layout (bitwise equal).
-MXFP8_QUADRANT_STORE = _mxfp8_switch("TOKENSPEED_MXFP8_QUADRANT_STORE")
 
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
@@ -566,7 +564,8 @@ def gluon_mm_mxfp8_gfx950(
     CHANNEL_SCALES: gl.constexpr,
     # E8M0 weight scales in the shuffle_mxfp8_weight_scales order.
     SHUFFLED_B_SCALES: gl.constexpr,
-    # False: the 256x256 tile walks K by base pointers (DESC_WALK, below).
+    # False: the 256x256 tile walks K by base pointers (DESC_WALK, below; the
+    # launcher passes False outside the DEP8 launch options' rows).
     DESC_WALK_ALLOWED: gl.constexpr = True,
     # False: the 256x256 tile stores through the [WARPS_M, WARPS_N] layout
     # (QUADRANT_STORE, below).
@@ -1093,7 +1092,7 @@ def gluon_mm_mxfp8_gfx950(
     # copy's K position in the instruction's scalar offset: the walk keeps one
     # K counter instead of four 64-bit bases, and no copy builds a buffer
     # resource. The copies, their order and the MFMAs are unchanged, so the
-    # output is bitwise the pointer walk's (MXFP8_DESC_WALK=False launches it).
+    # output is bitwise the pointer walk's (DESC_WALK_ALLOWED=False launches it).
     DESC_WALK: gl.constexpr = (
         DESC_WALK_ALLOWED
         and ASYNC_SCALES
@@ -3144,6 +3143,7 @@ def launch_gluon_mm_mxfp8_gfx950(
         ),
         channel_scales=False,
         shuffled_b_scales=shuffled_b_scales,
+        launch_options=_large_tile_launch_options(m, n, k),
     )
     if splits > 1:
         reduce_m, reduce_n = (
@@ -3192,6 +3192,7 @@ def _launch_pipeline_fp32_or_native(
     *,
     channel_scales: bool,
     shuffled_b_scales: bool,
+    launch_options: dict[str, bool] = _MAIN_LARGE_TILE_OPTIONS,
 ):
     # Four-wave launches: FP32-scale 64x64 tiles and UE8M0 tiles with a 64 side.
     warps_m, warps_n = (2, 2) if waves == 4 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -3244,8 +3245,7 @@ def _launch_pipeline_fp32_or_native(
         ),
         CHANNEL_SCALES=channel_scales,
         SHUFFLED_B_SCALES=shuffled_b_scales,
-        **({} if MXFP8_DESC_WALK else {"DESC_WALK_ALLOWED": False}),
-        **({} if MXFP8_QUADRANT_STORE else {"QUADRANT_STORE_ALLOWED": False}),
+        **launch_options,
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
