@@ -735,20 +735,13 @@ def outputs() -> dict[str, str]:
     return files
 
 
-ROUTE_SWITCHES = {
-    "TOKENSPEED_DSV41_INDEX_ROUTE": "auto",
-    "TOKENSPEED_DSV41_INDEX_TWO_LEVEL": None,
-    "TOKENSPEED_DSV41_TWO_LEVEL_SHORT": None,
-}
-
-
 def route_decisions() -> list[tuple[str, str]]:
     """``(case id, path)`` for each ported area's final case of
-    ``gluon_dsv41_index_topk_gfx950`` with the decode route ``auto``, no
-    forcing switch (``ROUTE_SWITCHES``) and the prefill indexer's port forced
-    on (``indexer_route.PREFILL_FORCED`` True: what
-    ``TOKENSPEED_DSV41_PREFILL_INDEX=1`` sets at import), each restored after:
-    ``two-level`` when this
+    ``gluon_dsv41_index_topk_gfx950`` with both indexer ports forced on
+    (``indexer_route.PREFILL_FORCED`` / ``DECODE_FORCED`` True, restored
+    after: what ``TOKENSPEED_DSV41_PREFILL_INDEX=1`` /
+    ``TOKENSPEED_DSV41_DECODE_INDEX=1`` set at import, the routes the screens
+    served everywhere with ``auto``): ``two-level`` when this
     tree's ``run_dsv41_csa2_index_topk`` route (``_two_level_route``, asked
     with meta tensors of the case's shapes: its page table, a 68-byte index
     cache, candidate blocks) takes the call; otherwise a prefill window's
@@ -756,20 +749,12 @@ def route_decisions() -> list[tuple[str, str]]:
     ``qtile``, ``indexer_route.prefill_scorer32``) and ``one-level`` for
     decode. A window the one-level path splits into tiles picks its scorer a
     tile at a time; at these windows every tile is at least 1,024 rows."""
-    import os
-
     import torch
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
 
-    saved = {name: os.environ.get(name) for name in ROUTE_SWITCHES}
-    for name, value in ROUTE_SWITCHES.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
-    saved_prefill = indexer_route.PREFILL_FORCED
-    indexer_route.PREFILL_FORCED = True
+    saved = (indexer_route.PREFILL_FORCED, indexer_route.DECODE_FORCED)
+    indexer_route.PREFILL_FORCED = indexer_route.DECODE_FORCED = True
     out = []
     try:
         for make in (decode_indexer, prefill_indexer):
@@ -817,12 +802,7 @@ def route_decisions() -> list[tuple[str, str]]:
                     path = "one-level"
                 out.append((case["id"], path))
     finally:
-        indexer_route.PREFILL_FORCED = saved_prefill
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        indexer_route.PREFILL_FORCED, indexer_route.DECODE_FORCED = saved
     return out
 
 

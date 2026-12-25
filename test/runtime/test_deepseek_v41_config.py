@@ -747,7 +747,7 @@ def test_served_dep8_server_takes_the_decode_port(monkeypatch):
     )
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
 
-    monkeypatch.setattr(config, "current_platform", _platform)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     args = _served_dep8_server_args()
     max_bs = args.max_num_seqs // args.mapping.attn.dp_size
     assert max_bs == 160
