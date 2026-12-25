@@ -519,6 +519,27 @@ def _copy_rows(
         dst.index_copy_(0, target, rows)
 
 
+def _quantize_mxfp8_output(out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group-32 MXFP8 codes ``[T, H, 512]`` and uint8 UE8M0 scales ``[T, H *
+    16]`` of the BF16 attention output ``out`` ``[T, H, 512]``: what
+    ``selected_attention_rope_mxfp8`` returns, by its own reference
+    (``quantize_fp8``, token groups of 32, UE8M0), in a launch after the
+    attention."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    tokens, heads, dim = out.shape
+    codes, scales = quantize_fp8(
+        out.reshape(tokens, heads * dim),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    return codes.view(tokens, heads, dim), scales.view(torch.uint8)
+
+
 MIX_PREFILL_IN_PLACE_ENV = "TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE"
 
 
@@ -4107,6 +4128,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         With mxfp8_out, paged decode rotated back by out_rope_cache may instead
         return E4M3 codes [T,Hlocal,512] and UE8M0 scales [T,Hlocal*16] of the
         BF16 output (group 32) where a kernel serves it; callers handle both.
+        Over E4M3 cache rows (TOKENSPEED_DSV41_KV_E4M3=1), whose attention
+        has no MXFP8 epilogue, the BF16 output is quantized after it.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -4487,6 +4510,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     out_rope_cache,
                     query_rope_cache,
                 )
+                if mxfp8_out and self.swa_format == "swa_e4m3":
+                    # No kernel writes MXFP8 output over E4M3 rows (the
+                    # gfx950 epilogue reads the V4.1 rows only): the BF16
+                    # output is quantized after the attention instead.
+                    return _quantize_mxfp8_output(dsv41.selected_attention_rope(*args))
                 if mxfp8_out:
                     quantized = dsv41.selected_attention_rope_mxfp8(*args)
                     if quantized is not None:

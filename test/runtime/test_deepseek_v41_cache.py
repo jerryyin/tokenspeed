@@ -8248,6 +8248,202 @@ def test_e4m3_rows_config_keeps_the_role(e4m3_config, role):
     assert _backend("cpu", 2).swa_format == "swa_e4m3"
 
 
+def _decode_with_output_rope(backend, q, swa, sink, out_rope, **kwargs):
+    """forward_v41's paged decode of layer 0 (SWA only) at the refreshed
+    decode metadata, rotated back by ``out_rope``, as the model's decode
+    calls it when wo_a may take MXFP8 input."""
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    return backend.forward_v41(
+        q,
+        swa,
+        layer_id=0,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        out_rope_cache=out_rope,
+        fused_decode_groups=None,
+        key_rows=None,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("mxfp8_out", [False, True])
+@pytest.mark.parametrize("cache_format", ["v41", "v41_e4m3"])
+def test_decode_mxfp8_output_route_by_cache_rows(
+    request, monkeypatch, cache_format, mxfp8_out
+):
+    """CPU: with mxfp8_out (the model asks for it when main's grouped MXFP8
+    wo_a serves the rows, at DEP8's eight groups under
+    TOKENSPEED_DSV41_WO_A_FP8=1), paged decode takes main's MXFP8-epilogue
+    attention over the V4.1 rows. That epilogue refuses E4M3 rows
+    (TOKENSPEED_DSV41_KV_E4M3=1: "FP8 output needs the V4.1 cache rows"), so
+    over them the BF16 attention runs with the same arguments and its output
+    is quantized after it, as the epilogue's reference rounds it (quantize_fp8,
+    token groups of 32, UE8M0). Without mxfp8_out both formats take the BF16
+    attention and return its output as it is."""
+    from tokenspeed_kernel.numerics.torch.quantization import (
+        quantize_fp8_ue8m0_groups,
+    )
+    from tokenspeed_kernel.ops import quantization
+
+    e4m3 = cache_format == "v41_e4m3"
+    if e4m3:
+        request.getfixturevalue("e4m3_config")
+    backend = _backend("cpu", 2)
+    assert backend.swa_format == ("swa_e4m3" if e4m3 else "swa")
+    tables = _tables("cpu")
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([0, 1]),
+        torch.tensor([9, 70]),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    monkeypatch.setattr(dsv41, "cache_scatter", lambda *args: None)
+    monkeypatch.setattr(dsv41, "new_attention_schedule", object)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    torch.manual_seed(5)
+    q = torch.randn(2, 64, 512).to(torch.bfloat16)
+    attended = (torch.randn(2, 64, 512) * 3).to(torch.bfloat16)
+    epilogue = (torch.empty(2, 64, 512, dtype=torch.float8_e4m3fn), torch.empty(0))
+    calls = []
+
+    def bf16_attention(*args):
+        calls.append(("bf16", args))
+        return attended
+
+    def mxfp8_attention(*args):
+        calls.append(("mxfp8", args))
+        return epilogue
+
+    def quantize(x, **kwargs):
+        calls.append(("quantize", x, kwargs))
+        codes, exponents = quantize_fp8_ue8m0_groups(x, 32, min_amax=1e-4)
+        return codes, exponents.to(torch.uint8)
+
+    monkeypatch.setattr(dsv41, "selected_attention_rope", bf16_attention)
+    monkeypatch.setattr(dsv41, "selected_attention_rope_mxfp8", mxfp8_attention)
+    monkeypatch.setattr(quantization, "quantize_fp8", quantize)
+    out_rope = torch.zeros(256, 64)
+    out = _decode_with_output_rope(
+        backend,
+        q,
+        torch.randn(2, 512).to(torch.bfloat16),
+        torch.zeros(64),
+        out_rope,
+        **({"mxfp8_out": True} if mxfp8_out else {}),
+    )
+    kinds = [call[0] for call in calls]
+    if not mxfp8_out:
+        assert kinds == ["bf16"] and out is attended
+        return
+    if not e4m3:
+        assert kinds == ["mxfp8"] and out is epilogue
+        return
+    assert kinds == ["bf16", "quantize"]
+    args = calls[0][1]
+    assert len(args) == 13 and args[0] is q and args[11] is out_rope
+    x, kwargs = calls[1][1:]
+    assert x.shape == (2, 64 * 512) and torch.equal(x, attended.reshape(2, -1))
+    assert kwargs == {
+        "granularity": "token_group",
+        "group_size": 32,
+        "scale_encoding": "ue8m0",
+        "enable_pdl": False,
+        "override": None,
+        "solution": None,
+    }
+    codes, scales = out
+    want_codes, want_exponents = quantize_fp8_ue8m0_groups(
+        attended.reshape(2, -1), 32, min_amax=1e-4
+    )
+    assert codes.shape == (2, 64, 512) and codes.dtype == torch.float8_e4m3fn
+    assert torch.equal(
+        codes.view(torch.uint8).reshape(2, -1), want_codes.view(torch.uint8)
+    )
+    assert scales.shape == (2, 64 * 16) and scales.dtype == torch.uint8
+    assert torch.equal(scales, want_exponents.to(torch.uint8))
+
+
+@pytest.mark.parametrize("cache_format", ["v41", "v41_e4m3"])
+def test_gpu_decode_mxfp8_output_is_quantize_fp8_of_bf16_output(request, cache_format):
+    """The paged decode's MXFP8 output (mxfp8_out: wo_a's input under
+    TOKENSPEED_DSV41_WO_A_FP8=1) is quantize_fp8 of its BF16 output (token
+    groups of 32, UE8M0) bit for bit, over the V4.1 rows (main's epilogue)
+    and over E4M3 rows (TOKENSPEED_DSV41_KV_E4M3=1: quantized after the
+    attention), 64 heads and two requests of 6 and 201 rows."""
+    if not torch.cuda.is_available() or not current_platform().is_cdna4:
+        pytest.skip("gfx950 MXFP8 decode attention output")
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    if cache_format == "v41_e4m3":
+        request.getfixturevalue("e4m3_rows")
+    backend = _backend("cuda", 2)
+    assert backend.swa_format == ("swa_e4m3" if cache_format == "v41_e4m3" else "swa")
+    tables = _tables("cuda")
+    heads = 64
+    torch.manual_seed(23)
+    sink = torch.zeros(heads, device="cuda", dtype=torch.float32)
+    meta = _extend(backend, tables, [5, 200], [0, 0], [0, 0], [5, 200])
+    backend.forward_v41(
+        torch.randn(205, heads, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(205, 512, device="cuda", dtype=torch.bfloat16),
+        layer_id=0,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.EXTEND,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        key_rows=None,
+    )
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([0, 1], device="cuda"),
+        torch.tensor([6, 201], dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    q = torch.randn(2, heads, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn(512, 32, device="cuda")
+    out_rope = torch.cat((angles.cos(), -angles.sin()), dim=1)
+    bf16 = _decode_with_output_rope(backend, q, swa, sink, out_rope)
+    out = _decode_with_output_rope(backend, q, swa, sink, out_rope, mxfp8_out=True)
+    assert isinstance(out, tuple)
+    codes, scales = out
+    want_codes, want_scales = quantize_fp8(
+        bf16.reshape(2, -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    assert codes.shape == (2, heads, 512) and scales.shape == (2, heads * 16)
+    assert torch.equal(
+        codes.view(torch.uint8).reshape(2, -1), want_codes.view(torch.uint8)
+    )
+    assert torch.equal(scales, want_scales.view(torch.uint8))
+    torch.cuda.synchronize()
+
+
 def test_gpu_e4m3_rows_joint_attention_and_reindex_reuse(e4m3_rows):
     """The backend's prefill attention and reindex reuse over E4M3 rows, as
     test_gpu_quantized_joint_attention_and_reindex_reuse over the V4.1 rows
