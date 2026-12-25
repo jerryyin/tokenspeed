@@ -992,11 +992,10 @@ def _check_cuda_workspace_release():
         TorchMemorySaverAdapter,
     )
 
-    # The E4M3 twin of the prefill workspace exists only where a kernel reads
-    # it (gfx950, which this native-CUDA check does not run on): stand in for
-    # that kernel so the backend allocates the twin here too.
-    dsv41.supports_e4m3_prefill_workspace = lambda heads: True
-    os.environ["TOKENSPEED_DSV41_PREFILL_FP8"] = "1"
+    # The E4M3 twin of the prefill workspace exists only where FP8 attention
+    # runs (gfx950's E4M3 rows, which this native-CUDA check does not run
+    # on): stand in for it so the backend allocates the twin here too.
+    DeepseekV41Config.prefill_kv_fp8 = lambda self: True
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     recipe = _recipe("cuda")
     pool = _pool(recipe, "cuda", enable_memory_saver=True)
@@ -1799,24 +1798,29 @@ def test_workspace_reserves_windowless_paged_prefill_scores():
 
 @pytest.mark.parametrize("kernel", [True, False])
 def test_workspace_reserves_the_e4m3_prefill_twin(monkeypatch, kernel):
-    # TOKENSPEED_DSV41_PREFILL_FP8 keeps a one-byte E4M3 copy of every row of
-    # the persistent BF16 prefill KV workspace (512 channels a row) beside it,
-    # where a kernel takes the rank's query heads over E4M3 rows (gfx950).
+    # FP8 attention (the E4M3 cache rows) keeps a one-byte E4M3 copy of every
+    # row of the persistent BF16 prefill KV workspace (512 channels a row)
+    # beside it, where a kernel takes the rank's query heads over E4M3 rows
+    # (gfx950); main's V4.1 rows keep the BF16 workspace alone.
     asked = []
+    served = [False]
 
     def supports(heads):
         asked.append(heads)
-        return kernel
+        return served[0]
 
     monkeypatch.setattr(dsv41, "supports_e4m3_prefill_workspace", supports)
     recipe = _recipe("cpu")
     spec = recipe.attn_config.component(DeepseekV41Config)
+    assert spec.cache_format == "v41"
     rows = spec.prefill_kv_workspace_rows(recipe.attn_config.context_len)
     assert rows > 0
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "0")
-    bf16_only = recipe.workspace_bytes()
+    recipe.workspace_bytes()
     assert not asked
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    spec = replace(spec, cache_format="v41_e4m3")
+    recipe.attn_config = replace(recipe.attn_config, components=(spec,))
+    bf16_only = recipe.workspace_bytes()
+    served[0] = kernel
     assert recipe.workspace_bytes() - bf16_only == (rows * 512 if kernel else 0)
     # Prefill attention takes the rank's own heads, unpadded.
     assert set(asked) == {spec.num_attention_heads // spec.attn_tp_size}
@@ -3160,12 +3164,15 @@ def test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer):
     cosine similarity per token and head measured 0.9967 on layer 20 (gfx950,
     first run), so the check is at least 0.99, about three times that
     deviation. Layer 0 is SWA-only; layer 20 owns the ratio-1 history, whose
-    compressed rows are the tokens' own (the reference indexes them so)."""
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
+    compressed rows are the tokens' own (the reference indexes them so).
+    FP8 prefill runs over the E4M3 cache rows, so the history gather copies
+    their codes."""
     heads = 64
     recipe = _recipe("cuda")
     spec = replace(
-        recipe.attn_config.component(DeepseekV41Config), num_attention_heads=heads
+        recipe.attn_config.component(DeepseekV41Config),
+        num_attention_heads=heads,
+        cache_format="v41_e4m3",
     )
     recipe.attn_config = replace(recipe.attn_config, components=(spec,))
     backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
@@ -8449,12 +8456,6 @@ def test_gpu_e4m3_rows_joint_attention_and_reindex_reuse(e4m3_rows):
     test_gpu_quantized_joint_attention_and_reindex_reuse over the V4.1 rows
     (its reference rounds through the backend's own formats)."""
     test_gpu_quantized_joint_attention_and_reindex_reuse()
-
-
-@pytest.mark.parametrize("layer", [0, 20])
-def test_gpu_e4m3_rows_prefill_fp8_workspace(e4m3_rows, monkeypatch, layer):
-    """The FP8 prefill over E4M3 rows: the history gather copies the codes."""
-    test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer)
 
 
 @pytest.mark.parametrize("verify_width", [1, 5])

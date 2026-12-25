@@ -687,10 +687,27 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
+def _platform(is_cdna4):
+    """A gfx950 (CDNA4) or Hopper platform as v41_e4m3_cache_format reads it
+    (the CDNA4 flag and platform_tag's vendor and architecture)."""
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.platform import ArchVersion
+
+    return SimpleNamespace(
+        is_cdna4=is_cdna4,
+        vendor="amd" if is_cdna4 else "nvidia",
+        arch_version=ArchVersion(9, 5) if is_cdna4 else ArchVersion(9, 0),
+    )
+
+
 def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
-    """TOKENSPEED_DSV41_KV_E4M3=1 stores E4M3 rows at unit scale (512 bytes,
-    both KV caches; the index rows keep their format) on gfx950 only and
-    without KV parallelism; unset, the format is the platform's default."""
+    """FP8 attention's forcing switch TOKENSPEED_DSV41_KV_E4M3 (the region
+    table FP8_ATTENTION_REGIONS): unset, gfx950 at KV parallelism 1 and 64
+    heads a rank stores E4M3 rows at unit scale (512 bytes, both KV caches;
+    the index rows keep their format), elsewhere the platform's default;
+    "0" keeps the default everywhere; "1" forces the E4M3 rows wherever a
+    reader exists and refuses KV parallelism and other targets."""
     from types import SimpleNamespace
 
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
@@ -698,14 +715,18 @@ def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
         V41_CACHE_FORMATS,
     )
 
+    assert config.V41_KV_E4M3_ENV == "TOKENSPEED_DSV41_KV_E4M3"
     args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    monkeypatch.setattr(config, "current_platform", lambda: _platform(True))
     monkeypatch.delenv(config.V41_KV_E4M3_ENV, raising=False)
-    assert config.v41_e4m3_cache_format(args) is None
+    assert config.v41_e4m3_cache_format(args, 64) == "v41_e4m3"
+    assert config.v41_e4m3_cache_format(args, 32) is None
+    monkeypatch.setenv(config.V41_KV_E4M3_ENV, "0")
+    assert config.v41_e4m3_cache_format(args, 64) is None
     monkeypatch.setenv(config.V41_KV_E4M3_ENV, "1")
-    monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
-    assert config.v41_e4m3_cache_format(args) == "v41_e4m3"
+    assert config.v41_e4m3_cache_format(args, 64) == "v41_e4m3"
+    # Forced on, fewer heads read the rows through the portable gather.
+    assert config.v41_e4m3_cache_format(args, 32) == "v41_e4m3"
     rows = V41_CACHE_FORMATS["v41_e4m3"]
     assert (rows.swa_kernel_format, rows.global_kernel_format) == (
         "swa_e4m3",
@@ -718,10 +739,15 @@ def test_kv_e4m3_switch_selects_the_e4m3_rows(monkeypatch):
     )
     args.mapping.attn.kvp_size = 2
     with pytest.raises(ValueError, match="KV parallelism"):
-        config.v41_e4m3_cache_format(args)
+        config.v41_e4m3_cache_format(args, 64)
+    monkeypatch.delenv(config.V41_KV_E4M3_ENV)
+    assert config.v41_e4m3_cache_format(args, 64) is None
     args.mapping.attn.kvp_size = 1
-    monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
-    )
+    monkeypatch.setattr(config, "current_platform", lambda: _platform(False))
+    assert config.v41_e4m3_cache_format(args, 64) is None
+    monkeypatch.setenv(config.V41_KV_E4M3_ENV, "1")
     with pytest.raises(ValueError, match="needs gfx950"):
-        config.v41_e4m3_cache_format(args)
+        config.v41_e4m3_cache_format(args, 64)
+    monkeypatch.setenv(config.V41_KV_E4M3_ENV, "on")
+    with pytest.raises(ValueError, match=config.V41_KV_E4M3_ENV):
+        config.v41_e4m3_cache_format(args, 64)

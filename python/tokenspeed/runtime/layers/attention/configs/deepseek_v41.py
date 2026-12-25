@@ -18,11 +18,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-import os
 from dataclasses import dataclass
 
 import torch
+from tokenspeed_kernel.ops.attention.dsv41.regions import (
+    FP8_ATTENTION_REGIONS,
+    FP8_ATTENTION_SWITCH,
+    MAIN,
+    fp8_attention_key,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.regions import platform_tag
 
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -38,7 +44,6 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_prefill_kv_workspace_rows,
     v41_table_widths,
 )
-from tokenspeed.runtime.utils.env import envs
 
 
 def is_deepseek_v41_config(hf_config) -> bool:
@@ -105,31 +110,39 @@ def v41_index_route_defaults(
     return ("auto" if decode else "off", "auto")
 
 
-V41_KV_E4M3_ENV = "TOKENSPEED_DSV41_KV_E4M3"
+# FP8 attention's forcing switch (FP8_ATTENTION_REGIONS): unset, the table
+# decides; "1" forces it on, "0" keeps main's V4.1 rows and BF16 attention.
+V41_KV_E4M3_ENV = FP8_ATTENTION_SWITCH
 
 
-def v41_e4m3_cache_format(server_args) -> str | None:
-    """``"v41_e4m3"`` when ``TOKENSPEED_DSV41_KV_E4M3=1`` (read once, at server
-    start: the format sizes the cache), else None.
+def v41_e4m3_cache_format(server_args, heads: int) -> str | None:
+    """``"v41_e4m3"`` where FP8 attention runs (``FP8_ATTENTION_REGIONS`` at
+    this server's platform, KV-parallel size and ``heads`` query heads a
+    rank, under ``TOKENSPEED_DSV41_KV_E4M3``, read once at server start: the
+    format sizes the cache), else None (the platform's own rows).
 
     The SWA and global KV rows are then 512 E4M3 codes at unit scale (vLLM's
     per-tensor FP8 rows, saturating at +-448), which gfx950's FP8 selected
     attention DMAs into its MFMA tiles without a conversion and the FP8
     prefill workspace copies without a cast. Every V4.1 reader of the rows
     reads the format by its row width (the portable codec, the gfx950
-    selected attention: in place in the FP8 mode, gathered elsewhere). The
-    combinations without a reader are refused here: other targets (Hopper's
-    and Blackwell's native kernels read their own rows) and KV parallelism
-    (its history exchange is unmeasured with these rows).
+    selected attention: in place in its eight-wave FP8 kernel, gathered
+    elsewhere). ``TOKENSPEED_DSV41_KV_E4M3=1`` outside the table's row
+    reaches the combinations without a reader, refused here: other targets
+    (Hopper's and Blackwell's native kernels read their own rows) and KV
+    parallelism (its history exchange is unmeasured with these rows).
     """
-    if os.environ.get(V41_KV_E4M3_ENV, "0") != "1":
+    platform = current_platform()
+    kvp_size = server_args.mapping.attn.kvp_size
+    key = fp8_attention_key(platform_tag(platform), kvp_size, heads)
+    if FP8_ATTENTION_REGIONS.select(key) == MAIN:
         return None
-    if not current_platform().is_cdna4:
+    if not platform.is_cdna4:
         raise ValueError(
             f"{V41_KV_E4M3_ENV}=1 (E4M3 attention KV rows) needs gfx950: "
             "other targets' native attention reads only their own rows"
         )
-    if server_args.mapping.attn.kvp_size > 1:
+    if kvp_size > 1:
         raise ValueError(
             f"{V41_KV_E4M3_ENV}=1 (E4M3 attention KV rows) does not support "
             "KV parallelism (--kv-parallel-size > 1)"
@@ -307,9 +320,11 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             # reader exists for them. Hopper's FlashMLA reads the V4 layout but
             # not V4.1, and the portable kernels read either, so sm90 stores the
             # wider V4 rows and trades token capacity for the native reader.
-            # TOKENSPEED_DSV41_KV_E4M3=1 opts gfx950 into E4M3 rows at unit
-            # scale (v41_e4m3_cache_format).
-            cache_format=v41_e4m3_cache_format(server_args)
+            # FP8 attention stores E4M3 rows at unit scale instead where its
+            # region table puts it (v41_e4m3_cache_format).
+            cache_format=v41_e4m3_cache_format(
+                server_args, model_config.num_attention_heads // attn.head_tp_size
+            )
             or ("v4" if current_platform().is_hopper else "v41"),
             index_route_defaults=v41_index_route_defaults(
                 server_args, kwargs["context_len"], kwargs["max_bs"]
@@ -334,10 +349,11 @@ class DeepseekV41Config(SoftmaxAttnConfig):
         workspace.
 
         Returns:
-            True when ``TOKENSPEED_DSV41_PREFILL_FP8`` is on and a kernel takes
-            this rank's query heads over E4M3 rows.
+            True where FP8 attention runs (the E4M3 cache rows,
+            ``v41_e4m3_cache_format``) and a kernel takes this rank's query
+            heads over an E4M3 workspace.
         """
-        if not envs.TOKENSPEED_DSV41_PREFILL_FP8.get():
+        if self.cache_format != "v41_e4m3":
             return False
         from tokenspeed_kernel.ops.attention import dsv41
 
