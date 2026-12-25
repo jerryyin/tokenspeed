@@ -937,70 +937,7 @@ def test_gfx950_dsv41_dep8_wo_a_suite_covers_the_served_rows():
         ("direct", True),
     }
     assert {c.request.parameters["K"] for c in quantizes} == {8192, 32768}
-    # The FP8 grouped wo_a (TOKENSPEED_DSV41_WO_A_FP8, on by default): BF16
-    # out, the quantized output wo_b reads, and with wo_a's input quantize, at
-    # the decode rows in graph replay and the Mix rows eagerly.
-    fp8 = [c for c in suite.cases if c.request.mode == "grouped_fp8_projection"]
-    assert len(fp8) == 3 * 4 + 3 * 2
-    for case in fp8:
-        parameters = case.request.parameters
-        assert (parameters["groups"], parameters["N"], parameters["K"]) == (
-            8,
-            1024,
-            4096,
-        )
-        decode = parameters["M"] in (384, 450, 504, 600)
-        assert decode != (case.request.timing_mode == "eager")
-        assert "decode_config" not in parameters
-    forms = {
-        (
-            c.request.parameters["quantize_output"],
-            c.request.parameters["quantize_input"],
-        )
-        for c in fp8
-    }
-    assert forms == {(False, False), (True, False), (True, True)}
-
-
-def test_gfx950_dsv41_dep8_wo_a_fp8_sweep_forces_decode_tiles():
-    """The FP8 grouped wo_a's tile sweep: eleven decode-kernel tiles (three on
-    eight waves) forced at the decode rows, quantized output, each a distinct
-    tile that fits LDS."""
-    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a-fp8-sweep.json")
-    assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-sweep"
-    assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
-    tiles = {tuple(c.request.parameters["decode_config"]) for c in suite.cases}
-    assert len(tiles) == 11 and len(suite.cases) == 11 * 4
-    for tile in tiles:
-        block_m, block_n, block_k, *_, buffers, split_k, _ = tile
-        assert 1024 % block_n == 0 and block_n % 32 == 0 and split_k == 1
-        assert buffers * (block_m + block_n) * block_k * 1040 // 1024 <= 160 * 1024
-    assert {c.request.parameters["M"] for c in suite.cases} == {384, 450, 504, 600}
-    assert all(c.request.parameters["quantize_output"] for c in suite.cases)
-
-
-@requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8", "grouped")
-def test_gfx950_dsv41_dep8_wo_a_fp8_buckets_cover_every_decode_bucket():
-    """The FP8 grouped wo_a with its quantized output at rows in every decode
-    bucket of its tile table (both ends of the 512, 768 and 1,024 buckets),
-    the table's own selection (no forced tile), as the model calls it."""
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped
-
-    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-wo-a-fp8-buckets.json")
-    assert suite.suite_id == "amd-gfx950-dsv41-dep8-wo-a-fp8-buckets"
-    assert {c.request.mode for c in suite.cases} == {"grouped_fp8_projection"}
-    rows = {c.request.parameters["M"] for c in suite.cases}
-    assert {grouped._bucket(m) for m in rows} == set(grouped.GROUPED_M_BUCKETS)
-    assert {257, 512, 513, 768, 769, 1024} <= rows
-    for case in suite.cases:
-        parameters = case.request.parameters
-        assert (parameters["groups"], parameters["N"], parameters["K"]) == (
-            8,
-            1024,
-            4096,
-        )
-        assert parameters["quantize_output"] and not parameters["quantize_input"]
-        assert "decode_config" not in parameters
+    assert not [c for c in suite.cases if c.request.mode == "grouped_fp8_projection"]
 
 
 def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():

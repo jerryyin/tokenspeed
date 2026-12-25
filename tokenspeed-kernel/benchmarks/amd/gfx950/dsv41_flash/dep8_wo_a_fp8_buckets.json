@@ -1,6 +1,0 @@
-{
-  "schema_version": 1,
-  "cases": [
-    {"id": "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fp8-decode-g8-n1024-k4096-quant-buckets", "comparison_epoch": 1, "definition": {"family": "gemm", "mode": "grouped_fp8_projection", "parameters": {"groups": 8, "M": [1, 6, 16, 32, 64, 96, 128, 192, 256, 257, 320, 384, 450, 504, 512, 513, 600, 700, 768, 769, 896, 1024], "N": 1024, "K": 4096, "quantize_output": true, "quantize_input": false}, "cold_cache": true, "seed": 7425}, "policy": {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}}
-  ]
-}
