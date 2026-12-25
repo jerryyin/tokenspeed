@@ -18,11 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The opt-in gfx950 prefill32 scorer of shared-table (prefill window) rows.
+"""The gfx950 prefill32 scorer of shared-table (prefill window) rows.
 
-TOKENSPEED_DSV41_PREFILL_SCORER=prefill32 scores a prefill window with rows a
-workgroup and KV splits in the walk's 32x32x64 heads-in-M arithmetic instead
-of the 4-query qtile scorer. Its logits are checked against an FP64 reference
+Where the prefill indexer's port runs (``indexer_route.prefill_port``: its
+region table, or TOKENSPEED_DSV41_PREFILL_INDEX=1) prefill32 scores a prefill
+window's tiles at the shapes ``indexer_route.prefill_scorer32`` takes, with
+rows a workgroup and KV splits in the walk's 32x32x64 heads-in-M arithmetic
+instead of the 4-query qtile scorer; the tests here call it directly
+(``dsv41_index_prefill32_gfx950``, or the window's one-level path with the
+port's ``prefill32`` at every tile). Its logits are checked against an FP64 reference
 of the same arithmetic (exact E2M1 x E8M0 products, relu, head weights, head
 sum) within 2**-17 of the key's sum_h |w_h| relu(q_h . k), the walk32 test's
 bound (FP32 rounding of the MFMA's 128-product sums and the 32-head sum); its
@@ -31,9 +35,9 @@ qtile path: every row's set must be equal, except rows whose differing keys
 tie with the row's 512th logit within that bound (both scorers round the head
 sum differently, so either may pick any of the tied keys).
 
-TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the same windows to the decode
-build's two-level selection (walk32 block maxima, fused select with rescoring);
-its sets are checked against the qtile path the same way.
+The port's other path, the decode build's two-level selection (walk32 block
+maxima, fused select with rescoring; ``run_dsv41_csa2_index_topk_two_level``,
+called directly), is checked against the qtile path the same way.
 
 ``TOKENSPEED_PREFILL32_SERVED=1`` adds the set comparisons at the served chunk
 (8,192 rows at positions 147,456 and 294,912).
@@ -109,12 +113,27 @@ def test_prefill32_compiles_without_spills(rows):
             f.write(asm)
 
 
-def test_prefill32_is_opt_in(monkeypatch):
-    walk = _walk32()
-    monkeypatch.delenv("TOKENSPEED_DSV41_PREFILL_SCORER", raising=False)
-    assert not walk.prefill32_enabled()
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", "prefill32")
-    assert walk.prefill32_enabled()
+def test_prefill32_needs_the_port(monkeypatch):
+    """prefill32 scores only the windows the port serves: the scorer's
+    ``prefill32`` is off unless the call is a window ``prefill_port`` takes."""
+    import inspect
+
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        indexer,
+        indexer_route,
+    )
+
+    for fn in (gi.launch_gfx950_logits, indexer.dsv41_index_logits_gfx950):
+        assert inspect.signature(fn).parameters["prefill32"].default is False
+    shared = torch.zeros((1, 2368), dtype=torch.int32).expand(8192, -1)
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", None)
+    assert not gi._prefill_window_port(shared, None, 0)
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", True)
+    assert gi._prefill_window_port(shared, None, 0)
+    assert not gi._prefill_window_port(shared.contiguous(), None, 0)
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", False)
+    assert not gi._prefill_window_port(shared, None, 0)
 
 
 # ----------------------------------------------------------------- GPU checks
@@ -200,11 +219,21 @@ def score(x, scorer, monkeypatch, rows=slice(None)):
     scores a long window's rows a slice at a time."""
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", scorer)
     values = x["values"][rows]
     out = torch.full(
         (values.shape[0], x["page_table"].shape[1] * 64), float("nan"), device="cuda"
     )
+    if scorer == "prefill32":
+        _walk32().dsv41_index_prefill32_gfx950(
+            values,
+            x["scales"][rows],
+            x["folded"][rows],
+            x["cache_2d"],
+            x["page_table"][rows],
+            x["visible"][rows],
+            out,
+        )
+        return out
     gi.launch_gfx950_logits(
         values,
         x["scales"][rows],
@@ -221,14 +250,17 @@ def score(x, scorer, monkeypatch, rows=slice(None)):
 
 
 def select(x, scorer, candidates, monkeypatch):
-    """run_dsv41_csa2_index_topk's outputs with ``scorer`` (qtile, prefill32, or
-    two_level: the two-level route)."""
+    """The window's top-512 rows with ``scorer``: qtile (main's one-level
+    path), prefill32 (the one-level path with prefill32 at every tile) or
+    two_level (``run_dsv41_csa2_index_topk_two_level``, called directly)."""
+    import functools
+
     from tokenspeed_kernel.ops.attention.dsv41 import gluon as gb  # noqa: F401
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
 
-    two = scorer == "two_level"
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1" if two else "0")
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_SCORER", "qtile" if two else scorer)
+    # the window's own path below, not the region table's
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", False)
     rows = x["values"].shape[0]
     out = (
         torch.empty((rows, 512), dtype=torch.int32, device="cuda"),
@@ -236,7 +268,7 @@ def select(x, scorer, candidates, monkeypatch):
         torch.empty((rows, candidates), dtype=torch.int32, device="cuda"),
         torch.empty((rows,), dtype=torch.int32, device="cuda"),
     )
-    gi.run_dsv41_csa2_index_topk(
+    args = (
         x["index_q"],
         x["weights"],
         x["index_cache"],
@@ -251,7 +283,17 @@ def select(x, scorer, candidates, monkeypatch):
         None,
         out,
         None,
-        launch_logits=gi.launch_gfx950_logits,
+    )
+    if scorer == "two_level":
+        gi.run_dsv41_csa2_index_topk_two_level(*args)
+        return [t.clone() for t in out]
+    launch = gi.launch_gfx950_logits
+    if scorer == "prefill32":
+        monkeypatch.setattr(indexer_route, "prefill_scorer32", lambda rows, keys: True)
+        launch = functools.partial(gi.launch_gfx950_logits, prefill32=True)
+    gi.run_dsv41_csa2_index_topk(
+        *args,
+        launch_logits=launch,
         select_rows=gi.select_rows_gfx950,
         select_blocks=gi.select_blocks_gfx950,
         legacy_tiles=False,
@@ -434,32 +476,33 @@ def test_two_level_short_rows_window_runs_in_one_tile(start, chunk, ratio, monke
     )
 
 
-def test_prefill_two_level_route_is_opt_in(monkeypatch):
+def test_prefill_two_level_route_needs_the_port(monkeypatch):
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
 
     cache = torch.empty((2, 64, 68), dtype=torch.uint8)
-    shared = torch.zeros((1, 4), dtype=torch.int32).expand(8, -1)
+    # 8 rows over 262,144 keys: a corner of the two-level selection
+    shared = torch.zeros((1, 4096), dtype=torch.int32).expand(8, -1)
     paged = torch.zeros((8, 4), dtype=torch.int32)
     route = lambda t, topk=512: gi._two_level_route(  # noqa: E731
         t, cache, None, topk, None, gi.launch_gfx950_logits
     )
-    for var in (
-        "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
-        "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
-    ):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", raising=False)
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", None)
     assert not route(shared) and not route(paged)
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", True)
     assert route(shared) and not route(paged)
-    assert not route(torch.zeros((1, 4), dtype=torch.int32).expand(8193, -1))
+    # below the corners: the port's one-level path
+    assert not route(torch.zeros((1, 4), dtype=torch.int32).expand(8, -1))
+    assert not route(torch.zeros((1, 4096), dtype=torch.int32).expand(8193, -1))
     # the shapes the kernels serve bound prefill windows too
-    assert not route(torch.zeros((1, 4), dtype=torch.int64).expand(8, -1))
+    assert not route(torch.zeros((1, 4096), dtype=torch.int64).expand(8, -1))
     assert not route(torch.zeros((1, 0), dtype=torch.int32).expand(8, -1))
     assert not route(shared, topk=0) and not route(shared, topk=513)
     # a served window past the one-level peak (8,192 rows at start 294,912,
     # ratio 2: 2,368 pages) stays routed: the two-level path runs it in row
     # tiles whose block maxima stay within that peak
     assert route(torch.zeros((1, 2368), dtype=torch.int32).expand(8192, -1))
-    monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "0")
+    monkeypatch.setattr(indexer_route, "PREFILL_FORCED", False)
     monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
     assert route(paged) and not route(shared)

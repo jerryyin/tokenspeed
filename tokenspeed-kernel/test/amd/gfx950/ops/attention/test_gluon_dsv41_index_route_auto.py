@@ -40,7 +40,6 @@ prefill32 round their sums differently from qtile).
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 
 import pytest
@@ -52,8 +51,6 @@ pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optio
 _ENVS = (
     "TOKENSPEED_DSV41_INDEX_ROUTE",
     "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
-    "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
-    "TOKENSPEED_DSV41_PREFILL_SCORER",
     "TOKENSPEED_DSV41_TWO_LEVEL_SHORT",
 )
 _NEXT_N = 6
@@ -239,11 +236,12 @@ def test_forcing_switches_take_precedence(clean_env):
     assert not _route(table, "dense")
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
     assert _route(table, "dense")
+    # prefill windows: the port forced takes the two-level selection at its
+    # corners only (a 16-row window over 4,096 keys keeps the one-level path)
     shared = torch.zeros((1, 64), dtype=torch.int32).expand(16, -1)
     clean_env.setattr(_ir(), "PREFILL_FORCED", True)
     assert not _route(shared, "dense")
-    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
-    assert _route(shared, "dense")
+    assert _route(torch.zeros((1, 2048), dtype=torch.int32).expand(16, -1), "dense")
 
 
 # Prefill windows of the route grid where the port runs
@@ -520,7 +518,6 @@ def _prefill_logits(x, row):
         x["index_q"][r], x["weights"][r], None, None
     )
     out = torch.full((1, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
-    os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
     gi.launch_gfx950_logits(
         values,
         scales,

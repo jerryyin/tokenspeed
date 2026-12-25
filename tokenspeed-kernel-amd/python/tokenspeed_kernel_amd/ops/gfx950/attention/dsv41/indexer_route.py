@@ -44,11 +44,9 @@ tables. A DeepSeek V4.1 server makes its index calls inside ``server_scope``
 (``dsv41.index_route_defaults``); outside one (kernel tests and benches) an
 unset switch means main's path.
 
-The forcing switches TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 and
-TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 (read here by ``index_two_level_forced``
-and ``prefill_two_level_forced``) and TOKENSPEED_DSV41_PREFILL_SCORER=prefill32
-(read by ``indexer_walk32.prefill32_enabled``) keep their meaning and take
-precedence. Pure Python: no GPU needed to ask.
+The forcing switch TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 (read here by
+``index_two_level_forced``) keeps its meaning and takes precedence. Pure
+Python: no GPU needed to ask.
 """
 
 from __future__ import annotations
@@ -69,7 +67,6 @@ from tokenspeed_kernel.regions import (
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
 PREFILL_INDEX_ENV = "TOKENSPEED_DSV41_PREFILL_INDEX"
 INDEX_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
-PREFILL_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL"
 SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
 # The two-level path's short rows: a row of at most this many visible keys
 # selects from token logits the walk writes for it (no block stage, no
@@ -248,13 +245,6 @@ def index_two_level_forced() -> bool:
     value or unset: no) forces decode and verify calls onto the two-level
     path wherever it can serve them, ahead of ``index_route_auto``."""
     return os.environ.get(INDEX_TWO_LEVEL_ENV, "0") == "1"
-
-
-def prefill_two_level_forced() -> bool:
-    """Whether TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 (read per call; any other
-    value or unset: no) forces prefill windows onto the two-level path
-    wherever it can serve them, ahead of ``prefill_port``."""
-    return os.environ.get(PREFILL_TWO_LEVEL_ENV, "0") == "1"
 
 
 def two_level_short_keys(source: bool = False) -> int:

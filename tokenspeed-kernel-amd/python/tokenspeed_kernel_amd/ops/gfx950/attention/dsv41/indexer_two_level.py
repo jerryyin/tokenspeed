@@ -50,8 +50,6 @@ that size by every pass (L2-resident after the walk).
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
@@ -1264,20 +1262,14 @@ def gluon_dsv41_index_row_order_gfx950(
 def walk_writes_order(rows: int, shared_table: bool) -> bool:
     """Whether the decode walk's launch writes the select's row order (the
     longest-first order the select would launch the row-order kernel for):
-    per-row tables of 2 .. _ORDER_ROWS rows with TOKENSPEED_TWO_LEVEL_LPT on
-    and TOKENSPEED_TWO_LEVEL_WALK_ORDER not 0."""
-    return (
-        not shared_table
-        and 1 < int(rows) <= _ORDER_ROWS
-        and os.environ.get("TOKENSPEED_TWO_LEVEL_LPT", "1") == "1"
-        and os.environ.get("TOKENSPEED_TWO_LEVEL_WALK_ORDER", "1") != "0"
-    )
+    per-row tables of 2 .. _ORDER_ROWS rows."""
+    return not shared_table and 1 < int(rows) <= _ORDER_ROWS
 
 
 def two_level_warps(table) -> int:
     """Waves a workgroup of the fused select: _PREFILL_WARPS for a prefill
     window (one request's rows sharing a page-table row, stride 0), else
-    _WARPS. TOKENSPEED_TWO_LEVEL_WARPS overrides both (tuning)."""
+    _WARPS."""
     return _PREFILL_WARPS if table.dim() == 2 and table.stride(0) == 0 else _WARPS
 
 
@@ -1343,11 +1335,7 @@ def dsv41_index_two_level_select_gfx950(
         # One request's consecutive rows (a prefill window): visible counts
         # grow with the row, so the last row first is longest first.
         order = torch.arange(rows - 1, -1, -1, dtype=torch.int32, device=values.device)
-    elif (
-        rows > 1
-        and rows <= _ORDER_ROWS
-        and os.environ.get("TOKENSPEED_TWO_LEVEL_LPT", "1") == "1"
-    ):
+    elif 1 < rows <= _ORDER_ROWS:
         order = torch.empty((rows,), dtype=torch.int32, device=values.device)
         gluon_dsv41_index_row_order_gfx950[(triton.cdiv(rows, _ORDER_BLOCK),)](
             visible,
@@ -1360,8 +1348,7 @@ def dsv41_index_two_level_select_gfx950(
         )
     else:
         order = torch.arange(rows, dtype=torch.int32, device=values.device)
-    # Tuning override: waves a workgroup.
-    warps = int(os.environ.get("TOKENSPEED_TWO_LEVEL_WARPS", two_level_warps(table)))
+    warps = two_level_warps(table)
     gluon_dsv41_index_two_level_gfx950[(rows,)](
         values,
         scales.view(torch.uint8),
@@ -1388,11 +1375,10 @@ def dsv41_index_two_level_select_gfx950(
         candidate_topk if emit else 0,
         EMIT_CANDIDATES=emit,
         NUM_WARPS=warps,
-        # Tuning override: the most blocks a superset keeps.
         E=_BLOCK_E,
         KB=_KB,
-        SUPERSET=int(os.environ.get("TOKENSPEED_TWO_LEVEL_SUPERSET", _SUPERSET)),
-        TILES=int(os.environ.get("TOKENSPEED_TWO_LEVEL_TILES", _TILES)),
+        SUPERSET=_SUPERSET,
+        TILES=_TILES,
         tokens=block_max if tokens is None else tokens,
         tok_stride=0 if tokens is None else tokens.stride(0),
         SHORT=short,
