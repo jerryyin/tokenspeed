@@ -2668,12 +2668,10 @@ forcing switch `TOKENSPEED_DSV41_PREFILL_INDEX` (read at import) is `1` for
 the port at every window, `0` for `main`'s path at every window. Where the
 port runs, its corners choose the two-level selection
 (`prefill_two_level`) or prefill32 on the one-level path
-(`prefill_scorer32`). Other forcing switches:
-`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),
-`TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
-`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; the decode route by shape:
-`TOKENSPEED_DSV41_INDEX_ROUTE=auto` (`off`, `0` or unset is the one-level
-path). A shape the path cannot serve (other heads, cache rows,
+(`prefill_scorer32`), nothing else. Decode and verify calls:
+`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` forces the two-level path; the decode
+route by shape: `TOKENSPEED_DSV41_INDEX_ROUTE=auto` (`off`, `0` or unset is
+the one-level path). A shape the path cannot serve (other heads, cache rows,
 `topk` above 512, scratch beyond the one-level path's peak) keeps the
 one-level path.
 

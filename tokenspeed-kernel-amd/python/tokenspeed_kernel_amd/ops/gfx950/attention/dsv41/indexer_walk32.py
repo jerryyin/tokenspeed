@@ -50,7 +50,6 @@ __all__ = [
     "gluon_dsv41_index_cand32_gfx950",
     "gluon_dsv41_index_prefill32_gfx950",
     "gluon_dsv41_index_walk32_gfx950",
-    "prefill32_enabled",
     "walk32_segments",
 ]
 
@@ -1004,13 +1003,6 @@ _PREFILL_ROWS = 3
 _PREFILL_SEG_TILES = 64
 
 
-def prefill32_enabled() -> bool:
-    """TOKENSPEED_DSV41_PREFILL_SCORER=prefill32 routes the gfx950 shared-table
-    (prefill window) scorer to ``dsv41_index_prefill32_gfx950``; default the
-    4-query ``gluon_dsv41_index_qtile_gfx950``."""
-    return os.environ.get("TOKENSPEED_DSV41_PREFILL_SCORER", "qtile") == "prefill32"
-
-
 @gluon.jit
 def _prefill32_store(
     logits,
@@ -1148,20 +1140,6 @@ def gluon_dsv41_index_prefill32_gfx950(
         next_page = later_page
 
 
-def prefill32_rows() -> int:
-    """Rows a prefill32 workgroup scores (TOKENSPEED_DSV41_PREFILL32_ROWS
-    overrides _PREFILL_ROWS, for tuning)."""
-    return int(os.environ.get("TOKENSPEED_DSV41_PREFILL32_ROWS", _PREFILL_ROWS))
-
-
-def prefill32_seg_tiles() -> int:
-    """64-key pages a prefill32 workgroup walks at most
-    (TOKENSPEED_DSV41_PREFILL32_SEG_TILES overrides _PREFILL_SEG_TILES)."""
-    return int(
-        os.environ.get("TOKENSPEED_DSV41_PREFILL32_SEG_TILES", _PREFILL_SEG_TILES)
-    )
-
-
 def dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, logits):
     """``dsv41_index_logits_gfx950``'s shared-table contract (every row reads
     page-table row 0 of ``table``; ``logits`` [T, width] FP32: every column
@@ -1173,8 +1151,8 @@ def dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, lo
         raise ValueError("prefill32 reads 64-row pages of 68-byte MXFP4 rows")
     if not queries or not width:
         return
-    rows = prefill32_rows()
-    seg = prefill32_seg_tiles()
+    rows = _PREFILL_ROWS
+    seg = _PREFILL_SEG_TILES
     tiles = triton.cdiv(min(int(table.shape[1]) * 64, width), 64)
     grid = (triton.cdiv(queries, rows), max(1, triton.cdiv(tiles, seg)))
     gluon_dsv41_index_prefill32_gfx950[grid](

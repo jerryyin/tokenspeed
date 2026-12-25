@@ -2293,15 +2293,12 @@ def dsv41_index_logits_gfx950(
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
             dsv41_index_prefill32_gfx950,
-            prefill32_enabled,
         )
 
-        if prefill32_enabled() or (
-            prefill32 and indexer_route.prefill_scorer32(queries, width)
-        ):
-            # Rows a workgroup and KV splits with the walk's 32x32x64
-            # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
-            # or a window the port serves at the tile's shape: ``prefill32``).
+        if prefill32 and indexer_route.prefill_scorer32(queries, width):
+            # A window the port serves, at the tile's shape: rows a
+            # workgroup and KV splits with the walk's 32x32x64 heads-in-M
+            # arithmetic.
             dsv41_index_prefill32_gfx950(
                 values, scales, w, cache_2d, table, visible, logits
             )

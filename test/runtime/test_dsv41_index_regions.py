@@ -90,8 +90,6 @@ def _window(kind, rows, prefix):
 def unforced(monkeypatch):
     """The switches unset, whatever the process environment holds."""
     monkeypatch.setattr(ir, "PREFILL_FORCED", None)
-    monkeypatch.delenv(ir.PREFILL_TWO_LEVEL_ENV, raising=False)
-    monkeypatch.delenv("TOKENSPEED_DSV41_PREFILL_SCORER", raising=False)
     return monkeypatch
 
 

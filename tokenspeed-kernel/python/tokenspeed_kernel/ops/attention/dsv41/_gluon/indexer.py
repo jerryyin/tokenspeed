@@ -52,13 +52,12 @@ _QUERY_CHUNK_CAP = 256
 # slower than the one-level path (indexer_route.decode_two_level). Unset, both
 # are off.
 _TWO_LEVEL_MAX_ROWS = 4096
-# TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the shared-table calls (prefill
-# windows, one request's rows; at most V41_INDEXER_MAX_QUERY_CHUNK rows a call)
-# there too: the walk reads each key once for three consecutive rows and the
-# fused select reads block maxima instead of a [rows, history] logits row.
-# Otherwise a window takes it where the port runs (indexer_route.prefill_port:
-# the prefill region table and TOKENSPEED_DSV41_PREFILL_INDEX) at the shapes
-# indexer_route.prefill_two_level takes.
+# The shared-table calls (prefill windows, one request's rows; at most
+# V41_INDEXER_MAX_QUERY_CHUNK rows a call) take it too where the port runs
+# (indexer_route.prefill_port: the prefill region table and
+# TOKENSPEED_DSV41_PREFILL_INDEX) at the shapes indexer_route.prefill_two_level
+# takes: the walk reads each key once for three consecutive rows and the fused
+# select reads block maxima instead of a [rows, history] logits row.
 _TWO_LEVEL_PREFILL_MAX_ROWS = 8192
 
 
@@ -80,9 +79,8 @@ def _two_level_route(
       _TWO_LEVEL_MAX_ROWS rows and TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1, or
       TOKENSPEED_DSV41_INDEX_ROUTE=auto and a shape
       ``indexer_route.decode_two_level`` takes; or one broadcast row (stride
-      0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows and
-      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, or the port where it runs
-      (``_prefill_window_port``) and a shape
+      0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows, the
+      port where it runs (``_prefill_window_port``) and a shape
       ``indexer_route.prefill_two_level`` takes (``candidate_topk`` > 0 marks
       the candidate source);
     - 1 <= topk <= 512 (the fused select's capacity);
@@ -116,7 +114,7 @@ def _two_level_route(
     if shared:
         if not 0 < rows <= _TWO_LEVEL_PREFILL_MAX_ROWS:
             return False
-        if not indexer_route.prefill_two_level_forced() and not (
+        if not (
             indexer_route.prefill_port(kind, rows, keys)
             and indexer_route.prefill_two_level(kind, rows, keys)
         ):

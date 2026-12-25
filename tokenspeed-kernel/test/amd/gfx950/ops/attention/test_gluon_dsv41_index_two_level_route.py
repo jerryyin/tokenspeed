@@ -58,6 +58,12 @@ _SIZES = range(1, 161)
 _GRAPH_SIZES = (1, 2, 3, 4, 8, 16, 32, 64, 90, 128, 160)
 
 
+def _ir():
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    return indexer_route
+
+
 def _gi():
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
@@ -77,7 +83,7 @@ def _route(monkeypatch, rows=1, pages=9, blocks=None, topk=512, **kw):
     gi = _gi()
     monkeypatch.setenv(_ROUTE, kw.pop("env", "1"))
     # prefill windows' own switch (a broadcast table row below stays decode's)
-    monkeypatch.delenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", raising=False)
+    monkeypatch.setattr(_ir(), "PREFILL_FORCED", None)
     table = kw.pop("table", None)
     if table is None:
         table = torch.zeros((rows, pages), dtype=kw.pop("dtype", torch.int32))

@@ -404,7 +404,7 @@ def test_fused_select_is_exact_at_eight_waves(ratio, shape, monkeypatch):
     """The fused select at 8 waves a row (prefill windows' default) is the
     exact torch top-512 of the walk's logits, resident and streamed rows."""
     _gpu()
-    monkeypatch.setenv("TOKENSPEED_TWO_LEVEL_WARPS", "8")
+    monkeypatch.setattr(_mod(), "two_level_warps", lambda table: 8)
     w = _walk_tests()
     contexts = _SMALL if shape == "small" else _LONG
     x = w.make_inputs(contexts, ratio, "full" if ratio == 2 else "full_candidates")
