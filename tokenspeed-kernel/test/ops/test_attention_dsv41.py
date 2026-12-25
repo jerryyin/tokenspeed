@@ -41,7 +41,7 @@ _LAYOUTS = {
     "global": (512, 16, 256, 288),
     "index": (128, 32, 64, 68),
     "swa": (512, 32, 512, 528),
-    # E4M3 at unit scale, no scale bytes (TOKENSPEED_DSV41_KV_E4M3=1).
+    # E4M3 at unit scale, no scale bytes (FP8 attention's rows).
     "swa_e4m3": (512, 512, 512, 512),
     "global_e4m3": (512, 512, 512, 512),
 }

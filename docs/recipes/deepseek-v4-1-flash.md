@@ -143,19 +143,26 @@ concurrent sessions:
 The command samples greedily, the AMD default, so requests' `temperature`,
 `top_p`, and `top_k` are ignored.
 
-### FP8 prefill attention on MI355X
+### FP8 attention on MI355X
 
-With `TOKENSPEED_DSV41_PREFILL_FP8=1` (off by default), a rank on MI355X that
-holds 64 or 128 query heads, as each rank does with attention data
-parallelism, runs prefill attention with FP8 matrix multiplies:
-it keeps an E4M3 copy of its prefill KV workspace, rounds each query head and
-the softmax weights to E4M3, and accumulates in FP32. At a 32,768-token prefill
-step of 8 requests, the attention takes 0.61 of the BF16 attention's time on
-compressed layers and 0.52 on window-only layers. The copy adds half the BF16
-workspace's bytes, 2 GiB per GPU at a 1,048,576-token context with 8,192-token
-prefill chunks, which the KV cache gives up. Ranks with fewer heads, such as
-the TP4 configuration above with 16, keep BF16. Unset or
-`TOKENSPEED_DSV41_PREFILL_FP8=0` keeps BF16 attention and no copy.
+On MI355X, a rank that holds at least 64 query heads, as each rank does with
+attention data parallelism and no KV parallelism, attends in FP8 by default.
+Its SWA and global KV rows are 512 E4M3 codes at unit scale instead of the
+checkpoint's V4.1 rows. Decode attention reads those rows in place with FP8
+matrix multiplies in one eight-wave pass over all 64 heads, rotating the
+query's RoPE in its prologue. Prefill attention keeps an E4M3 copy of its
+prefill KV workspace (half the BF16 workspace's bytes, 2 GiB per GPU at a
+1,048,576-token context with 8,192-token prefill chunks), rounds each query
+head and the softmax weights to E4M3, accumulates in FP32, and applies both
+RoPEs in the kernel. At DeepSeek-V4.1-Flash DEP8 with 1,024 concurrent
+requests, the attention took 0.37 to 0.40 of the BF16 attention's time in
+decode steps and 0.39 to 0.40 in prefill steps. The E4M3 global rows are
+wider (512 bytes instead of 288), so the same KV pool holds about 38 % fewer
+tokens. Ranks with fewer heads, such as the TP4 configuration above with 16,
+other GPUs and KV parallelism keep the V4.1 rows and BF16 attention.
+`TOKENSPEED_DSV41_KV_E4M3=0` keeps them everywhere;
+`TOKENSPEED_DSV41_KV_E4M3=1` asks for FP8 attention wherever its kernels run
+(MI355X without KV parallelism) and refuses to start elsewhere.
 
 ## Prefix replay and prefill graphs
 

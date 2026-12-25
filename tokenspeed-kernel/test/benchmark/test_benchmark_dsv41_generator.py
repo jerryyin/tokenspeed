@@ -25,7 +25,6 @@ from typing import Any
 import pytest
 import tokenspeed_kernel.benchmark.generators.dsv41 as dsv41_generator
 import torch
-from final_build_kernels import requires
 from tokenspeed_kernel.benchmark.harness import BenchmarkCaseError, BenchmarkRequest
 
 _DSV41_CONFIG = {
@@ -179,11 +178,11 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "amd"
         / "gfx950-dsv41-dep8-prefill.json"
     )
-    # 42 served steps, 18 of them again with the query and output RoPE
-    # (separate and fused), 54 small steps of short histories, the six
+    # 42 served steps, 9 of them again with the query and output RoPE fused
+    # in the FP8 kernel, 54 small steps of short histories, the six
     # E4M3-cache twins of the FP8 history gathers and six of the BF16 ones
-    # (the BF16 prefill workspace over E4M3 rows, the default cache at DEP8).
-    assert len(suite.cases) == 42 + 18 + 54 + 6 + 6
+    # (the BF16 prefill workspace over E4M3 rows).
+    assert len(suite.cases) == 42 + 9 + 54 + 6 + 6
     twins = {
         case.id.split("/")[1]: case.request.parameters
         for case in suite.cases
@@ -211,8 +210,7 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         rope = case.request.parameters.get("qo_rope")
         if rope is not None:
             assert case.request.parameters["kv_dtype"] == "fp8"
-            suffix = {"separate": "-ropesep", "fused": "-ropefused"}[rope]
-            assert case.id.endswith(suffix)
+            assert rope == "fused" and case.id.endswith("-ropefused")
 
 
 def test_dsv41_dense_prefill_fp8_needs_requests() -> None:
@@ -342,17 +340,24 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
         ({"graph_batch": 82}, "graph_batch must be an integer >= batch"),
         ({"graph_batch": True}, "graph_batch must be an integer >= batch"),
         ({"output_rope": 1}, "output_rope must be a boolean"),
-        ({"selected_kernel": "fast"}, "selected_kernel must be one of"),
+        # The former eight-wave switches: the cache rows choose the kernel.
+        ({"selected_kernel": "fp8"}, "selected_kernel: the cache rows choose"),
+        ({"fp8_early_loads": True}, "fp8_early_loads: the cache rows choose"),
         (
-            {"query_rope": "fused"},
-            "query_rope must be 'separate', 'fused' or 'prologue'",
+            {"cache_format": "e4m3", "fp8_branch_dma": False},
+            "fp8_branch_dma: the cache rows choose",
         ),
+        ({"query_rope": "fused"}, "query_rope must be 'fused' or 'prologue'"),
         (
             {"output_rope": True, "query_rope": "inline"},
-            "query_rope must be 'separate', 'fused' or 'prologue'",
+            "query_rope must be 'fused' or 'prologue'",
         ),
         (
-            {"output_rope": True, "query_rope": "separate", "out_group32": True},
+            {"output_rope": True, "query_rope": "separate"},
+            "query_rope must be 'fused' or 'prologue'",
+        ),
+        (
+            {"output_rope": True, "query_rope": "prologue", "out_group32": True},
             "out_group32 must be a boolean, true only with query_rope 'fused'",
         ),
         (
@@ -406,63 +411,6 @@ def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
         dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
-def test_dsv41_selected_waves_needs_a_gfx950_registration() -> None:
-    with pytest.raises(BenchmarkCaseError, match="needs a gfx950 registration"):
-        dsv41_generator._with_selected_kernel(
-            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, "waves"
-        )
-
-
-def test_dsv41_selected_default_elsewhere_is_the_call_itself() -> None:
-    def invoke():
-        return "out"
-
-    assert (
-        dsv41_generator._with_selected_kernel(
-            "gluon_dsv41_selected_attention_rope_gfx1250", invoke, "default"
-        )
-        is invoke
-    )
-
-
-def _selected_switches(selected):
-    return (
-        selected._waves_default,
-        selected._fp8_default,
-        selected._fp8_early_loads_default,
-        selected._fp8_branch_dma_default,
-    )
-
-
-@requires(
-    "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected", "use_selected_waves"
-)
-@pytest.mark.parametrize(
-    ("kind", "held"),
-    [
-        # The four-wave kernel and the BF16 eight-wave kernel, whatever the
-        # launcher's defaults (the FP8 mode with its steps, by default).
-        ("default", (False, False, False, False)),
-        ("waves", (True, False, False, False)),
-    ],
-)
-def test_dsv41_selected_kernel_holds_the_switches_while_invoking(kind, held) -> None:
-    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
-    before = _selected_switches(selected)
-    seen = []
-    invoke = dsv41_generator._with_selected_kernel(
-        "gluon_dsv41_selected_attention_rope_gfx950",
-        lambda: seen.append(_selected_switches(selected)) or "out",
-        kind,
-    )
-    assert invoke() == "out"
-    assert invoke() == "out"
-    assert seen == [held, held]
-    assert _selected_switches(selected) == before
-
-
 @pytest.mark.parametrize("contexts", [[200, 700, 130], "200,700,130"])
 def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts):
     """context_lengths (a list, or a suite's comma string) sets each request's
@@ -487,65 +435,6 @@ def test_dsv41_index_topk_context_lengths_give_each_request_its_history(contexts
         dsv41_generator._context_lengths({"context_lengths": [1, 2]}, 3)
 
 
-def test_dsv41_selected_fp8_needs_a_gfx950_registration() -> None:
-    with pytest.raises(BenchmarkCaseError, match="'fp8' needs a gfx950"):
-        dsv41_generator._with_selected_kernel(
-            "gluon_dsv41_selected_attention_rope_gfx1250", lambda: None, "fp8"
-        )
-
-
-@requires(
-    "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected", "use_selected_fp8"
-)
-def test_dsv41_selected_fp8_steps_hold_the_switches_while_invoking() -> None:
-    pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package")
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
-    before = _selected_switches(selected)
-    seen = []
-    for early, branch in ((False, False), (True, False), (True, True), (False, True)):
-        invoke = dsv41_generator._with_selected_kernel(
-            "gluon_dsv41_selected_attention_rope_gfx950",
-            lambda: seen.append(_selected_switches(selected)) or "out",
-            "fp8",
-            fp8_early_loads=early,
-            fp8_branch_dma=branch,
-        )
-        assert invoke() == "out"
-    assert seen == [
-        (True, True, False, False),
-        (True, True, True, False),
-        (True, True, True, True),
-        (True, True, False, True),
-    ]
-    assert _selected_switches(selected) == before
-
-
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        {"selected_kernel": "waves", "fp8_early_loads": True},
-        {"selected_kernel": "waves", "fp8_branch_dma": True},
-        {"selected_kernel": "fp8", "fp8_early_loads": 1},
-        {"selected_kernel": "fp8", "fp8_branch_dma": "yes"},
-    ],
-)
-def test_dsv41_selected_fp8_steps_are_checked(parameters) -> None:
-    request = _request(
-        "dsv41_selected_attention",
-        {
-            "local_heads": 64,
-            "batch": 2,
-            "q_len_per_req": 6,
-            "context_length": 4096,
-            "compress_ratio": 2,
-            **parameters,
-        },
-    )
-    with pytest.raises(BenchmarkCaseError, match="must be a boolean"):
-        dsv41_generator.prepare_dsv41_selected_attention(request, None)
-
-
 def test_dsv41_dense_prefill_qo_rope_is_checked() -> None:
     request = _request(
         "dsv41_dense_prefill",
@@ -555,7 +444,7 @@ def test_dsv41_dense_prefill_qo_rope_is_checked() -> None:
         dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
-@pytest.mark.parametrize("qo_rope", [None, "separate"])
+@pytest.mark.parametrize("qo_rope", [None, "op"])
 def test_dsv41_dense_prefill_out_group32_needs_the_fused_rope(qo_rope) -> None:
     request = _request(
         "dsv41_dense_prefill",
@@ -571,76 +460,11 @@ def test_dsv41_dense_prefill_out_group32_needs_the_fused_rope(qo_rope) -> None:
         dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
-def test_dep8_decode_suite_pairs_query_rope_cases() -> None:
-    """Each served FP8 decode case has a separate- and a fused-query-RoPE twin
-    on the same seed; only the fused one names the qo_rope registration."""
-    from pathlib import Path
-
-    from tokenspeed_kernel.benchmark.ci import load_suite
-
-    suite = load_suite(
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-decode.json"
-    )
-    cases = {case.id: case for case in suite.cases}
-    twins = [i for i in cases if "-t6-rope-fp8-q" in i]
-    assert len(twins) == 4 * 2 * 3
-    for case_id in twins:
-        case = cases[case_id]
-        base = cases[case_id.replace("-qsep", "").replace("-qfused", "")]
-        fused = "-qfused" in case_id
-        expected = "fused" if fused else "separate"
-        assert case.request.parameters["query_rope"] == expected
-        assert case.request.seed == base.request.seed
-        assert case.request.registration == (
-            "gluon_dsv41_selected_attention_qo_rope_gfx950"
-            if fused
-            else "gluon_dsv41_selected_attention_rope_gfx950"
-        )
-
-
-def test_dep8_decode_suite_pairs_fp8_steps_query_rope_cases() -> None:
-    """Each served FP8 decode case with both opt-in steps (``-fp8eb``) has a
-    separate- and a fused-query-RoPE twin on the same seed and parameters, so
-    the five decode switches are timed against the four with the separate
-    RoPE; only the fused one names the qo_rope registration."""
-    from pathlib import Path
-
-    from tokenspeed_kernel.benchmark.ci import load_suite
-
-    suite = load_suite(
-        Path(__file__).parents[2]
-        / "benchmarks"
-        / "amd"
-        / "gfx950-dsv41-dep8-decode.json"
-    )
-    cases = {case.id: case for case in suite.cases}
-    twins = [i for i in cases if "-t6-rope-fp8eb-q" in i]
-    assert len(twins) == 4 * 2 * 3
-    for case_id in twins:
-        case = cases[case_id]
-        base = cases[case_id.replace("-qsep", "").replace("-qfused", "")]
-        fused = "-qfused" in case_id
-        params = dict(case.request.parameters)
-        assert params.pop("query_rope") == ("fused" if fused else "separate")
-        assert params == dict(base.request.parameters)
-        assert params["fp8_early_loads"] is True and params["fp8_branch_dma"] is True
-        assert case.request.seed == base.request.seed
-        assert case.request.registration == (
-            "gluon_dsv41_selected_attention_qo_rope_gfx950"
-            if fused
-            else "gluon_dsv41_selected_attention_rope_gfx950"
-        )
-
-
 def test_dep8_decode_suite_pairs_e4m3_query_rope_cases() -> None:
-    """Each served decode case over E4M3 cache rows (``-fp8kv``) has a
-    separate- and a fused-query-RoPE twin on the same seed and parameters, so
-    the six decode switches (E4M3 rows and the fused RoPE) are timed against
-    the five (``-fp8eb-qfused``) and against E4M3 rows with the separate RoPE;
-    only the fused one names the qo_rope registration."""
+    """Each served decode case over E4M3 cache rows with the fused query RoPE
+    (``-fp8kv-qfused``, the served decode) is its ``-fp8kv`` twin (the query
+    rotated before the call) on the same seed and parameters, naming the
+    qo_rope registration."""
     from pathlib import Path
 
     from tokenspeed_kernel.benchmark.ci import load_suite
@@ -652,40 +476,35 @@ def test_dep8_decode_suite_pairs_e4m3_query_rope_cases() -> None:
         / "gfx950-dsv41-dep8-decode.json"
     )
     cases = {case.id: case for case in suite.cases}
-    twins = [i for i in cases if "-t6-rope-fp8kv-q" in i]
-    assert len(twins) == 4 * 2 * 3
+    twins = [i for i in cases if "-t6-rope-fp8kv-qfused" in i]
+    # Four served cases, each expanded over the three compress ratios.
+    assert len(twins) == 4 * 3
     for case_id in twins:
         case = cases[case_id]
-        base = cases[case_id.replace("-qsep", "").replace("-qfused", "")]
-        five = cases[case_id.replace("-fp8kv-", "-fp8eb-")]
-        fused = "-qfused" in case_id
+        base = cases[case_id.replace("-qfused", "")]
         params = dict(case.request.parameters)
-        assert params.pop("query_rope") == ("fused" if fused else "separate")
+        assert params.pop("query_rope") == "fused"
         assert params == dict(base.request.parameters)
         assert params["cache_format"] == "e4m3"
-        assert params["fp8_early_loads"] is True
-        assert case.request.seed == base.request.seed == five.request.seed
-        assert (
-            case.request.registration
-            == five.request.registration
-            == (
-                "gluon_dsv41_selected_attention_qo_rope_gfx950"
-                if fused
-                else "gluon_dsv41_selected_attention_rope_gfx950"
-            )
+        assert case.request.seed == base.request.seed
+        assert case.request.registration == (
+            "gluon_dsv41_selected_attention_qo_rope_gfx950"
+        )
+        assert base.request.registration == (
+            "gluon_dsv41_selected_attention_rope_gfx950"
         )
 
 
 @pytest.mark.parametrize(
     "parameters",
     [
-        {"selected_kernel": "fp8", "cache_format": "fp4"},
-        {"selected_kernel": "waves", "cache_format": "e4m3"},
-        {"selected_kernel": "default", "cache_format": "e4m3"},
+        {"cache_format": "fp4"},
+        {"cache_format": "v4"},
     ],
 )
 def test_dsv41_selected_cache_format_is_checked(parameters) -> None:
-    """The E4M3 cache rows are read in place by the FP8 mode only."""
+    """The selected attention reads the V4.1 rows (main's kernel) or E4M3
+    rows (the eight-wave FP8 kernel), nothing else."""
     request = _request(
         "dsv41_selected_attention",
         {
@@ -701,9 +520,10 @@ def test_dsv41_selected_cache_format_is_checked(parameters) -> None:
         dsv41_generator.prepare_dsv41_selected_attention(request, None)
 
 
-def test_dsv41_suite_e4m3_twins_match_their_fp8_cases() -> None:
-    """Every -fp8kv case of the DEP8 decode suite is its -fp8eb twin with
-    E4M3 cache rows (same seed and shape) and the early loads alone."""
+def test_dsv41_suite_e4m3_twins_match_their_v41_cases() -> None:
+    """Every -fp8kv case of the DEP8 decode suite but the fused-RoPE ones is
+    its main twin (the V4.1 rows, same seed and shape) with E4M3 cache rows:
+    FP8 attention's decode against main's on one call."""
     import json
     from pathlib import Path
 
@@ -712,13 +532,12 @@ def test_dsv41_suite_e4m3_twins_match_their_fp8_cases() -> None:
         / "benchmarks/amd/gfx950/dsv41_flash/dep8_decode.json"
     )
     cases = {c["id"]: c for c in json.loads(suite.read_text())["cases"]}
-    twins = [i for i in cases if "-fp8kv" in i]
-    assert twins
+    twins = [i for i in cases if i.endswith("-fp8kv")]
+    assert len(twins) == 43
     for case_id in twins:
-        twin = cases[case_id.replace("-fp8kv", "-fp8eb")]["definition"]
+        twin = cases[case_id.replace("-fp8kv", "")]["definition"]
         definition = cases[case_id]["definition"]
         parameters = dict(twin["parameters"], cache_format="e4m3")
-        parameters["fp8_branch_dma"] = False
         assert definition["parameters"] == parameters
         assert {k: v for k, v in definition.items() if k != "parameters"} == {
             k: v for k, v in twin.items() if k != "parameters"
@@ -867,7 +686,8 @@ def test_dsv41_reference_index_scores_maps_pages_and_candidate_blocks() -> None:
                 "context_length": 4096,
                 "compress_ratio": 1,
                 "output_rope": True,
-                "query_rope": "separate",
+                "query_rope": "fused",
+                "out_group32": True,
                 "validation": {"runs": 1},
             },
             "no correctness reference",
@@ -935,7 +755,8 @@ def test_dsv41_reference_index_scores_maps_pages_and_candidate_blocks() -> None:
                 "requests": "0:64",
                 "compress_ratio": 1,
                 "kv_dtype": "fp8",
-                "qo_rope": "separate",
+                "qo_rope": "fused",
+                "out_group32": True,
                 "validation": {"runs": 1},
             },
             "no correctness reference",

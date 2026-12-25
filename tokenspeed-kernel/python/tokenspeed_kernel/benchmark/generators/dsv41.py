@@ -641,64 +641,10 @@ def _takes_query_table(kernel) -> bool:
     return "query_cos_sin" in parameters
 
 
-_SELECTED_KERNELS = ("default", "waves", "fp8")
-
-
-def _with_selected_kernel(
-    registration: str,
-    invoke,
-    kind: str,
-    fp8_early_loads: bool = False,
-    fp8_branch_dma: bool = False,
-):
-    """``invoke`` with every switch of the gfx950 selected attention held, so a
-    case times the kernel it names whatever the launcher's defaults and the
-    environment say: ``kind`` "default" the four-wave kernel (the launch with
-    the eight-wave kernel off; on any other registration ``invoke`` itself),
-    "waves" the eight-wave kernel's BF16 mode, "fp8" its FP8 operand mode with
-    the early loads and branch-chosen tile DMAs as ``fp8_early_loads`` and
-    ``fp8_branch_dma`` say.
-
-    Only the gfx950 registrations have the eight-wave kernel; "waves" and
-    "fp8" on any other registration are not applicable. The switches are held
-    while the call launches, so an eager warmup and a graph capture both
-    record the chosen kernel.
-    """
-    gfx950 = registration.endswith("_gfx950")
-    if kind == "default" and not gfx950:
-        return invoke
-    if not gfx950:
-        raise BenchmarkCaseError(
-            BenchmarkStatus.NOT_APPLICABLE,
-            f"selected_kernel '{kind}' needs a gfx950 registration, not {registration}",
-        )
-    try:
-        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
-            use_selected_fp8,
-            use_selected_fp8_branch_dma,
-            use_selected_fp8_early_loads,
-            use_selected_waves,
-        )
-    except ImportError as error:
-        # A tree without the eight-wave kernel (main) has one gfx950 kernel:
-        # "default" is the registration's own call.
-        if kind == "default":
-            return invoke
-        raise BenchmarkCaseError(
-            BenchmarkStatus.NOT_APPLICABLE,
-            f"selected_kernel '{kind}' needs the gfx950 eight-wave selected "
-            "attention's switches, which this tree does not have",
-        ) from error
-
-    def invoke_held() -> object:
-        with use_selected_waves(kind != "default"), use_selected_fp8(
-            kind == "fp8"
-        ), use_selected_fp8_early_loads(fp8_early_loads), use_selected_fp8_branch_dma(
-            fp8_branch_dma
-        ):
-            return invoke()
-
-    return invoke_held
+# Parameters of the gfx950 eight-wave kernel's former switches: the cache
+# rows choose the kernel now (``cache_format``), so a case naming one is
+# refused instead of silently timing another kernel.
+_FOLDED_SELECTED_PARAMETERS = ("selected_kernel", "fp8_early_loads", "fp8_branch_dma")
 
 
 def prepare_dsv41_selected_attention(
@@ -717,27 +663,18 @@ def prepare_dsv41_selected_attention(
     which also applies the inverse RoPE to the output (CDNA4 decode does);
     ``graph_batch`` (default ``batch``) pads the query rows to a captured
     graph bucket of that many requests, whose rows past ``batch`` select
-    nothing. ``selected_kernel`` (default ``"default"``: the four-wave kernel
-    on gfx950, the registration's own elsewhere) set to ``"waves"`` runs the
-    gfx950 registration with the eight-wave DMA-ring kernel's BF16 mode
-    (``use_selected_waves``), so one suite times both kernels on one call;
-    ``"fp8"`` runs the eight-wave kernel's FP8 operand mode
-    (``use_selected_fp8``, the launcher's default decode attention), with
-    ``fp8_early_loads`` and ``fp8_branch_dma`` (booleans, default false) its
-    steps (``use_selected_fp8_early_loads``, ``use_selected_fp8_branch_dma``).
-    Every switch is held as the case says (``_with_selected_kernel``), so a
-    case's kernel does not follow the launcher's defaults.
-    ``cache_format`` ``"v41"`` (default) fills the caches with the V4.1 rows,
-    ``"e4m3"`` with E4M3 rows at unit scale from the same values (with
-    selected_kernel ``"fp8"`` only: the FP8 mode reads them in place).
+    nothing. ``cache_format`` ``"v41"`` (default) fills the caches with the
+    V4.1 rows (main's attention: the four-wave kernel on gfx950),
+    ``"e4m3"`` with E4M3 rows at unit scale from the same values (FP8
+    attention's rows: gfx950's eight-wave FP8 kernel reads them in place).
+    The former ``selected_kernel``, ``fp8_early_loads`` and
+    ``fp8_branch_dma`` parameters are refused: the rows choose the kernel.
     ``live_rows`` and ``query_rows`` set the live and launched row counts
     exactly (``served_rows``), for row counts that are not a multiple of
     ``q_len_per_req``.
     ``query_rope`` (with ``output_rope``) times the query's RoPE with the
-    call: ``"separate"`` launches ``rope_inplace`` on the query before the
-    attention (the serving path with ``TOKENSPEED_DSV41_FUSED_ATTN_ROPE=0``),
-    ``"fused"`` calls ``dsv41_selected_attention_qo_rope`` (the default),
-    whose attention rotates the query in its prologue; the case's
+    call: ``"fused"`` calls ``dsv41_selected_attention_qo_rope``, whose
+    attention rotates the query in its prologue; the case's
     registration names that op's kernel. ``"prologue"`` passes the forward
     table to ``dsv41_selected_attention_rope`` itself as ``query_cos_sin``
     (main's served decode call: its gfx950 kernel rotates the query in its
@@ -761,9 +698,8 @@ def prepare_dsv41_selected_attention(
     ``validation`` (``runs``, ``atol``, ``rtol``) checks the live rows'
     output against ``reference_selected_attention``, the query rotated by
     its table first with ``query_rope`` ``"prologue"`` or ``"fused"`` (not
-    with ``out_group32``, whose output the reference does not model, nor
-    ``"separate"``, which rotates the query in place); with
-    ``selected_kernel`` ``"fp8"`` it holds the FP8 mode to its tests' bound
+    with ``out_group32``, whose output the reference does not model); with
+    ``cache_format`` ``"e4m3"`` it holds the FP8 kernel to its tests' bound
     instead (``runs``, ``min_cosine``, ``max_relative_error``:
     ``VALIDATION_TOLERANCES["selected_attention_fp8"]``).
     """
@@ -796,26 +732,18 @@ def prepare_dsv41_selected_attention(
         parameters.get("live_rows"),
         parameters.get("query_rows"),
     )
-    selected_kernel = parameters.get("selected_kernel", "default")
-    if selected_kernel not in _SELECTED_KERNELS:
+    folded = [name for name in _FOLDED_SELECTED_PARAMETERS if name in parameters]
+    if folded:
         raise _invalid(
-            f"DSV4.1 selected_kernel must be one of {', '.join(_SELECTED_KERNELS)}"
+            f"DSV4.1 {', '.join(folded)}: the cache rows choose the selected "
+            "attention's kernel; give cache_format ('v41' or 'e4m3')"
         )
-    fp8_steps = {}
-    for name in ("fp8_early_loads", "fp8_branch_dma"):
-        value = parameters.get(name, False)
-        if not isinstance(value, bool) or (value and selected_kernel != "fp8"):
-            raise _invalid(
-                f"DSV4.1 {name} must be a boolean, true only with selected_kernel 'fp8'"
-            )
-        fp8_steps[name] = value
     query_rope = parameters.get("query_rope")
-    if query_rope not in (None, "separate", "fused", "prologue") or (
+    if query_rope not in (None, "fused", "prologue") or (
         query_rope is not None and not output_rope
     ):
         raise _invalid(
-            "DSV4.1 query_rope must be 'separate', 'fused' or 'prologue', "
-            "with output_rope"
+            "DSV4.1 query_rope must be 'fused' or 'prologue', with output_rope"
         )
     out_group32 = parameters.get("out_group32", False)
     if not isinstance(out_group32, bool) or (out_group32 and query_rope != "fused"):
@@ -831,19 +759,15 @@ def prepare_dsv41_selected_attention(
             "query_rope 'prologue' or unset"
         )
     cache_format = parameters.get("cache_format", "v41")
-    if cache_format not in _SELECTED_CACHE_FORMATS or (
-        cache_format != "v41" and selected_kernel != "fp8"
-    ):
-        raise _invalid(
-            "DSV4.1 cache_format must be 'v41', or 'e4m3' with selected_kernel 'fp8'"
-        )
-    if query_rope == "separate" or out_group32:
-        _no_reference(parameters, f"selected attention with query_rope {query_rope!r}")
+    if cache_format not in _SELECTED_CACHE_FORMATS:
+        raise _invalid("DSV4.1 cache_format must be 'v41' or 'e4m3'")
+    if out_group32:
+        _no_reference(parameters, "selected attention with out_group32")
     validation_config = _validation_config(
         parameters,
         (
             "selected_attention_fp8"
-            if selected_kernel == "fp8"
+            if cache_format == "e4m3"
             else ("selected_attention_mxfp8" if mxfp8_out else "selected_attention")
         ),
     )
@@ -987,14 +911,6 @@ def prepare_dsv41_selected_attention(
             return invoke_rope
         from tokenspeed_kernel.ops.attention import dsv41
 
-        if query_rope == "separate":
-            attend = invoke_rope
-
-            def invoke_separate() -> object:
-                dsv41.rope_inplace(q, positions, query_cos_sin, None)
-                return attend()
-
-            return invoke_separate
         if out_group32:
             group32 = (
                 torch.empty(
@@ -1026,15 +942,11 @@ def prepare_dsv41_selected_attention(
         return invoke_fused
 
     performance = build(request.seed)
-    chosen = _with_selected_kernel(
-        spec.name, call(performance), selected_kernel, **fp8_steps
-    )
+    chosen = call(performance)
 
     def prepare_validation_run(run_index: int) -> ValidationInvocation:
         tensors = build(request.seed + run_index + 1)
-        candidate = _with_selected_kernel(
-            spec.name, call(tensors), selected_kernel, **fp8_steps
-        )
+        candidate = call(tensors)
         swa_cache, swa_slots, swa_lens = tensors["swa"]
         global_cache, global_slots, global_lens = tensors["global"]
         segments = [(swa_cache, swa_slots, swa_lens, swa_format)]
@@ -1089,7 +1001,6 @@ def prepare_dsv41_selected_attention(
             **({"out_group32": True} if out_group32 else {}),
             **({"mxfp8_out": True} if mxfp8_out else {}),
             "graph_batch": graph_batch,
-            "selected_kernel": selected_kernel,
             "cache_format": cache_format,
             "query_rows": query_rows,
             "live_rows": live_rows,
@@ -1219,14 +1130,12 @@ def _prefill_requests_case(
     """``prepare_dsv41_dense_prefill`` for a served batch of ``requests``."""
     requests = parse_prefill_requests(request.parameters["requests"])
     qo_rope = request.parameters.get("qo_rope")
-    if qo_rope not in (None, "separate", "fused", "op", "op_mixed"):
-        raise _invalid("DSV4.1 qo_rope must be 'separate', 'fused', 'op' or 'op_mixed'")
+    if qo_rope not in (None, "fused", "op", "op_mixed"):
+        raise _invalid("DSV4.1 qo_rope must be 'fused', 'op' or 'op_mixed'")
     out_group32 = request.parameters.get("out_group32", False)
-    if qo_rope == "separate" or out_group32 is True:
+    if out_group32 is True:
         _no_reference(
-            request.parameters,
-            f"prefill with qo_rope {qo_rope!r}"
-            + (" and out_group32" if out_group32 is True else ""),
+            request.parameters, f"prefill with qo_rope {qo_rope!r} and out_group32"
         )
     validation_config = _validation_config(
         request.parameters,
@@ -1324,15 +1233,7 @@ def _prefill_requests_case(
         )
         # The inverse table: the same cosines, the negated sines.
         out_cos_sin = torch.cat((query_cos_sin[:, :32], -query_cos_sin[:, 32:]), dim=1)
-        if qo_rope == "separate":
-            plain = attend
-
-            def attend() -> object:
-                dsv41.rope_inplace(q, positions, query_cos_sin, None)
-                plain()
-                return dsv41.rope_inplace(out, positions, out_cos_sin, None)
-
-        elif qo_rope in ("op", "op_mixed"):
+        if qo_rope in ("op", "op_mixed"):
             # A one-page SWA cache: the op reads the rows from the workspace.
             swa_cache = _filled_cache("swa", _PAGE_ROWS, generator=generator)
 
@@ -1674,18 +1575,18 @@ def prepare_dsv41_dense_prefill(
 
     ``requests`` (``"PREFIX:TOKENS,..."``) instead times a served batch of
     several requests in the backend's workspace order
-    (``prefill_batch_layout``). ``kv_dtype: fp8`` (with ``requests``) times the
-    opt-in E4M3 workspace: the call also casts the SWA keys into it, as the
-    backend does each layer.
+    (``prefill_batch_layout``). ``kv_dtype: fp8`` (with ``requests``) times
+    FP8 attention's E4M3 workspace: the call also casts the SWA keys into it,
+    as the backend does each layer.
 
     With ``requests``, ``qo_rope`` adds the query's RoPE before and the
-    output's inverse RoPE after: ``"separate"`` as ``rope_inplace`` launches,
-    ``"fused"`` through ``dsv41_selected_attention_qo_rope``, ``"op"`` /
-    ``"op_mixed"`` through main's ``selected_prefill_attention_rope`` (both
-    tables, or the output's only after the model's query rotation), over
-    either workspace. ``validation`` checks the output against the torch
-    attention over the workspace's values (not with ``"separate"`` or
-    ``out_group32``); over the E4M3 workspace with the FP8 kernels' bound
+    output's inverse RoPE after: ``"fused"`` through
+    ``dsv41_selected_attention_qo_rope``, ``"op"`` / ``"op_mixed"`` through
+    main's ``selected_prefill_attention_rope`` (both tables, or the output's
+    only after the model's query rotation), over either workspace.
+    ``validation`` checks the output against the torch attention over the
+    workspace's values (not with ``out_group32``); over the E4M3 workspace
+    with the FP8 kernels' bound
     (``VALIDATION_TOLERANCES["selected_attention_fp8"]``).
     """
 

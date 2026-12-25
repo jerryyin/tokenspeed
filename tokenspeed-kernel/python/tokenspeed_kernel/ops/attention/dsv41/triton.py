@@ -83,7 +83,7 @@ _LAYOUTS = {
     "index_v4": (128, 128, 128, 132, 128),
     # E4M3 at unit scale (saturating at +-448), no scale bytes: vLLM's
     # per-tensor FP8 rows, which the gfx950 FP8 selected attention reads
-    # straight into its MFMA tiles (TOKENSPEED_DSV41_KV_E4M3=1). GROUP == D
+    # straight into its MFMA tiles (FP8 attention's rows). GROUP == D
     # and SCALE_BYTES == 0 select the unit-scale paths below.
     "swa_e4m3": (512, 512, 512, 512, 512),
     "global_e4m3": (512, 512, 512, 512, 512),

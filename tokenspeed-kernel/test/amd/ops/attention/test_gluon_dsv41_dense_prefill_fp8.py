@@ -418,7 +418,7 @@ def test_fp8_prefill_kv_slice_does_not_recompile(kv8_past_2gib: torch.Tensor) ->
     [("4000:64,100:37", 2), ("7872:128,0:300", 1), ("200:96,9000:160", 0)],
 )
 def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
-    """The FP8 prefill's workspace from E4M3 cache rows (TOKENSPEED_DSV41_KV_E4M3=1:
+    """The FP8 prefill's workspace from E4M3 cache rows (FP8 attention:
     the history gather copies the codes, the SWA keys' cast is exact) against
     the reference over those values (_check: P's bound and cosine >= 0.995),
     and both workspaces -- from the E4M3 rows and from the V4.1 rows (FP4
@@ -470,10 +470,10 @@ def test_fp8_prefill_over_e4m3_cache_rows(requests: str, ratio: int) -> None:
     assert results["e4m3"] <= 0.1, results
 
 
-# The opt-in fused RoPE (dsv41.selected_attention_qo_rope, and the served
-# prefill op with TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1): the kernel rotates q's
-# RoPE tail in its prologue and the output's back in its epilogue, in place of
-# rope_inplace before and after it. Both sides round the same FP32 products
+# The fused RoPE (dsv41.selected_attention_qo_rope, and the served prefill op
+# over an E4M3 workspace): the kernel rotates q's RoPE tail in its prologue
+# and the output's back in its epilogue, in place of rope_inplace before and
+# after it. Both sides round the same FP32 products
 # and sums to BF16 in the same order, so the outputs must be bit-identical.
 
 
@@ -505,9 +505,8 @@ def _rope_tables(rows: int, device: torch.device) -> tuple[torch.Tensor, torch.T
 def test_fp8_prefill_fused_rope_matches_separate_rope(
     requests: str, ratio: int, heads: int
 ) -> None:
-    """GPU only: selected_attention_qo_rope over the E4M3 workspace (the
-    backend's call with the switch on) against rope_inplace(q), the attention
-    and rope_inplace(out) (the call without it): bit-identical outputs, and q
+    """GPU only: selected_attention_qo_rope over the E4M3 workspace against
+    rope_inplace(q), the attention and rope_inplace(out): bit-identical outputs, and q
     left unrotated. Over a BF16 workspace the launcher runs the two separate
     launches itself, also bit-identically (on a copy of q there)."""
     device = torch.device("cuda:0")
@@ -578,15 +577,11 @@ def test_fp8_prefill_fused_rope_writes_the_callers_output_rows() -> None:
 
 
 @needs_gfx950
-@pytest.mark.parametrize("fused", [False, True])
-def test_fp8_prefill_served_op_fuses_rope_on_the_switch(fused: bool) -> None:
+def test_fp8_prefill_served_op_fuses_rope() -> None:
     """GPU only: main's served prefill op (dsv41.selected_prefill_attention_rope,
-    both tables) over the E4M3 workspace: with TOKENSPEED_DSV41_FUSED_ATTN_ROPE's
-    override on, the FP8 kernel's prologue and epilogue rotate (q left
-    unrotated); off, the op's separate launches run (q rotated in place, as
-    main's fallback does). Both bit-identical to the separate path."""
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
+    both tables) over the E4M3 workspace: the FP8 kernel's prologue and
+    epilogue rotate (q left unrotated), bit-identical to the separate
+    path."""
     device = torch.device("cuda:0")
     g = torch.Generator(device=device).manual_seed(97)
     layout = prefill_batch_layout([(4000, 64), (100, 37)], 128, 512, 2, device)
@@ -605,24 +600,43 @@ def test_fp8_prefill_served_op_fuses_rope_on_the_switch(fused: bool) -> None:
         positions, inverse, None,
     )  # fmt: skip
     query = q.clone()
-    with selected.use_fused_prefill_rope(fused):
-        actual = dsv41.selected_prefill_attention_rope(
-            query, None, None, sink, 512**-0.5, None, tokens, kv8[:, None, :],
-            indices, positions, forward, inverse,
-        )  # fmt: skip
+    actual = dsv41.selected_prefill_attention_rope(
+        query, None, None, sink, 512**-0.5, None, tokens, kv8[:, None, :],
+        indices, positions, forward, inverse,
+    )  # fmt: skip
     assert torch.equal(actual, expected)
-    assert torch.equal(query, q if fused else rotated)
+    assert torch.equal(query, q)
 
 
-def test_fused_prefill_rope_switch_is_off_by_default() -> None:
+def test_served_prefill_op_takes_the_fp8_kernel_over_an_e4m3_workspace(
+    monkeypatch,
+) -> None:
+    """CPU: the gfx950 served prefill op hands an E4M3 workspace with both
+    tables to the launcher's fused-RoPE FP8 path (no switch); without the
+    query table it returns None (main's separate launches)."""
     if not is_cdna4():
         pytest.skip("gfx950 FP8 prefill")
-    import os
+    from tokenspeed_kernel.ops.attention.dsv41 import gluon
 
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-
-    value = os.environ.get("TOKENSPEED_DSV41_FUSED_ATTN_ROPE")
-    assert selected.fused_prefill_rope() is (value == "1")
-    with selected.use_fused_prefill_rope(True):
-        assert selected.fused_prefill_rope() is True
-    assert selected.fused_prefill_rope() is (value == "1")
+    calls = []
+    monkeypatch.setattr(
+        gluon, "_dsv41_selected_gfx950", lambda *a, **k: calls.append((a, k)) or a[9]
+    )
+    q = torch.zeros((4, 64, 512), dtype=torch.bfloat16)
+    kv8 = torch.zeros((16, 1, 512), dtype=torch.float8_e4m3fn)
+    indices = torch.zeros((4, 640), dtype=torch.int32)
+    positions = torch.zeros((4,), dtype=torch.int64)
+    forward = torch.zeros((8, 64), dtype=torch.float32)
+    inverse = torch.zeros((8, 64), dtype=torch.float32)
+    sink = torch.zeros((64,), dtype=torch.float32)
+    op = gluon.gluon_dsv41_selected_prefill_attention_rope_gfx950
+    op(q, None, None, sink, 1.0, None, 4, kv8, indices, positions, forward, inverse)
+    ((args, kwargs),) = calls
+    assert args[12] is kv8 and args[13] is indices and args[15] is inverse
+    assert kwargs == {"query_cos_sin": forward}
+    # Without the query table it is main's op (which refuses E4M3).
+    assert (
+        op(q, None, None, sink, 1.0, None, 4, kv8, indices, positions, None, inverse)
+        is None
+    )
+    assert len(calls) == 1

@@ -1040,7 +1040,7 @@ def test_gfx950_dsv41_dep8_wo_a_fuse_times_each_sequence_at_each_row():
             else:
                 assert case.request.mode == "dsv41_selected_attention"
                 assert parameters["query_rope"] == "fused"
-                assert parameters["selected_kernel"] == "fp8"
+                assert parameters["cache_format"] == "e4m3"
                 assert parameters["live_rows"] == parameters["query_rows"] == m
             group32 = parameters.get("out_group32", False)
             assert ("group32" in case.id) == group32

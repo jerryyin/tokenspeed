@@ -34,30 +34,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-graph-b83-g128-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 83,
-          "graph_batch": 128,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7001
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-b83-t6-plain",
       "comparison_epoch": 1,
       "definition": {
@@ -68,28 +44,6 @@
           "q_len_per_req": 6,
           "context_length": 196608,
           "compress_ratio": [0, 1, 2]
-        },
-        "registration": "gluon_dsv41_selected_attention_gfx950",
-        "cold_cache": true,
-        "seed": 7002
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/decode-b83-t6-plain-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 83,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "selected_kernel": "waves"
         },
         "registration": "gluon_dsv41_selected_attention_gfx950",
         "cold_cache": true,
@@ -123,29 +77,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": [42, 43, 85, 86, 87, 128],
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7003
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/context-b83-g128-csa2-t6-rope",
       "comparison_epoch": 1,
       "definition": {
@@ -158,30 +89,6 @@
           "context_length": [131072, 262144],
           "compress_ratio": 2,
           "output_rope": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7004
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/context-b83-g128-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 83,
-          "graph_batch": 128,
-          "q_len_per_req": 6,
-          "context_length": [131072, 262144],
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
         "cold_cache": true,
@@ -289,109 +196,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0096-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "live_rows": 96,
-          "query_rows": 96,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0096-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "live_rows": 96,
-          "query_rows": 96,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0096-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "live_rows": 96,
-          "query_rows": 96,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0096-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "live_rows": 96,
-          "query_rows": 96,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0096-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -405,9 +209,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -444,109 +245,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0192-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 32,
-          "live_rows": 192,
-          "query_rows": 192,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0192-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 32,
-          "live_rows": 192,
-          "query_rows": 192,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0192-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 32,
-          "live_rows": 192,
-          "query_rows": 192,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0192-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 32,
-          "live_rows": 192,
-          "query_rows": 192,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0192-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -560,9 +258,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -599,109 +294,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0256-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 43,
-          "live_rows": 256,
-          "query_rows": 256,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0256-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 43,
-          "live_rows": 256,
-          "query_rows": 256,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0256-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 43,
-          "live_rows": 256,
-          "query_rows": 256,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0256-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 43,
-          "live_rows": 256,
-          "query_rows": 256,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0256-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -715,9 +307,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -754,109 +343,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0320-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 54,
-          "live_rows": 320,
-          "query_rows": 320,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0320-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 54,
-          "live_rows": 320,
-          "query_rows": 320,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0320-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 54,
-          "live_rows": 320,
-          "query_rows": 320,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0320-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 54,
-          "live_rows": 320,
-          "query_rows": 320,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0320-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -870,9 +356,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -909,109 +392,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0384-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 64,
-          "live_rows": 384,
-          "query_rows": 384,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0384-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 64,
-          "live_rows": 384,
-          "query_rows": 384,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0384-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 64,
-          "live_rows": 384,
-          "query_rows": 384,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0384-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 64,
-          "live_rows": 384,
-          "query_rows": 384,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0384-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1025,9 +405,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1064,109 +441,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0448-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 75,
-          "live_rows": 448,
-          "query_rows": 448,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0448-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 75,
-          "live_rows": 448,
-          "query_rows": 448,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0448-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 75,
-          "live_rows": 448,
-          "query_rows": 448,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0448-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 75,
-          "live_rows": 448,
-          "query_rows": 448,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0448-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1180,9 +454,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1219,109 +490,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0510-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 85,
-          "live_rows": 510,
-          "query_rows": 510,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0510-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 85,
-          "live_rows": 510,
-          "query_rows": 510,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0510-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 85,
-          "live_rows": 510,
-          "query_rows": 510,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0510-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 85,
-          "live_rows": 510,
-          "query_rows": 510,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0510-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1335,9 +503,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1374,109 +539,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0516-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 86,
-          "live_rows": 516,
-          "query_rows": 516,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0516-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 86,
-          "live_rows": 516,
-          "query_rows": 516,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0516-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 86,
-          "live_rows": 516,
-          "query_rows": 516,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0516-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 86,
-          "live_rows": 516,
-          "query_rows": 516,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0516-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1490,9 +552,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1529,109 +588,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0539-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 539,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0539-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 539,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0539-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 539,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0539-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 539,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0539-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1645,9 +601,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1684,109 +637,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0576-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 96,
-          "live_rows": 576,
-          "query_rows": 576,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0576-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 96,
-          "live_rows": 576,
-          "query_rows": 576,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0576-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 96,
-          "live_rows": 576,
-          "query_rows": 576,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0576-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 96,
-          "live_rows": 576,
-          "query_rows": 576,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0576-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1800,9 +650,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1839,109 +686,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0640-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 107,
-          "live_rows": 640,
-          "query_rows": 640,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0640-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 107,
-          "live_rows": 640,
-          "query_rows": 640,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0640-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 107,
-          "live_rows": 640,
-          "query_rows": 640,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0640-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 107,
-          "live_rows": 640,
-          "query_rows": 640,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0640-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -1955,9 +699,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -1994,109 +735,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0676-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 113,
-          "live_rows": 676,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0676-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 113,
-          "live_rows": 676,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0676-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 113,
-          "live_rows": 676,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0676-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 113,
-          "live_rows": 676,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0676-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2110,9 +748,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2149,109 +784,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0768-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 128,
-          "live_rows": 768,
-          "query_rows": 768,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0768-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 128,
-          "live_rows": 768,
-          "query_rows": 768,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0768-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 128,
-          "live_rows": 768,
-          "query_rows": 768,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0768-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 128,
-          "live_rows": 768,
-          "query_rows": 768,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0768-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2265,9 +797,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2304,109 +833,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0810-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 135,
-          "live_rows": 810,
-          "query_rows": 810,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0810-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 135,
-          "live_rows": 810,
-          "query_rows": 810,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0810-csa2-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 135,
-          "live_rows": 810,
-          "query_rows": 810,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0810-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 135,
-          "live_rows": 810,
-          "query_rows": 810,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7005
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/rows-r0810-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2420,9 +846,6 @@
           "context_length": 196608,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2459,109 +882,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2575,9 +895,6 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2614,109 +931,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2730,9 +944,6 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2769,109 +980,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -2885,9 +993,6 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -2924,109 +1029,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8e",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3040,9 +1042,6 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3077,77 +1076,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3159,9 +1087,6 @@
           "context_length": 1024,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3196,77 +1121,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3278,9 +1132,6 @@
           "context_length": 1024,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3315,77 +1166,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3397,9 +1177,6 @@
           "context_length": 1024,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3434,77 +1211,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3516,9 +1222,6 @@
           "context_length": 1024,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3553,77 +1256,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3635,9 +1267,6 @@
           "context_length": 1024,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3672,77 +1301,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3754,9 +1312,6 @@
           "context_length": 16384,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3791,77 +1346,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3873,9 +1357,6 @@
           "context_length": 16384,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -3910,77 +1391,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -3992,9 +1402,6 @@
           "context_length": 16384,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4029,77 +1436,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4111,9 +1447,6 @@
           "context_length": 16384,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4148,77 +1481,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa0-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa0-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa0-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 0,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa0-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4230,9 +1492,6 @@
           "context_length": 16384,
           "compress_ratio": 0,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4267,77 +1526,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c01k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4349,9 +1537,6 @@
           "context_length": 1024,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4386,77 +1571,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c01k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4468,9 +1582,6 @@
           "context_length": 1024,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4505,77 +1616,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c01k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4587,9 +1627,6 @@
           "context_length": 1024,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4624,77 +1661,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c01k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4706,9 +1672,6 @@
           "context_length": 1024,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4743,77 +1706,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 1024,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c01k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4825,9 +1717,6 @@
           "context_length": 1024,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4862,77 +1751,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c04k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c04k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c04k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c04k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -4944,9 +1762,6 @@
           "context_length": 4096,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -4981,77 +1796,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c04k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c04k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c04k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c04k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5063,9 +1807,6 @@
           "context_length": 4096,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5100,77 +1841,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c04k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c04k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c04k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c04k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5182,9 +1852,6 @@
           "context_length": 4096,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5219,77 +1886,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c04k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c04k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c04k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c04k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5301,9 +1897,6 @@
           "context_length": 4096,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5338,77 +1931,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c04k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c04k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c04k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 4096,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c04k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5420,9 +1942,6 @@
           "context_length": 4096,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5457,77 +1976,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 1,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0006-c16k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5539,9 +1987,6 @@
           "context_length": 16384,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5576,77 +2021,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 2,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0012-c16k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5658,9 +2032,6 @@
           "context_length": 16384,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5695,77 +2066,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 4,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0024-c16k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5777,9 +2077,6 @@
           "context_length": 16384,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5814,77 +2111,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0048-c16k-csa2-t6-rope-fp8kv",
       "comparison_epoch": 1,
       "definition": {
@@ -5896,9 +2122,6 @@
           "context_length": 16384,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",
@@ -5933,214 +2156,6 @@
       }
     },
     {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa2-t6-rope-waves",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "waves"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa2-t6-rope-fp8",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/small-r0096-c16k-csa2-t6-rope-fp8eb",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 16,
-          "q_len_per_req": 6,
-          "context_length": 16384,
-          "compress_ratio": 2,
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7008
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8eb-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8eb-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8kv-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 90,
-          "live_rows": 539,
-          "query_rows": 676,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
-          "cache_format": "e4m3",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
       "id": "dsv41_flash.dep8.dsv41_selected_attention/served-l539-q676-t6-rope-fp8kv-qfused",
       "comparison_epoch": 1,
       "definition": {
@@ -6154,152 +2169,12 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3",
           "query_rope": "fused"
         },
         "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
         "cold_cache": true,
         "seed": 7006
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8eb-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8eb-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c1-l222-q361-t6-rope-fp8kv-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 37,
-          "live_rows": 222,
-          "query_rows": 361,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
-          "cache_format": "e4m3",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
       },
       "policy": {
         "max_regression_relative": 0.05,
@@ -6320,150 +2195,10 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3",
           "query_rope": "fused"
         },
         "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8eb-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8eb-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c2-l460-q668-t6-rope-fp8kv-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 77,
-          "live_rows": 460,
-          "query_rows": 668,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
-          "cache_format": "e4m3",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
         "cold_cache": true,
         "seed": 7007
       },
@@ -6486,150 +2221,10 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3",
           "query_rope": "fused"
         },
         "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8eb-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8eb-qfused",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": true,
-          "query_rope": "fused"
-        },
-        "registration": "gluon_dsv41_selected_attention_qo_rope_gfx950",
-        "cold_cache": true,
-        "seed": 7007
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 5.0
-      }
-    },
-    {
-      "id": "dsv41_flash.dep8.dsv41_selected_attention/served-c3-l588-q705-t6-rope-fp8kv-qsep",
-      "comparison_epoch": 1,
-      "definition": {
-        "family": "attention",
-        "mode": "dsv41_selected_attention",
-        "parameters": {
-          "batch": 98,
-          "live_rows": 588,
-          "query_rows": 705,
-          "q_len_per_req": 6,
-          "context_length": 196608,
-          "compress_ratio": [0, 1, 2],
-          "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
-          "cache_format": "e4m3",
-          "query_rope": "separate"
-        },
-        "registration": "gluon_dsv41_selected_attention_rope_gfx950",
         "cold_cache": true,
         "seed": 7007
       },
@@ -6652,9 +2247,6 @@
           "context_length": 196608,
           "compress_ratio": [0, 1, 2],
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3",
           "query_rope": "fused"
         },
@@ -6679,9 +2271,6 @@
           "context_length": 16384,
           "compress_ratio": 2,
           "output_rope": true,
-          "selected_kernel": "fp8",
-          "fp8_early_loads": true,
-          "fp8_branch_dma": false,
           "cache_format": "e4m3"
         },
         "registration": "gluon_dsv41_selected_attention_rope_gfx950",

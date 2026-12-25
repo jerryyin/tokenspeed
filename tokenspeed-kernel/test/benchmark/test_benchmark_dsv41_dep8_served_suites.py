@@ -65,7 +65,7 @@ _CASES = {
     ("main", "mhc"): 30,
     ("main", "wo-a"): 20,
     ("main", "router"): 28,
-    ("final", "decode-attention"): 56,
+    ("final", "decode-attention"): 32,
     ("final", "prefill-attention"): 24,
     ("final", "decode-indexer"): 36,
     ("final", "prefill-indexer"): 15,
@@ -84,7 +84,7 @@ _FINAL_BUILD_KERNELS = {
     "gluon_dsv41_index_topk_walk32_gfx950": "walk32",
 }
 # Variants a final suite adds beside a case named as its main twin.
-_VARIANT_SUFFIXES = ("-walk32", "-v41rows", "-pr5091")
+_VARIANT_SUFFIXES = ("-walk32", "-pr5091")
 # Case kinds the generators have no correctness reference for (the reason is
 # the generator's refusal): main's cache gathers and its standalone q norm.
 _UNCHECKED_MAIN = {
@@ -95,13 +95,13 @@ _UNCHECKED_MAIN = {
 
 def _tree_has(kernel: str) -> bool:
     """Whether this tree carries ``kernel``: ``"eight_wave"`` the eight-wave
-    selected attention's FP8 switch (the final build's tree, or main with its
-    port), ``"walk32"`` the walk32 indexer (the final build's tree, or main
-    with its port)."""
+    FP8 selected attention (the final build's tree, or main with its port),
+    ``"walk32"`` the walk32 indexer (the final build's tree, or main with its
+    port)."""
     import importlib
 
     module, name = {
-        "eight_wave": ("selected", "use_selected_fp8"),
+        "eight_wave": ("selected_waves", "gluon_dsv41_selected_attention_waves_gfx950"),
         "walk32": ("indexer_walk32", "gluon_dsv41_index_walk32_gfx950"),
     }[kernel]
     try:

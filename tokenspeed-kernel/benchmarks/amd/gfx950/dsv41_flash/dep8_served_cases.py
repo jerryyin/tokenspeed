@@ -58,10 +58,9 @@ experts EP 8, Gluon Petit) serves at C=1024 on gfx950:
   times): each case pairs with its main twin by name (the served per-row
   contexts and the uniform context, the served SWA writer, main's fused
   q-norm launch writing E4M3 rows), carries ``validation`` (the FP8 kernels
-  held to their tests' bound), and two variants a port tree can time beside
-  them: the FP8 eight-wave decode attention over main's V4.1 rows
-  (``-v41rows``) and #5091's FP8 prefill with main's separate RoPE launches
-  (``-pr5091``).
+  held to their tests' bound), and one variant a port tree can time beside
+  them: #5091's FP8 prefill with the query rotated before the op and the
+  output's RoPE launch after it (``-pr5091``, the op's Mix-pass call).
 
 The served shapes (the C=1024 campaign's final hour ``r5-hours-h1``):
 decode-only rows a rank p10/p50/p90 46/74/86, 6 query rows each (DSpark), the
@@ -315,24 +314,13 @@ def decode_attention(side: str) -> Cases:
                     )  # fmt: skip
                 else:
                     # The final build's served decode attention: the FP8
-                    # eight-wave kernel over E4M3 rows, early loads on.
+                    # eight-wave kernel over E4M3 rows (its early loads are
+                    # the kernel's own).
                     cases.add(
                         "attention", "dsv41_selected_attention", label,
                         {**shape, "compress_ratio": ratio, "output_rope": True,
-                         "query_rope": "fused", "selected_kernel": "fp8",
-                         "fp8_early_loads": True, "fp8_branch_dma": False,
-                         "cache_format": "e4m3", "validation": VALIDATE},
-                        "gluon_dsv41_selected_attention_qo_rope_gfx950", timing,
-                    )  # fmt: skip
-                    # The same kernel over main's V4.1 rows (its FP8 mode's
-                    # steps as the final build ran them there).
-                    cases.add(
-                        "attention", "dsv41_selected_attention",
-                        f"{label}-v41rows",
-                        {**shape, "compress_ratio": ratio, "output_rope": True,
-                         "query_rope": "fused", "selected_kernel": "fp8",
-                         "fp8_early_loads": True, "fp8_branch_dma": True,
-                         "cache_format": "v41", "validation": VALIDATE},
+                         "query_rope": "fused", "cache_format": "e4m3",
+                         "validation": VALIDATE},
                         "gluon_dsv41_selected_attention_qo_rope_gfx950", timing,
                     )  # fmt: skip
         launched = (graph or batch) * Q_LEN
@@ -384,8 +372,8 @@ def prefill_attention(side: str) -> Cases:
                      "validation": VALIDATE},
                     "gluon_dsv41_selected_attention_qo_rope_gfx950", "eager",
                 )  # fmt: skip
-                # #5091 as main serves it (TOKENSPEED_DSV41_PREFILL_FP8=1):
-                # the FP8 kernel between main's separate RoPE launches.
+                # #5091's op with the query rotated before it (a Mix pass):
+                # the FP8 kernel, then the output's RoPE launch.
                 cases.add(
                     "attention", "dsv41_dense_prefill", f"{label}-pr5091",
                     {"requests": requests, "compress_ratio": ratio,

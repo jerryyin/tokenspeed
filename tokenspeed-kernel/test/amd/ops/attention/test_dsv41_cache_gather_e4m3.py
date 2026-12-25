@@ -75,7 +75,7 @@ def test_cache_gather_e4m3_equals_rounded_bf16_gather(rows: int, aligned: bool) 
 @needs_gfx950
 @pytest.mark.parametrize("rows", [1, 64, 1000, 4097])
 def test_e4m3_cache_rows_gather_as_their_codes(rows: int) -> None:
-    """E4M3 cache rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's
+    """E4M3 cache rows at unit scale (FP8 attention's
     ``global_e4m3`` / ``swa_e4m3``) reach the E4M3 workspace as their codes,
     bit for bit (no cast left), and the BF16 workspace as their exact values;
     invalid slots read zero."""

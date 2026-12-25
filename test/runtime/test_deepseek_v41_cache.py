@@ -8222,7 +8222,7 @@ def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
 
 @pytest.fixture
 def e4m3_config(monkeypatch):
-    """_config with TOKENSPEED_DSV41_KV_E4M3=1's rows: the SWA and global
+    """_config with FP8 attention's E4M3 rows: the SWA and global
     caches hold E4M3 codes at unit scale. It keeps _config's signature (the
     recipe passes the disaggregation role)."""
     original = _config
@@ -8288,19 +8288,12 @@ def test_decode_mxfp8_output_route_by_cache_rows(
     request, monkeypatch, cache_format, mxfp8_out
 ):
     """CPU: with mxfp8_out (the model asks for it when main's grouped MXFP8
-    wo_a serves the rows, at DEP8's eight groups under
-    TOKENSPEED_DSV41_WO_A_FP8=1), paged decode takes main's MXFP8-epilogue
-    attention over the V4.1 rows. That epilogue refuses E4M3 rows
-    (TOKENSPEED_DSV41_KV_E4M3=1: "FP8 output needs the V4.1 cache rows"), so
-    over them the BF16 attention runs with the same arguments and its output
-    is quantized after it, as the epilogue's reference rounds it (quantize_fp8,
-    token groups of 32, UE8M0). Without mxfp8_out both formats take the BF16
-    attention and return its output as it is."""
-    from tokenspeed_kernel.numerics.torch.quantization import (
-        quantize_fp8_ue8m0_groups,
-    )
-    from tokenspeed_kernel.ops import quantization
-
+    wo_a serves the rows), paged decode takes main's MXFP8-epilogue attention
+    over the V4.1 rows. That epilogue refuses E4M3 rows (FP8 attention: "FP8
+    output needs the V4.1 cache rows"), so over them the BF16 attention runs
+    with the same arguments and returns its output, which the caller
+    projects as BF16. Without mxfp8_out both formats take the BF16 attention
+    and return its output as it is."""
     e4m3 = cache_format == "v41_e4m3"
     if e4m3:
         request.getfixturevalue("e4m3_config")
@@ -8333,14 +8326,8 @@ def test_decode_mxfp8_output_route_by_cache_rows(
         calls.append(("mxfp8", args))
         return epilogue
 
-    def quantize(x, **kwargs):
-        calls.append(("quantize", x, kwargs))
-        codes, exponents = quantize_fp8_ue8m0_groups(x, 32, min_amax=1e-4)
-        return codes, exponents.to(torch.uint8)
-
     monkeypatch.setattr(dsv41, "selected_attention_rope", bf16_attention)
     monkeypatch.setattr(dsv41, "selected_attention_rope_mxfp8", mxfp8_attention)
-    monkeypatch.setattr(quantization, "quantize_fp8", quantize)
     out_rope = torch.zeros(256, 64)
     out = _decode_with_output_rope(
         backend,
@@ -8357,38 +8344,17 @@ def test_decode_mxfp8_output_route_by_cache_rows(
     if not e4m3:
         assert kinds == ["mxfp8"] and out is epilogue
         return
-    assert kinds == ["bf16", "quantize"]
+    assert kinds == ["bf16"] and out is attended
     args = calls[0][1]
     assert len(args) == 13 and args[0] is q and args[11] is out_rope
-    x, kwargs = calls[1][1:]
-    assert x.shape == (2, 64 * 512) and torch.equal(x, attended.reshape(2, -1))
-    assert kwargs == {
-        "granularity": "token_group",
-        "group_size": 32,
-        "scale_encoding": "ue8m0",
-        "enable_pdl": False,
-        "override": None,
-        "solution": None,
-    }
-    codes, scales = out
-    want_codes, want_exponents = quantize_fp8_ue8m0_groups(
-        attended.reshape(2, -1), 32, min_amax=1e-4
-    )
-    assert codes.shape == (2, 64, 512) and codes.dtype == torch.float8_e4m3fn
-    assert torch.equal(
-        codes.view(torch.uint8).reshape(2, -1), want_codes.view(torch.uint8)
-    )
-    assert scales.shape == (2, 64 * 16) and scales.dtype == torch.uint8
-    assert torch.equal(scales, want_exponents.to(torch.uint8))
 
 
-@pytest.mark.parametrize("cache_format", ["v41", "v41_e4m3"])
+@pytest.mark.parametrize("cache_format", ["v41"])
 def test_gpu_decode_mxfp8_output_is_quantize_fp8_of_bf16_output(request, cache_format):
-    """The paged decode's MXFP8 output (mxfp8_out: wo_a's input under
-    TOKENSPEED_DSV41_WO_A_FP8=1) is quantize_fp8 of its BF16 output (token
-    groups of 32, UE8M0) bit for bit, over the V4.1 rows (main's epilogue)
-    and over E4M3 rows (TOKENSPEED_DSV41_KV_E4M3=1: quantized after the
-    attention), 64 heads and two requests of 6 and 201 rows."""
+    """The paged decode's MXFP8 output (mxfp8_out: wo_a's input) is
+    quantize_fp8 of its BF16 output (token groups of 32, UE8M0) bit for bit
+    over the V4.1 rows (main's epilogue), 64 heads and two requests of 6 and
+    201 rows."""
     if not torch.cuda.is_available() or not current_platform().is_cdna4:
         pytest.skip("gfx950 MXFP8 decode attention output")
     from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -8479,7 +8445,7 @@ def test_served_pool_token_capacity_by_cache_format(
     43,623 parents of 3,225,600 bytes, DSpark with three stages, 160 rows a
     rank, a 1,048,558-token context, 32,768-token chunks): the V4.1 rows hold
     148,606,720 tokens (the server's own Cache profile line); E4M3 rows
-    (TOKENSPEED_DSV41_KV_E4M3=1) hold 92,487,680 tokens in the same bytes,
+    (FP8 attention) hold 92,487,680 tokens in the same bytes,
     37.8 % fewer (1,521 instead of 947 pool bytes a token)."""
     pool_bytes = 43_623 * 3_225_600
     attn = _config("cpu")

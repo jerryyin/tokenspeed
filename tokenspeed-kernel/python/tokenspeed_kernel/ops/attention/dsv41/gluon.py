@@ -58,9 +58,6 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_selected_attention_gfx950 as _dsv41_selected_gfx950,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
-        selected as _gfx950_selected,
-    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx1250 as _dsv41_dense_prefill_gfx1250,
     )
@@ -403,7 +400,10 @@ if current_platform().is_amd:
             softmax_scale: Attention softmax scale factor.
             out: Optional contiguous BF16 [T, H, 512] output buffer, or None.
             query_chunk_size: Unused; the kernel handles every row at once.
-            prefill_kv: Contiguous BF16 [rows, 1, 512] workspace.
+            prefill_kv: Contiguous BF16 [rows, 1, 512] workspace, or E4M3
+                at unit scale (FP8 attention's prefill workspace), which the
+                FP8 prefill kernel attends with both RoPEs when query_cos_sin
+                is given.
             prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
             positions: Integer [T] token positions into the tables; -1 pads.
             query_cos_sin: Optional FP32 [positions, 64] table that rotates
@@ -415,15 +415,11 @@ if current_platform().is_amd:
             The BF16 [T, H, 512] output (out when given), or None when the
             kernel does not serve the inputs.
         """
-        if (
-            prefill_kv.dtype == torch.float8_e4m3fn
-            and query_cos_sin is not None
-            and _gfx950_selected.fused_prefill_rope()
-        ):
-            # TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1: the E4M3 workspace's FP8
-            # kernel rotates the query in its prologue and the output back in
-            # its epilogue (by the query table's inverse, which out_cos_sin
-            # is); the launcher checks the inputs.
+        if prefill_kv.dtype == torch.float8_e4m3fn and query_cos_sin is not None:
+            # The E4M3 workspace's FP8 kernel rotates the query in its
+            # prologue and the output back in its epilogue (by the query
+            # table's inverse, which out_cos_sin is); the launcher checks the
+            # inputs.
             return _dsv41_selected_gfx950(
                 q, None, None, None, None, None, None, attn_sink, softmax_scale,
                 out, max(1, q.shape[0]), None, prefill_kv, prefill_indices,
