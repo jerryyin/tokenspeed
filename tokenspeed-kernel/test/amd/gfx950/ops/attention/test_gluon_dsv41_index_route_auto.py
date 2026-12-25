@@ -49,10 +49,6 @@ import torch
 pytest.importorskip("tokenspeed_triton")
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
 
-_ENVS = (
-    "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
-    "TOKENSPEED_DSV41_TWO_LEVEL_SHORT",
-)
 _NEXT_N = 6
 # Decode tables at the served max-model-len (1M tokens): 8,192 pages at ratio
 # 2, 16,384 at ratio 1.
@@ -74,8 +70,6 @@ def _gi():
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    for var in _ENVS:
-        monkeypatch.delenv(var, raising=False)
     # the forcing switches are read once, at import: unset here
     monkeypatch.setattr(_ir(), "PREFILL_FORCED", None)
     monkeypatch.setattr(_ir(), "DECODE_FORCED", None)
@@ -175,11 +169,8 @@ def test_unset_switches_follow_the_servers_scope(clean_env):
 
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
 # at where the port runs (its kind floors), measured at the served tables:
-# dense from 74 requests (444 rows, DENSE_MIN_ROWS) with the two-level path's
-# short rows (the default, TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384; main's
-# one-level path won at 46 requests, the port at 74 and 86), never without
-# them (1.43-1.66x at 2-160 requests and contexts to 16k; 1.05x at one
-# request of 1M tokens); the source at one request and from 22 (132 rows,
+# dense from 74 requests (444 rows, DENSE_MIN_ROWS; main's one-level path won
+# at 46 requests, the port at 74 and 86); the source at one request and from 22 (132 rows,
 # more than one one-level tile of 128 rows), consumers from 12 (72 rows).
 _DECODE_TWO_LEVEL = {
     "dense": set(range(74, 161)),
@@ -189,8 +180,7 @@ _DECODE_TWO_LEVEL = {
 
 
 @pytest.mark.parametrize("source", ["forced", "table"])
-@pytest.mark.parametrize("short", ["", "16384", "8192", "0"])
-def test_decode_route_table(clean_env, short, source):
+def test_decode_route_table(clean_env, source):
     """Forced, the kind floors decide at every batch; with nothing set in a
     DEP8 server's scope, only at the decode table's 276-570 rows (46-95
     requests), main's path elsewhere."""
@@ -203,10 +193,7 @@ def test_decode_route_table(clean_env, short, source):
         clean_env.setattr(ir, "DECODE_FORCED", True)
     else:
         scope = _dep8_scope()
-    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", short)
     expected = dict(_DECODE_TWO_LEVEL)
-    if short not in ("", "16384"):
-        expected["dense"] = set()
     if source == "table":
         expected = {k: v & set(range(46, 96)) for k, v in expected.items()}
     with scope:
@@ -243,27 +230,19 @@ def test_decode_route_table(clean_env, short, source):
     assert _route(torch.zeros((6, 1025), dtype=torch.int32), "source")
 
 
-def test_short_keys_switch(clean_env):
+def test_short_keys():
     ir = _ir()
-    assert ir.two_level_short_keys() == 16384
-    assert ir.two_level_short_keys(source=True) == 8192
-    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "4096")
-    assert ir.two_level_short_keys() == 4096
-    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
-    assert ir.two_level_short_keys() == 0
-    for bad in ("16388", "-4", "1001"):
-        clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", bad)
-        with pytest.raises(ValueError):
-            ir.two_level_short_keys()
+    assert ir.two_level_short_keys() == ir.SHORT_MAX == 16384
+    assert ir.two_level_short_keys(source=True) == ir.SOURCE_SHORT_MAX == 8192
 
 
-def test_forcing_switches_take_precedence(clean_env):
+def test_forcing_switches_keep_the_ports_own_choice(clean_env):
+    """Forced, the port still chooses inside: a dense call of 60 rows keeps
+    main's path (its floor is 444 rows), one of 444 takes the two-level path;
+    a prefill window takes the two-level selection at its corners only."""
     clean_env.setattr(_ir(), "DECODE_FORCED", True)
-    clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
-    table = torch.zeros((60, 8192), dtype=torch.int32)
-    assert not _route(table, "dense")
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
-    assert _route(table, "dense")
+    assert not _route(torch.zeros((60, 8192), dtype=torch.int32), "dense")
+    assert _route(torch.zeros((444, 8192), dtype=torch.int32), "dense")
     # prefill windows: the port forced takes the two-level selection at its
     # corners only (a 16-row window over 4,096 keys keeps the one-level path)
     shared = torch.zeros((1, 64), dtype=torch.int32).expand(16, -1)
@@ -441,8 +420,6 @@ def _run(x, env, monkeypatch, prefill=False, decode=False):
     ``decode`` (``indexer_route.PREFILL_FORCED``, ``DECODE_FORCED``; False:
     main's path)."""
     gi = _gi()
-    for var in _ENVS:
-        monkeypatch.delenv(var, raising=False)
     for var, value in env.items():
         monkeypatch.setenv(var, value)
     monkeypatch.setattr(_ir(), "PREFILL_FORCED", prefill)

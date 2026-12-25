@@ -44,17 +44,12 @@ A table's key needs the call's server: its platform, model, KV-parallel
 layout, attention heads a rank, the tokens its decode tables hold and the
 compression ratio of each layer kind's tables. A DeepSeek V4.1 server makes its index calls inside ``server_scope``
 (``dsv41.index_route_defaults``); outside one (kernel tests and benches) an
-unset switch means main's path.
-
-The forcing switch TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 (read here by
-``index_two_level_forced``) keeps its meaning and takes precedence. Pure
-Python: no GPU needed to ask.
+unset switch means main's path. Pure Python: no GPU needed to ask.
 """
 
 from __future__ import annotations
 
 import contextlib
-import os
 from dataclasses import dataclass, replace
 
 from tokenspeed_kernel.regions import (
@@ -68,8 +63,6 @@ from tokenspeed_kernel.regions import (
 
 DECODE_INDEX_ENV = "TOKENSPEED_DSV41_DECODE_INDEX"
 PREFILL_INDEX_ENV = "TOKENSPEED_DSV41_PREFILL_INDEX"
-INDEX_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
-SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
 # The two-level path's short rows: a row of at most this many visible keys
 # selects from token logits the walk writes for it (no block stage, no
 # rescoring; vLLM's short-context mechanism, decided per row on the device).
@@ -77,7 +70,6 @@ SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
 # source's rows SOURCE_SHORT_MAX.
 SHORT_MAX = 16384
 SOURCE_SHORT_MAX = 8192
-SHORT_DEFAULT = 16384
 
 # Layer kinds as the route sees them.
 DENSE = "dense"  # full scan, no candidate output (the ratio-2 layers)
@@ -296,30 +288,13 @@ def decode_port(kind: str, rows: int, keys: int) -> bool:
     return DECODE_INDEX_REGIONS.resolve(key, DECODE_FORCED) == PORT
 
 
-def index_two_level_forced() -> bool:
-    """Whether TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 (read per call; any other
-    value or unset: no) forces decode and verify calls onto the two-level
-    path wherever it can serve them, ahead of ``decode_port``."""
-    return os.environ.get(INDEX_TWO_LEVEL_ENV, "0") == "1"
-
-
 def two_level_short_keys(source: bool = False) -> int:
     """Visible keys up to which a row of the two-level path selects from the
-    walk's token logits instead of its block maxima:
-    TOKENSPEED_DSV41_TWO_LEVEL_SHORT (keys: 0 = off, a multiple of 4 up to
-    SHORT_MAX; default SHORT_DEFAULT), for the candidate source (``source``)
-    at most SOURCE_SHORT_MAX. One value a server: the kernels take it as a
+    walk's token logits instead of its block maxima: SHORT_MAX, for the
+    candidate source (``source``) SOURCE_SHORT_MAX. The kernels take it as a
     compile-time constant, so it does not follow a table's width (the token
     buffer does: min(keys, the table's keys) columns)."""
-    value = os.environ.get(SHORT_ENV, "")
-    keys = SHORT_DEFAULT if value == "" else int(value)
-    if not 0 <= keys <= SHORT_MAX or keys % 4:
-        raise ValueError(
-            f"{SHORT_ENV} must be a multiple of 4 in 0 .. {SHORT_MAX}, got {value!r}"
-        )
-    if source:
-        keys = min(keys, SOURCE_SHORT_MAX)
-    return keys
+    return SOURCE_SHORT_MAX if source else SHORT_MAX
 
 
 def layer_kind(candidate_blocks, candidate_topk) -> str:
@@ -338,13 +313,10 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
     - source: one request's 6 rows at a table wider than 65,536 keys, where
       the one-level select splits each row, or more rows than one one-level
       tile holds;
-    - dense: from DENSE_MIN_ROWS rows, when the two-level path's short rows
-      are on (``two_level_short_keys``): rows of up to 16,384 keys then
-      select from the walk's token logits. Against the final build's
-      one-level path that was no slower at 1-160 requests and contexts
-      1k-1M; against main's it lost at 46 requests (DENSE_MIN_ROWS). Without
-      the short rows it lost 1.2-1.6x at contexts up to 32k tokens, so:
-      never.
+    - dense: from DENSE_MIN_ROWS rows; its rows of up to 16,384 keys select
+      from the walk's token logits (``two_level_short_keys``). Against the
+      final build's one-level path that was no slower at 1-160 requests and
+      contexts 1k-1M; against main's it lost at 46 requests (DENSE_MIN_ROWS).
     """
     rows = int(rows)
     if rows < 1:
@@ -355,7 +327,7 @@ def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool
         return (
             rows == _ONE_REQUEST_ROWS and int(columns) > _SPLIT_SELECT_WIDTH
         ) or rows > int(tile_rows)
-    return rows >= DENSE_MIN_ROWS and two_level_short_keys() >= SHORT_MAX
+    return rows >= DENSE_MIN_ROWS
 
 
 # Prefill windows: (fewest rows, fewest history keys) corners from which a

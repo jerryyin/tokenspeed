@@ -2610,11 +2610,10 @@ does not fit does the selector fall back to a three-pass MSD radix select and
 a column-order compaction. Candidate columns map to logical rows; their picks
 are ranked when the candidate list is not ascending.
 
-The gfx950 one-read radix select (`radix_select_kernel`) takes, with
-`TOKENSPEED_DSV41_RADIX_SELECT=auto`, the unsplit calls of 288+ rows of
-candidate rows (the consumers) or of more than 512 picks (the block select);
-unset, only the two-level path's consumer select (below) takes it by that
-rule, and the selects above are unchanged. A 16-warp workgroup reads its row once and
+The gfx950 one-read radix select (`radix_select_kernel`) serves only the
+two-level path's consumer select (below): unsplit calls of 288+ candidate
+rows whose keys fit; the selects above keep the two-pass select. A 16-warp
+workgroup reads its row once and
 keeps the order keys on chip, in registers up to 16K columns
 (`gluon_dsv41_index_topk_radix_gfx950`) or in LDS up to 36,864
 (`gluon_dsv41_index_topk_radix_lds_gfx950`, 16 KiB chunks), finds the exact
@@ -2622,8 +2621,7 @@ K-th key with up to three MSD digits over them (11 + 11 + 10 bits) and writes
 each pick at its column-order rank from one packed scan of the above-threshold
 count and the boundary ties: the selections of the two-pass select. Plain rows
 of 512 picks (prefill windows) keep the two-pass select, which timed faster
-there; `TOKENSPEED_DSV41_RADIX_SELECT=0` keeps it everywhere, `=1` takes the
-radix select for every unsplit call whose keys fit.
+there.
 
 The gfx1250 selector runs the same passes on sixteen 32-lane waves, so each
 workgroup keeps 512 lanes and the 2048-bin histograms.
@@ -2644,14 +2642,14 @@ Triton block select runs one program per query: it reads only the visible
 blocks, runs a four-pass MSD radix select (8 key bits per pass), and emits the
 picks in block order, so no sort is needed.
 
-#### Two-level path (gfx950, opt-in)
+#### Two-level path (gfx950, by region)
 
 `run_dsv41_csa2_index_topk` can instead run vLLM's decode indexer mechanism
 (`run_dsv41_csa2_index_topk_two_level`): the walk32 walk
 (`indexer_walk32.py`) reads each key once for a request's rows and writes the
-8-row block maxima of every row (and, for rows of at most
-`TOKENSPEED_DSV41_TWO_LEVEL_SHORT` keys, 16,384 by default and at most 8,192
-for the candidate source, their token logits), then one fused select a row (`indexer_two_level.py`) keeps a bucketed
+8-row block maxima of every row (and, for rows of at most 16,384 keys, 8,192
+for the candidate source, their token logits: `two_level_short_keys`), then
+one fused select a row (`indexer_two_level.py`) keeps a bucketed
 superset of the best blocks, rescores their rows with the walk's arithmetic and
 selects the top rows exactly (8 waves a row for a prefill window's rows, whose
 history is long and whose rows fill the GPU; 16 for decode and verify rows;
@@ -2681,8 +2679,7 @@ quantities a captured graph fixes (launched rows, the layer kind, table
 widths), never live lengths. Its forcing switch
 `TOKENSPEED_DSV41_DECODE_INDEX` (read at import) is `1` for the port at
 every call, `0` for `main`'s path. Where the port runs, its kind floors
-(`decode_two_level`) choose the two-level path or `main`'s.
-`TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` forces the two-level path. A shape the path cannot serve (other heads, cache rows,
+(`decode_two_level`) choose the two-level path or `main`'s. A shape the path cannot serve (other heads, cache rows,
 `topk` above 512, scratch beyond the one-level path's peak) keeps the
 one-level path.
 

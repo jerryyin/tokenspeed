@@ -7484,10 +7484,11 @@ def test_prefill_kernel_warmup_writes_no_cache_bytes():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_prefill_kernel_warmup_two_level_route(monkeypatch):
-    """With TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 the prefill warmup runs (its
-    65-candidate Reindex keeps the one-level path; on gfx950 its two Full
-    selections take the two-level path), and every index_topk call it makes
-    returns what the one-level path returns, slots included."""
+    """With the decode indexer's port forced (TOKENSPEED_DSV41_DECODE_INDEX=1)
+    and its kind floors lifted, the prefill warmup runs (its 65-candidate
+    Reindex keeps the one-level path; on gfx950 its two Full selections take
+    the two-level path), and every index_topk call it makes returns what the
+    one-level path returns, slots included."""
     from dataclasses import replace as dc_replace
 
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
@@ -7520,12 +7521,16 @@ def test_prefill_kernel_warmup_two_level_route(monkeypatch):
 
     monkeypatch.setattr(dsv41, "index_topk", recorded)
     monkeypatch.setattr(gi, "run_dsv41_csa2_index_topk_two_level", counted)
-    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    indexer_route = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route"
+    )
+    monkeypatch.setattr(indexer_route, "DECODE_FORCED", True)
+    monkeypatch.setattr(indexer_route, "decode_two_level", lambda *args: True)
     backend.warmup_prefill_kernels()
     torch.cuda.synchronize()
     assert not arena.ne(0x5A).any()
     assert len(calls) == 3
-    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "0")
+    monkeypatch.setattr(indexer_route, "DECODE_FORCED", False)
     for args, kwargs, got, got_slots, n_routed in calls:
         kwargs = dict(kwargs)
         if kwargs.get("slots") is not None:

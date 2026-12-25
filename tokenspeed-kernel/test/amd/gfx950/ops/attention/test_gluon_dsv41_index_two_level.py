@@ -339,9 +339,8 @@ def test_fused_select_is_exact(ratio, shape):
 
 def test_consumer_select_takes_the_radix_select(monkeypatch):
     """The two-level path's consumers (cand32, then the select) take the
-    one-read radix select at 288+ candidate rows while
-    TOKENSPEED_DSV41_RADIX_SELECT is unset (the one-level path's selects keep
-    the row select then), and select the same rows as the row select."""
+    one-read radix select at 288+ candidate rows (the one-level path's selects
+    keep the row select), and select the same rows as the row select."""
     _gpu()
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer as amd
@@ -374,12 +373,11 @@ def test_consumer_select_takes_the_radix_select(monkeypatch):
         )  # fmt: skip
         return out
 
-    monkeypatch.setattr(amd, "_RADIX_ENV", None)
-    monkeypatch.setattr(amd, "_RADIX_MODE", "0")
     radix = run()
     assert calls == [(rows, x["candidate_blocks"].shape[1] * 8)]
     calls.clear()
-    monkeypatch.setattr(amd, "_RADIX_ENV", "0")
+    # the row select, for the reference
+    monkeypatch.setattr(amd, "radix_select_acts", lambda *args, **kwargs: False)
     row_select = run()
     assert not calls
     assert torch.equal(radix[1], row_select[1])
@@ -444,8 +442,7 @@ _SHORT_EDGES = {
 @pytest.mark.parametrize("ratio", [2, 1])
 def test_short_rows_select_exact(ratio, walk_order, short):
     """Rows of at most ``short`` keys selected from the walk's token logits
-    (TOKENSPEED_DSV41_TWO_LEVEL_SHORT's path; the candidate source's rows up
-    to 8,192 keys) select exactly the torch top-512 of the walk's logits,
+    (the short rows' path; the candidate source's rows up to 8,192 keys) select exactly the torch top-512 of the walk's logits,
     and every output equals the block path's bit for bit; rows above the
     limit take the block path in the same launch."""
     _gpu()
@@ -542,11 +539,15 @@ def test_row_order_is_longest_first(rows):
 
 
 def test_caller_route_matches_two_level(monkeypatch):
-    """TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes run_dsv41_csa2_index_topk
-    (the registered gfx950 path) to the two-level path, outputs and slots
-    unchanged in shape; unset, the one-level path runs."""
+    """The port forced (TOKENSPEED_DSV41_DECODE_INDEX=1) with its kind floors
+    lifted routes run_dsv41_csa2_index_topk (the registered gfx950 path) to
+    the two-level path, outputs and slots unchanged in shape; =0, the
+    one-level path runs."""
     _gpu()
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    monkeypatch.setattr(indexer_route, "decode_two_level", lambda *args: True)
 
     w = _walk_tests()
     for ratio, cands, selection in (
@@ -557,7 +558,7 @@ def test_caller_route_matches_two_level(monkeypatch):
         x = w.make_inputs(_SMALL, ratio, selection)
         res = {}
         for env in ("0", "1"):
-            monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", env)
+            monkeypatch.setattr(indexer_route, "DECODE_FORCED", env == "1")
             rows = x["values"].shape[0]
             out = (
                 torch.empty((rows, 512), dtype=torch.int32, device="cuda"),

@@ -97,7 +97,6 @@ def unforced(monkeypatch):
     """The switches unset, whatever the process environment holds."""
     monkeypatch.setattr(ir, "PREFILL_FORCED", None)
     monkeypatch.setattr(ir, "DECODE_FORCED", None)
-    monkeypatch.delenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", raising=False)
     return monkeypatch
 
 

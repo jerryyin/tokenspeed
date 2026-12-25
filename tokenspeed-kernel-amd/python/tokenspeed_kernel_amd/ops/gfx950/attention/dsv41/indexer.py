@@ -28,7 +28,6 @@ selection.
 from __future__ import annotations
 
 import functools
-import os
 from typing import NamedTuple
 
 import torch
@@ -3731,22 +3730,6 @@ def _launch_select(
     gather: (logits, row stride, visible, width, out, live) for the kernel's
     GATHER (the picks are block ids of logits), or None."""
     queries = row_out.shape[0] // chunks
-    if (
-        ids is None
-        and chunks == 1
-        and window is None
-        and values is None
-        and gather is None
-        and unit == 1
-        and logits.dim() == 2
-        and radix_select_acts(queries, width, topk, candidates is not None)
-    ):
-        # The one-read radix select (TOKENSPEED_DSV41_RADIX_SELECT): an
-        # unsplit call of whole rows without ids, windows or a gather.
-        _launch_radix_select(
-            logits, candidates, live_widths, row_out, row_lens, topk, take
-        )
-        return
     widest = width if widest is None else widest
     # Rows start 16-byte aligned (the register select's vector loads rely on
     # it) and hold whole 4-column groups.
@@ -3832,34 +3815,19 @@ def _launch_select(
 # boundary digit's bin overflows its LDS regions). Same selections: the K =
 # min(take, finite count) largest finite logits by the FP32 order key (-0.0
 # below +0.0, NaN never picked), boundary ties to the lowest columns, ids
-# ascending, -1 past K. It takes unsplit calls of _RADIX_MIN_ROWS or more rows
-# whose keys fit, of candidate rows or more than 512 picks
-# (radix_select_kernel); TOKENSPEED_DSV41_RADIX_SELECT=0 keeps the two-pass
-# select everywhere, =1 takes the radix select for every unsplit call whose
-# keys fit, =auto by that rule. Unset, the one-level path's selects keep the
-# two-pass select (the select of this tree's one-level path is unchanged) and
-# the two-level path's consumer select (run_dsv41_csa2_index_topk_two_level)
-# takes the rule (radix_select_mode(two_level=True)).
+# ascending, -1 past K. The two-level path's consumer select
+# (run_dsv41_csa2_index_topk_two_level) takes it for unsplit calls of
+# _RADIX_MIN_ROWS or more candidate rows whose keys fit (radix_select_kernel);
+# the one-level path's selects keep the two-pass select.
 _RADIX_WARPS = 16
 _RADIX_BLOCK = 4 * 64 * _RADIX_WARPS
 _RADIX_MIN_ROWS = 288
-_RADIX_ENV = os.environ.get("TOKENSPEED_DSV41_RADIX_SELECT")
-_RADIX_MODE = "0" if _RADIX_ENV is None else _RADIX_ENV
 # Register keys up to 4 vectors a lane (16,384 columns) compile without
 # spills at 16 waves; wider rows keep their keys in LDS, 16 KiB a chunk, up to
 # 9 chunks (36,864 columns: 144 KiB beside the 8 KiB histogram, one workgroup
 # a CU's 160 KiB).
-_RADIX_REG_CHUNKS = int(os.environ.get("TOKENSPEED_DSV41_RADIX_REG_CHUNKS", "4"))
+_RADIX_REG_CHUNKS = 4
 _RADIX_LDS_CHUNKS = 9
-
-
-def radix_select_mode(two_level: bool = False) -> str:
-    """TOKENSPEED_DSV41_RADIX_SELECT as a select reads it: its value when set;
-    unset, "0" for the one-level path's selects (``_RADIX_MODE``) and "auto"
-    for the two-level path's (``two_level``)."""
-    if two_level and _RADIX_ENV is None:
-        return "auto"
-    return _RADIX_MODE
 
 
 def radix_select_kernel(
@@ -3867,15 +3835,14 @@ def radix_select_kernel(
     width: int,
     topk: int = 512,
     candidates: bool = False,
-    mode: str | None = None,
+    force: bool = False,
 ) -> str | None:
     """The one-read radix select an unsplit select call of ``queries`` rows
     ``width`` columns wide takes ("regs" or "lds"), or None for the two-pass
-    select. ``mode``: "0", "1" or "auto" (default: ``_RADIX_MODE``)."""
-    mode = _RADIX_MODE if mode is None else mode
-    if mode == "0" or int(width) < 1 or int(topk) > 2048:
+    select: by its rule, or with ``force`` wherever its keys fit (tests)."""
+    if int(width) < 1 or int(topk) > 2048:
         return None
-    if mode != "1" and (
+    if not force and (
         int(queries) < _RADIX_MIN_ROWS or not (candidates or int(topk) > 512)
     ):
         # By default only candidate rows (the consumers' calls) and the block
@@ -3899,10 +3866,10 @@ def radix_select_acts(
     width: int,
     topk: int = 512,
     candidates: bool = False,
-    mode: str | None = None,
+    force: bool = False,
 ) -> bool:
     """Whether an unsplit select call takes a one-read radix select."""
-    return radix_select_kernel(queries, width, topk, candidates, mode) is not None
+    return radix_select_kernel(queries, width, topk, candidates, force) is not None
 
 
 def radix_select_chunks(width: int, warps: int = _RADIX_WARPS) -> int:
@@ -4450,10 +4417,10 @@ def _radix_lds_ranks(
 
 
 def _launch_radix_select(
-    logits, candidates, live_widths, row_out, row_lens, topk, take, mode=None
+    logits, candidates, live_widths, row_out, row_lens, topk, take, force=False
 ):
     queries, width = logits.shape
-    kind = radix_select_kernel(queries, width, topk, candidates is not None, mode)
+    kind = radix_select_kernel(queries, width, topk, candidates is not None, force)
     if kind == "lds":
         chunks = triton.cdiv(width, _RADIX_BLOCK)
         kernel = gluon_dsv41_index_topk_radix_lds_gfx950

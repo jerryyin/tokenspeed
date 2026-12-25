@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 at the shapes a server passes.
+"""The two-level path forced (the port, TOKENSPEED_DSV41_DECODE_INDEX=1, with
+its kind floors lifted) at the shapes a server passes.
 
 The route (``_two_level_route``) sends a call to the two-level path only when
 that path serves its shape; everything else keeps the one-level path. Checked
@@ -48,7 +49,6 @@ import torch
 pytest.importorskip("tokenspeed_triton")
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
 
-_ROUTE = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
 _NEXT_N = 6
 # Decode tables: max-model-len 65536 (the toolkit recipe's default) and
 # 1048576 (a DEP8 server's max-model-len) at ratio 1 (2) are 1024 (512) and
@@ -70,6 +70,14 @@ def _gi():
     return gi
 
 
+def _force(monkeypatch, env):
+    """``env`` "1": the port forced with its kind floors lifted (the
+    two-level path wherever it can serve a call); "0": main's path."""
+    ir = _ir()
+    monkeypatch.setattr(ir, "DECODE_FORCED", env == "1")
+    monkeypatch.setattr(ir, "decode_two_level", lambda *args: True)
+
+
 # ----------------------------------------------------------------- route (no GPU)
 
 
@@ -81,7 +89,7 @@ def _cand32_width(blocks):
 
 def _route(monkeypatch, rows=1, pages=9, blocks=None, topk=512, **kw):
     gi = _gi()
-    monkeypatch.setenv(_ROUTE, kw.pop("env", "1"))
+    _force(monkeypatch, kw.pop("env", "1"))
     # prefill windows' own switch (a broadcast table row below stays decode's)
     monkeypatch.setattr(_ir(), "PREFILL_FORCED", None)
     table = kw.pop("table", None)
@@ -140,7 +148,7 @@ def test_route_falls_back(monkeypatch):
     assert not _route(monkeypatch, cache=torch.empty((2, 64, 72), dtype=torch.uint8))
     assert not _route(monkeypatch, cache=torch.empty((2, 32, 68), dtype=torch.uint8))
     # candidates of another row count (the one-level path raises)
-    monkeypatch.setenv(_ROUTE, "1")
+    _force(monkeypatch, "1")
     assert not gi._two_level_route(
         torch.zeros((2, 9), dtype=torch.int32),
         torch.empty((2, 64, 68), dtype=torch.uint8),
@@ -261,7 +269,7 @@ def _warmup_call(monkeypatch, env, x, call):
 
     index_q, weights, cache, table, visible, _ = x
     name, blocks, capacity, metadata, slots = call
-    monkeypatch.setenv(_ROUTE, env)
+    _force(monkeypatch, env)
     if slots is not None:
         slots = dataclasses.replace(slots, out=torch.full_like(slots.out, -7))
     out = dsv41.index_topk(
@@ -359,7 +367,7 @@ def _decode_inputs(kind, table):
 
 
 def _call(x, rows, out, env, monkeypatch, gi):
-    monkeypatch.setenv(_ROUTE, env)
+    _force(monkeypatch, env)
     cand = x["candidate_blocks"]
     gi.run_dsv41_csa2_index_topk(
         x["index_q"][:rows],

@@ -45,12 +45,12 @@ _PAGE_SIZE = 64
 # API chunks; gfx950 sizes tiles by TOKENSPEED_PREFILL_INDEX_LOGITS_MB instead.
 _LOGITS_BUDGET_BYTES = 32 << 20
 _QUERY_CHUNK_CAP = 256
-# TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes gfx950 calls with per-row page
-# tables (decode and verify; prefill windows share one row) of at most this
-# many rows to run_dsv41_csa2_index_topk_two_level, whatever their shape;
-# otherwise a call takes it where the port runs (indexer_route.decode_port: the
-# decode region table and TOKENSPEED_DSV41_DECODE_INDEX) at the shapes
-# indexer_route.decode_two_level takes.
+# gfx950 calls with per-row page tables (decode and verify; prefill windows
+# share one row) of at most this many rows take
+# run_dsv41_csa2_index_topk_two_level where the port runs
+# (indexer_route.decode_port: the decode region table and
+# TOKENSPEED_DSV41_DECODE_INDEX) at the shapes indexer_route.decode_two_level
+# takes.
 _TWO_LEVEL_MAX_ROWS = 4096
 # The shared-table calls (prefill windows, one request's rows; at most
 # V41_INDEXER_MAX_QUERY_CHUNK rows a call) take it too where the port runs
@@ -76,8 +76,8 @@ def _two_level_route(
     - gfx950 scoring of local heads into 64-row pages of 68-byte rows;
     - an int32 page table with at least one page;
     - either a row per query (decode and verify) with 1 to
-      _TWO_LEVEL_MAX_ROWS rows and TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1, or
-      the port where it runs (``indexer_route.decode_port``) and a shape
+      _TWO_LEVEL_MAX_ROWS rows, the port where it runs
+      (``indexer_route.decode_port``) and a shape
       ``indexer_route.decode_two_level`` takes; or one broadcast row (stride
       0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows, the
       port where it runs (``_prefill_window_port``) and a shape
@@ -122,7 +122,7 @@ def _two_level_route(
     else:
         if not 0 < rows <= _TWO_LEVEL_MAX_ROWS:
             return False
-        if not indexer_route.index_two_level_forced() and not (
+        if not (
             indexer_route.decode_port(kind, rows, keys)
             and indexer_route.decode_two_level(
                 kind, rows, keys, tiled_index_logit_rows(keys)
@@ -1295,7 +1295,6 @@ def run_dsv41_csa2_index_topk_two_level(
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
         _launch_radix_select,
         radix_select_acts,
-        radix_select_mode,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level import (
         dsv41_index_two_level_select_gfx950,
@@ -1372,16 +1371,14 @@ def run_dsv41_csa2_index_topk_two_level(
         )
         # The consumers' select as on the branch this path was measured on:
         # the one-read radix select where its rule takes the call (unsplit:
-        # at most 64K columns or more than 6 rows; 288+ candidate rows;
-        # TOKENSPEED_DSV41_RADIX_SELECT, unset "auto" here), else the row
-        # select.
-        mode = radix_select_mode(two_level=True)
+        # at most 64K columns or more than 6 rows; 288+ candidate rows), else
+        # the row select.
         width = int(logits.shape[1])
         if (width <= 65536 or tokens > 6) and radix_select_acts(
-            tokens, width, int(topk), True, mode
+            tokens, width, int(topk), True
         ):
             _launch_radix_select(
-                logits, cand, None, row_out, row_lens, int(topk), int(topk), mode
+                logits, cand, None, row_out, row_lens, int(topk), int(topk)
             )
         else:
             select_rows_gfx950(logits, cand, None, int(topk), row_out, row_lens)
