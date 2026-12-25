@@ -47,6 +47,7 @@ The following table lists the expert placement and rebalancing parameters:
 | `--enable-eplb` | Online expert rebalancing: every `--eplb-rebalance-num-iterations` forwards the sampled routing load is rebalanced with the EPLB algorithm and the expert weights move between slots. Requires `--expert-distribution-recorder-mode stat`, a static `--ep-dispatch-algorithm` and `ep_size > 1`. `--ep-num-redundant-experts 0` is allowed (permutation only). `RebalanceExpertsReqInput` triggers a manual cycle. Under a `--numerics` envelope it rides the placement-independent slot-order MoE combine the envelope folds in (`--moe-combine-order slot`). |
 | `--eplb-rebalance-num-iterations` | Forwards between two load snapshots; required with `--enable-eplb`, `> 0`. |
 | `--eplb-window-size` | Forwards sampled per snapshot (1 ≤ W ≤ interval). The first snapshot is taken after W forwards, then one per interval. Defaults to the entire interval. |
+| `--eplb-min-balance-gain` | A layer takes its replanned placement only when that lowers its expected busiest/mean rank load on the sampled window by more than this (e.g. `0.01`); other layers keep their slots. Default: every replan is committed. |
 | `--[no-]eplb-balance-draft` | Choose whether to rebalance the draft independently. An explicit choice is required with `--enable-eplb` and an eligible draft. |
 | `--eplb-rebalance-layers-per-chunk` | MoE layers whose experts move in one scheduling round; `1..num MoE layers`, default `min(8, target MoE layers)`. Fewer layers per chunk bound the per-round stall. |
 

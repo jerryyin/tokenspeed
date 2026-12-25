@@ -104,6 +104,11 @@ pub struct EplbConfig {
     pub algorithm: Algorithm,
     /// Forwards between a snapshot and its commit.
     pub commit_delay_forwards: u64,
+    /// A layer takes its replanned row only when that lowers the layer's
+    /// expected busiest rank over the mean rank, on the window it was
+    /// planned from, by more than this (`--eplb-min-balance-gain`); otherwise
+    /// it keeps its live row and moves nothing. `None` commits every replan.
+    pub min_balance_gain: Option<f64>,
 }
 
 impl EplbConfig {
@@ -203,6 +208,64 @@ fn doubles(rows: &[Vec<i64>]) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// A layer row's expected busiest rank over the mean rank on the larger of
+/// its objectives (`[K][logical]` loads): each expert's load split evenly
+/// over its replicas, ranks owning contiguous slots. An objective without
+/// load is skipped; 1 when none has load.
+fn expected_imbalance(row: &[i32], objectives: &[&[i64]], ep_size: usize) -> f64 {
+    let num_logical = objectives.first().map_or(0, |load| load.len());
+    let mut replicas = vec![0usize; num_logical];
+    for &e in row {
+        replicas[e as usize] += 1;
+    }
+    let per_rank = row.len() / ep_size;
+    objectives
+        .iter()
+        .filter_map(|load| {
+            let total: i64 = load.iter().sum();
+            (total > 0).then(|| {
+                let busiest = row
+                    .chunks(per_rank)
+                    .map(|block| {
+                        block
+                            .iter()
+                            .map(|&e| load[e as usize] as f64 / replicas[e as usize].max(1) as f64)
+                            .sum::<f64>()
+                    })
+                    .fold(0.0f64, f64::max);
+                busiest * ep_size as f64 / total as f64
+            })
+        })
+        .fold(1.0f64, f64::max)
+}
+
+/// `--eplb-min-balance-gain`: every layer of `rows` whose new row lowers the
+/// expected imbalance of `old`'s row on `objectives` (`[K][layers]
+/// [logical]`) by `min_gain` or less takes `old`'s row back, so it moves
+/// nothing. Returns the layers kept.
+fn hold_small_gains(
+    rows: &mut [Vec<i32>],
+    old: &[Vec<i32>],
+    objectives: &[&[Vec<i64>]],
+    ep_size: usize,
+    min_gain: f64,
+) -> usize {
+    let mut kept = 0;
+    for (layer, (row, old)) in rows.iter_mut().zip(old).enumerate() {
+        if row == old {
+            continue;
+        }
+        let loads: Vec<&[i64]> = objectives.iter().map(|k| k[layer].as_slice()).collect();
+        let gain =
+            expected_imbalance(old, &loads, ep_size) - expected_imbalance(row, &loads, ep_size);
+        if gain <= min_gain {
+            row.clone_from(old);
+            kept += 1;
+        }
+    }
+    kept
+}
+
 /// The solver's work: the placement for a logical load. `logical_by_kind`
 /// (`[kinds][layers][logical]`, possibly empty) holds the same load per step
 /// kind; `vector_lpt` balances those kinds as objectives (the total when
@@ -284,6 +347,12 @@ impl Controller {
         }
         if config.window_size == 0 || config.window_size > config.rebalance_num_iterations {
             return Err("window_size must be in 1..=rebalance_num_iterations".to_owned());
+        }
+        if config
+            .min_balance_gain
+            .is_some_and(|gain| !(gain.is_finite() && gain >= 0.0))
+        {
+            return Err("min_balance_gain must be a finite number >= 0".to_owned());
         }
         let mut chunks = chunk_layer_ids(config.specs.num_layers, config.layers_per_chunk)?;
         if let Some(specs) = &config.draft_specs {
@@ -501,7 +570,7 @@ impl Controller {
                     .spawn(move || {
                         let mut placement = Vec::with_capacity(layers);
                         let counts = &snapshot.logical_count;
-                        for (_, specs, range) in config.models() {
+                        for (model, specs, range) in config.models() {
                             let by_kind: Vec<&[Vec<i64>]> = snapshot
                                 .logical_by_kind
                                 .iter()
@@ -516,10 +585,36 @@ impl Controller {
                             )?;
                             // Idle draft stages (e.g. a prefill-only interval) have no
                             // observations from which to improve their live placement.
-                            for (row, layer) in rows.iter_mut().zip(range) {
+                            for (row, layer) in rows.iter_mut().zip(range.clone()) {
                                 if counts[layer].iter().all(|&traffic| traffic == 0) {
                                     row.clone_from(&snapshot.placement[layer]);
                                 }
+                            }
+                            if let Some(min_gain) = config.min_balance_gain {
+                                // The planner's own objectives: vector_lpt's step
+                                // kinds when the counters split them, else the total.
+                                let total = [&counts[range.clone()]];
+                                let objectives: &[&[Vec<i64>]] = if config.algorithm
+                                    == Algorithm::VectorLpt
+                                    && !by_kind.is_empty()
+                                {
+                                    &by_kind
+                                } else {
+                                    &total
+                                };
+                                let kept = hold_small_gains(
+                                    &mut rows,
+                                    &snapshot.placement[range.clone()],
+                                    objectives,
+                                    specs.ep_size,
+                                    min_gain,
+                                );
+                                tracing::info!(
+                                    "Expert rebalance {model}: {kept} of {} layers keep their live \
+                                     rows (the replan lowers their expected busiest/mean by \
+                                     {min_gain} or less)",
+                                    specs.num_layers
+                                );
                             }
                             placement.extend(rows);
                         }
@@ -692,6 +787,7 @@ mod tests {
             layers_per_chunk: 2,
             algorithm: Algorithm::Deepseek,
             commit_delay_forwards: 3,
+            min_balance_gain: None,
         })
         .unwrap()
     }
@@ -898,6 +994,7 @@ mod tests {
             layers_per_chunk: 2,
             algorithm: Algorithm::VectorLpt,
             commit_delay_forwards: 3,
+            min_balance_gain: None,
         };
         let decode = vec![vec![300, 200, 10, 10, 10, 10, 1, 1]; 2];
         let prefill = vec![vec![1, 1, 10, 10, 10, 10, 500, 400]; 2];
@@ -977,6 +1074,113 @@ mod tests {
         let (again, moved) = rebalance(&new_map);
         assert_eq!(again, new_map);
         assert_eq!(moved, 0);
+    }
+
+    #[test]
+    fn expected_imbalance_is_the_busiest_rank_of_the_larger_objective() {
+        // Two ranks of two slots; expert 0 has two replicas.
+        let row = [0, 1, 0, 2];
+        // Rank loads: decode 30 + 10 and 30 + 20 (mean 45): 50 / 45.
+        let decode = [60, 10, 20];
+        // Prefill: 0 + 40 and 0 + 0 (mean 20): 2.
+        let prefill = [0, 40, 0];
+        let ratio = expected_imbalance(&row, &[&decode], 2);
+        assert!((ratio - 50.0 / 45.0).abs() < 1e-12, "{ratio}");
+        assert_eq!(expected_imbalance(&row, &[&decode, &prefill], 2), 2.0);
+        // An objective without load does not count; none at all is balanced.
+        assert_eq!(expected_imbalance(&row, &[&decode, &[0, 0, 0]], 2), ratio);
+        assert_eq!(expected_imbalance(&row, &[&[0, 0, 0]], 2), 1.0);
+    }
+
+    #[test]
+    fn a_minimum_balance_gain_holds_a_balanced_layer_and_replans_a_drifted_one() {
+        // vector_lpt's live test geometry: two layers, eight experts on
+        // twelve slots over four ranks, decode and prefill-carrying steps.
+        let config = |min_balance_gain| EplbConfig {
+            specs: EplbSpecs {
+                num_layers: 2,
+                num_logical_experts: 8,
+                num_physical_experts: 12,
+                ep_size: 4,
+                ep_rank: 0,
+                ep_rank_nodes: vec![0; 4],
+                all_to_all_ep: true,
+                num_groups: None,
+                num_nodes: 1,
+            },
+            draft_specs: None,
+            rebalance_num_iterations: 5,
+            window_size: 5,
+            layers_per_chunk: 2,
+            algorithm: Algorithm::VectorLpt,
+            commit_delay_forwards: 3,
+            min_balance_gain,
+        };
+        let rebalance = |gain: Option<f64>, old: &Vec<Vec<i32>>, kinds: &[Vec<Vec<i64>>; 2]| {
+            let total: Vec<Vec<i64>> = (0..2)
+                .map(|l| (0..8).map(|e| kinds[0][l][e] + kinds[1][l][e]).collect())
+                .collect();
+            let physical: Vec<Vec<i64>> = total
+                .iter()
+                .map(|row| {
+                    let mut slots = vec![0; 12];
+                    slots[0] = row.iter().sum();
+                    slots
+                })
+                .collect();
+            let mut c = Controller::new(config(gain)).unwrap();
+            c.request_snapshot().unwrap();
+            c.on_snapshot(physical, old.clone(), total, kinds.to_vec())
+                .unwrap();
+            rounds(&mut c, 3, true);
+            let new_map = c.placement_for_commit().unwrap().unwrap();
+            c.on_commit(new_map.clone()).unwrap();
+            new_map
+        };
+        let imbalance = |row: &[i32], kinds: &[Vec<Vec<i64>>; 2], layer: usize| {
+            expected_imbalance(row, &[&kinds[0][layer], &kinds[1][layer]], 4)
+        };
+        let load = [
+            vec![vec![300, 200, 10, 10, 10, 10, 1, 1]; 2],
+            vec![vec![1, 1, 10, 10, 10, 10, 500, 400]; 2],
+        ];
+        let trivial: Vec<Vec<i32>> = vec![(0..12).map(|p| p % 8).collect(); 2];
+        // From the trivial placement the gain is large: the gate commits
+        // exactly the ungated plan.
+        let planned = rebalance(None, &trivial, &load);
+        assert_ne!(planned, trivial);
+        assert_eq!(rebalance(Some(0.05), &trivial, &load), planned);
+        // The next window: layer 0's middle experts shift by a few routes
+        // (window noise), layer 1's decode load moves to experts 2 and 3
+        // (a real drift).
+        let mut next = load.clone();
+        next[0][0][2..6].copy_from_slice(&[13, 7, 12, 8]);
+        next[0][1] = vec![1, 1, 300, 200, 10, 10, 10, 10];
+        let replanned = rebalance(None, &planned, &next);
+        let held = rebalance(Some(0.05), &planned, &next);
+        // Layer 0: without the gate the replan re-lays it; with it the live
+        // row stays, its balance within the gain of the replan's.
+        let moved = |old: &[i32], new: &[i32]| -> usize {
+            (0..4)
+                .map(|rank| {
+                    plan_slot_moves(old, new, rank, &[0; 4], 3)
+                        .unwrap()
+                        .recv
+                        .len()
+                })
+                .sum()
+        };
+        assert!(moved(&planned[0], &replanned[0]) > 0);
+        assert_eq!(held[0], planned[0]);
+        assert!(imbalance(&planned[0], &next, 0) - imbalance(&replanned[0], &next, 0) <= 0.05);
+        // Layer 1: the drift is replanned as without the gate.
+        assert_eq!(held[1], replanned[1]);
+        assert!(imbalance(&planned[1], &next, 1) - imbalance(&held[1], &next, 1) > 0.05);
+        // A negative gain is refused.
+        assert!(Controller::new(config(Some(-0.01)))
+            .err()
+            .unwrap()
+            .contains("min_balance_gain"));
     }
 
     #[test]

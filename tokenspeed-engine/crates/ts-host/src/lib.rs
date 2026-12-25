@@ -491,6 +491,7 @@ impl Eplb {
                 layers_per_chunk: eplb.getattr("layers_per_chunk")?.extract()?,
                 algorithm,
                 commit_delay_forwards: COMMIT_DELAY_FORWARDS,
+                min_balance_gain: eplb.getattr("min_balance_gain")?.extract()?,
             },
             ep_ranks: (ep_ranks.len() > 1).then_some(ep_ranks),
         }))

@@ -245,8 +245,18 @@ runtime derives a new placement from those routes, and the weights move.
 apart and balances, per GPU, the larger of its two normalised loads (each
 kind's load of a layer sums to 1). The live `vector_lpt` keeps every new GPU
 block on the old GPU that already holds the most of its experts, and each
-kept expert in its slot, so a plan moves no more weights than its balance
-needs.
+kept expert in its slot. It still packs every interval from scratch, so on a
+load that only differs by a window's noise its blocks share few experts with
+the live ones and a rebalance re-lays most slots (about 73 % of 416 slots a
+layer at DEP8) for a balance gain near 0.001.
+
+`--eplb-min-balance-gain G` holds a balanced placement: a layer takes its
+replanned row only when that lowers the layer's expected busiest rank load
+over the mean rank's (each expert's load split evenly over its replicas, on
+the sampled window and the planner's objectives: `vector_lpt`'s larger of the
+two step kinds, otherwise the total) by more than `G`. The other layers keep
+their live rows and move nothing. Rank 0 logs `Expert rebalance <model>: K of
+L layers keep their live rows`. By default every replan is committed.
 
 `--eplb-rebalance-layers-per-chunk L` bounds the stall that each scheduling
 round pays. The rebalance switches the model's MoE layers `L` per round,

@@ -134,6 +134,12 @@ class TestServerArgsPlacementValidation:
             model="x", **{**full, "eplb_rebalance_layers_per_chunk": None}
         )
         assert defaults.eplb_window_size is None and defaults.eplb_balance_draft is None
+        assert defaults.eplb_min_balance_gain is None
+        held = ServerArgs(model="x", eplb_min_balance_gain=0.01, **full)
+        assert held.eplb_min_balance_gain == 0.01
+        for gain in (-0.01, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="min-balance-gain"):
+                ServerArgs(model="x", eplb_min_balance_gain=gain, **full)
         assert [defaults.effective_eplb_layers_per_chunk(n) for n in (3, 40)] == [3, 8]
         for window in (0, 10001):
             with pytest.raises(ValueError, match="window-size"):
@@ -142,6 +148,10 @@ class TestServerArgsPlacementValidation:
         ServerArgs.add_cli_args(parser)
         opts = parser.parse_args(["--model", "x", "--eplb-window-size", "2"])
         assert opts.eplb_window_size == 2 and opts.eplb_balance_draft is None
+        opts = parser.parse_args(["--model", "x", "--eplb-min-balance-gain", "0.02"])
+        assert opts.eplb_min_balance_gain == 0.02
+        with pytest.raises(ValueError, match="without --enable-eplb"):
+            ServerArgs.from_cli_args(opts)
         for flag, balance in (
             ("--eplb-balance-draft", True),
             ("--no-eplb-balance-draft", False),

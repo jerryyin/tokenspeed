@@ -630,6 +630,9 @@ class EplbSettings:
         layers_per_chunk: Layers moved per round.
         ep_ranks: This rank's EP group, in EP-rank order.
         draft_specs: The independently balanced draft in the same EP group, if present.
+        min_balance_gain: ``--eplb-min-balance-gain``: a layer keeps its live
+            row unless the replan lowers its expected busiest/mean by more;
+            None commits every replan.
     """
 
     specs: ExpertRebalanceSpecs
@@ -639,6 +642,7 @@ class EplbSettings:
     layers_per_chunk: int
     ep_ranks: tuple[int, ...]
     draft_specs: ExpertRebalanceSpecs | None = None
+    min_balance_gain: float | None = None
 
 
 def dp_coordination_ranks(
@@ -2235,6 +2239,7 @@ class HostBootstrap:
                             specs.expert_rebalance.num_layers
                         ),
                         ep_ranks=tuple(mapping.moe.ep_group),
+                        min_balance_gain=server_args.eplb_min_balance_gain,
                     )
                     if server_args.enable_eplb
                     else None

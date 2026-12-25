@@ -2093,6 +2093,7 @@ fn eplb_config(ep_size: usize, ep_rank: usize) -> EplbConfig {
         layers_per_chunk: 1,
         algorithm: Algorithm::Deepseek,
         commit_delay_forwards: 3,
+        min_balance_gain: None,
     }
 }
 

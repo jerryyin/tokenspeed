@@ -718,6 +718,10 @@ class ServerArgs:
     eplb_rebalance_layers_per_chunk: int | None = None
     eplb_window_size: int | None = None
     eplb_balance_draft: bool | None = None
+    # A layer takes its replanned row only when the replan lowers its
+    # expected busiest/mean rank load by more than this; None commits every
+    # replan (each rebalance re-lays most slots on an unchanged load).
+    eplb_min_balance_gain: float | None = None
 
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
@@ -4032,6 +4036,14 @@ class ServerArgs:
                 raise ValueError(
                     "--eplb-window-size must be in [1, --eplb-rebalance-num-iterations]"
                 )
+            if self.eplb_min_balance_gain is not None and not (
+                math.isfinite(self.eplb_min_balance_gain)
+                and self.eplb_min_balance_gain >= 0
+            ):
+                raise ValueError(
+                    "--eplb-min-balance-gain must be a finite number >= 0, got "
+                    f"{self.eplb_min_balance_gain!r}."
+                )
             if self.numerics != "auto" and self.moe_combine_order != "slot":
                 # Under a bitwise envelope the rank-order MoE combine makes the
                 # output depend on the placement, which a rebalance changes;
@@ -4048,6 +4060,7 @@ class ServerArgs:
             or self.eplb_rebalance_layers_per_chunk is not None
             or self.eplb_window_size is not None
             or self.eplb_balance_draft is not None
+            or self.eplb_min_balance_gain is not None
         ):
             raise ValueError(
                 "Online EPLB options have no effect without --enable-eplb."
@@ -5688,6 +5701,16 @@ class ServerArgs:
             default=ServerArgs.eplb_balance_draft,
             help="Choose whether to rebalance the draft. Required with --enable-eplb "
             "when the draft supports online expert placement.",
+        )
+        parser.add_argument(
+            "--eplb-min-balance-gain",
+            type=float,
+            default=ServerArgs.eplb_min_balance_gain,
+            help="Under --enable-eplb a layer takes its replanned placement only "
+            "when that lowers the layer's expected busiest rank load over the "
+            "mean rank's, on the sampled window and the planner's objectives, by "
+            "more than G (e.g. 0.01); other layers keep their live slots and move "
+            "nothing. Default: every replan is committed.",
         )
         parser.add_argument(
             "--enable-fp8-attn-proj",
