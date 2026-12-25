@@ -35,8 +35,7 @@ def _petit_switches_off(monkeypatch):
     # off whatever the environment sets; a test that needs a table or a mode
     # sets it.
     monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
-    monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
     monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
 
 
@@ -473,23 +472,73 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                     )
 
 
+def test_petit_share_w2_regions_rows_and_probes() -> None:
+    # PETIT_SHARE_W2_REGIONS: the decode modes' rows, each citing PR 6's
+    # evidence; its probes' verdicts are the decode modes'.
+    module = _launch_module()
+    table, decode = module.PETIT_SHARE_W2_REGIONS, module.PETIT_DECODE_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_SHARE_W2"
+    assert table.implementations == ("share_w2",)
+    assert all(row.evidence for row in table.rows)
+    assert [(r.platform, r.layout, r.rows, r.shape) for r in table.rows] == [
+        (r.platform, r.layout, r.rows, r.shape) for r in decode.rows
+    ]
+    assert [(k, impl != module.MAIN) for k, impl in table.boundary_probes()] == [
+        (k, impl != module.MAIN) for k, impl in decode.boundary_probes()
+    ]
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+@pytest.mark.parametrize("decode", [None, True, False])
+def test_petit_share_w2_switch_values(value, forced, decode) -> None:
+    # TOKENSPEED_PETIT_SHARE_W2: unset, its table; "1" wherever the decode
+    # modes run, refused with them forced off; "0" nowhere; other values fail.
+    module = _launch_module()
+    environ = {"TOKENSPEED_PETIT_SHARE_W2": value}
+    if forced and decode is False:
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_DECODE_MODES=0"):
+            module._share_w2_forced(decode, environ)
+    else:
+        assert module._share_w2_forced(decode, environ) is forced
+    with pytest.raises(ValueError, match="TOKENSPEED_PETIT_SHARE_W2"):
+        module._share_w2_forced(decode, {"TOKENSPEED_PETIT_SHARE_W2": "1024"})
+
+
+@pytest.mark.parametrize(
+    "decode,share",
+    # every pair of the two switches' values but share forced on with the
+    # decode modes forced off, which import refuses
+    [(d, s) for d in (None, True, False) for s in (None, True, False)][:-2]
+    + [(False, False)],
+)
+def test_petit_share_w2_follows_its_region(monkeypatch, decode, share) -> None:
+    # The shared W2 options run where the decode modes run and their own
+    # table (or switch) selects them: with both unset, the served EP8 decode
+    # calls of DeepSeek V4.1 Flash's geometries (1-1,024 rows a rank).
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kShareW2Forced", share)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+        for n in (0, 1, 276, 466, 570, 762, 1024, 1025, 8192):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+            in_region = ranks == 8 and 0 < n <= 1024
+            decoding = in_region if decode is None else bool(decode) and n > 0
+            shared = decoding and (in_region if share is None else bool(share))
+            assert adapter.DecodeModes(n) is decoding, (ranks, experts, n)
+            assert adapter.SharedW2(n) is shared, (ranks, experts, n)
+            assert adapter.ShareW2(n) == (shared and adapter.Stage1Tile(n)[1])
+
+
 def test_stage2_share_w2_switch(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_STAGE2_SHARE_W2=N: calls of 1..N rows a rank whose
-    # stage two TOKENSPEED_PETIT_FUSED_STAGE2 fuses into an eight-wave
-    # stage-1 tile take tickets of two blocks of one expert by two W2 tiles,
-    # a stage-1 kernel of its own (/w2) that startup must compile; every
-    # other call, and every call with the switch off, keeps its kernels.
+    # The shared W2 tickets: calls whose stage two the decode modes fuse into
+    # an eight-wave stage-1 tile take tickets of two blocks of one expert by
+    # two W2 tiles, a stage-1 kernel of its own (/w2) that startup must
+    # compile; every other call, and every call with the switch off, keeps
+    # its kernels.
     module = _launch_module()
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
-    monkeypatch.delenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", raising=False)
-    assert module._stage2_share_w2_max_tokens() == 0
-    for value, rows in (("0", 0), ("", 0), ("1024", 1024)):
-        monkeypatch.setenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", value)
-        assert module._stage2_share_w2_max_tokens() == rows
-    monkeypatch.setenv("TOKENSPEED_PETIT_STAGE2_SHARE_W2", "-1")
-    with pytest.raises(ValueError):
-        module._stage2_share_w2_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
     # the decode modes by their table (EP8, 1-1,024 rows a rank)
     monkeypatch.setattr(module, "kDecodeModesForced", None)
@@ -498,7 +547,7 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
         solution = config._solution_id_for_tokens(466)
         adapter = module._MegaMoESolution(solution)
         keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
-        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
+        monkeypatch.setattr(module, "kShareW2Forced", None)
         for n in counts:
             # the decode modes fuse 1..1,024 rows at EP8 (their table); the
             # eight-wave stage-1 tile (m64_w8) takes the shared tickets
@@ -517,7 +566,7 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
             assert module.MegaMoEStage2Tile(solution, n) == (
                 "fused" if fused else "m32"
             )
-        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        monkeypatch.setattr(module, "kShareW2Forced", False)
         assert {n: config.variant_key(n, reduce_routes=True) for n in counts} == keys
     # The kernels: only the fused eight-wave stage-1 kernel changes.
     config = _config(8, 384, 6, 32768)
@@ -590,13 +639,13 @@ def test_weight_policy_switch(monkeypatch) -> None:
                 *keys[n][2:],
             )
             assert module.MegaMoEStage2Tile(solution, n) == ("fused" if on else "m32")
-        # with TOKENSPEED_PETIT_STAGE2_SHARE_W2 too
-        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
+        # with the shared W2 tickets too
+        monkeypatch.setattr(module, "kShareW2Forced", None)
         if ranks == 8:
             key = config.variant_key(582, reduce_routes=True)[1]
             w2 = "/w2" if adapter.Stage1Tile(582)[1] else ""
             assert f"/f12{w2}/wp/pd" in key, key
-        monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
+        monkeypatch.setattr(module, "kShareW2Forced", False)
         # off with the decode modes (the fused stage two) off
         monkeypatch.setattr(module, "kDecodeModesForced", False)
         assert not adapter.WeightPolicy(466)

@@ -2228,8 +2228,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     ticket; the dispatch's producer blocks pushing one row a wave, each row
     loaded ahead of the previous row's stores; stages one and two computing
     only the logical 2,304 intermediate columns of the zero-padded 2,560) and
-    TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the fused eight-wave tickets take two
-    blocks of one expert and load W2 once for both) and
+    the shared W2 tickets (PETIT_SHARE_W2_REGIONS, forced on here: the fused
+    eight-wave tickets take two blocks of one expert and load W2 once for
+    both) and
     TOKENSPEED_PETIT_WEIGHT_POLICY (each fused ticket's weight loads cached
     for an expert with several blocks, non-temporal for a lone one), alone
     and together, must equal the default path bit for bit: eager,
@@ -2271,14 +2272,14 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         # The served set f12pdli (r5-trace4): the decode modes.
         "decode_modes": f12pdli,
     }
-    # ... and the TOKENSPEED_PETIT_STAGE2_SHARE_W2 row bound (off above): the
-    # fused eight-wave tickets of two blocks of one expert sharing W2.
-    variants = {name: value + (0,) for name, value in variants.items()}
+    # ... and the shared W2 tickets forced (off above): the fused eight-wave
+    # tickets of two blocks of one expert sharing W2.
+    variants = {name: value + (False,) for name, value in variants.items()}
     variants.update(
         {
             # the served set with it
             "f12pdli_w2": f12pdli
-            + (capacity,),
+            + (True,),
         }
     )
     # ... and the TOKENSPEED_PETIT_WEIGHT_POLICY row bound (off above): each
@@ -2287,9 +2288,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     variants.update(
         {
             # the served set with it
-            "f12pdli_wp": f12pdli + (0, capacity),
-            # ... with TOKENSPEED_PETIT_STAGE2_SHARE_W2 (the served set since r6-w2)
-            "f12pdli_w2_wp": f12pdli + (capacity, capacity),
+            "f12pdli_wp": f12pdli + (False, capacity),
+            # ... with the shared W2 tickets (the served set since r6-w2)
+            "f12pdli_w2_wp": f12pdli + (True, capacity),
         }
     )
     # PETIT_DECODE_VARIANTS=a,b,... runs only those variants beside "default".
@@ -2301,7 +2302,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     print(f"[decode-variants] {profile_name} variants {','.join(variants)}")
     initial = (
         module.kDecodeModesForced,
-        module.kStage2ShareW2MaxTokens,
+        module.kShareW2Forced,
         module.kWeightPolicyMaxTokens,
     )
     per_request = _DECODE_ROWS_PER_REQUEST
@@ -2351,7 +2352,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 )
                 for name, (decode, share, policy) in variants.items():
                     module.kDecodeModesForced = decode
-                    module.kStage2ShareW2MaxTokens = share
+                    module.kShareW2Forced = share
                     module.kWeightPolicyMaxTokens = policy
                     if count:
                         # The variant takes its path at this count.
@@ -2365,7 +2366,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         )
                         # The shared-W2 tickets need the fused eight-wave tile.
                         assert module.MegaMoEStage2ShareW2(solution, count) == (
-                            bool(share)
+                            share
                             and decode
                             and module.MegaMoEStage1Tile(solution, count) == "m64_w8"
                         )
@@ -2471,7 +2472,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     finally:
         (
             module.kDecodeModesForced,
-            module.kStage2ShareW2MaxTokens,
+            module.kShareW2Forced,
             module.kWeightPolicyMaxTokens,
         ) = initial
     assert pair.tolist() == [1, 1]
