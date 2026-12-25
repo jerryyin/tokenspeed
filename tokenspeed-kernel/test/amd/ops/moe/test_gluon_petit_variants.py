@@ -31,11 +31,10 @@ from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
 @pytest.fixture(autouse=True)
 def _petit_switches_off(monkeypatch):
-    # The enumerations below are the default path's: pin the opt-in Petit
-    # switches off whatever the environment sets.
-    monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kPipelinedDispatchMaxTokens", 0)
-    monkeypatch.setattr(_launch_module(), "kLogicalInterMaxTokens", 0)
+    # The enumerations below are main's path's: pin Petit's forcing switches
+    # off whatever the environment sets; a test that needs a table or a mode
+    # sets it.
+    monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
     monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kStage2ShareW2MaxTokens", 0)
     monkeypatch.setattr(_launch_module(), "kWeightPolicyMaxTokens", 0)
@@ -110,24 +109,131 @@ def _launch_module():
     return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
 
 
-def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_FUSED_STAGE2=N: calls of 1..N rows a rank launch stage
-    # one with stage two inside, a stage-1 kernel of its own that startup
-    # must compile.
+def test_petit_decode_regions_rows_and_probes() -> None:
+    # PETIT_DECODE_REGIONS: gfx950, EP8, DeepSeek V4.1 Flash's three Petit
+    # geometries, 1-1,024 rows a rank; every row cites its evidence, and the
+    # boundary probes reach one past each edge and another platform.
     module = _launch_module()
-    config = _config(8, 384, 6, 4096)
+    table = module.PETIT_DECODE_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_DECODE_MODES"
+    assert table.implementations == ("decode_modes",)
+    assert {row.shape for row in table.rows} == {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+        (128, 3, 5120, 2560),
+    }
+    assert all(row.evidence and row.layout == "ep8" for row in table.rows)
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.rows), set()).add(impl)
+    assert probes == {
+        ("gfx950", 1): {"decode_modes"},
+        ("gfx950", 0): {module.MAIN},
+        ("gfx950", 1024): {"decode_modes"},
+        ("gfx950", 1025): {module.MAIN},
+        ("not-gfx950", 1): {module.MAIN},
+    }
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_decode_modes_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_DECODE_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("1024", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_DECODE_MODES"):
+            table.forced({table.switch: bad})
+
+
+_SERVED_DECODE_ROWS = (1, 276, 426, 466, 492, 570, 582, 654, 762, 1024)
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("forced", (None, True, False))
+def test_petit_decode_modes_follow_the_region(
+    monkeypatch, ranks, experts, top_k, forced
+) -> None:
+    # With the switch unset, EP8 calls of DeepSeek V4.1 Flash's geometries
+    # take the decode modes at 1-1,024 rows a rank (the served decode graphs:
+    # 46-127 requests, 276-762 rows), and every other call (no rows, more
+    # than 1,024, EP4) launches main's kernels; "1" takes them at every call
+    # of at least one row, "0" at none.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", forced)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    for n in (0, *_SERVED_DECODE_ROWS, 1025, 8192, 32768):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        if forced is None:
+            on = ranks == 8 and 0 < n <= 1024
+        else:
+            on = bool(forced) and n > 0
+        assert adapter.DecodeModes(n) is on, n
+        assert config.decode_modes(n) is on, n
+        assert ops.mega_moe_decode_modes(solution, n) is on
+        assert adapter.FusedStage2(n) is on
+        assert adapter.PipelinedDispatch(n) is on
+        assert module.MegaMoEStage2Tile(solution, n) == ("fused" if on else "m32")
+        assert adapter.ComputeInterDim(n, 2304) == (2304 if on else 0)
+        suffix = "/f12/pd/li" if on else ""
+        tile = module.MegaMoEStage1Tile(solution, n)
+        assert config.variant_key(n, reduce_routes=True)[1] == tile + suffix
+
+
+def test_petit_decode_modes_keep_main_at_every_main_probe(monkeypatch) -> None:
+    # The off-region check from the table: every boundary probe whose verdict
+    # is main launches main's kernels with the switch unset (an adapter keyed
+    # at the probe), and every probe inside launches the decode modes.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
+    probes = list(module.PETIT_DECODE_REGIONS.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 9
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        assert adapter.DecodeModes(key.rows) is (
+            impl != module.MAIN and key.rows > 0
+        ), key
+
+
+def test_decode_modes_name_their_variants(monkeypatch) -> None:
+    # The decode modes: calls of 1..1,024 rows a rank launch stage one with
+    # stage two inside (/f12), a pipelined dispatch (/pd) and, for weights
+    # padded past their logical width (DSv4.1: 2,304 of 2,560), only the
+    # logical columns (/li): stage-1 (and stage-2) kernels of their own that
+    # startup must compile. A config without a narrower logical width keeps
+    # its other keys.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096, logical_inter_dim=2304)
+    padded = _config(8, 384, 6, 4096)
     base_counts = config.variant_token_counts(reduce_routes=True)
+    assert base_counts == padded.variant_token_counts(reduce_routes=True)
     base_keys = {
         n: config.variant_key(n, reduce_routes=True)
         for n in (0, 1, 466, 582, 1024, 1025)
     }
-    assert all("f12" not in key[1] for key in base_keys.values())
-    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    assert base_keys == {
+        n: padded.variant_key(n, reduce_routes=True) for n in base_keys
+    }
+    for key in base_keys.values():
+        assert "/f12" not in key[1] and "/pd" not in key[1] and "/li" not in key[1]
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
     for n, key in base_keys.items():
-        suffix = "/f12" if 0 < n <= 1024 else ""
+        on = 0 < n <= 1024
         assert config.variant_key(n, reduce_routes=True) == (
             key[0],
-            key[1] + suffix,
+            key[1] + ("/f12/pd/li" if on else ""),
+            *key[2:],
+        )
+        assert padded.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + ("/f12/pd" if on else ""),
             *key[2:],
         )
     counts = config.variant_token_counts(reduce_routes=True)
@@ -136,6 +242,16 @@ def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
     assert {
         config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
     } <= keys
+    # The logical width rounds up to the 256-column tile; one at the padded
+    # width, or past it, computes every column or is refused.
+    solution = config._solution_id_for_tokens(466)
+    for logical, expected in ((2304, 2304), (2200, 2304), (2305, 2560), (2560, 0)):
+        computed = module.MegaMoEComputeInterDim(solution, 466, logical)
+        assert computed == (0 if expected == 2560 else expected)
+    assert module.MegaMoEComputeInterDim(solution, 0, 2304) == 0
+    assert module.MegaMoEComputeInterDim(solution, 1025, 2304) == 0
+    with pytest.raises(ValueError):
+        _config(8, 384, 6, 4096, logical_inter_dim=2561)
 
 
 def test_fused_stage2_kernels_replace_stage1_only() -> None:
@@ -217,7 +333,7 @@ def test_every_stage_launch_reserves_its_lds(
     import torch
 
     module = _launch_module()
-    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024 if fused else 0)
+    monkeypatch.setattr(module, "kDecodeModesForced", fused)
     launches = []
     for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
         monkeypatch.setattr(module, name, _RecordedLaunch(name, launches))
@@ -274,42 +390,6 @@ def test_every_stage_launch_reserves_its_lds(
     assert [n for n, _ in launches][-1] == "MegaMoECombine"
 
 
-def test_pipelined_dispatch_switch_names_its_variants(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_PIPELINED_DISPATCH=N: calls of 1..N rows a rank launch a
-    # stage-1 kernel whose dispatch pushes pipelined rows, a variant of its
-    # own (with or without the fused stage two) that startup must compile.
-    module = _launch_module()
-    config = _config(8, 384, 6, 4096)
-    base_counts = config.variant_token_counts(reduce_routes=True)
-    base_keys = {
-        n: config.variant_key(n, reduce_routes=True)
-        for n in (0, 1, 466, 582, 1024, 1025)
-    }
-    assert all("/pd" not in key[1] for key in base_keys.values())
-    monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", 1024)
-    for n, key in base_keys.items():
-        suffix = "/pd" if 0 < n <= 1024 else ""
-        assert config.variant_key(n, reduce_routes=True) == (
-            key[0],
-            key[1] + suffix,
-            *key[2:],
-        )
-    counts = config.variant_token_counts(reduce_routes=True)
-    assert set(base_counts) <= set(counts) and 1025 in counts
-    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-    assert {
-        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
-    } <= keys
-    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
-    for n, key in base_keys.items():
-        suffix = "/f12/pd" if 0 < n <= 1024 else ""
-        assert config.variant_key(n, reduce_routes=True) == (
-            key[0],
-            key[1] + suffix,
-            *key[2:],
-        )
-
-
 def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
     module = _launch_module()
     for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
@@ -339,61 +419,6 @@ def test_pipelined_dispatch_kernels_replace_stage1_dispatch_only() -> None:
                     # The owner block's loops load several routes a thread
                     # before counting (the plan's counts: every source's).
                     assert pd.kRouteLoadsAhead > 1
-
-
-def test_logical_inter_switch_names_its_variants(monkeypatch) -> None:
-    # TOKENSPEED_PETIT_LOGICAL_INTER=N: calls of 1..N rows a rank of a model
-    # whose weights are padded past its logical width (DSv4.1: 2,304 of
-    # 2,560) launch stage-1 and stage-2 kernels computing only the logical
-    # columns, variants of their own that startup must compile. A config
-    # without a narrower logical width keeps its keys.
-    module = _launch_module()
-    config = _config(8, 384, 6, 4096, logical_inter_dim=2304)
-    padded = _config(8, 384, 6, 4096)
-    base_counts = config.variant_token_counts(reduce_routes=True)
-    assert base_counts == padded.variant_token_counts(reduce_routes=True)
-    base_keys = {
-        n: config.variant_key(n, reduce_routes=True)
-        for n in (0, 1, 466, 582, 1024, 1025)
-    }
-    assert base_keys == {
-        n: padded.variant_key(n, reduce_routes=True) for n in base_keys
-    }
-    assert all("/li" not in key[1] for key in base_keys.values())
-    monkeypatch.setattr(module, "kLogicalInterMaxTokens", 1024)
-    for n, key in base_keys.items():
-        suffix = "/li" if 0 < n <= 1024 else ""
-        assert config.variant_key(n, reduce_routes=True) == (
-            key[0],
-            key[1] + suffix,
-            *key[2:],
-        )
-        assert padded.variant_key(n, reduce_routes=True) == key
-    counts = config.variant_token_counts(reduce_routes=True)
-    assert set(base_counts) <= set(counts) and 1025 in counts
-    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-    assert {
-        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
-    } <= keys
-    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
-    monkeypatch.setattr(module, "kPipelinedDispatchMaxTokens", 1024)
-    for n, key in base_keys.items():
-        suffix = "/f12/pd/li" if 0 < n <= 1024 else ""
-        assert config.variant_key(n, reduce_routes=True) == (
-            key[0],
-            key[1] + suffix,
-            *key[2:],
-        )
-    # The logical width rounds up to the 256-column tile; one at the padded
-    # width, or past it, computes every column or is refused.
-    solution = config._solution_id_for_tokens(466)
-    for logical, expected in ((2304, 2304), (2200, 2304), (2305, 2560), (2560, 0)):
-        computed = module.MegaMoEComputeInterDim(solution, 466, logical)
-        assert computed == (0 if expected == 2560 else expected)
-    assert module.MegaMoEComputeInterDim(solution, 0, 2304) == 0
-    assert module.MegaMoEComputeInterDim(solution, 1025, 2304) == 0
-    with pytest.raises(ValueError):
-        _config(8, 384, 6, 4096, logical_inter_dim=2561)
 
 
 def test_logical_inter_kernels_compute_the_logical_columns() -> None:
@@ -466,13 +491,8 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
     with pytest.raises(ValueError):
         module._stage2_share_w2_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
-    # the decode modes set as served (1,024 rows a rank; they are opt-in)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, 1024)
+    # the decode modes by their table (EP8, 1-1,024 rows a rank)
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -480,9 +500,9 @@ def test_stage2_share_w2_switch(monkeypatch) -> None:
         keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
         monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 1024)
         for n in counts:
-            # the decode modes, set, fuse 1..1,024 rows at any rank count;
-            # the eight-wave stage-1 tile (m64_w8) takes the shared tickets
-            fused = 0 < n <= 1024
+            # the decode modes fuse 1..1,024 rows at EP8 (their table); the
+            # eight-wave stage-1 tile (m64_w8) takes the shared tickets
+            fused = ranks == 8 and 0 < n <= 1024
             w8 = adapter.Stage1Tile(n)[1]
             share = fused and w8
             assert adapter.ShareW2(n) == share, (ranks, experts, n)
@@ -549,13 +569,8 @@ def test_weight_policy_switch(monkeypatch) -> None:
     with pytest.raises(ValueError):
         module._weight_policy_max_tokens()
     counts = (0, 1, 255, 256, 466, 582, 1024, 1025)
-    # the decode modes set as served (1,024 rows a rank; they are opt-in)
-    for name in (
-        "kFusedStage2MaxTokens",
-        "kPipelinedDispatchMaxTokens",
-        "kLogicalInterMaxTokens",
-    ):
-        monkeypatch.setattr(module, name, 1024)
+    # the decode modes by their table (EP8, 1-1,024 rows a rank)
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
     for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
         config = _config(ranks, experts, top_k, 4096, logical_inter_dim=2304)
         solution = config._solution_id_for_tokens(466)
@@ -563,9 +578,9 @@ def test_weight_policy_switch(monkeypatch) -> None:
         keys = {n: config.variant_key(n, reduce_routes=True) for n in counts}
         monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 1024)
         for n in counts:
-            # the decode modes, set, fuse (and pipeline) 1..1,024 rows at any
-            # rank count, at every stage-1 tile
-            on = 0 < n <= 1024
+            # the decode modes fuse (and pipeline) 1..1,024 rows at EP8 (their
+            # table), at every stage-1 tile
+            on = ranks == 8 and 0 < n <= 1024
             assert adapter.WeightPolicy(n) == on, (ranks, experts, n)
             assert ops.mega_moe_weight_policy(solution, n) == on
             expected = keys[n][1].replace("/pd", "/wp/pd") if on else keys[n][1]
@@ -582,10 +597,10 @@ def test_weight_policy_switch(monkeypatch) -> None:
             w2 = "/w2" if adapter.Stage1Tile(582)[1] else ""
             assert f"/f12{w2}/wp/pd" in key, key
         monkeypatch.setattr(module, "kStage2ShareW2MaxTokens", 0)
-        # off with the fused stage two off
-        monkeypatch.setattr(module, "kFusedStage2MaxTokens", 0)
+        # off with the decode modes (the fused stage two) off
+        monkeypatch.setattr(module, "kDecodeModesForced", False)
         assert not adapter.WeightPolicy(466)
-        monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+        monkeypatch.setattr(module, "kDecodeModesForced", None)
         monkeypatch.setattr(module, "kWeightPolicyMaxTokens", 0)
         assert {n: config.variant_key(n, reduce_routes=True) for n in counts} == keys
     # The kernels: only the fused stage-1 kernel changes, and its streamed

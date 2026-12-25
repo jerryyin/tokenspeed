@@ -3581,8 +3581,8 @@ def _megamoe_config(
         has_bias=profile.has_bias,
         max_tokens_per_rank=max_tokens_per_rank,
         # The weights are zero-padded from logical_intermediate to inter_dim
-        # (_pad_gate_up_pair, _pad_mxfp4_pair): TOKENSPEED_PETIT_LOGICAL_INTER's
-        # calls compute only the logical columns.
+        # (_pad_gate_up_pair, _pad_mxfp4_pair): the decode modes' calls
+        # compute only the logical columns.
         **(
             {"logical_inter_dim": profile.logical_intermediate}
             if profile.logical_intermediate < profile.inter_dim
