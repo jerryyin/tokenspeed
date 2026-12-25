@@ -48,9 +48,9 @@ _QUERY_CHUNK_CAP = 256
 # TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 routes gfx950 calls with per-row page
 # tables (decode and verify; prefill windows share one row) of at most this
 # many rows to run_dsv41_csa2_index_topk_two_level, whatever their shape;
-# TOKENSPEED_DSV41_INDEX_ROUTE=auto only the shapes where it was measured no
-# slower than the one-level path (indexer_route.decode_two_level). Unset, both
-# are off.
+# otherwise a call takes it where the port runs (indexer_route.decode_port: the
+# decode region table and TOKENSPEED_DSV41_DECODE_INDEX) at the shapes
+# indexer_route.decode_two_level takes.
 _TWO_LEVEL_MAX_ROWS = 4096
 # The shared-table calls (prefill windows, one request's rows; at most
 # V41_INDEXER_MAX_QUERY_CHUNK rows a call) take it too where the port runs
@@ -77,7 +77,7 @@ def _two_level_route(
     - an int32 page table with at least one page;
     - either a row per query (decode and verify) with 1 to
       _TWO_LEVEL_MAX_ROWS rows and TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1, or
-      TOKENSPEED_DSV41_INDEX_ROUTE=auto and a shape
+      the port where it runs (``indexer_route.decode_port``) and a shape
       ``indexer_route.decode_two_level`` takes; or one broadcast row (stride
       0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows, the
       port where it runs (``_prefill_window_port``) and a shape
@@ -123,7 +123,7 @@ def _two_level_route(
         if not 0 < rows <= _TWO_LEVEL_MAX_ROWS:
             return False
         if not indexer_route.index_two_level_forced() and not (
-            indexer_route.index_route_auto()
+            indexer_route.decode_port(kind, rows, keys)
             and indexer_route.decode_two_level(
                 kind, rows, keys, tiled_index_logit_rows(keys)
             )
