@@ -744,7 +744,7 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
 def test_served_dep8_server_takes_the_decode_port(monkeypatch):
     """A gfx950 DEP8 server at the served --max-model-len (1,048,576-token
     decode tables) with nothing set runs the decode indexer's port for the
-    graphs of 276-570 rows (46-95 requests) only; at a 65,536-token context,
+    graphs of 276-762 rows (46-127 requests) only; at a 65,536-token context,
     or with TOKENSPEED_DSV41_DECODE_INDEX=0, for none; =1 for every call."""
     from dataclasses import replace
 
@@ -766,10 +766,25 @@ def test_served_dep8_server_takes_the_decode_port(monkeypatch):
             monkeypatch.setattr(ir, "DECODE_FORCED", forced)
             with ir.server_scope(key, ratios):
                 for kind, width in pages.items():
-                    for requests in (1, 45, 46, 71, 82, 95, 96, 127, 160):
+                    for requests in (
+                        1,
+                        24,
+                        32,
+                        45,
+                        46,
+                        71,
+                        82,
+                        95,
+                        96,
+                        100,
+                        110,
+                        127,
+                        128,
+                        160,
+                    ):
                         rows = requests * 6
                         want = forced is True or (
-                            forced is None and region and 276 <= rows <= 570
+                            forced is None and region and 276 <= rows <= 762
                         )
                         assert ir.decode_port(kind, rows, width * 64) == want
 

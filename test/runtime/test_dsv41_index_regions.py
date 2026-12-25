@@ -361,6 +361,9 @@ SERVED_PAGES = {ir.DENSE: 8193, ir.SOURCE: 16385, ir.CONSUMER: 16385}
 # r2-kref's decode indexer shapes: graphs of 46 / 74 / 86 requests at p10 /
 # p50 / p90 (276 / 444 / 516 live rows) replay 426 / 492 / 570 rows.
 SERVED_ROWS = (276, 426, 444, 492, 516, 570)
+# r3-gputests E2's calls where every kind was faster: graphs of 100 / 110 /
+# 127 requests.
+E2_FASTER_ROWS = (600, 660, 762)
 
 
 def _decode_route(kind, rows, pages):
@@ -379,10 +382,11 @@ def test_decode_table_rows_and_evidence():
     )
     assert (record["heads"], record["rows"], record["context"]) == (
         "64-64",
-        "276-570",
+        "276-762",
         "1048576-1048576",
     )
     assert record["impl"] == ir.PORT and record["evidence"].startswith("r2-kref")
+    assert "r3-gputests E2" in record["evidence"]
 
 
 def test_decode_table_boundary_probes():
@@ -390,11 +394,11 @@ def test_decode_table_boundary_probes():
     probes = list(table.boundary_probes())
     assert all(table.lookup(k) == impl for k, impl in probes)
     verdict = {(k.platform, k.heads, k.rows, k.context): v for k, v in probes}
-    for rows in (276, 570):
+    for rows in (276, 762):
         assert verdict[("gfx950", 64, rows, 1048576)] == ir.PORT
     for key in (
         ("gfx950", 64, 275, 1048576),
-        ("gfx950", 64, 571, 1048576),
+        ("gfx950", 64, 763, 1048576),
         ("gfx950", 64, 276, 1048575),
         ("gfx950", 64, 276, 1048577),
         ("gfx950", 63, 276, 1048576),
@@ -404,14 +408,14 @@ def test_decode_table_boundary_probes():
         assert verdict[key] == MAIN, key
     assert [k for k, v in probes if v == ir.PORT] == [
         replace(DEP8, rows=276),
-        replace(DEP8, rows=570),
+        replace(DEP8, rows=762),
     ]
 
 
 def test_decode_forcing_switch_three_values():
     table = ir.DECODE_INDEX_REGIONS
     inside = replace(DEP8, rows=492)
-    outside = replace(DEP8, rows=654)
+    outside = replace(DEP8, rows=768)
     other = replace(DEP8, rows=492, context=65600)
     assert table.forced({}) is None and table.forced({ir.DECODE_INDEX_ENV: ""}) is None
     assert table.forced({ir.DECODE_INDEX_ENV: "1"}) is True
@@ -443,13 +447,13 @@ def test_decode_keys(unforced):
         assert not ir.decode_port(ir.SOURCE, 492, 16385 * 64)
 
 
-@pytest.mark.parametrize("rows", SERVED_ROWS)
+@pytest.mark.parametrize("rows", SERVED_ROWS + E2_FASTER_ROWS)
 def test_served_decode_calls_take_the_port_with_nothing_set(unforced, rows):
-    """At r2-kref's served decode rows a DEP8 server's calls run the port with
-    the switch unset (what the screens served with
-    TOKENSPEED_DSV41_INDEX_ROUTE=auto): the consumers and the source take the
-    two-level path, the dense calls from 444 rows (below, main's path through
-    the kind floor)."""
+    """At r2-kref's served decode rows and r3-gputests E2's faster ones a DEP8
+    server's calls run the port with the switch unset (what the screens
+    served with TOKENSPEED_DSV41_INDEX_ROUTE=auto): the consumers and the
+    source take the two-level path, the dense calls from 444 rows (below,
+    main's path through the kind floor)."""
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
     for kind, pages in SERVED_PAGES.items():
@@ -468,11 +472,12 @@ def test_served_decode_calls_take_the_port_with_nothing_set(unforced, rows):
             assert not _decode_route(kind, rows, pages)
 
 
-@pytest.mark.parametrize("rows", [6, 96, 270, 275, 571, 576, 654, 762])
+@pytest.mark.parametrize("rows", [6, 96, 144, 192, 270, 275, 763, 768, 960])
 def test_decode_calls_outside_the_region_keep_main(unforced, rows):
-    """Graphs below 46 or above 95 requests (275 / 571 rows: one past the
-    table's edges) take main's path with nothing set; the port's kind floors
-    under TOKENSPEED_DSV41_DECODE_INDEX=1."""
+    """Graphs below 46 or above 127 requests (275 / 763 rows: one past the
+    table's edges; 144 and 192 rows, where r3-gputests E2 timed the port's
+    source call 1.56x and 2.11x slower) take main's path with nothing set;
+    the port's kind floors under TOKENSPEED_DSV41_DECODE_INDEX=1."""
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
 
     with ir.server_scope(DEP8, RATIOS):

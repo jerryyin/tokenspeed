@@ -136,8 +136,8 @@ def test_unset_switches_follow_the_servers_scope(clean_env):
     assert not _route(decode, "consumer") and not _route(window, "dense")
     key = RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64, context=1048576)
     ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
-    # 100 requests: 600 rows, past the decode table's 570
-    many = torch.zeros((100 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
+    # 128 requests: 768 rows, past the decode table's 762
+    many = torch.zeros((128 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
     with dsv41.index_route_defaults(key, ratios):
         assert ir.current_scope() == ir.IndexScope(key, ratios)
         assert _route(window, "dense") and not _route(short, "dense")
@@ -182,7 +182,7 @@ _DECODE_TWO_LEVEL = {
 @pytest.mark.parametrize("source", ["forced", "table"])
 def test_decode_route_table(clean_env, source):
     """Forced, the kind floors decide at every batch; with nothing set in a
-    DEP8 server's scope, only at the decode table's 276-570 rows (46-95
+    DEP8 server's scope, only at the decode table's 276-762 rows (46-127
     requests), main's path elsewhere."""
     import contextlib
 
@@ -195,7 +195,7 @@ def test_decode_route_table(clean_env, source):
         scope = _dep8_scope()
     expected = dict(_DECODE_TWO_LEVEL)
     if source == "table":
-        expected = {k: v & set(range(46, 96)) for k, v in expected.items()}
+        expected = {k: v & set(range(46, 128)) for k, v in expected.items()}
     with scope:
         for kind, pages in _PAGES.items():
             got = set()

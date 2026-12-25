@@ -227,10 +227,15 @@ PREFILL_FORCED = read_force_switch(PREFILL_INDEX_ENV)
 
 # Decode and verify calls: the port (its kind floors choose two-level or
 # main's path inside) where Part 2 timed a step's indexer calls faster than
-# main's (r2-kref "Decode indexer", r2c-kdecide 1.1), keyed by the rows a call
-# launches (a captured graph's padded rows) and the tokens its decode tables
-# hold (a --max-model-len of 1,048,513-1,048,576 tokens: 8,192 ratio-2 and
-# 16,384 ratio-1 pages, the only widths timed).
+# main's (r2-kref "Decode indexer", r2c-kdecide 1.1) and where the triage
+# round's edge timings (r3-gputests E2: each kind's call, the port against
+# main, 5 repetitions round-robin on one GPU, port / main of the medians
+# [the repetitions' bounds]) found every kind faster beyond the repetitions'
+# spread, keyed by the rows a call launches (a captured graph's padded rows)
+# and the tokens its decode tables hold (a --max-model-len of
+# 1,048,513-1,048,576 tokens: 8,192 ratio-2 and 16,384 ratio-1 pages, the
+# only widths timed). Below 276 rows the port's kind floors send the source
+# (and at 144 rows the consumers) to the two-level path, slower than main's.
 DECODE_INDEX_REGIONS = RegionTable(
     name="dsv41-decode-indexer",
     switch=DECODE_INDEX_ENV,
@@ -241,7 +246,7 @@ DECODE_INDEX_REGIONS = RegionTable(
             _MODEL,
             "kvp1",
             heads=_HEADS,
-            rows=Span(276, 570),
+            rows=Span(276, 762),
             context=Span(1048576, 1048576),
             evidence=(
                 "r2-kref Decode indexer, r2c-kdecide 1.1 (a step of 3 dense + 1 "
@@ -249,7 +254,14 @@ DECODE_INDEX_REGIONS = RegionTable(
                 "1,594.5 -> 1,554.2 us, 0.975 [0.962, 0.992]; p50 444 rows "
                 "2,438.0 -> 2,127.2 us, 0.873 [0.865, 0.877]; p90 516 rows "
                 "3,055.3 -> 2,419.1 us, 0.792 [0.780, 0.798]; served graphs "
-                "replay 426 / 492 / 570 rows"
+                "replay 426 / 492 / 570 rows; r3-gputests E2 (dense / source / "
+                "consumer): 600 rows (100 requests) 0.805 [0.798, 0.819] / "
+                "0.731 [0.723, 0.750] / 0.920 [0.903, 0.926]; 660 rows 0.796 / "
+                "0.730 / 0.923; 762 rows (127 requests, the most the served "
+                "traces hold) 0.790 / 0.713 / 0.959 [0.941, 0.964]; 571-599 "
+                "interpolated between 570 and 600; below 276 main's: 144 rows "
+                "source 1.559 [1.543, 1.570], consumer 1.014 [1.007, 1.031], "
+                "192 rows source 2.113 [2.071, 2.119]"
             ),
         ),
     ),
