@@ -150,7 +150,13 @@ fn vector_lpt_matches_the_python_planner() {
 /// `vector_lpt`: the step kinds as objectives; `vector_lpt_total`: their sum
 /// as one) and its moves summed over the ranks and layers: slots received by
 /// P2P, slots written (received, same-GPU and free-riders) and the most a
-/// rank received.
+/// rank received. `TS_EPLB_REPLAY_MIN_GAINS` (comma-separated, optional)
+/// adds `vector_lpt_hold_<G>`: `vector_lpt` under `--eplb-min-balance-gain G`.
+/// Every placement's `balance`: per objective (and `max`, the larger of the
+/// two per layer, the planner's own) the mean and largest over layers of the
+/// expected busiest rank over the mean rank on the input's load, each
+/// expert's load split evenly over its replicas; `layers_changed`: layers
+/// whose row differs from the seed's.
 #[test]
 #[ignore = "a replay of a recorded load: set TS_EPLB_REPLAY_IN and TS_EPLB_REPLAY_OUT"]
 fn replays_a_recorded_load_through_the_live_planners() {
@@ -202,11 +208,74 @@ fn replays_a_recorded_load_through_the_live_planners() {
         "seed".into(),
         serde_json::json!({"received": 0, "written": 0}),
     );
-    for (name, algorithm, split) in [
-        ("deepseek", Algorithm::Deepseek, false),
-        ("vector_lpt", Algorithm::VectorLpt, true),
-        ("vector_lpt_total", Algorithm::VectorLpt, false),
-    ] {
+    // Per layer, each objective's busiest rank over its mean rank.
+    let ratios = |map: &[Vec<i32>]| -> Vec<Vec<f64>> {
+        objectives
+            .iter()
+            .map(|kind| {
+                (0..layers)
+                    .map(|l| {
+                        let mut replicas = vec![0usize; logical];
+                        map[l].iter().for_each(|&e| replicas[e as usize] += 1);
+                        let total: i64 = kind[l].iter().sum();
+                        let busiest = map[l]
+                            .chunks(physical / ep_size)
+                            .map(|block| {
+                                block
+                                    .iter()
+                                    .map(|&e| {
+                                        kind[l][e as usize] as f64 / replicas[e as usize] as f64
+                                    })
+                                    .sum::<f64>()
+                            })
+                            .fold(0.0f64, f64::max);
+                        if total > 0 {
+                            busiest * ep_size as f64 / total as f64
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let balance = |map: &[Vec<i32>]| -> Value {
+        let per_kind = ratios(map);
+        let larger: Vec<f64> = (0..layers)
+            .map(|l| per_kind.iter().map(|k| k[l]).fold(1.0f64, f64::max))
+            .collect();
+        let summary = |v: &[f64]| {
+            serde_json::json!({"mean": v.iter().sum::<f64>() / v.len() as f64,
+                "max": v.iter().copied().fold(0.0f64, f64::max)})
+        };
+        let mut out = serde_json::Map::new();
+        for (k, v) in per_kind.iter().enumerate() {
+            out.insert(format!("objective_{k}"), summary(v));
+        }
+        out.insert("max".into(), summary(&larger));
+        Value::Object(out)
+    };
+    let mut balances = serde_json::Map::new();
+    balances.insert("seed".into(), balance(&old_map));
+    let gains: Vec<f64> = std::env::var("TS_EPLB_REPLAY_MIN_GAINS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.split(',').map(|g| g.trim().parse().unwrap()).collect())
+        .unwrap_or_default();
+    let mut planners: Vec<(String, Algorithm, bool, Option<f64>)> = vec![
+        ("deepseek".into(), Algorithm::Deepseek, false, None),
+        ("vector_lpt".into(), Algorithm::VectorLpt, true, None),
+        ("vector_lpt_total".into(), Algorithm::VectorLpt, false, None),
+    ];
+    for gain in gains {
+        planners.push((
+            format!("vector_lpt_hold_{gain}"),
+            Algorithm::VectorLpt,
+            true,
+            Some(gain),
+        ));
+    }
+    for (name, algorithm, split, min_balance_gain) in planners {
         let mut controller = Controller::new(EplbConfig {
             specs: EplbSpecs {
                 num_layers: layers,
@@ -225,6 +294,7 @@ fn replays_a_recorded_load_through_the_live_planners() {
             layers_per_chunk: layers,
             algorithm,
             commit_delay_forwards: 0,
+            min_balance_gain,
         })
         .unwrap();
         controller.request_snapshot().unwrap();
@@ -252,16 +322,19 @@ fn replays_a_recorded_load_through_the_live_planners() {
             received += rank_received;
             most = most.max(rank_received);
         }
-        plans.insert(name.into(), serde_json::json!(new_map));
+        let changed = (0..layers).filter(|&l| new_map[l] != old_map[l]).count();
+        balances.insert(name.clone(), balance(&new_map));
+        plans.insert(name.clone(), serde_json::json!(new_map));
         moves.insert(
-            name.into(),
+            name,
             serde_json::json!({"received": received, "written": written,
-                "most_received_by_a_rank": most, "solve_ms": solve_ms}),
+                "most_received_by_a_rank": most, "solve_ms": solve_ms,
+                "layers_changed": changed}),
         );
     }
     std::fs::write(
         std::env::var("TS_EPLB_REPLAY_OUT").unwrap(),
-        serde_json::json!({"plans": plans, "moves": moves}).to_string(),
+        serde_json::json!({"plans": plans, "moves": moves, "balance": balances}).to_string(),
     )
     .unwrap();
 }

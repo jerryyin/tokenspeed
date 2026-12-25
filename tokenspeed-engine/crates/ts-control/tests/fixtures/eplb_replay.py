@@ -28,13 +28,20 @@ test's input: the objectives ``[kinds][layers][logical]``, the seed placement
 ``physical_to_logical_map``, or main's trivial placement for
 ``--redundant R``: slot p holds expert p mod E) and the EP size.
 
+``--resample-routes D,P`` (with ``--rng-seed``) replaces the summed counts
+by one window's: per layer, D decode-only and P prefill-carrying routes drawn
+(multinomial) from the records' shares of that kind, the sampling noise alone
+of a live window of that many routes over the EP group.
+
 ``plans``: write each plan of the test's output as a pinnable plan,
 ``DIR/<planner>.pt`` with ``physical_to_logical_map``, for
 ``petit_layer.py --replica-balance`` or ``--init-expert-location``.
 
     python3 eplb_replay.py input --records R0.pt ... --seed trivial|PLAN.pt \\
-        --redundant 32 --ep-size 8 --out replay-in.json
+        --redundant 32 --ep-size 8 [--resample-routes D,P --rng-seed S] \\
+        --out replay-in.json
     TS_EPLB_REPLAY_IN=replay-in.json TS_EPLB_REPLAY_OUT=replay-out.json \\
+        [TS_EPLB_REPLAY_MIN_GAINS=0.01,0.02] \\
         cargo test -p tokenspeed-control --test eplb -- --ignored replays
     python3 eplb_replay.py plans replay-out.json --out-dir plans/
 
@@ -50,6 +57,28 @@ from pathlib import Path
 import torch
 
 
+def _multinomial(p: torch.Tensor, n: int, rng: torch.Generator) -> torch.Tensor:
+    """One multinomial draw of ``n`` over probabilities ``p``, as conditional
+    binomials (exact for any ``n``, unlike ``torch.multinomial``'s per-draw
+    sampling)."""
+    counts = torch.zeros(p.numel(), dtype=torch.int64)
+    left, rest = n, 1.0
+    for i in range(p.numel() - 1):
+        if left == 0 or rest <= 0:
+            break
+        q = min(max(float(p[i]) / rest, 0.0), 1.0)
+        draw = torch.binomial(
+            torch.tensor([float(left)], dtype=torch.float64),
+            torch.tensor([q], dtype=torch.float64),
+            generator=rng,
+        )
+        counts[i] = int(draw.item())
+        left -= counts[i].item()
+        rest -= float(p[i])
+    counts[-1] += left
+    return counts
+
+
 def _input(args: argparse.Namespace) -> None:
     objectives = None
     for path in args.records:
@@ -59,6 +88,19 @@ def _input(args: argparse.Namespace) -> None:
         counts = record["logical_count_by_step_kind"].to(torch.int64)
         objectives = counts if objectives is None else objectives + counts
     layers, experts = objectives.shape[1:]
+    if args.resample_routes:
+        routes = [int(n) for n in args.resample_routes.split(",")]
+        if len(routes) != objectives.shape[0]:
+            raise SystemExit(f"--resample-routes needs {objectives.shape[0]} counts")
+        rng = torch.Generator().manual_seed(args.rng_seed)
+        window = torch.zeros_like(objectives)
+        for kind, n in enumerate(routes):
+            for layer in range(layers):
+                shares = objectives[kind, layer].double()
+                if n == 0 or shares.sum() == 0:
+                    continue
+                window[kind, layer] = _multinomial(shares / shares.sum(), n, rng)
+        objectives = window
     if args.seed == "trivial":
         slots = experts + args.redundant
         seed = (torch.arange(slots) % experts).repeat(layers, 1)
@@ -67,18 +109,16 @@ def _input(args: argparse.Namespace) -> None:
         seed = seed["physical_to_logical_map"].to(torch.int64)
     if seed.shape[0] != layers or seed.shape[1] % args.ep_size:
         raise SystemExit(f"seed placement {tuple(seed.shape)} does not fit")
-    Path(args.out).write_text(
-        json.dumps(
-            {
-                "objectives": objectives.tolist(),
-                "old_map": seed.tolist(),
-                "ep_size": args.ep_size,
-                "records": [Path(p).name for p in args.records],
-                "seed": args.seed if args.seed == "trivial" else Path(args.seed).name,
-            }
-        )
-        + "\n"
-    )
+    payload = {
+        "objectives": objectives.tolist(),
+        "old_map": seed.tolist(),
+        "ep_size": args.ep_size,
+        "records": [Path(p).name for p in args.records],
+        "seed": args.seed if args.seed == "trivial" else Path(args.seed).name,
+    }
+    if args.resample_routes:
+        payload.update(resample_routes=args.resample_routes, rng_seed=args.rng_seed)
+    Path(args.out).write_text(json.dumps(payload) + "\n")
 
 
 def _plans(args: argparse.Namespace) -> None:
@@ -87,7 +127,10 @@ def _plans(args: argparse.Namespace) -> None:
     for name, rows in out["plans"].items():
         plan = {"physical_to_logical_map": torch.tensor(rows, dtype=torch.int64)}
         torch.save(plan, Path(args.out_dir) / f"{name}.pt")
-        print(f"{name}: {out['moves'][name]}")
+        balance = out.get("balance", {}).get(name)
+        print(
+            f"{name}: {out['moves'][name]}" + (f" balance {balance}" if balance else "")
+        )
 
 
 def main() -> None:
@@ -98,6 +141,8 @@ def main() -> None:
     put.add_argument("--seed", default="trivial")
     put.add_argument("--redundant", type=int, default=0)
     put.add_argument("--ep-size", type=int, required=True)
+    put.add_argument("--resample-routes", default=None, metavar="D,P")
+    put.add_argument("--rng-seed", type=int, default=0)
     put.add_argument("--out", required=True)
     plans = sub.add_parser("plans")
     plans.add_argument("replay_out")
