@@ -18,13 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""TOKENSPEED_DSV41_INDEX_ROUTE=auto and TOKENSPEED_DSV41_PREFILL_ROUTE=auto.
+"""TOKENSPEED_DSV41_INDEX_ROUTE=auto and the prefill indexer's port
+(TOKENSPEED_DSV41_PREFILL_INDEX=1, ``indexer_route.PREFILL_FORCED``).
 
-Without a GPU: the switches are off when unset outside a caller's defaults
-(a V4.1 server's index calls take its own, ``dsv41.index_route_defaults``;
-``off``, ``0`` or the empty value set restores the one-level path inside
-them), the forcing switches take precedence, and the routes' decisions
-over the shapes of the route grids (gfx950-dsv41-dep8-indexer-route.json,
+Without a GPU: the routes are off when unset outside a server's scope
+(a V4.1 server's index calls run inside ``dsv41.index_route_defaults``, where
+the prefill region table decides), the forcing switches take precedence, and
+the routes' decisions over the shapes of the route grids
+(gfx950-dsv41-dep8-indexer-route.json,
 gfx950-dsv41-dep8-prefill-indexer-route.json) equal the tables below, which
 the grids' measurements gave.
 
@@ -40,6 +41,7 @@ prefill32 round their sums differently from qtile).
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
@@ -49,7 +51,6 @@ pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optio
 
 _ENVS = (
     "TOKENSPEED_DSV41_INDEX_ROUTE",
-    "TOKENSPEED_DSV41_PREFILL_ROUTE",
     "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
     "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL",
     "TOKENSPEED_DSV41_PREFILL_SCORER",
@@ -78,7 +79,21 @@ def _gi():
 def clean_env(monkeypatch):
     for var in _ENVS:
         monkeypatch.delenv(var, raising=False)
+    # the prefill switch is read once, at import: unset here
+    monkeypatch.setattr(_ir(), "PREFILL_FORCED", None)
     return monkeypatch
+
+
+def _dep8_scope():
+    """A gfx950 DEP8 server's scope (attention TP 1 at 64 heads, KV
+    parallelism 1; ratio-2 dense layers, the ratio-1 source and consumers)."""
+    from tokenspeed_kernel.regions import RegionKey
+
+    ir = _ir()
+    return ir.server_scope(
+        RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64),
+        ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1)),
+    )
 
 
 def _route(table, kind, topk=512):
@@ -101,7 +116,8 @@ def _route(table, kind, topk=512):
 
 def test_switches_default_off(clean_env):
     ir = _ir()
-    assert not ir.index_route_auto() and not ir.prefill_route_auto()
+    assert not ir.index_route_auto() and ir.current_scope() is None
+    assert not ir.prefill_port(ir.DENSE, 8192, 66688)
     for kind in _PAGES:
         for bs in (1, 22, 90, 160):
             table = torch.zeros((bs * _NEXT_N, _PAGES[kind]), dtype=torch.int32)
@@ -113,39 +129,41 @@ def test_switches_default_off(clean_env):
         _ir().index_route_auto()
 
 
-def test_unset_switches_follow_the_callers_defaults(clean_env):
+def test_unset_switches_follow_the_servers_scope(clean_env):
     from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.regions import RegionKey
 
     ir = _ir()
     decode = torch.zeros((90 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
-    window = torch.zeros((1, 16384), dtype=torch.int32).expand(8192, -1)
+    # an 8,192-row dense window after 133,376 cached tokens (the region's)
+    window = torch.zeros((1, 1106), dtype=torch.int32).expand(8192, -1)
+    # a 4,096-row one (outside it: main's path unless forced)
+    short = torch.zeros((1, 1074), dtype=torch.int32).expand(4096, -1)
+    assert ir.prefill_two_level(ir.DENSE, 4096, 1074 * 64)
     assert not _route(decode, "consumer") and not _route(window, "dense")
-    with dsv41.index_route_defaults("auto", "auto"):
-        assert ir.index_route_auto() and ir.prefill_route_auto()
-        assert _route(decode, "consumer") and _route(window, "dense")
-        # an explicit old value restores the one-level path
-        for off in ("off", "0", ""):
-            clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", off)
-            clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", off)
-            assert not ir.index_route_auto() and not ir.prefill_route_auto()
-            assert not _route(decode, "consumer") and not _route(window, "dense")
-        clean_env.delenv("TOKENSPEED_DSV41_INDEX_ROUTE")
-        clean_env.delenv("TOKENSPEED_DSV41_PREFILL_ROUTE")
-    with dsv41.index_route_defaults("off", "auto"):
-        assert not _route(decode, "consumer") and _route(window, "dense")
-    with dsv41.index_route_defaults("auto", "off"):
-        assert _route(decode, "consumer") and not _route(window, "dense")
-    with dsv41.index_route_defaults("off", "off"):
-        assert not ir.index_route_auto() and not ir.prefill_route_auto()
-    # the defaults hold only inside the block
-    assert not ir.index_route_auto() and not ir.prefill_route_auto()
+    key = RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64)
+    ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
+    with dsv41.index_route_defaults(key, ratios):
+        assert ir.current_scope() == ir.IndexScope(key, ratios)
+        assert _route(window, "dense") and not _route(short, "dense")
+        # the decode route keeps its own variable
+        assert not _route(decode, "consumer")
+        clean_env.setattr(ir, "PREFILL_FORCED", False)
+        assert not _route(window, "dense")
+        clean_env.setattr(ir, "PREFILL_FORCED", True)
+        assert _route(window, "dense") and _route(short, "dense")
+        clean_env.setattr(ir, "PREFILL_FORCED", None)
+    with dsv41.index_route_defaults(None):
+        assert ir.current_scope() is None
+    with dsv41.index_route_defaults(replace(key, layout="kvp2"), ratios):
+        assert not _route(window, "dense")
+    with dsv41.index_route_defaults(replace(key, heads=32), ratios):
+        assert not _route(window, "dense")
+    # the scope holds only inside the block
+    assert ir.current_scope() is None
     assert not _route(decode, "consumer") and not _route(window, "dense")
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
     assert _route(decode, "consumer")
-    with pytest.raises(ValueError):
-        with ir.unset_defaults("on", "off"):
-            pass
-    assert ir._UNSET == {ir.INDEX_ROUTE_ENV: "off", ir.PREFILL_ROUTE_ENV: "off"}
 
 
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
@@ -163,16 +181,11 @@ _DECODE_TWO_LEVEL = {
 }
 
 
-@pytest.mark.parametrize("source", ["variable", "default"])
 @pytest.mark.parametrize("short", ["", "16384", "8192", "0"])
-def test_decode_route_table(clean_env, short, source):
+def test_decode_route_table(clean_env, short):
     ir = _ir()
     gi = _gi()
-    if source == "variable":
-        clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
-    else:
-        # the same table when an unset variable means auto (a server's default)
-        clean_env.setitem(ir._UNSET, ir.INDEX_ROUTE_ENV, "auto")
+    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
     clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", short)
     expected = dict(_DECODE_TWO_LEVEL)
     if short not in ("", "16384"):
@@ -227,13 +240,14 @@ def test_forcing_switches_take_precedence(clean_env):
     clean_env.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
     assert _route(table, "dense")
     shared = torch.zeros((1, 64), dtype=torch.int32).expand(16, -1)
-    clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
+    clean_env.setattr(_ir(), "PREFILL_FORCED", True)
     assert not _route(shared, "dense")
     clean_env.setenv("TOKENSPEED_DSV41_PREFILL_TWO_LEVEL", "1")
     assert _route(shared, "dense")
 
 
-# Prefill windows of the route grid under TOKENSPEED_DSV41_PREFILL_ROUTE=auto:
+# Prefill windows of the route grid where the port runs
+# (TOKENSPEED_DSV41_PREFILL_INDEX=1 everywhere; its region with nothing set):
 # t the two-level selection, p prefill32 + the radix select, o qtile + the radix
 # select, - not an index_topk call (at most 512 keys, or a consumer the runtime
 # scores as a full scan). Rows 2 .. 8192 (powers of two) down, starts across.
@@ -313,20 +327,31 @@ def test_prefill_route_table_literal_matches_rules():
             assert _decide(kind, rows, start, ratio) == mark, (kind, rows, start)
 
 
-@pytest.mark.parametrize("source", ["variable", "default"])
+@pytest.mark.parametrize("source", ["forced", "table"])
 def test_prefill_route_through_two_level_route(clean_env, source):
+    """Forced, every window of the grid takes the corners' decision; with
+    nothing set in a DEP8 server's scope, only the 8,192-row windows of the
+    region (24,832-597,760 cached tokens) do, the rest keep main's path."""
     ir = _ir()
-    if source == "variable":
-        clean_env.setenv("TOKENSPEED_DSV41_PREFILL_ROUTE", "auto")
-    else:
-        clean_env.setitem(ir._UNSET, ir.PREFILL_ROUTE_ENV, "auto")
+    if source == "forced":
+        clean_env.setattr(ir, "PREFILL_FORCED", True)
     for kind, ratio in _PREFILL_TABLE:
         for (rows, start), mark in _expected(kind, ratio).items():
             if mark == "-":
                 continue
             pages = -(-((start + rows) // ratio) // 64)
             shared = torch.zeros((1, pages), dtype=torch.int32).expand(rows, -1)
-            assert _route(shared, kind) == (mark == "t"), (kind, rows, start)
+            if source == "forced":
+                assert _route(shared, kind) == (mark == "t"), (kind, rows, start)
+                continue
+            assert not _route(shared, kind), (kind, rows, start)
+            inside = rows == 8192 and 24832 <= pages * 64 * ratio - rows <= 597760
+            with _dep8_scope():
+                assert _route(shared, kind) == (inside and mark == "t"), (
+                    kind,
+                    rows,
+                    start,
+                )
     # consumers: never (main's one-level path), whatever the rows and history
     for rows in (2, 64, 72, 128, 8192):
         for pages in (300, 2048, 9341):
@@ -385,12 +410,15 @@ def _inputs(kind, contexts, q_len, table_pages, seed, shared=False):
     return x
 
 
-def _run(x, env, monkeypatch):
+def _run(x, env, monkeypatch, prefill=False):
+    """The call with ``env`` set and the prefill switch at ``prefill``
+    (``indexer_route.PREFILL_FORCED``; False: main's path)."""
     gi = _gi()
     for var in _ENVS:
         monkeypatch.delenv(var, raising=False)
     for var, value in env.items():
         monkeypatch.setenv(var, value)
+    monkeypatch.setattr(_ir(), "PREFILL_FORCED", prefill)
     rows = x["page_table"].shape[0]
     cands = x["candidate_topk"]
     out = (
@@ -493,7 +521,6 @@ def _prefill_logits(x, row):
     )
     out = torch.full((1, x["page_table"].shape[1] * 64), float("-inf"), device="cuda")
     os.environ.pop("TOKENSPEED_DSV41_PREFILL_SCORER", None)
-    os.environ.pop("TOKENSPEED_DSV41_PREFILL_ROUTE", None)
     gi.launch_gfx950_logits(
         values,
         scales,
@@ -582,7 +609,7 @@ _PREFILL_POINTS = [
 @pytest.mark.parametrize("kind,rows,start,mark", _PREFILL_POINTS)
 @torch.inference_mode()
 def test_prefill_crossovers_match_one_level(kind, rows, start, mark, monkeypatch):
-    """Under auto, a window has the qtile path's top-512 sets, counts and
+    """With the port forced, a window has the qtile path's top-512 sets, counts and
     candidate blocks (the two-level selection and prefill32 round their sums
     differently: keys tied with the 512th logit within the bound are allowed
     and counted)."""
@@ -593,7 +620,7 @@ def test_prefill_crossovers_match_one_level(kind, rows, start, mark, monkeypatch
     x = _inputs(kind, [start + rows], rows, pages, 9300 + rows, shared=True)
     assert _decide(kind, rows, start, ratio) == mark or kind == "consumer"
     before = len(calls)
-    auto = _run(x, {"TOKENSPEED_DSV41_PREFILL_ROUTE": "auto"}, monkeypatch)
+    auto = _run(x, {}, monkeypatch, prefill=True)
     routed = len(calls) - before
     one = _run(x, {}, monkeypatch)
     assert routed == int(mark == "t"), (kind, rows, start)

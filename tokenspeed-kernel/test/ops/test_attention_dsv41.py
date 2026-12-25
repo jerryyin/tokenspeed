@@ -109,6 +109,7 @@ def test_public_argument_defaults():
                 ("index_topk", "index_metadata"),
                 ("index_topk", "slots"),
                 ("index_query_rope_quant", "num_live_rows"),
+                ("index_route_defaults", "ratios"),
                 ("new_index_metadata", "immutable_index_k"),
                 ("new_index_metadata", "visible_total"),
                 ("selection_table", "active_only"),

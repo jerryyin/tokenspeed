@@ -518,90 +518,122 @@ def test_real_server_args_prepare_cache_pool_and_backend(runtime_config, overlap
     assert backend.cuda_graph_support.prefill_graph
 
 
-def test_index_route_defaults_where_the_grids_measured(monkeypatch):
-    """Unset TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE: a gfx950 server
-    without KV parallelism takes the prefill route (its grid covers windows
-    of any context), and the decode route only over the decode tables its
-    grid measured (8,192 ratio-2 and 16,384 ratio-1 pages: a 1M-token context,
-    as served at --max-model-len 1,048,558 with DSpark's 18-token pad) and at
-    most 160 requests a rank; elsewhere off (the one-level path)."""
+def _index_platform(vendor="amd", major=9, minor=5):
     from types import SimpleNamespace
+
+    return SimpleNamespace(
+        vendor=vendor,
+        arch_version=SimpleNamespace(major=major, minor=minor),
+        is_cdna4=(vendor, major, minor) == ("amd", 9, 5),
+    )
+
+
+def test_index_route_defaults_name_the_server(monkeypatch):
+    """The server's part of the gfx950 indexer's region keys: its platform,
+    the model and its KV-parallel layout. The ranges are the region tables'
+    (indexer_route), not the server's: no context or batch decides here."""
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.regions import RegionKey
 
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
-    from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
-        v41_table_widths,
-    )
 
     args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
-    monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
-    monkeypatch.setattr(config, "V41_INDEX_ROUTE_SERVER_DEFAULT", True)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     served = 1_048_558 + 18
-    assert {
-        gid: v41_table_widths(served, 0)[gid]
-        for gid in config.V41_INDEX_ROUTE_DECODE_PAGES
-    } == config.V41_INDEX_ROUTE_DECODE_PAGES
-    for context in (1_048_513, served):
-        for max_bs in (1, 160):
-            assert config.v41_index_route_defaults(args, context, max_bs) == (
-                "auto",
-                "auto",
+    for context in (served, 65_536 + 18):
+        for max_bs in (1, 160, 1280):
+            assert config.v41_index_route_defaults(args, context, max_bs) == RegionKey(
+                platform="gfx950", model="deepseek_v41", layout="kvp1"
             )
-    for context in (1_048_512, 1_048_577, 65_536 + 18, 524_288):
-        assert config.v41_index_route_defaults(args, context, 160) == ("off", "auto")
-    for max_bs in (0, 161, 1280):
-        assert config.v41_index_route_defaults(args, served, max_bs) == (
-            "off",
-            "auto",
-        )
     args.mapping.attn.kvp_size = 2
-    assert config.v41_index_route_defaults(args, served, 160) == ("off", "off")
-    args.mapping.attn.kvp_size = 1
+    assert config.v41_index_route_defaults(args, served, 160).layout == "kvp2"
     monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        config, "current_platform", lambda: _index_platform("nvidia", 9, 0)
     )
-    assert config.v41_index_route_defaults(args, served, 160) == ("off", "off")
-    # a config built without generate() keeps the old path
+    assert config.v41_index_route_defaults(args, served, 160).platform == "sm90"
+    # a config built without generate() keys nothing: main's path
     fields = DeepseekV41AttnConfig.__dataclass_fields__
-    assert fields["index_route_defaults"].default == ("off", "off")
+    assert fields["index_route_defaults"].default is None
 
 
-@pytest.mark.parametrize(
-    "defaults", [("auto", "auto"), ("off", "auto"), ("auto", "off"), ("off", "off")]
-)
-def test_backend_index_calls_take_the_route_defaults(monkeypatch, defaults):
-    """The backend makes its index_topk calls inside its spec's route
-    defaults; a set variable (the old value, off or 0) keeps its meaning."""
+def _flash_index_spec(**overrides):
+    """The V4.1 Flash checkpoint's index geometry, as
+    test_config_selects_flash_recipe_and_checks_geometry asserts it: ratio-2
+    owners 2, 8 and 14 (six layers each, one index call an owner) and the
+    ratio-1 owner 20 (layers 20-39: the candidate source 20 and the Reindex
+    consumers 24, 28, 32 and 36, each shared by four layers)."""
     from types import SimpleNamespace
 
-    indexer_route = pytest.importorskip(
+    kv_owners = (-1, -1) + (2,) * 6 + (8,) * 6 + (14,) * 6 + (20,) * 20
+    index_sources = (
+        (-1, -1)
+        + (2,) * 6
+        + (8,) * 6
+        + (14,) * 6
+        + tuple(source for source in (20, 24, 28, 32, 36) for _ in range(4))
+    )
+    fields = dict(
+        index_route_defaults=None,
+        kv_owners=kv_owners,
+        index_sources=index_sources,
+        compress_ratios=(0, 0) + (2,) * 18 + (1,) * 20,
+        candidate_source=20,
+        num_attention_heads=64,
+        attn_tp_size=1,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_backend_index_calls_are_the_servers(monkeypatch):
+    """The backend makes its index_topk calls inside its server's scope: the
+    spec's key with this rank's attention heads and the compression ratio of
+    each layer kind that makes index calls (the ratio-2 dense layers, the
+    ratio-1 candidate source and its consumers)."""
+    from types import SimpleNamespace
+
+    ir = pytest.importorskip(
         "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route"
     )
-    monkeypatch.delenv(indexer_route.INDEX_ROUTE_ENV, raising=False)
-    monkeypatch.delenv(indexer_route.PREFILL_ROUTE_ENV, raising=False)
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    monkeypatch.setattr(config, "current_platform", _index_platform)
+    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
+    served = config.v41_index_route_defaults(args, 1_048_558 + 18, 160)
     backend = object.__new__(DeepseekV41AttentionBackend)
-    backend.spec = SimpleNamespace(index_route_defaults=defaults)
+    backend.spec = _flash_index_spec(index_route_defaults=served)
+    key, ratios = backend._index_scope()
+    assert key == replace(served, heads=64)
+    assert (key.platform, key.model, key.layout, key.rows) == (
+        "gfx950",
+        "deepseek_v41",
+        "kvp1",
+        0,
+    )
+    assert ratios == ((ir.CONSUMER, 1), (ir.DENSE, 2), (ir.SOURCE, 1))
+    assert backend._index_scope() is backend._index_scope()
+    assert ir.current_scope() is None
     with backend._index_routes():
-        assert (
-            indexer_route.index_route_auto(),
-            indexer_route.prefill_route_auto(),
-        ) == (
-            defaults[0] == "auto",
-            defaults[1] == "auto",
-        )
-        for off in ("off", "0"):
-            monkeypatch.setenv(indexer_route.INDEX_ROUTE_ENV, off)
-            monkeypatch.setenv(indexer_route.PREFILL_ROUTE_ENV, off)
-            assert not indexer_route.index_route_auto()
-            assert not indexer_route.prefill_route_auto()
-        monkeypatch.delenv(indexer_route.INDEX_ROUTE_ENV)
-        monkeypatch.delenv(indexer_route.PREFILL_ROUTE_ENV)
-    assert not indexer_route.index_route_auto()
-    assert not indexer_route.prefill_route_auto()
-    backend.spec = SimpleNamespace()
+        assert ir.current_scope() == ir.IndexScope(key, ratios)
+    assert ir.current_scope() is None
+    # attention TP 2: 32 heads a rank, outside the tables' 64
+    backend = object.__new__(DeepseekV41AttentionBackend)
+    backend.spec = _flash_index_spec(index_route_defaults=served, attn_tp_size=2)
+    assert backend._index_scope()[0].heads == 32
+    # a kind whose layers differ in ratio gets none
+    backend = object.__new__(DeepseekV41AttentionBackend)
+    backend.spec = _flash_index_spec(
+        index_route_defaults=served,
+        compress_ratios=(0, 0) + (2,) * 6 + (4,) * 12 + (1,) * 20,
+    )
+    assert backend._index_scope()[1] == ((ir.CONSUMER, 1), (ir.SOURCE, 1))
+    # a spec built without generate(): no scope, main's path
+    backend = object.__new__(DeepseekV41AttentionBackend)
+    backend.spec = _flash_index_spec(index_route_defaults=None)
+    assert backend._index_scope() == (None, ())
     with backend._index_routes():
-        assert not indexer_route.index_route_auto()
+        assert ir.current_scope() is None
 
 
 def _served_dep8_server_args(**overrides):
@@ -637,50 +669,50 @@ def _served_dep8_server_args(**overrides):
     return ServerArgs(**kwargs)
 
 
-def test_served_dep8_server_takes_the_index_routes(monkeypatch):
-    """At the served --max-model-len 1,048,558 (1,048,576 with the pad) and
-    160 requests a rank, a gfx950 DEP8 server's index calls take both routes
-    when the variables are unset; at the recipe's default 65,536 tokens only
-    the prefill route."""
-    from types import SimpleNamespace
+def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
+    """A gfx950 DEP8 server (attention TP 1 at 64 heads, KV parallelism 1)
+    with nothing set runs the prefill indexer's port inside the rows its
+    table holds only (8,192-row dense and source windows after
+    24,832-597,760 cached tokens); TOKENSPEED_DSV41_PREFILL_INDEX=0 routes
+    nothing, =1 every dense and source window the port's corners accept."""
+    from dataclasses import replace
 
+    ir = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route"
+    )
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
 
-    monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
-    monkeypatch.setattr(config, "V41_INDEX_ROUTE_SERVER_DEFAULT", True)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     args = _served_dep8_server_args()
-    assert args.spec_context_pad == 18
-    max_bs = args.max_num_seqs // args.mapping.attn.dp_size
-    assert max_bs == 160
-    context = 1_048_558 + args.spec_context_pad
-    assert config.v41_index_route_defaults(args, context, max_bs) == ("auto", "auto")
-    assert config.v41_index_route_defaults(
-        args, 65_536 + args.spec_context_pad, max_bs
-    ) == ("off", "auto")
+    assert args.mapping.attn.kvp_size == 1
+    key = config.v41_index_route_defaults(args, 1_048_558 + 18, 160)
+    key = replace(key, heads=64)
+    ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
 
+    def keys(kind, rows, prefix):
+        ratio = dict(ratios)[kind]
+        return -(-((prefix + rows) // ratio) // 64) * 64
 
-def test_index_route_server_default_is_off_on_this_tree(monkeypatch):
-    """V41_INDEX_ROUTE_SERVER_DEFAULT is False here: a served gfx950 DEP8
-    server (1,048,576-token tables, 160 requests a rank) resolves both unset
-    routes to off, so its index calls keep the one-level path unless
-    TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE say auto."""
-    from types import SimpleNamespace
-
-    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
-
-    assert config.V41_INDEX_ROUTE_SERVER_DEFAULT is False
-    monkeypatch.setattr(
-        config, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
-    args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
-    for context in (1_048_576, 65_536 + 18):
-        for max_bs in (1, 160):
-            assert config.v41_index_route_defaults(args, context, max_bs) == (
-                "off",
-                "off",
-            )
+    inside = [(8192, p) for p in (24832, 67328, 133376, 238080, 597760)]
+    outside = [(8192, 24704), (8192, 597888), (4096, 133376), (1024, 0), (64, 0)]
+    for forced in (None, False, True):
+        monkeypatch.setattr(ir, "PREFILL_FORCED", forced)
+        with ir.server_scope(key, ratios):
+            for kind in (ir.DENSE, ir.SOURCE):
+                for rows, prefix in inside:
+                    assert ir.prefill_port(kind, rows, keys(kind, rows, prefix)) == (
+                        forced is not False
+                    )
+                for rows, prefix in outside:
+                    assert ir.prefill_port(kind, rows, keys(kind, rows, prefix)) == (
+                        forced is True
+                    )
+            # consumers: main's path whatever the switch (the port's corners
+            # never take them)
+            for rows, prefix in inside:
+                assert not ir.prefill_two_level(
+                    ir.CONSUMER, rows, keys(ir.CONSUMER, rows, prefix)
+                )
 
 
 if __name__ == "__main__":

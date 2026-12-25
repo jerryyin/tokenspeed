@@ -2193,6 +2193,8 @@ def dsv41_index_logits_gfx950(
     request_ids: torch.Tensor | None,
     packed: PackedLogits | None = None,
     block_max=None,
+    *,
+    prefill32: bool = False,
 ):
     """Score prepared 32-head MXFP4 queries into caller-owned CSA2 logits.
 
@@ -2224,6 +2226,9 @@ def dsv41_index_logits_gfx950(
             maxima as its block select scores them ([T, scored_rows // 8], or
             a window's flat buffer / 8 with packed) and int32 [T] block
             counts. Needs no ``candidates``.
+        prefill32: A prefill window the port serves
+            (``indexer_route.prefill_port``): a shared-table tile takes the
+            prefill32 scorer where ``indexer_route.prefill_scorer32`` does.
 
     Returns:
         None. ``logits`` is mutated in place.
@@ -2292,12 +2297,11 @@ def dsv41_index_logits_gfx950(
         )
 
         if prefill32_enabled() or (
-            indexer_route.prefill_route_auto()
-            and indexer_route.prefill_scorer32(queries, width)
+            prefill32 and indexer_route.prefill_scorer32(queries, width)
         ):
-            # Opt-in: rows a workgroup and KV splits with the walk's 32x32x64
+            # Rows a workgroup and KV splits with the walk's 32x32x64
             # heads-in-M arithmetic (TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
-            # or TOKENSPEED_DSV41_PREFILL_ROUTE=auto at the tile's shape).
+            # or a window the port serves at the tile's shape: ``prefill32``).
             dsv41_index_prefill32_gfx950(
                 values, scales, w, cache_2d, table, visible, logits
             )

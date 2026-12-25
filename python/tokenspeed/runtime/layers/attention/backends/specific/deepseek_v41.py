@@ -4893,14 +4893,48 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
 
     def _index_routes(self):
-        """The context of this backend's index_topk calls: an unset
-        TOKENSPEED_DSV41_INDEX_ROUTE / _PREFILL_ROUTE means the server's
-        default (``DeepseekV41Config.index_route_defaults``, resolved by
-        ``v41_index_route_defaults``)."""
+        """The context of this backend's index_topk calls: they are this
+        server's, for the gfx950 indexer's region tables
+        (``dsv41.index_route_defaults`` of ``_index_scope``)."""
         from tokenspeed_kernel.ops.attention import dsv41
 
-        defaults = getattr(self.spec, "index_route_defaults", ("off", "off"))
-        return dsv41.index_route_defaults(*defaults)
+        return dsv41.index_route_defaults(*self._index_scope())
+
+    def _index_scope(self):
+        """``(key, ratios)``, built once: the server's part of the indexer's
+        region keys (``DeepseekV41Config.index_route_defaults``, resolved by
+        ``v41_index_route_defaults``; None keeps main's path) with this rank's
+        attention heads, and the compression ratio of each layer kind's
+        tables (a kind whose layers differ in ratio gets none)."""
+        scope = getattr(self, "_index_scope_cache", None)
+        if scope is not None:
+            return scope
+        from dataclasses import replace
+
+        spec = self.spec
+        key = getattr(spec, "index_route_defaults", None)
+        ratios: dict[str, set[int]] = {}
+        if key is not None:
+            key = replace(key, heads=spec.num_attention_heads // spec.attn_tp_size)
+            # The layers that make index calls (the others reuse their
+            # source's selection): a Reindex consumer scores another owner's
+            # history, the candidate source and the dense layers their own.
+            for layer, owner in enumerate(spec.kv_owners):
+                if spec.index_sources[layer] != layer or owner < 0:
+                    continue
+                if owner != layer:
+                    kind = "consumer"
+                elif layer == spec.candidate_source:
+                    kind = "source"
+                else:
+                    kind = "dense"
+                ratios.setdefault(kind, set()).add(int(spec.compress_ratios[owner]))
+        scope = (
+            key,
+            tuple((k, min(r)) for k, r in sorted(ratios.items()) if len(r) == 1),
+        )
+        self._index_scope_cache = scope
+        return scope
 
     def _index_history_bound(self, positions, requests, mode) -> int | None:
         if mode.is_decode_or_idle() or mode.is_mixed():

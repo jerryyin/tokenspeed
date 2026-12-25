@@ -18,36 +18,36 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Shape routes of the gfx950 DeepSeek V4.1 CSA2 indexer.
+"""Shape routes of the gfx950 DeepSeek V4.1 CSA2 indexer, and where they run.
 
-Two switches, one a phase, choose the indexer path of a call by its shape,
-from crossovers measured on one MI355X over every shape a DEP8 rank sends
-(the route grids gfx950-dsv41-dep8-indexer-route.json and
-gfx950-dsv41-dep8-prefill-indexer-route.json): a path is taken only where it
-was no slower than the one-level path (scorer + radix select) at every point
-of the grid around it.
+The port (the walk32 walk, the two-level selection and the prefill32 scorer)
+runs by default exactly in the region it was measured faster than ``main``'s
+one-level path (scorer + radix select) in, a region table
+(``tokenspeed_kernel.regions``) per call kind:
 
-- ``TOKENSPEED_DSV41_INDEX_ROUTE=auto``: decode and verify calls (a page-table
+- ``PREFILL_INDEX_REGIONS``: prefill windows (one request's rows sharing a
+  page-table row as wide as its history), keyed by the window's rows and the
+  tokens cached before it. Its forcing switch
+  TOKENSPEED_DSV41_PREFILL_INDEX (read once, at import): unset the table, ``1``
+  the port for every window, ``0`` main's path for every window. Where the
+  port runs, the corners below choose between its two paths
+  (``prefill_two_level``, else ``prefill_scorer32`` on the one-level path).
+- TOKENSPEED_DSV41_INDEX_ROUTE=auto: decode and verify calls (a page-table
   row a query). Under CUDA graphs the path is fixed per captured batch size,
   so the route sees the rows, the layer kind and the table width, never the
-  live contexts (``decode_two_level``).
-- ``TOKENSPEED_DSV41_PREFILL_ROUTE=auto``: prefill windows (one request's
-  rows sharing a page-table row as wide as its history): the two-level
-  selection (``prefill_two_level``; never for the candidate consumers) or,
-  on the one-level path, the prefill32 scorer (``prefill_scorer32``) by rows
-  and history keys.
+  live contexts (``decode_two_level``). Unset, ``off`` or ``0``: the
+  one-level path.
 
-Each takes ``auto`` or ``off`` (``0`` and the empty value are ``off``, the
-one-level path of every call). Unset, a switch means what the caller's
-``unset_defaults`` says, else ``off``: a DeepSeek V4.1 server resolves its own
-(``v41_index_route_defaults`` in the runtime's V4.1 attention config: ``auto``
-on gfx950 where the routes were measured, at a server's scope) and makes its
-index calls inside ``unset_defaults``; kernel tests and benches keep ``off``.
+A table's key needs the call's server: its platform, model, KV-parallel
+layout, attention heads a rank and the compression ratio of each layer kind's
+tables. A DeepSeek V4.1 server makes its index calls inside ``server_scope``
+(``dsv41.index_route_defaults``); outside one (kernel tests and benches) an
+unset switch means main's path.
 
-The forcing switches (TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 and
-TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, read here by ``index_two_level_forced``
-and ``prefill_two_level_forced``; TOKENSPEED_DSV41_PREFILL_SCORER=prefill32,
-read by ``indexer_walk32.prefill32_enabled``) keep their meaning and take
+The forcing switches TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 and
+TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 (read here by ``index_two_level_forced``
+and ``prefill_two_level_forced``) and TOKENSPEED_DSV41_PREFILL_SCORER=prefill32
+(read by ``indexer_walk32.prefill32_enabled``) keep their meaning and take
 precedence. Pure Python: no GPU needed to ask.
 """
 
@@ -55,9 +55,19 @@ from __future__ import annotations
 
 import contextlib
 import os
+from dataclasses import dataclass, replace
+
+from tokenspeed_kernel.regions import (
+    MAIN,
+    RegionKey,
+    RegionRow,
+    RegionTable,
+    Span,
+    read_force_switch,
+)
 
 INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
-PREFILL_ROUTE_ENV = "TOKENSPEED_DSV41_PREFILL_ROUTE"
+PREFILL_INDEX_ENV = "TOKENSPEED_DSV41_PREFILL_INDEX"
 INDEX_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
 PREFILL_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL"
 SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
@@ -94,39 +104,143 @@ CONSUMER_MIN_ROWS = 72
 # Rows between were not measured, so they keep main's path.
 DENSE_MIN_ROWS = 444
 
+# The implementation a region table names for the port.
+PORT = "port"
+_PLATFORM = "gfx950"
+_MODEL = "deepseek_v41"
+_HEADS = Span(64, 64)
 
-# What an unset switch means: "off" unless a caller's unset_defaults says
-# otherwise for the calls it makes.
-_UNSET = {INDEX_ROUTE_ENV: "off", PREFILL_ROUTE_ENV: "off"}
-_VALUES = ("off", "auto", "0", "")
+# Prefill windows: the port where Part 2 timed it faster than main's path
+# (r2-kref "Prefill indexer", r2c-kdecide 1.1), keyed by the layer kind (in
+# the layout), the window's rows and the tokens cached before it. A window
+# that only the port's corners would route but no row covers keeps main's
+# path until it is timed.
+_PREFILL_EVIDENCE = (
+    "r2-kref Prefill indexer, r2c-kdecide 1.1: 8,192-row windows after "
+    "24,832 / 67,328 / 133,376 / 238,080 cached tokens (P1) 150,661 -> "
+    "75,124 us, 0.499 [0.497, 0.503]; after 597,760 (P3) 159,727 -> 59,120 us, "
+    "0.370; screen pidx-a2 x1.0169"
+)
+PREFILL_INDEX_REGIONS = RegionTable(
+    name="dsv41-prefill-indexer",
+    switch=PREFILL_INDEX_ENV,
+    rows=(
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{DENSE}",
+            heads=_HEADS,
+            rows=Span(8192, 8192),
+            context=Span(24832, 597760),
+            evidence=_PREFILL_EVIDENCE
+            + "; full-csa2 at 597,760 cached 30,862 -> 10,395 us",
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{SOURCE}",
+            heads=_HEADS,
+            rows=Span(8192, 8192),
+            context=Span(24832, 597760),
+            evidence=_PREFILL_EVIDENCE
+            + "; full-candidates-csa1 at 597,760 cached 61,370 -> 21,552 us",
+        ),
+        RegionRow(
+            MAIN,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{CONSUMER}",
+            heads=_HEADS,
+            evidence=(
+                "r2-kref Prefill indexer: routed consumers were 1.10-1.21x "
+                "slower (1,403 -> 1,680 us at 133,376 cached); 5332621c keeps "
+                "them on main's path: P1 1,362.77 / 1,522.41, 1,391.81 / "
+                "1,678.57, 1,402.93 / 1,680.11, 1,403.39 / 1,543.83 us "
+                "(main / routed)"
+            ),
+        ),
+    ),
+)
+# The forcing switch, read once: a window's path never follows a variable
+# changed after import.
+PREFILL_FORCED = read_force_switch(PREFILL_INDEX_ENV)
 
 
-def _auto(name: str) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        value = _UNSET[name]
-    if value not in _VALUES:
-        raise ValueError(f"{name} must be 'auto' or 'off', got {value!r}")
-    return value == "auto"
+@dataclass(frozen=True)
+class IndexScope:
+    """A server's part of the region keys: ``base`` holds its platform, model,
+    layout (``kvp<N>``, its KV parallelism) and attention heads a rank;
+    ``ratios`` the compression ratio of each layer kind's tables
+    ((kind, ratio) pairs; a kind without one has no key)."""
+
+    base: RegionKey
+    ratios: tuple[tuple[str, int], ...] = ()
+
+    def ratio(self, kind: str) -> int:
+        return dict(self.ratios).get(kind, 0)
+
+
+_SCOPE: IndexScope | None = None
 
 
 @contextlib.contextmanager
-def unset_defaults(index: str, prefill: str):
-    """Within the block, an unset TOKENSPEED_DSV41_INDEX_ROUTE means ``index``
-    and an unset TOKENSPEED_DSV41_PREFILL_ROUTE ``prefill`` (each ``auto`` or
-    ``off``); a set variable keeps its own value. The previous meanings are
+def server_scope(base: RegionKey, ratios=()):
+    """Within the block, index calls are a server's: the region tables key them
+    on ``base`` and ``ratios`` (``IndexScope``). The previous scope is
     restored on exit. A route is decided in Python when a call is made (or
     captured), so a graph captured inside the block keeps its decision."""
-    for name, value in ((INDEX_ROUTE_ENV, index), (PREFILL_ROUTE_ENV, prefill)):
-        if value not in ("off", "auto"):
-            raise ValueError(f"{name}'s default must be 'auto' or 'off', got {value!r}")
-    saved = dict(_UNSET)
-    _UNSET[INDEX_ROUTE_ENV] = index
-    _UNSET[PREFILL_ROUTE_ENV] = prefill
+    global _SCOPE
+    saved = _SCOPE
+    _SCOPE = IndexScope(base, tuple((str(k), int(r)) for k, r in ratios))
     try:
         yield
     finally:
-        _UNSET.update(saved)
+        _SCOPE = saved
+
+
+def current_scope() -> IndexScope | None:
+    """The server scope index calls are made in, or None."""
+    return _SCOPE
+
+
+def prefill_key(kind: str, rows: int, keys: int) -> RegionKey | None:
+    """The region key of a prefill window of ``rows`` rows whose table holds
+    ``keys`` compressed keys (its width; the history rounded up to a page):
+    the server's key with the layer kind in its layout, the rows and the
+    tokens cached before the window (``keys`` times the kind's ratio, less the
+    rows). None outside a server scope or for a kind without a ratio."""
+    scope = _SCOPE
+    ratio = 0 if scope is None else scope.ratio(kind)
+    if not ratio:
+        return None
+    rows = int(rows)
+    return replace(
+        scope.base,
+        layout=f"{scope.base.layout}/{kind}",
+        rows=rows,
+        context=max(0, int(keys) * ratio - rows),
+    )
+
+
+def prefill_port(kind: str, rows: int, keys: int) -> bool:
+    """Whether a prefill window runs the port (the corners then choose its
+    path): ``PREFILL_INDEX_REGIONS`` at the window's key under the forcing
+    switch; without a key, only when the switch is ``1``."""
+    key = prefill_key(kind, rows, keys)
+    if key is None:
+        return PREFILL_FORCED is True
+    return PREFILL_INDEX_REGIONS.resolve(key, PREFILL_FORCED) == PORT
+
+
+def index_route_auto() -> bool:
+    """Whether TOKENSPEED_DSV41_INDEX_ROUTE is auto (decode and verify
+    calls); unset, ``off``, ``0`` or empty: no."""
+    value = os.environ.get(INDEX_ROUTE_ENV, "off")
+    if value not in ("off", "auto", "0", ""):
+        raise ValueError(f"{INDEX_ROUTE_ENV} must be 'auto' or 'off', got {value!r}")
+    return value == "auto"
 
 
 def index_two_level_forced() -> bool:
@@ -139,20 +253,8 @@ def index_two_level_forced() -> bool:
 def prefill_two_level_forced() -> bool:
     """Whether TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 (read per call; any other
     value or unset: no) forces prefill windows onto the two-level path
-    wherever it can serve them, ahead of ``prefill_route_auto``."""
+    wherever it can serve them, ahead of ``prefill_port``."""
     return os.environ.get(PREFILL_TWO_LEVEL_ENV, "0") == "1"
-
-
-def index_route_auto() -> bool:
-    """Whether TOKENSPEED_DSV41_INDEX_ROUTE is auto (decode and verify calls),
-    set or, unset, by the caller's ``unset_defaults``."""
-    return _auto(INDEX_ROUTE_ENV)
-
-
-def prefill_route_auto() -> bool:
-    """Whether TOKENSPEED_DSV41_PREFILL_ROUTE is auto (prefill windows), set
-    or, unset, by the caller's ``unset_defaults``."""
-    return _auto(PREFILL_ROUTE_ENV)
 
 
 def two_level_short_keys(source: bool = False) -> int:
@@ -227,7 +329,8 @@ def _at_corner(rows: int, keys: int, corners) -> bool:
 
 def prefill_two_level(kind: str, rows: int, keys: int) -> bool:
     """Whether a prefill window of ``rows`` rows whose table holds ``keys``
-    compressed keys (its width) takes the two-level selection:
+    compressed keys (its width) takes the two-level selection where the port
+    runs (``prefill_port``):
 
     - consumer: never. Its window keeps main's one-level path (cand32's
       scores and main's select inside the rows' best blocks), which was
@@ -247,6 +350,7 @@ def prefill_two_level(kind: str, rows: int, keys: int) -> bool:
 
 def prefill_scorer32(rows: int, keys: int) -> bool:
     """Whether the one-level path scores a prefill window's tile of ``rows``
-    rows over ``keys`` columns with prefill32 instead of the qtile scorer:
+    rows over ``keys`` columns with prefill32 instead of the qtile scorer
+    where the port runs (``prefill_port``):
     1,024+ rows, 512+ and 8,192+ keys, 256+ and 16,384+, or 128+ and 32,768+."""
     return _at_corner(int(rows), int(keys), _PREFILL32)
