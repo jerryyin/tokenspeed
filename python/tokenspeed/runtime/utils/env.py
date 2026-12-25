@@ -454,11 +454,6 @@ class Envs:
     # workspace, where a kernel takes the rank's query heads. Off by default on
     # this branch (BF16, as main serves); =1 turns it on.
     TOKENSPEED_DSV41_PREFILL_FP8 = EnvBool(False)
-    # Gluon Petit under online EPLB (--enable-eplb): each route takes a live
-    # replica by the per-route hash (dispatch_topk_ids_hashed) instead of
-    # main's per-row hash (dispatch_topk_ids_eplb). Read when a layer is
-    # built. Off by default on this branch (main's choice); =1 turns it on.
-    TOKENSPEED_PETIT_EPLB_ROUTE_HASH = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

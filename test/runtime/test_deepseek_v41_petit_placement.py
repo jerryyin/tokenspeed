@@ -450,14 +450,14 @@ def test_v41_petit_eplb_follows_an_in_place_placement_switch(monkeypatch):
 def _petit_eplb_route_hash_moe(
     monkeypatch, physical_to_logical, ep_rank=0, windowed=False, layer_index=0
 ):
-    """``_petit_eplb_moe`` with TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1's routing."""
+    """``_petit_eplb_moe`` with the per-route hash a built layer holds."""
     moe, placed = _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank, windowed)
     moe.eplb_route_hash = v4.petit_eplb_route_hash(
         *moe.eplb_routing, layer_index=layer_index
     )
 
     def per_row(*args, **kwargs):
-        raise AssertionError("the per-row routing launch ran under the switch")
+        raise AssertionError("the per-row routing launch ran")
 
     monkeypatch.setattr(v4, "dispatch_topk_ids_eplb", per_row)
     return moe, placed
@@ -473,21 +473,16 @@ def _live_route_hash_slots(placed, logical, layer_index, ep_rank):
     return dispatch_topk_ids_hashed(logical.to(torch.int32), dispatch, salt).long()
 
 
-def _built_eplb_layer(monkeypatch, *, route_hash, petit=True, eplb=True, ep_rank=1):
+def _built_eplb_layer(monkeypatch, *, petit=True, eplb=True, ep_rank=1):
     """A V4.1 MoE layer built by ``DeepseekV4MoE.__init__`` over a placement.
 
     The gate, top-k, experts and quantization are stand-ins (as
     ``test_deepseek_v4_config``'s construction test has them), so only the
     placement's routing is built: under ``--enable-eplb`` (``eplb``) or a
-    static placement, on Gluon Petit (``petit``) or MegaMoE. ``route_hash``
-    is TOKENSPEED_PETIT_EPLB_ROUTE_HASH's value (None: unset).
+    static placement, on Gluon Petit (``petit``) or MegaMoE.
     """
     placed = _placement(_REPLICATED.clone(), ep_rank, (0, 0, 0), local_rows=True)
     placed.reserve_load_rows(16)
-    if route_hash is None:
-        monkeypatch.delenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", raising=False)
-    else:
-        monkeypatch.setenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", route_hash)
     backend = SimpleNamespace(
         is_mega_moe=lambda: not petit, is_gluon_petit=lambda: petit
     )
@@ -531,19 +526,21 @@ def _built_eplb_layer(monkeypatch, *, route_hash, petit=True, eplb=True, ep_rank
     return v4.DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn"), placed
 
 
-@pytest.mark.parametrize("value", [None, "0", "false", "1", "true"])
-def test_v41_petit_eplb_route_hash_is_read_when_the_layer_is_built(monkeypatch, value):
-    """TOKENSPEED_PETIT_EPLB_ROUTE_HASH is off unless set (EnvBool, read by
-    ``DeepseekV4MoE.__init__``). On, a Gluon Petit layer under online EPLB
-    holds views of its ``EplbDispatch``'s live tables, its own layer's and
-    rank's salt and its placement's counters and row mask; off, it keeps
-    main's per-row routing (``eplb_route_hash`` None)."""
+@pytest.mark.parametrize("old_switch", [None, "0", "1"])
+def test_v41_petit_eplb_layer_holds_the_route_hash(monkeypatch, old_switch):
+    """Under ``--enable-eplb`` every Gluon Petit layer is built with the
+    per-route hash (``DeepseekV4MoE.__init__``): views of its
+    ``EplbDispatch``'s live tables, its own layer's and rank's salt and its
+    placement's counters and row mask. No environment variable chooses it:
+    the retired TOKENSPEED_PETIT_EPLB_ROUTE_HASH, set or not, changes
+    nothing."""
+    if old_switch is None:
+        monkeypatch.delenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_PETIT_EPLB_ROUTE_HASH", old_switch)
     assert v4.DeepseekV4MoE.eplb_route_hash is None
-    moe, placed = _built_eplb_layer(monkeypatch, route_hash=value)
+    moe, placed = _built_eplb_layer(monkeypatch)
     dispatch, row_mask = moe.eplb_routing
-    if value not in ("1", "true"):
-        assert moe.eplb_route_hash is None
-        return
     replicas, salt, load = moe.eplb_route_hash
     assert replicas.replicas is dispatch.replicas
     assert replicas.num_replicas is dispatch.num_replicas
@@ -560,9 +557,10 @@ def test_v41_petit_eplb_route_hash_is_read_when_the_layer_is_built(monkeypatch, 
 def test_v41_petit_eplb_route_hash_acts_on_petit_under_online_eplb_only(
     monkeypatch, petit, eplb
 ):
-    """The switch leaves MegaMoE (its own staging launch routes) and a static
-    placement (``petit_replica_dispatch`` already hashes per route) alone."""
-    moe, _ = _built_eplb_layer(monkeypatch, route_hash="1", petit=petit, eplb=eplb)
+    """The per-route hash leaves MegaMoE (its own staging launch routes) and
+    a static placement (``petit_replica_dispatch`` already hashes per route)
+    alone."""
+    moe, _ = _built_eplb_layer(monkeypatch, petit=petit, eplb=eplb)
     assert moe.eplb_route_hash is None
     assert (moe.eplb_routing is not None) == eplb
 
@@ -574,7 +572,7 @@ def test_v41_petit_eplb_route_hash_acts_on_petit_under_online_eplb_only(
 def test_v41_petit_eplb_route_hash_routes_per_route_and_counts_once(
     monkeypatch, physical_to_logical, ep_rank
 ):
-    """Verify TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1 under online EPLB: each route
+    """Verify Petit's routing under online EPLB: each route
     takes the replica of vLLM's per-route hash over the live tables, salted by
     the layer and this source rank, and is counted once at that slot; Petit
     gets the slot ids and no ``routing_prepared``, and the per-row launch
@@ -655,7 +653,7 @@ def test_v41_petit_eplb_route_hash_counts_only_inside_the_recording_window(
 def test_v41_petit_eplb_route_hash_follows_an_in_place_placement_switch(
     monkeypatch,
 ):
-    """Verify the switch's routing reads the live tables: a rebalance's
+    """Verify the per-route hash reads the live tables: a rebalance's
     in-place rewrite (``switch_layer``) reaches the next call of the layer
     built at the first placement, as a captured graph replays it."""
     moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED)
@@ -682,7 +680,7 @@ def test_v41_petit_eplb_route_hash_follows_an_in_place_placement_switch(
 def test_v41_petit_eplb_route_hash_counts_a_dspark_draft_apart(monkeypatch):
     """Verify a DSpark draft layer (its own trivial placement under
     ``--eplb-balance-draft``) counts its routes into its own placement's
-    counters and the target layer into the target's, under the switch."""
+    counters and the target layer into the target's."""
     target, target_placed = _petit_eplb_route_hash_moe(
         monkeypatch, _REPLICATED, layer_index=5
     )
@@ -709,8 +707,9 @@ def test_v41_petit_eplb_route_hash_counts_a_dspark_draft_apart(monkeypatch):
 def test_v41_petit_eplb_warms_the_per_row_launch_only_when_it_routes(
     monkeypatch, route_hash
 ):
-    """The per-row routing launch is warmed for main's choice only; under
-    the switch it never runs, so it is not compiled at startup."""
+    """The per-row routing launch is warmed only for a layer that routes by
+    it; a layer with the per-route hash never runs it, so it is not compiled
+    at startup."""
     builder = _petit_eplb_route_hash_moe if route_hash else _petit_eplb_moe
     moe, _ = builder(monkeypatch, _REPLICATED)
     warmed = []
