@@ -513,7 +513,7 @@ def test_main_served_calls_match_this_trees_kernel_signatures() -> None:
 
 
 def test_ported_indexer_cases_take_the_routes_paths() -> None:
-    """With both routes auto, every served decode call takes the two-level path
+    """With both ports forced, every served decode call takes the two-level path
     (dense rows from 444, the source above one one-level tile, consumers from
     72 rows) but the dense calls of 46 requests (276 rows), which keep main's
     one-level path; and a served prefill chunk's dense and source windows too,

@@ -32,15 +32,17 @@ one-level path (scorer + radix select) in, a region table
   the port for every window, ``0`` main's path for every window. Where the
   port runs, the corners below choose between its two paths
   (``prefill_two_level``, else ``prefill_scorer32`` on the one-level path).
-- TOKENSPEED_DSV41_INDEX_ROUTE=auto: decode and verify calls (a page-table
-  row a query). Under CUDA graphs the path is fixed per captured batch size,
-  so the route sees the rows, the layer kind and the table width, never the
-  live contexts (``decode_two_level``). Unset, ``off`` or ``0``: the
-  one-level path.
+- ``DECODE_INDEX_REGIONS``: decode and verify calls (a page-table row a
+  query), keyed by the rows a call launches and the tokens its decode tables
+  hold. Under CUDA graphs the path is fixed per captured batch size, so the
+  key and the kind floors (``decode_two_level``) see the rows, the layer
+  kind and the table width, never the live contexts. Its forcing switch
+  TOKENSPEED_DSV41_DECODE_INDEX (read once, at import): unset the table,
+  ``1`` the port (its kind floors) for every call, ``0`` main's path.
 
 A table's key needs the call's server: its platform, model, KV-parallel
-layout, attention heads a rank and the compression ratio of each layer kind's
-tables. A DeepSeek V4.1 server makes its index calls inside ``server_scope``
+layout, attention heads a rank, the tokens its decode tables hold and the
+compression ratio of each layer kind's tables. A DeepSeek V4.1 server makes its index calls inside ``server_scope``
 (``dsv41.index_route_defaults``); outside one (kernel tests and benches) an
 unset switch means main's path.
 
@@ -64,7 +66,7 @@ from tokenspeed_kernel.regions import (
     read_force_switch,
 )
 
-INDEX_ROUTE_ENV = "TOKENSPEED_DSV41_INDEX_ROUTE"
+DECODE_INDEX_ENV = "TOKENSPEED_DSV41_DECODE_INDEX"
 PREFILL_INDEX_ENV = "TOKENSPEED_DSV41_PREFILL_INDEX"
 INDEX_TWO_LEVEL_ENV = "TOKENSPEED_DSV41_INDEX_TWO_LEVEL"
 SHORT_ENV = "TOKENSPEED_DSV41_TWO_LEVEL_SHORT"
@@ -165,10 +167,44 @@ PREFILL_INDEX_REGIONS = RegionTable(
 PREFILL_FORCED = read_force_switch(PREFILL_INDEX_ENV)
 
 
+# Decode and verify calls: the port (its kind floors choose two-level or
+# main's path inside) where Part 2 timed a step's indexer calls faster than
+# main's (r2-kref "Decode indexer", r2c-kdecide 1.1), keyed by the rows a call
+# launches (a captured graph's padded rows) and the tokens its decode tables
+# hold (a --max-model-len of 1,048,513-1,048,576 tokens: 8,192 ratio-2 and
+# 16,384 ratio-1 pages, the only widths timed).
+DECODE_INDEX_REGIONS = RegionTable(
+    name="dsv41-decode-indexer",
+    switch=DECODE_INDEX_ENV,
+    rows=(
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            "kvp1",
+            heads=_HEADS,
+            rows=Span(276, 570),
+            context=Span(1048576, 1048576),
+            evidence=(
+                "r2-kref Decode indexer, r2c-kdecide 1.1 (a step of 3 dense + 1 "
+                "source + 4 consumer calls at the served contexts): p10 276 rows "
+                "1,594.5 -> 1,554.2 us, 0.975 [0.962, 0.992]; p50 444 rows "
+                "2,438.0 -> 2,127.2 us, 0.873 [0.865, 0.877]; p90 516 rows "
+                "3,055.3 -> 2,419.1 us, 0.792 [0.780, 0.798]; served graphs "
+                "replay 426 / 492 / 570 rows"
+            ),
+        ),
+    ),
+)
+# The forcing switch, read once: a captured graph and its replays agree.
+DECODE_FORCED = read_force_switch(DECODE_INDEX_ENV)
+
+
 @dataclass(frozen=True)
 class IndexScope:
     """A server's part of the region keys: ``base`` holds its platform, model,
-    layout (``kvp<N>``, its KV parallelism) and attention heads a rank;
+    layout (``kvp<N>``, its KV parallelism), attention heads a rank and, as
+    its context, the tokens its decode tables hold;
     ``ratios`` the compression ratio of each layer kind's tables
     ((kind, ratio) pairs; a kind without one has no key)."""
 
@@ -231,19 +267,39 @@ def prefill_port(kind: str, rows: int, keys: int) -> bool:
     return PREFILL_INDEX_REGIONS.resolve(key, PREFILL_FORCED) == PORT
 
 
-def index_route_auto() -> bool:
-    """Whether TOKENSPEED_DSV41_INDEX_ROUTE is auto (decode and verify
-    calls); unset, ``off``, ``0`` or empty: no."""
-    value = os.environ.get(INDEX_ROUTE_ENV, "off")
-    if value not in ("off", "auto", "0", ""):
-        raise ValueError(f"{INDEX_ROUTE_ENV} must be 'auto' or 'off', got {value!r}")
-    return value == "auto"
+def decode_key(kind: str, rows: int, keys: int) -> RegionKey | None:
+    """The region key of a decode or verify call of ``rows`` launched rows
+    over page tables ``keys`` compressed keys wide: the server's key with the
+    rows and, as its context, the tokens the server's decode tables hold
+    (a narrower table, ``keys`` times the kind's ratio, keys its own: a
+    window packed into per-row tables). None outside a server scope or for a
+    kind without a ratio."""
+    scope = _SCOPE
+    ratio = 0 if scope is None else scope.ratio(kind)
+    if not ratio:
+        return None
+    return replace(
+        scope.base,
+        rows=int(rows),
+        context=min(int(keys) * ratio, scope.base.context),
+    )
+
+
+def decode_port(kind: str, rows: int, keys: int) -> bool:
+    """Whether a decode or verify call runs the port (its kind floors then
+    choose two-level or main's path): ``DECODE_INDEX_REGIONS`` at the call's
+    key under the forcing switch; without a key, only when the switch is
+    ``1``."""
+    key = decode_key(kind, rows, keys)
+    if key is None:
+        return DECODE_FORCED is True
+    return DECODE_INDEX_REGIONS.resolve(key, DECODE_FORCED) == PORT
 
 
 def index_two_level_forced() -> bool:
     """Whether TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 (read per call; any other
     value or unset: no) forces decode and verify calls onto the two-level
-    path wherever it can serve them, ahead of ``index_route_auto``."""
+    path wherever it can serve them, ahead of ``decode_port``."""
     return os.environ.get(INDEX_TWO_LEVEL_ENV, "0") == "1"
 
 
@@ -274,7 +330,8 @@ def layer_kind(candidate_blocks, candidate_topk) -> str:
 
 def decode_two_level(kind: str, rows: int, columns: int, tile_rows: int) -> bool:
     """Whether a decode or verify call of ``rows`` rows (6 a request) over
-    page tables ``columns`` keys wide takes the two-level path; ``tile_rows``
+    page tables ``columns`` keys wide takes the two-level path where the port
+    runs (``decode_port``); ``tile_rows``
     is the one-level path's logits tile (``tiled_index_logit_rows(columns)``).
 
     - consumer: from CONSUMER_MIN_ROWS rows;

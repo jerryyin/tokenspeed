@@ -56,24 +56,40 @@ def is_deepseek_v41_config(hf_config) -> bool:
 
 
 # The gfx950 indexer's region tables (indexer_route.PREFILL_INDEX_REGIONS for
-# prefill windows) key each index call on its server: the platform, the model,
-# the KV-parallel layout (here) and the attention heads a rank (the backend's
-# _index_scope). The ranges are the tables' alone.
+# prefill windows, DECODE_INDEX_REGIONS for decode and verify calls) key each
+# index call on its server: the platform, the model, the KV-parallel layout and
+# the tokens its decode tables hold (here), and the attention heads a rank (the
+# backend's _index_scope). The ranges are the tables' alone.
 V41_INDEX_MODEL = "deepseek_v41"
+# The index groups, whose decode tables a decode call's key reads.
+V41_INDEX_GROUPS = (V41_GLOBAL_R2_GROUP_ID, V41_GLOBAL_R1_GROUP_ID)
 
 
 def v41_index_route_defaults(server_args, context_len: int, max_bs: int):
     """This server's part of the gfx950 indexer's region keys, a
     ``tokenspeed_kernel.regions.RegionKey``: its platform, model
-    ``deepseek_v41`` and layout ``kvp<N>`` (its KV parallelism). A call's
-    key adds its own rows and history (``indexer_route``)."""
+    ``deepseek_v41``, layout ``kvp<N>`` (its KV parallelism) and, as its
+    context, the tokens every decode table of the index groups holds
+    (``v41_table_widths(context_len, 0)`` pages of their page tokens: a
+    --max-model-len rounded up to whole pages). A call's key adds its own
+    rows (and a prefill window its history: ``indexer_route``)."""
     from tokenspeed_kernel.regions import RegionKey, platform_tag
 
-    del context_len, max_bs
+    from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
+        V41_GROUP_GEOMETRY,
+    )
+
+    del max_bs
+    widths = v41_table_widths(context_len, 0)
+    tokens = min(
+        widths[gid] * V41_GROUP_GEOMETRY[gid][0] * V41_GROUP_GEOMETRY[gid][1]
+        for gid in V41_INDEX_GROUPS
+    )
     return RegionKey(
         platform=platform_tag(current_platform()),
         model=V41_INDEX_MODEL,
         layout=f"kvp{server_args.mapping.attn.kvp_size}",
+        context=tokens,
     )
 
 

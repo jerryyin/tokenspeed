@@ -530,21 +530,40 @@ def _index_platform(vendor="amd", major=9, minor=5):
 
 def test_index_route_defaults_name_the_server(monkeypatch):
     """The server's part of the gfx950 indexer's region keys: its platform,
-    the model and its KV-parallel layout. The ranges are the region tables'
-    (indexer_route), not the server's: no context or batch decides here."""
+    the model, its KV-parallel layout and the tokens its decode tables hold
+    (8,192 ratio-2 and 16,384 ratio-1 pages: 1,048,576 tokens at the served
+    --max-model-len 1,048,558 with DSpark's 18-token pad). The ranges are the
+    region tables' (indexer_route), not the server's: no batch decides here."""
     from types import SimpleNamespace
 
     from tokenspeed_kernel.regions import RegionKey
 
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+    from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
+        V41_GLOBAL_R1_GROUP_ID,
+        V41_GLOBAL_R2_GROUP_ID,
+        v41_table_widths,
+    )
 
     args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
     monkeypatch.setattr(config, "current_platform", _index_platform)
     served = 1_048_558 + 18
-    for context in (served, 65_536 + 18):
+    widths = v41_table_widths(served, 0)
+    assert (widths[V41_GLOBAL_R2_GROUP_ID], widths[V41_GLOBAL_R1_GROUP_ID]) == (
+        8192,
+        16384,
+    )
+    # the tables' tokens: the context rounded up to whole pages of each group
+    for context, tokens in (
+        (served, 1_048_576),
+        (1_048_513, 1_048_576),
+        (1_048_512, 1_048_512),
+        (1_048_577, 1_048_640),
+        (65_536 + 18, 65_600),
+    ):
         for max_bs in (1, 160, 1280):
             assert config.v41_index_route_defaults(args, context, max_bs) == RegionKey(
-                platform="gfx950", model="deepseek_v41", layout="kvp1"
+                platform="gfx950", model="deepseek_v41", layout="kvp1", context=tokens
             )
     args.mapping.attn.kvp_size = 2
     assert config.v41_index_route_defaults(args, served, 160).layout == "kvp2"
@@ -605,11 +624,12 @@ def test_backend_index_calls_are_the_servers(monkeypatch):
     backend.spec = _flash_index_spec(index_route_defaults=served)
     key, ratios = backend._index_scope()
     assert key == replace(served, heads=64)
-    assert (key.platform, key.model, key.layout, key.rows) == (
+    assert (key.platform, key.model, key.layout, key.rows, key.context) == (
         "gfx950",
         "deepseek_v41",
         "kvp1",
         0,
+        1_048_576,
     )
     assert ratios == ((ir.CONSUMER, 1), (ir.DENSE, 2), (ir.SOURCE, 1))
     assert backend._index_scope() is backend._index_scope()
@@ -713,6 +733,39 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
                 assert not ir.prefill_two_level(
                     ir.CONSUMER, rows, keys(ir.CONSUMER, rows, prefix)
                 )
+
+
+def test_served_dep8_server_takes_the_decode_port(monkeypatch):
+    """A gfx950 DEP8 server at the served --max-model-len (1,048,576-token
+    decode tables) with nothing set runs the decode indexer's port for the
+    graphs of 276-570 rows (46-95 requests) only; at a 65,536-token context,
+    or with TOKENSPEED_DSV41_DECODE_INDEX=0, for none; =1 for every call."""
+    from dataclasses import replace
+
+    ir = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route"
+    )
+    from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
+
+    monkeypatch.setattr(config, "current_platform", _index_platform)
+    args = _served_dep8_server_args()
+    max_bs = args.max_num_seqs // args.mapping.attn.dp_size
+    assert max_bs == 160
+    ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
+    # the served tables with the overlap horizon's extra page
+    pages = {ir.DENSE: 8193, ir.SOURCE: 16385, ir.CONSUMER: 16385}
+    for context, region in ((1_048_558 + args.spec_context_pad, True), (65_554, False)):
+        key = replace(config.v41_index_route_defaults(args, context, max_bs), heads=64)
+        for forced in (None, False, True):
+            monkeypatch.setattr(ir, "DECODE_FORCED", forced)
+            with ir.server_scope(key, ratios):
+                for kind, width in pages.items():
+                    for requests in (1, 45, 46, 71, 82, 95, 96, 127, 160):
+                        rows = requests * 6
+                        want = forced is True or (
+                            forced is None and region and 276 <= rows <= 570
+                        )
+                        assert ir.decode_port(kind, rows, width * 64) == want
 
 
 if __name__ == "__main__":

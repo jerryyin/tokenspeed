@@ -18,12 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""TOKENSPEED_DSV41_INDEX_ROUTE=auto and the prefill indexer's port
-(TOKENSPEED_DSV41_PREFILL_INDEX=1, ``indexer_route.PREFILL_FORCED``).
+"""The decode and prefill indexer's port (TOKENSPEED_DSV41_DECODE_INDEX=1 and
+TOKENSPEED_DSV41_PREFILL_INDEX=1: ``indexer_route.DECODE_FORCED`` and
+``PREFILL_FORCED``).
 
 Without a GPU: the routes are off when unset outside a server's scope
 (a V4.1 server's index calls run inside ``dsv41.index_route_defaults``, where
-the prefill region table decides), the forcing switches take precedence, and
+the region tables decide), the forcing switches take precedence, and
 the routes' decisions over the shapes of the route grids
 (gfx950-dsv41-dep8-indexer-route.json,
 gfx950-dsv41-dep8-prefill-indexer-route.json) equal the tables below, which
@@ -49,7 +50,6 @@ pytest.importorskip("tokenspeed_triton")
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
 
 _ENVS = (
-    "TOKENSPEED_DSV41_INDEX_ROUTE",
     "TOKENSPEED_DSV41_INDEX_TWO_LEVEL",
     "TOKENSPEED_DSV41_TWO_LEVEL_SHORT",
 )
@@ -76,8 +76,9 @@ def _gi():
 def clean_env(monkeypatch):
     for var in _ENVS:
         monkeypatch.delenv(var, raising=False)
-    # the prefill switch is read once, at import: unset here
+    # the forcing switches are read once, at import: unset here
     monkeypatch.setattr(_ir(), "PREFILL_FORCED", None)
+    monkeypatch.setattr(_ir(), "DECODE_FORCED", None)
     return monkeypatch
 
 
@@ -88,7 +89,7 @@ def _dep8_scope():
 
     ir = _ir()
     return ir.server_scope(
-        RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64),
+        RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64, context=1048576),
         ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1)),
     )
 
@@ -113,7 +114,8 @@ def _route(table, kind, topk=512):
 
 def test_switches_default_off(clean_env):
     ir = _ir()
-    assert not ir.index_route_auto() and ir.current_scope() is None
+    assert ir.current_scope() is None
+    assert not ir.decode_port(ir.CONSUMER, 540, 1048576)
     assert not ir.prefill_port(ir.DENSE, 8192, 66688)
     for kind in _PAGES:
         for bs in (1, 22, 90, 160):
@@ -121,9 +123,9 @@ def test_switches_default_off(clean_env):
             assert not _route(table, kind)
         shared = torch.zeros((1, 16384), dtype=torch.int32).expand(8192, -1)
         assert not _route(shared, kind)
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "on")
-    with pytest.raises(ValueError):
-        _ir().index_route_auto()
+    for table in (ir.DECODE_INDEX_REGIONS, ir.PREFILL_INDEX_REGIONS):
+        with pytest.raises(ValueError):
+            table.forced({table.switch: "auto"})
 
 
 def test_unset_switches_follow_the_servers_scope(clean_env):
@@ -138,33 +140,41 @@ def test_unset_switches_follow_the_servers_scope(clean_env):
     short = torch.zeros((1, 1074), dtype=torch.int32).expand(4096, -1)
     assert ir.prefill_two_level(ir.DENSE, 4096, 1074 * 64)
     assert not _route(decode, "consumer") and not _route(window, "dense")
-    key = RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64)
+    key = RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64, context=1048576)
     ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
+    # 100 requests: 600 rows, past the decode table's 570
+    many = torch.zeros((100 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
     with dsv41.index_route_defaults(key, ratios):
         assert ir.current_scope() == ir.IndexScope(key, ratios)
         assert _route(window, "dense") and not _route(short, "dense")
-        # the decode route keeps its own variable
-        assert not _route(decode, "consumer")
+        assert _route(decode, "consumer") and not _route(many, "consumer")
         clean_env.setattr(ir, "PREFILL_FORCED", False)
-        assert not _route(window, "dense")
+        clean_env.setattr(ir, "DECODE_FORCED", False)
+        assert not _route(window, "dense") and not _route(decode, "consumer")
         clean_env.setattr(ir, "PREFILL_FORCED", True)
+        clean_env.setattr(ir, "DECODE_FORCED", True)
         assert _route(window, "dense") and _route(short, "dense")
+        assert _route(decode, "consumer") and _route(many, "consumer")
         clean_env.setattr(ir, "PREFILL_FORCED", None)
+        clean_env.setattr(ir, "DECODE_FORCED", None)
+    # decode tables of another width (a 65,536-token --max-model-len)
+    with dsv41.index_route_defaults(replace(key, context=65600), ratios):
+        assert not _route(decode, "consumer")
     with dsv41.index_route_defaults(None):
         assert ir.current_scope() is None
     with dsv41.index_route_defaults(replace(key, layout="kvp2"), ratios):
-        assert not _route(window, "dense")
+        assert not _route(window, "dense") and not _route(decode, "consumer")
     with dsv41.index_route_defaults(replace(key, heads=32), ratios):
-        assert not _route(window, "dense")
+        assert not _route(window, "dense") and not _route(decode, "consumer")
     # the scope holds only inside the block
     assert ir.current_scope() is None
     assert not _route(decode, "consumer") and not _route(window, "dense")
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    clean_env.setattr(ir, "DECODE_FORCED", True)
     assert _route(decode, "consumer")
 
 
 # Decode batch sizes (requests of 6 rows) each kind takes the two-level path
-# at under TOKENSPEED_DSV41_INDEX_ROUTE=auto, measured at the served tables:
+# at where the port runs (its kind floors), measured at the served tables:
 # dense from 74 requests (444 rows, DENSE_MIN_ROWS) with the two-level path's
 # short rows (the default, TOKENSPEED_DSV41_TWO_LEVEL_SHORT=16384; main's
 # one-level path won at 46 requests, the port at 74 and 86), never without
@@ -178,28 +188,46 @@ _DECODE_TWO_LEVEL = {
 }
 
 
+@pytest.mark.parametrize("source", ["forced", "table"])
 @pytest.mark.parametrize("short", ["", "16384", "8192", "0"])
-def test_decode_route_table(clean_env, short):
+def test_decode_route_table(clean_env, short, source):
+    """Forced, the kind floors decide at every batch; with nothing set in a
+    DEP8 server's scope, only at the decode table's 276-570 rows (46-95
+    requests), main's path elsewhere."""
+    import contextlib
+
     ir = _ir()
     gi = _gi()
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    scope = contextlib.nullcontext()
+    if source == "forced":
+        clean_env.setattr(ir, "DECODE_FORCED", True)
+    else:
+        scope = _dep8_scope()
     clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", short)
     expected = dict(_DECODE_TWO_LEVEL)
     if short not in ("", "16384"):
         expected["dense"] = set()
-    for kind, pages in _PAGES.items():
-        got = set()
-        for bs in _BATCHES:
-            rows = bs * _NEXT_N
-            table = torch.zeros((rows, pages), dtype=torch.int32)
-            routed = _route(table, kind)
-            keys = pages * 64
-            assert routed == ir.decode_two_level(
-                kind, rows, keys, gi.tiled_index_logit_rows(keys)
-            ), (kind, bs)
-            if routed:
-                got.add(bs)
-        assert got == expected[kind], kind
+    if source == "table":
+        expected = {k: v & set(range(46, 96)) for k, v in expected.items()}
+    with scope:
+        for kind, pages in _PAGES.items():
+            got = set()
+            for bs in _BATCHES:
+                rows = bs * _NEXT_N
+                table = torch.zeros((rows, pages), dtype=torch.int32)
+                routed = _route(table, kind)
+                keys = pages * 64
+                assert routed == (
+                    ir.decode_port(kind, rows, keys)
+                    and ir.decode_two_level(
+                        kind, rows, keys, gi.tiled_index_logit_rows(keys)
+                    )
+                ), (kind, bs)
+                if routed:
+                    got.add(bs)
+            assert got == expected[kind], kind
+    if source == "table":
+        return
     # a 64K-token table (1,026 pages at ratio 1): one one-level tile holds
     # every decode size; one request still takes the two-level path there
     for bs in _BATCHES:
@@ -230,7 +258,7 @@ def test_short_keys_switch(clean_env):
 
 
 def test_forcing_switches_take_precedence(clean_env):
-    clean_env.setenv("TOKENSPEED_DSV41_INDEX_ROUTE", "auto")
+    clean_env.setattr(_ir(), "DECODE_FORCED", True)
     clean_env.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
     table = torch.zeros((60, 8192), dtype=torch.int32)
     assert not _route(table, "dense")
@@ -408,15 +436,17 @@ def _inputs(kind, contexts, q_len, table_pages, seed, shared=False):
     return x
 
 
-def _run(x, env, monkeypatch, prefill=False):
-    """The call with ``env`` set and the prefill switch at ``prefill``
-    (``indexer_route.PREFILL_FORCED``; False: main's path)."""
+def _run(x, env, monkeypatch, prefill=False, decode=False):
+    """The call with ``env`` set and the forcing switches at ``prefill`` and
+    ``decode`` (``indexer_route.PREFILL_FORCED``, ``DECODE_FORCED``; False:
+    main's path)."""
     gi = _gi()
     for var in _ENVS:
         monkeypatch.delenv(var, raising=False)
     for var, value in env.items():
         monkeypatch.setenv(var, value)
     monkeypatch.setattr(_ir(), "PREFILL_FORCED", prefill)
+    monkeypatch.setattr(_ir(), "DECODE_FORCED", decode)
     rows = x["page_table"].shape[0]
     cands = x["candidate_topk"]
     out = (
@@ -482,7 +512,7 @@ _DECODE_POINTS = [
 @pytest.mark.parametrize("kind,bs", _DECODE_POINTS)
 @torch.inference_mode()
 def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
-    """Under auto, the routed call equals the one-level path bit for bit at
+    """With the port forced, the routed call equals the one-level path bit for bit at
     contexts from 1k to 1M tokens (short and long rows in one batch)."""
     _gpu()
     calls = _spy(monkeypatch)
@@ -499,7 +529,7 @@ def test_decode_crossovers_match_one_level(kind, bs, monkeypatch):
         contexts[1::3] = [edges[i % len(edges)] for i in range(len(contexts[1::3]))]
     x = _inputs(kind, contexts, _NEXT_N, _PAGES[kind], 9200 + bs)
     before = len(calls)
-    auto = _run(x, {"TOKENSPEED_DSV41_INDEX_ROUTE": "auto"}, monkeypatch)
+    auto = _run(x, {}, monkeypatch, decode=True)
     routed = len(calls) - before
     one = _run(x, {}, monkeypatch)
     assert routed == int(bs in _DECODE_TWO_LEVEL[kind]), (kind, bs)
