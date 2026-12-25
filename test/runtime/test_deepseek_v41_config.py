@@ -518,7 +518,7 @@ def test_real_server_args_prepare_cache_pool_and_backend(runtime_config, overlap
     assert backend.cuda_graph_support.prefill_graph
 
 
-def _platform(vendor="amd", major=9, minor=5):
+def _index_platform(vendor="amd", major=9, minor=5):
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -546,7 +546,7 @@ def test_index_route_defaults_name_the_server(monkeypatch):
     )
 
     args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
-    monkeypatch.setattr(config, "current_platform", _platform)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     served = 1_048_558 + 18
     widths = v41_table_widths(served, 0)
     assert (widths[V41_GLOBAL_R2_GROUP_ID], widths[V41_GLOBAL_R1_GROUP_ID]) == (
@@ -567,7 +567,9 @@ def test_index_route_defaults_name_the_server(monkeypatch):
             )
     args.mapping.attn.kvp_size = 2
     assert config.v41_index_route_defaults(args, served, 160).layout == "kvp2"
-    monkeypatch.setattr(config, "current_platform", lambda: _platform("nvidia", 9, 0))
+    monkeypatch.setattr(
+        config, "current_platform", lambda: _index_platform("nvidia", 9, 0)
+    )
     assert config.v41_index_route_defaults(args, served, 160).platform == "sm90"
     # a config built without generate() keys nothing: main's path
     fields = DeepseekV41AttnConfig.__dataclass_fields__
@@ -615,7 +617,7 @@ def test_backend_index_calls_are_the_servers(monkeypatch):
     )
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
 
-    monkeypatch.setattr(config, "current_platform", _platform)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     args = SimpleNamespace(mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)))
     served = config.v41_index_route_defaults(args, 1_048_558 + 18, 160)
     backend = object.__new__(DeepseekV41AttentionBackend)
@@ -700,7 +702,7 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
     )
     from tokenspeed.runtime.layers.attention.configs import deepseek_v41 as config
 
-    monkeypatch.setattr(config, "current_platform", _platform)
+    monkeypatch.setattr(config, "current_platform", _index_platform)
     args = _served_dep8_server_args()
     assert args.mapping.attn.kvp_size == 1
     key = config.v41_index_route_defaults(args, 1_048_558 + 18, 160)

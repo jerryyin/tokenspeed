@@ -1440,20 +1440,20 @@ def index_query_split_min_rows() -> int:
     return 256 if platform.current_platform().is_cdna4 else 4096
 
 
-def index_route_defaults(key=None, ratios=()):
+def index_route_defaults(key, ratios=None):
     """A context in which index_topk calls are a server's: ``key`` (a
     ``tokenspeed_kernel.regions.RegionKey`` with the server's platform,
     model, KV-parallel layout and attention heads a rank) and ``ratios``
-    ((layer kind, compression ratio) pairs) key the gfx950 indexer's region
-    tables (``indexer_route.server_scope``). Where the AMD kernel package is
-    absent, or ``key`` is None, nothing changes."""
+    ((layer kind, compression ratio) pairs; None: none) key the gfx950
+    indexer's region tables (``indexer_route.server_scope``). Where the AMD
+    kernel package is absent, or ``key`` is None, nothing changes."""
     if key is None:
         return contextlib.nullcontext()
     try:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
     except ImportError:
         return contextlib.nullcontext()
-    return indexer_route.server_scope(key, ratios)
+    return indexer_route.server_scope(key, () if ratios is None else ratios)
 
 
 def index_topk(

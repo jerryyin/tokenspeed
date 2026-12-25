@@ -737,18 +737,18 @@ def outputs() -> dict[str, str]:
 
 ROUTE_SWITCHES = {
     "TOKENSPEED_DSV41_INDEX_ROUTE": "auto",
-    "TOKENSPEED_DSV41_PREFILL_ROUTE": "auto",
     "TOKENSPEED_DSV41_INDEX_TWO_LEVEL": None,
-    "TOKENSPEED_DSV41_PREFILL_TWO_LEVEL": None,
-    "TOKENSPEED_DSV41_PREFILL_SCORER": None,
     "TOKENSPEED_DSV41_TWO_LEVEL_SHORT": None,
 }
 
 
 def route_decisions() -> list[tuple[str, str]]:
     """``(case id, path)`` for each ported area's final case of
-    ``gluon_dsv41_index_topk_gfx950`` with both routes ``auto`` and no forcing
-    switch (``ROUTE_SWITCHES``, restored after): ``two-level`` when this
+    ``gluon_dsv41_index_topk_gfx950`` with the decode route ``auto``, no
+    forcing switch (``ROUTE_SWITCHES``) and the prefill indexer's port forced
+    on (``indexer_route.PREFILL_FORCED`` True: what
+    ``TOKENSPEED_DSV41_PREFILL_INDEX=1`` sets at import), each restored after:
+    ``two-level`` when this
     tree's ``run_dsv41_csa2_index_topk`` route (``_two_level_route``, asked
     with meta tensors of the case's shapes: its page table, a 68-byte index
     cache, candidate blocks) takes the call; otherwise a prefill window's
@@ -768,6 +768,8 @@ def route_decisions() -> list[tuple[str, str]]:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+    saved_prefill = indexer_route.PREFILL_FORCED
+    indexer_route.PREFILL_FORCED = True
     out = []
     try:
         for make in (decode_indexer, prefill_indexer):
@@ -815,6 +817,7 @@ def route_decisions() -> list[tuple[str, str]]:
                     path = "one-level"
                 out.append((case["id"], path))
     finally:
+        indexer_route.PREFILL_FORCED = saved_prefill
         for name, value in saved.items():
             if value is None:
                 os.environ.pop(name, None)
