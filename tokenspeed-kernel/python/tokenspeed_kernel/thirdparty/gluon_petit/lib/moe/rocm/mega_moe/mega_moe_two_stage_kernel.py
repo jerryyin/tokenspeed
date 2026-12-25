@@ -132,7 +132,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # runs in).
         self.kStage2BlockRows = Config.kSortedTokenBlock
         # kInterDim is every layout's width (weights, pool rows, scales);
-        # MegaMoEComputeInterConfig (TOKENSPEED_PETIT_LOGICAL_INTER) computes
+        # MegaMoEComputeInterConfig (a Petit decode mode) computes
         # only its first kComputeInterDim columns: fewer stage-1 tiles a
         # block and stage-2 K steps, the same strides.
         kComputeInterDim = getattr(Config, "kComputeInterDim", self.kInterDim)

@@ -2220,10 +2220,9 @@ def _stage2_tickets(ids: torch.Tensor, profile, ws: int, rank: int) -> dict:
 def test_distributed_petit_decode_variants_bit_exact(profile_name):
     """The decode variants change no output bit.
 
-    TOKENSPEED_PETIT_DIRECT_ROUTES (Stage1 reads the router's ids and weights
-    instead of copies of them) and TOKENSPEED_PETIT_FUSED_QUANT (Stage1's
-    dispatch quantizes the BF16 rows it pushes instead of a separate quantize
-    launch) and the decode modes (PETIT_DECODE_REGIONS, forced on here: stage
+    The decode modes (PETIT_DECODE_REGIONS, forced on here: Stage1 reading
+    the router's ids and weights instead of copies of them and quantizing
+    the BF16 rows it pushes instead of a separate quantize launch; stage
     two's tickets in the stage-1 launch, each behind its own block's stage-1
     tiles, eight-wave stage-1 tiles taking one block by two W2 tiles a
     ticket; the dispatch's producer blocks pushing one row a wave, each row
@@ -2265,17 +2264,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         layers[kind] = layer
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
-    # name: (TOKENSPEED_PETIT_DIRECT_ROUTES, TOKENSPEED_PETIT_FUSED_QUANT row bound,
-    # the decode modes forced on)
-    f12pdli = (True, capacity, True)
+    # name: (the decode modes forced on)
+    f12pdli = (True,)
     variants = {
-        "default": (False, 0, False),
-        "direct_routes": (True, 0, False),
-        "fused_quant": (False, capacity, False),
-        "all": (True, capacity, False),
-        "decode_modes": (False, 0, True),
-        # The served set f12pdli (r5-trace4).
-        "logical_pipelined_fused_p3": f12pdli,
+        "default": (False,),
+        # The served set f12pdli (r5-trace4): the decode modes.
+        "decode_modes": f12pdli,
     }
     # ... and the TOKENSPEED_PETIT_STAGE2_SHARE_W2 row bound (off above): the
     # fused eight-wave tickets of two blocks of one expert sharing W2.
@@ -2306,8 +2300,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
         variants = {n: v for n, v in variants.items() if n == "default" or n in names}
     print(f"[decode-variants] {profile_name} variants {','.join(variants)}")
     initial = (
-        petit._PETIT_DIRECT_ROUTES,
-        petit._PETIT_FUSED_QUANT,
         module.kDecodeModesForced,
         module.kStage2ShareW2MaxTokens,
         module.kWeightPolicyMaxTokens,
@@ -2357,15 +2349,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 workspace = petit._get_workspace(
                     device, layer._moe_backend_state.profile
                 )
-                for name, (
-                    direct,
-                    fused,
-                    decode,
-                    share,
-                    policy,
-                ) in variants.items():
-                    petit._PETIT_DIRECT_ROUTES = direct
-                    petit._PETIT_FUSED_QUANT = fused
+                for name, (decode, share, policy) in variants.items():
                     module.kDecodeModesForced = decode
                     module.kStage2ShareW2MaxTokens = share
                     module.kWeightPolicyMaxTokens = policy
@@ -2486,8 +2470,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                 dist.barrier()
     finally:
         (
-            petit._PETIT_DIRECT_ROUTES,
-            petit._PETIT_FUSED_QUANT,
             module.kDecodeModesForced,
             module.kStage2ShareW2MaxTokens,
             module.kWeightPolicyMaxTokens,

@@ -558,7 +558,9 @@ class MegaMoeConfig:
         """Whether one rank's call of ``num_tokens`` rows runs Petit's
         decode modes (``PETIT_DECODE_REGIONS`` or its forcing switch,
         TOKENSPEED_PETIT_DECODE_MODES): the fused stage two, the pipelined
-        dispatch and the logical intermediate width in the launch."""
+        dispatch and the logical intermediate width in the launch, and a
+        finalized call's router ids, weights and BF16 rows handed to Stage1
+        as they are (tokenspeed_kernel.ops.moe.gluon)."""
         num_tokens = int(num_tokens)
         return num_tokens > 0 and bool(
             ops.mega_moe_decode_modes(

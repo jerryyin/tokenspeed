@@ -652,18 +652,19 @@ def test_apply_keeps_zero_token_rank_in_collective() -> None:
     overlap.assert_called_once_with()
 
 
-@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize("decode_modes", [False, True])
 @pytest.mark.parametrize(
     "ids_dtype,weights_dtype",
     [(torch.int32, torch.float32), (torch.int64, torch.float32)],
 )
-def test_apply_hands_router_routes_to_stage1_when_switched(
-    switch, ids_dtype, weights_dtype
+def test_apply_hands_router_routes_to_stage1_in_decode_modes(
+    decode_modes, ids_dtype, weights_dtype
 ) -> None:
-    """TOKENSPEED_PETIT_DIRECT_ROUTES: a finalized call passes the router's
-    ids and weights to Stage1 itself (no copies into the workspace rows) when
-    they are in Stage1's layout; otherwise, or with the switch off, it copies
-    them as before."""
+    """Petit's decode modes (``MegaMoeConfig.decode_modes``): a finalized
+    call passes the router's ids and weights to Stage1 itself (no copies into
+    the workspace rows) when they are in Stage1's layout; otherwise, or
+    outside the decode modes, it copies them as main does. Rows Stage1 cannot
+    quantize itself (FP32 here) are quantized first."""
     profile = _Profile(
         name="test",
         num_experts=8,
@@ -683,6 +684,7 @@ def test_apply_hands_router_routes_to_stage1_when_switched(
     )
     config = mock.Mock(max_tokens_per_rank=4)
     config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
+    config.decode_modes.return_value = decode_modes
     workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
     layer = SimpleNamespace(
         _moe_backend_state=_GluonPetitState(
@@ -697,16 +699,12 @@ def test_apply_hands_router_routes_to_stage1_when_switched(
     )
     ids = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=ids_dtype)
     weights = torch.tensor([[0.5, 0.5], [0.25, 0.75], [1.0, 0.0]], dtype=weights_dtype)
-    with (
-        mock.patch(
-            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
-        ),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_DIRECT_ROUTES", switch),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_FUSED_QUANT", 0),
+    with mock.patch(
+        "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
     ):
         gluon_petit_mxfp4_megamoe_apply(
             plan={},
-            x=torch.zeros((rows, profile.model_dim), dtype=torch.bfloat16),
+            x=torch.zeros((rows, profile.model_dim), dtype=torch.float32),
             w=layer,
             router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
             topk_weights=weights,
@@ -718,12 +716,14 @@ def test_apply_hands_router_routes_to_stage1_when_switched(
             low_latency=None,
             overlap_fn=None,
         )
+    config.decode_modes.assert_called_once_with(rows)
     config.quantize.assert_called_once()
     assert config.quantize.call_args.kwargs["out"].tokens.data_ptr() == (
         inputs.tokens.data_ptr()
     )
+    assert "input_bf16" not in config.run.call_args.kwargs
     passed = config.run.call_args.kwargs["inputs"]
-    direct = switch and ids_dtype == torch.int32
+    direct = decode_modes and ids_dtype == torch.int32
     assert (passed.expert_ids is ids) == direct
     assert (passed.expert_weights is weights) == direct
     assert passed.tokens.data_ptr() == inputs.tokens.data_ptr()
@@ -758,13 +758,12 @@ def test_direct_route_inputs_take_only_the_layout_stage1_reads() -> None:
     assert _direct_route_inputs(inputs, ids[:, :3], weights) is None
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> None:
-    """TOKENSPEED_PETIT_FUSED_QUANT: a finalized call whose router ids and
-    weights Stage1 can read directly launches no quantize and passes its BF16
-    rows and those tensors to Stage1 (``run(..., input_bf16=True)``), with or
-    without DIRECT_ROUTES; other ids (int64 here) quantize and copy as before."""
+def test_apply_hands_bf16_rows_to_stage1_in_decode_modes(ids_dtype) -> None:
+    """Petit's decode modes: a finalized call whose router ids and weights
+    Stage1 can read directly launches no quantize and passes its BF16 rows
+    and those tensors to Stage1 (``run(..., input_bf16=True)``); other ids
+    (int64 here) quantize and copy as main does."""
     profile = _Profile(
         name="test",
         num_experts=8,
@@ -784,6 +783,7 @@ def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> 
     )
     config = mock.Mock(max_tokens_per_rank=4)
     config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
+    config.decode_modes.return_value = True
     workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
     layer = SimpleNamespace(
         _moe_backend_state=_GluonPetitState(
@@ -799,12 +799,8 @@ def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> 
     x = torch.randn((rows, profile.model_dim)).to(torch.bfloat16)
     ids = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=ids_dtype)
     weights = torch.tensor([[0.5, 0.5], [0.25, 0.75], [1.0, 0.0]])
-    with (
-        mock.patch(
-            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
-        ),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_DIRECT_ROUTES", direct),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._PETIT_FUSED_QUANT", rows),
+    with mock.patch(
+        "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
     ):
         gluon_petit_mxfp4_megamoe_apply(
             plan={},
@@ -833,3 +829,61 @@ def test_apply_hands_bf16_rows_to_stage1_when_fused_quant(direct, ids_dtype) -> 
         assert "input_bf16" not in config.run.call_args.kwargs
         assert passed.tokens.data_ptr() == inputs.tokens.data_ptr()
         assert passed.expert_ids.data_ptr() == inputs.expert_ids.data_ptr()
+
+
+@pytest.mark.parametrize("decode_modes", [False, True])
+def test_startup_compiles_the_decode_modes_inputs_where_they_run(decode_modes) -> None:
+    """Startup warm-up (``_compile_variants``) compiles the workspace's own
+    inputs, and where the decode modes cover any count of this config the two
+    input classes their calls hand Stage1: the router's own ids and weights
+    with the quantized rows, and with the BF16 rows Stage1 quantizes."""
+    from tokenspeed_kernel.ops.moe.gluon import _compile_variants
+
+    profile = _Profile(
+        name="test",
+        num_experts=8,
+        top_k=2,
+        model_dim=64,
+        logical_intermediate=32,
+        inter_dim=32,
+        has_bias=False,
+        activation="silu",
+    )
+    inputs = _import_petit_kernel().MegaMoeInputViews(
+        tokens=torch.zeros((4, 32), dtype=torch.uint8),
+        scales=torch.zeros((4, 2), dtype=torch.uint8),
+        expert_ids=torch.zeros((4, 2), dtype=torch.int32),
+        expert_weights=torch.zeros((4, 2), dtype=torch.float32),
+    )
+    config = mock.Mock(max_tokens_per_rank=4)
+    config.variant_token_counts.return_value = (0, 1, 2)
+    config.decode_modes.side_effect = lambda n: decode_modes and n > 0
+    workspace = SimpleNamespace(
+        config=config, heap=object(), inputs=inputs, variants_compiled=False
+    )
+    state = SimpleNamespace(
+        profile=profile,
+        w13_weight=torch.empty(0),
+        w2_weight=torch.empty(0),
+        w13_scale=torch.empty(0),
+        w2_scale=torch.empty(0),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    _compile_variants(state, workspace)
+    assert workspace.variants_compiled
+    calls = config.compile_variants.call_args_list
+    assert len(calls) == (3 if decode_modes else 1)
+    first = calls[0].kwargs["inputs"]
+    assert first.tokens is inputs.tokens and first.expert_ids is inputs.expert_ids
+    assert "input_bf16" not in calls[0].kwargs
+    if decode_modes:
+        routes, bf16 = calls[1].kwargs, calls[2].kwargs
+        assert routes["inputs"].tokens is inputs.tokens
+        assert routes["inputs"].expert_ids is not inputs.expert_ids
+        assert routes["inputs"].expert_ids.dtype == torch.int32
+        assert "input_bf16" not in routes
+        assert bf16["input_bf16"] is True
+        assert bf16["inputs"].tokens.dtype == torch.bfloat16
+        assert bf16["inputs"].tokens.shape == (4, profile.model_dim)
+        assert bf16["inputs"].scales is None

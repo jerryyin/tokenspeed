@@ -97,7 +97,12 @@ DSV41_FLASH_REPLICATED_SLOTS = 416
 #   Flash: 2,304 of 2,560) compute only that width rounded up to 256
 #   columns (MegaMoEComputeInterConfig: 9 stage-1 tiles a block and 9
 #   stage-2 K steps instead of 10); weights, scales and workspace keep their
-#   padded layout.
+#   padded layout;
+# - direct routes and fused quantization (tokenspeed_kernel.ops.moe.gluon's
+#   finalized calls, through MegaMoeConfig.decode_modes): Stage1 reads the
+#   router's top-k ids and weights as they are, and quantizes the BF16 rows
+#   it pushes itself, so the layer launches neither the two copies nor the
+#   quantize kernel.
 # By default they run in PETIT_DECODE_REGIONS: gfx950 (the only target
 # MegaMoECompute launches on), EP8, DeepSeek V4.1 Flash's Petit geometries
 # (the target's 384 slots, its 416-slot replicated placement, the DSpark

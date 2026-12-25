@@ -93,7 +93,7 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
     Each wave's accumulators, bias, route weight and BF16 conversion are the
     four-wave epilogue's for its 64 columns; only the LDS staging tile is
     512 columns wide and the write-back covers both tiles. Used by the fused
-    stage 1 + stage 2 launch (TOKENSPEED_PETIT_FUSED_STAGE2) of eight-wave
+    stage 1 + stage 2 launch (a Petit decode mode) of eight-wave
     stage-1 tiles.
     """
 

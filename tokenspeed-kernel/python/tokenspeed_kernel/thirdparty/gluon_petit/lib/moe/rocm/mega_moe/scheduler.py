@@ -51,7 +51,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         self.kNumExpertsPerLane = (self.kNumExpertsPerRank + 63) // 64
         assert self.kNumExpertsPerLane <= 2
         # Stage-1 tiles a block: MegaMoEComputeInterConfig's computed columns
-        # (TOKENSPEED_PETIT_LOGICAL_INTER), else every column.
+        # (a Petit decode mode), else every column.
         self.kLinear1Tiles = (
             getattr(Config, "kComputeInterDim", Config.kInterDim)
             // Config.kStage1GroupN
