@@ -43,6 +43,7 @@ from typing import Callable, NamedTuple
 import torch
 from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
@@ -56,7 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
     prefers_gluon_mm_fp8_blockscale_midm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-    DSV41_MXFP8_DEP8_TABLES,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
     supports_gluon_mm_mxfp8_decode_gfx950,
@@ -2709,69 +2709,19 @@ def supports_native_tile(block_m: int, block_n: int) -> bool:
 
 
 # Measured overrides of the UE8M0 large-tile policy (256x256 tiles, split-K
-# from the cost model), keyed by (N, K) with inclusive row ranges. Row counts
-# outside every range keep the derived policy. A tile is any
-# supports_native_tile one; the entries below use 128x256.
-#
-# DeepSeek V4.1 Flash at DEP8 (dense projections whole on every GPU), decode
-# rows 257-1,024 (the served pass pads them to 6 x the DP-padded request
-# count, mostly 513-768). 128-row tiles with K split so a wave stays at most
-# 256 workgroups replace 256x256 tiles, whose 40-60 tiles either underfill
-# the 256 CUs or split K 3-4 ways. Swept on MI355X under HIP graph replay
-# after the benchmark's 256 MiB cache clear (gfx950-dsv41-dep8-dense suite,
-# decode_config / large_tile_config sweep cases); each range is faster than
-# the derived policy at every row measured in it. A range holds only rows mm
-# serves with this kernel: where the decode kernel's buckets cover a shape
-# (decode._DECODE_CONFIGS: wq_a_wkv at 1-1,024 rows, wo_b at 513-768, DSpark
-# context_wkv at 769-1,024) it wins by registry priority, so no entry lists
-# those rows.
+# from the cost model), keyed by (N, K) with inclusive row ranges: DeepSeek
+# V4.1 Flash's DEP8 tiles (dep8_regions.DEP8_NATIVE_CONFIGS), which apply
+# where dep8_regions.DEP8_MXFP8_REGIONS runs its tables at the launch's rows
+# (TOKENSPEED_DSV41_MXFP8_DEP8). Row counts outside every range keep the
+# derived policy. A tile is any supports_native_tile one.
 _NATIVE_TUNED_CONFIGS: dict[
     tuple[int, int], tuple[tuple[int, int, _NativeLaunchConfig], ...]
 ] = {
-    # wq_b: 128-row tiles split the 1.5-wave 256x256 grid above 512 rows;
-    # from 769 rows the 256x256 grid is faster again.
-    (32768, 1280): ((513, 768, _NativeLaunchConfig(128, 256, 1)),),
-    # wo_b (513-768 rows: the decode kernel).
-    (5120, 8192): (
-        (257, 384, _NativeLaunchConfig(128, 256, 4)),
-        (385, 512, _NativeLaunchConfig(128, 256, 3)),
-        (769, 1024, _NativeLaunchConfig(128, 256, 1)),
-    ),
-    # Indexer wq_b. Up to 512 rows the decode kernel serves it.
-    (4096, 1280): ((513, 1024, _NativeLaunchConfig(128, 64, 1)),),
-    # Shared expert gate_up (the DSpark draft's too).
-    (4608, 5120): (
-        (257, 384, _NativeLaunchConfig(128, 256, 4)),
-        (385, 512, _NativeLaunchConfig(128, 256, 3)),
-        (513, 768, _NativeLaunchConfig(128, 256, 2)),
-        (769, 896, _NativeLaunchConfig(128, 128, 1)),
-        (897, 1024, _NativeLaunchConfig(128, 256, 1)),
-    ),
-    # Shared expert down. Up to 512 rows the decode kernel serves it. Above,
-    # 128x256 at every row (SHARED_DOWN_BESIDE_PETIT_RULE, below): faster
-    # alone, the 128x64 and 128x128 tiles are slower beside Gluon Petit.
-    (5120, 2304): ((513, 1024, _NativeLaunchConfig(128, 256, 1)),),
-    # DSpark context_wkv. Up to 512 and at 769-1,024 rows the decode kernel
-    # serves it.
-    (1536, 5120): (
-        (513, 640, _NativeLaunchConfig(128, 64, 2)),
-        (641, 768, _NativeLaunchConfig(128, 256, 5)),
-    ),
-    # Engram wkv: from 641 rows the 256x256 grid is as fast.
-    (25600, 6144): ((513, 640, _NativeLaunchConfig(128, 256, 1)),),
-    # DSpark main_proj.
-    (5120, 15360): (
-        (257, 384, _NativeLaunchConfig(128, 256, 4)),
-        (385, 512, _NativeLaunchConfig(128, 256, 3)),
-    ),
+    shape: tuple(
+        (first, last, _NativeLaunchConfig(*config)) for first, last, config in ranges
+    )
+    for shape, ranges in dep8_regions.DEP8_NATIVE_CONFIGS.items()
 }
-
-# Unless TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 (decode.DSV41_MXFP8_DEP8_TABLES)
-# every entry goes: the derived policy at every row, as on main. The table
-# stays importable as _DSV41_DEP8_NATIVE_TUNED_CONFIGS.
-_DSV41_DEP8_NATIVE_TUNED_CONFIGS = _NATIVE_TUNED_CONFIGS
-if not DSV41_MXFP8_DEP8_TABLES:
-    _NATIVE_TUNED_CONFIGS = {}
 
 
 # SHARED_DOWN_BESIDE_PETIT_RULE: DeepSeek V4.1's shared expert runs on the
@@ -2790,7 +2740,12 @@ SHARED_DOWN_MAX_WORKGROUPS = 128
 
 
 def _native_launch_config(m: int, n: int, k: int) -> _NativeLaunchConfig:
-    for first_m, last_m, config in _NATIVE_TUNED_CONFIGS.get((n, k), ()):
+    ranges = (
+        _NATIVE_TUNED_CONFIGS.get((n, k), ())
+        if dep8_regions.uses_tables(n, k, m)
+        else ()
+    )
+    for first_m, last_m, config in ranges:
         if first_m <= m <= last_m:
             if not supports_native_tile(config.block_m, config.block_n):
                 raise ValueError(

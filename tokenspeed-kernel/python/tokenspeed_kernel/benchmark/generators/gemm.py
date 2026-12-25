@@ -746,13 +746,22 @@ def _mxfp8_config_alias(
     covering M (so the selection takes the decode kernel there);
     ``large_tile_config`` installs a one-row UE8M0 large-tile override at M
     and removes the shape's decode configs above 256 rows (so the selection
-    takes the large-tile kernel there). Benchmark only.
+    takes the large-tile kernel there). Benchmark only. On a tree with the
+    DEP8 region table (``dep8_regions``) its decode buckets of ``(N, K)`` take
+    the same change, and a large-tile override runs with the DEP8 tables
+    forced (``TOKENSPEED_DSV41_MXFP8_DEP8=1``'s ``FORCED``), since its entries
+    apply only where those tables run.
     """
     if forced is None:
         yield
         return
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
+
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
+    except ImportError:  # a tree before the region table
+        dep8_regions = None
 
     name, config = forced
     decode_table = decode._DECODE_CONFIGS
@@ -789,8 +798,28 @@ def _mxfp8_config_alias(
                     {b: c for b, c in preshuffled_table[(N, K)].items() if b <= 256},
                 )
             )
-    with _table_entries(entries):
-        yield
+    dep8_decode = (
+        None if dep8_regions is None else dep8_regions.DEP8_DECODE_CONFIGS.get((N, K))
+    )
+    if dep8_decode is not None:
+        table = dep8_regions.DEP8_DECODE_CONFIGS
+        if name == "decode_config":
+            bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
+            entries.append((table, (N, K), {**dep8_decode, bucket: config}))
+        else:
+            entries.append(
+                (table, (N, K), {b: c for b, c in dep8_decode.items() if b <= 256})
+            )
+    forced_tables = dep8_regions is not None and name != "decode_config"
+    served_forced = dep8_regions.FORCED if forced_tables else None
+    if forced_tables:
+        dep8_regions.FORCED = True
+    try:
+        with _table_entries(entries):
+            yield
+    finally:
+        if forced_tables:
+            dep8_regions.FORCED = served_forced
 
 
 _MXFP8_WEIGHT_PREPARATIONS = ("canonical", "served")

@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     prepare_shuffled_mxfp8_weight_scales,
 )
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     _mxfp8_launch_metadata,
@@ -303,6 +304,8 @@ def test_mxfp8_gemm_descriptor_walk_is_bitwise_the_pointer_walk(
 def test_mxfp8_gemm_descriptor_walk_edges_are_bitwise_the_pointer_walk(
     monkeypatch, m: int, n: int, k: int, splits: int
 ) -> None:
+    # The entry applies where the DEP8 tables run: everywhere under "1".
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     monkeypatch.setitem(
         mxfp8_mm._NATIVE_TUNED_CONFIGS,
         (n, k),
@@ -365,6 +368,8 @@ def test_mxfp8_gemm_quadrant_store_is_bitwise_the_warp_grid_store(
 def test_mxfp8_gemm_quadrant_store_edges_are_bitwise_the_warp_grid_store(
     monkeypatch, m: int, n: int, k: int, splits: int
 ) -> None:
+    # The entry applies where the DEP8 tables run: everywhere under "1".
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
     monkeypatch.setitem(
         mxfp8_mm._NATIVE_TUNED_CONFIGS,
         (n, k),
@@ -497,9 +502,10 @@ def test_mxfp8_gemm_async_scales_accept_row_padding() -> None:
     "m,n,k,selected",
     [
         # wq_a_wkv: the decode kernel serves up to 1,024 rows with the DEP8
-        # tables (its 1,024 bucket; TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1), up
-        # to 512 without (the default, main's), the large tile above.
-        (1024, 1792, 5120, not mxfp8_mm.DSV41_MXFP8_DEP8_TABLES),
+        # tables forced (its 1,024 bucket; TOKENSPEED_DSV41_MXFP8_DEP8=1), up
+        # to 768 by default (the region's 768 bucket), to 512 with "0" (main's),
+        # the large tile above.
+        (1024, 1792, 5120, dep8_regions.FORCED is not True),
         (1025, 1792, 5120, True),
         (8175, 1152, 5120, True),
         (641, 5120, 576, True),

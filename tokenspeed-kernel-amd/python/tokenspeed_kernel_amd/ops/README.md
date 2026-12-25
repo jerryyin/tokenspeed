@@ -910,17 +910,25 @@ arrival counter, and a reduction in split order by the last arrival, so
 results are deterministic and the launch is HIP-graph safe. An XCD remap
 keeps the M tiles that share a weight tile on one XCD's L2.
 
-Switches of the DeepSeek V4.1 DEP8 changes (each read once at import, off by
-default: unset or "0" keeps main's path, "1" turns the change on):
+DeepSeek V4.1 Flash at DEP8 (attention TP 1 at 64 heads) has its own tables
+for both MXFP8 kernels, `mxfp8/dep8_regions.py`: the decode buckets
+`DEP8_DECODE_CONFIGS` (DSpark context_wkv's 512 bucket on a staged
+`128 x 64 x 256` tile, the 768 and 1,024 buckets and the shared expert down's
+512 bucket) and the large-tile ranges `DEP8_NATIVE_CONFIGS` (`128 x 256`,
+`128 x 128` and `128 x 64` tiles at 257-1,024 rows). Its region table
+`DEP8_MXFP8_REGIONS` runs them by default only at the `(N, K)` and launched
+rows they were measured faster in (gfx950; 257-768 rows by shape, the largest
+graph DEP8 C=1,024 replays); every other shape and row keeps main's
+selection, the `256 x 256` tile with the cost model's splits above 256 rows
+(512 with a 512 bucket). `TOKENSPEED_DSV41_MXFP8_DEP8` (read once at import)
+forces them: unset, the region table; "1", every entry at every row; "0",
+main's selection everywhere. `python -m tokenspeed_kernel.regions
+tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions:DEP8_MXFP8_REGIONS`
+lists the rows and their evidence (`--probes`: the keys at their edges).
 
-- `TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1` adds the DeepSeek V4.1 DEP8 tables
-  of both MXFP8 kernels: the decode table's `DSV41_DEP8_DECODE_BUCKETS`
-  entries (DSpark context_wkv's 512 bucket on a staged `128 x 64 x 256`
-  tile, the 768 and 1,024 buckets and the shared expert down's 512 bucket)
-  and the large-tile kernel's `_NATIVE_TUNED_CONFIGS` (`128 x 256`,
-  `128 x 128` and `128 x 64` tiles at 257-1,024 rows). Off, rows above 512
-  (above 256 without a 512 bucket) take the `256 x 256` tile with the cost
-  model's splits, main's selection.
+Switches of the other DeepSeek V4.1 DEP8 changes (each read once at import,
+off by default: unset or "0" keeps main's path, "1" turns the change on):
+
 - `TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1` stages the UE8M0 scales of every
   launch that reads the weight through LDS in row order (no K tail,
   dword-aligned scale rows) through LDS; off, each K tile's scales load into

@@ -189,7 +189,7 @@ POLICY = {"max_regression_relative": 0.05, "max_regression_absolute_us": 1.0}
 # build's 8) and the 256x256 tile's descriptor walk and quadrant stores (T5b).
 PORT_SWITCHES = {
     "dense-gemm": (
-        "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1",
+        "TOKENSPEED_DSV41_MXFP8_DEP8=1",
         "TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1",
         "TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8",
         "TOKENSPEED_MXFP8_DESC_WALK=1",
