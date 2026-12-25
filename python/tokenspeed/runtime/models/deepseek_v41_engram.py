@@ -40,7 +40,8 @@ Integration contract:
   With an Engram group, every process maps all packed row shards and reads its
   own query rows directly. Only the local shard is loaded from the checkpoint.
   On AMD under attention DP the tables are row-sharded over the node's ranks
-  in an Iris heap (EngramIrisShards) and lookups read the owner's rows.
+  in an Iris heap (EngramIrisShards, where ENGRAM_REGIONS or its forcing
+  switch selects it) and lookups read the owner's rows.
   Host tables keep one packed [codes | scales] row per entry in host memory
   and gather through UVA. ``shared`` tables live in host-NUMA cuMem memory,
   which GPUs map with 2 MiB pages rather than a tmpfs file's 4-64 KiB base
@@ -874,23 +875,6 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     )
 
 
-ENGRAM_IRIS_SHARDS_ENV = "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS"
-
-
-def engram_iris_shards_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1`` (off unless set to
-    "1"; read when the model is built) lets a model without
-    ``--engram-host-table`` (and without an Engram group) row-shard its Engram
-    tables over the node in a dedicated Iris heap (``EngramIrisShards``,
-    #4375's piece the DEP8 campaigns served as PR 1). Off, such a model keeps
-    main's layout: every attention-TP rank holds its tables' rows on its GPU
-    (the whole tables at attention TP 1). main's DEP8 recipe passes
-    ``--engram-host-table --engram-host-table-layout sharded``, which takes
-    precedence either way; the switch's on side drops that flag.
-    """
-    return os.environ.get(ENGRAM_IRIS_SHARDS_ENV) == "1"
-
-
 # Where the Engram tables are row-sharded over the node's GPUs in one Iris
 # heap (EngramIrisShards) by default; every other key keeps main's layout
 # (each attention-TP rank holds its tables' rows on its GPU). Read once, when
@@ -901,7 +885,7 @@ def engram_iris_shards_enabled() -> bool:
 # --engram-host-table and an Engram group take precedence either way.
 ENGRAM_REGIONS = RegionTable(
     name="engram_iris_shards",
-    switch=ENGRAM_IRIS_SHARDS_ENV,
+    switch="TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS",
     rows=(
         RegionRow(
             impl="iris_row_shards",

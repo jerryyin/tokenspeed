@@ -2488,16 +2488,6 @@ def test_ascend_two_ranks_read_one_host_engram(tmp_path):
     mp.spawn(_ascend_shared_host_table_worker, args=(tmp_path,), nprocs=2)
 
 
-@pytest.mark.parametrize("value,on", [(None, False), ("0", False), ("1", True)])
-def test_engram_iris_shards_switch_is_opt_in(monkeypatch, value, on):
-    """TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS is off unless set to "1"."""
-    if value is None:
-        monkeypatch.delenv(engram.ENGRAM_IRIS_SHARDS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(engram.ENGRAM_IRIS_SHARDS_ENV, value)
-    assert engram.engram_iris_shards_enabled() is on
-
-
 def _engram_mapping(tp: int, dp: int, head_tp: int | None = None):
     """The attention fields of a Mapping that ENGRAM_REGIONS' key reads."""
     return SimpleNamespace(
