@@ -2655,19 +2655,25 @@ selects the top rows exactly (8 waves a row for a prefill window's rows, whose
 history is long and whose rows fill the GPU; 16 for decode and verify rows;
 `two_level_warps`). Consumer layers score their candidate blocks
 with cand32 and select with the row selector above. Prefill windows can use
-the prefill32 scorer and the two-level selection too. Forcing switches:
+the prefill32 scorer and the two-level selection too.
+
+Prefill windows run this port by default only in the region it was timed
+faster than `main`'s one-level path in, the region table
+`indexer_route.PREFILL_INDEX_REGIONS` (`tokenspeed_kernel.regions`): gfx950,
+DeepSeek V4.1, KV parallelism 1 at 64 attention heads a rank, dense and
+candidate-source windows of 8,192 rows after 24,832-597,760 cached tokens;
+candidate consumers keep `main`'s path. A server's index calls carry their
+keys (`dsv41.index_route_defaults`, `indexer_route.server_scope`); the
+forcing switch `TOKENSPEED_DSV41_PREFILL_INDEX` (read at import) is `1` for
+the port at every window, `0` for `main`'s path at every window. Where the
+port runs, its corners choose the two-level selection
+(`prefill_two_level`) or prefill32 on the one-level path
+(`prefill_scorer32`). Other forcing switches:
 `TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1` (decode and verify),
 `TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1` (prefill windows),
-`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; routes by shape:
-`TOKENSPEED_DSV41_INDEX_ROUTE=auto` and `TOKENSPEED_DSV41_PREFILL_ROUTE=auto`
-(`indexer_route.py`; `off` or `0` is the one-level path). Unset, a route is
-`off` unless the caller's `unset_defaults` says otherwise: with the runtime's
-`V41_INDEX_ROUTE_SERVER_DEFAULT` set, a DeepSeek V4.1 server on gfx950 takes
-the prefill route by default, and the decode route where its grid was measured
-(1M-token decode tables, at most 160 requests a rank;
-`v41_index_route_defaults`). It is not set: the grids were measured against an
-older one-level path, so a server keeps the one-level path unless a variable
-says `auto`. A shape the path cannot serve (other heads, cache rows,
+`TOKENSPEED_DSV41_PREFILL_SCORER=prefill32`; the decode route by shape:
+`TOKENSPEED_DSV41_INDEX_ROUTE=auto` (`off`, `0` or unset is the one-level
+path). A shape the path cannot serve (other heads, cache rows,
 `topk` above 512, scratch beyond the one-level path's peak) keeps the
 one-level path.
 

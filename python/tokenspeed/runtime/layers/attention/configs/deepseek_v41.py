@@ -55,59 +55,26 @@ def is_deepseek_v41_config(hf_config) -> bool:
     ) or ("DeepseekV41ForCausalLM" in (getattr(hf_config, "architectures", None) or ()))
 
 
-# The gfx950 indexer's shape routes (TOKENSPEED_DSV41_INDEX_ROUTE for decode
-# and verify calls, TOKENSPEED_DSV41_PREFILL_ROUTE for prefill windows) were
-# measured no slower than the one-level path at every point of their grids:
-# decode calls of 1-160 requests (6 rows each) over the page tables of a
-# 1M-token context, 8,192 ratio-2 and 16,384 ratio-1 pages, and prefill
-# windows of 1-8,192 rows over histories to 1M tokens. A server whose decode
-# tables are those (a --max-model-len of 1,048,513-1,048,576 tokens with its
-# pad, as served) and whose ranks decode at most 160 requests takes the decode
-# route by default; other tables and batches keep the one-level path unless
-# the variable says auto.
-V41_INDEX_ROUTE_DECODE_PAGES = {
-    V41_GLOBAL_R2_GROUP_ID: 8192,
-    V41_GLOBAL_R1_GROUP_ID: 16384,
-}
-V41_INDEX_ROUTE_MAX_DECODE_REQUESTS = 160
-# Whether a server resolves its unset routes by the rule above. Off: those
-# grids compared the two-level path and the prefill32 scorer with the
-# one-level path of the branch they were measured on, not with this tree's
-# one-level path (the request-grouped scorer, packed windows and block
-# selects), so a server here keeps the one-level path for every call unless
-# TOKENSPEED_DSV41_INDEX_ROUTE=auto / TOKENSPEED_DSV41_PREFILL_ROUTE=auto ask.
-V41_INDEX_ROUTE_SERVER_DEFAULT = False
+# The gfx950 indexer's region tables (indexer_route.PREFILL_INDEX_REGIONS for
+# prefill windows) key each index call on its server: the platform, the model,
+# the KV-parallel layout (here) and the attention heads a rank (the backend's
+# _index_scope). The ranges are the tables' alone.
+V41_INDEX_MODEL = "deepseek_v41"
 
 
-def v41_index_route_defaults(
-    server_args, context_len: int, max_bs: int
-) -> tuple[str, str]:
-    """What unset TOKENSPEED_DSV41_INDEX_ROUTE and TOKENSPEED_DSV41_PREFILL_ROUTE
-    mean for this server's index calls, ``(decode, prefill)``, each ``"auto"``
-    or ``"off"`` (a set variable keeps its own value).
+def v41_index_route_defaults(server_args, context_len: int, max_bs: int):
+    """This server's part of the gfx950 indexer's region keys, a
+    ``tokenspeed_kernel.regions.RegionKey``: its platform, model
+    ``deepseek_v41`` and layout ``kvp<N>`` (its KV parallelism). A call's
+    key adds its own rows and history (``indexer_route``)."""
+    from tokenspeed_kernel.regions import RegionKey, platform_tag
 
-    The routes exist on gfx950 only and are unmeasured with KV parallelism
-    (its windows gather histories per request), so both are ``off`` elsewhere.
-    Prefill windows are routed by their own rows and history, which the
-    prefill grid covers at any context: ``auto``. Decode calls see the
-    capacity-wide tables, so ``auto`` only at the measured tables
-    (``V41_INDEX_ROUTE_DECODE_PAGES``, ``v41_table_widths(context_len, 0)``)
-    and at most ``V41_INDEX_ROUTE_MAX_DECODE_REQUESTS`` requests a rank
-    (``max_bs``). With ``V41_INDEX_ROUTE_SERVER_DEFAULT`` False (this
-    tree's default) both are ``off`` everywhere.
-    """
-    if (
-        not V41_INDEX_ROUTE_SERVER_DEFAULT
-        or not current_platform().is_cdna4
-        or server_args.mapping.attn.kvp_size > 1
-    ):
-        return ("off", "off")
-    widths = v41_table_widths(context_len, 0)
-    decode = (
-        all(widths[gid] == pages for gid, pages in V41_INDEX_ROUTE_DECODE_PAGES.items())
-        and 0 < max_bs <= V41_INDEX_ROUTE_MAX_DECODE_REQUESTS
+    del context_len, max_bs
+    return RegionKey(
+        platform=platform_tag(current_platform()),
+        model=V41_INDEX_MODEL,
+        layout=f"kvp{server_args.mapping.attn.kvp_size}",
     )
-    return ("auto" if decode else "off", "auto")
 
 
 # FP8 attention's forcing switch (FP8_ATTENTION_REGIONS): unset, the table
@@ -169,10 +136,10 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     attention_query_group: tuple[int, ...]
     indexer_query_rank: int
     indexer_query_group: tuple[int, ...]
-    # (decode, prefill): what unset TOKENSPEED_DSV41_INDEX_ROUTE and
-    # TOKENSPEED_DSV41_PREFILL_ROUTE mean for the backend's index calls
-    # (v41_index_route_defaults; generate() resolves the server's).
-    index_route_defaults: tuple[str, str] = ("off", "off")
+    # The server's part of the gfx950 indexer's region keys (a RegionKey:
+    # v41_index_route_defaults; generate() resolves the server's). None, a
+    # config built without generate(): every index call takes main's path.
+    index_route_defaults: object = None
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool) -> AttnConfig:

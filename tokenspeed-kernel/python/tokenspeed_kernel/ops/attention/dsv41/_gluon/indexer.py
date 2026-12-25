@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41 import _inputs
@@ -48,15 +50,15 @@ _QUERY_CHUNK_CAP = 256
 # many rows to run_dsv41_csa2_index_topk_two_level, whatever their shape;
 # TOKENSPEED_DSV41_INDEX_ROUTE=auto only the shapes where it was measured no
 # slower than the one-level path (indexer_route.decode_two_level). Unset, both
-# are off unless the caller's dsv41.index_route_defaults says otherwise (a V4.1
-# server's backend: v41_index_route_defaults).
+# are off.
 _TWO_LEVEL_MAX_ROWS = 4096
 # TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1 routes the shared-table calls (prefill
 # windows, one request's rows; at most V41_INDEXER_MAX_QUERY_CHUNK rows a call)
 # there too: the walk reads each key once for three consecutive rows and the
-# fused select reads block maxima instead of a [rows, history] logits row;
-# TOKENSPEED_DSV41_PREFILL_ROUTE=auto only by shape
-# (indexer_route.prefill_two_level). Unset, as INDEX_ROUTE.
+# fused select reads block maxima instead of a [rows, history] logits row.
+# Otherwise a window takes it where the port runs (indexer_route.prefill_port:
+# the prefill region table and TOKENSPEED_DSV41_PREFILL_INDEX) at the shapes
+# indexer_route.prefill_two_level takes.
 _TWO_LEVEL_PREFILL_MAX_ROWS = 8192
 
 
@@ -79,8 +81,8 @@ def _two_level_route(
       TOKENSPEED_DSV41_INDEX_ROUTE=auto and a shape
       ``indexer_route.decode_two_level`` takes; or one broadcast row (stride
       0: a prefill window) with 1 to _TWO_LEVEL_PREFILL_MAX_ROWS rows and
-      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, or
-      TOKENSPEED_DSV41_PREFILL_ROUTE=auto and a shape
+      TOKENSPEED_DSV41_PREFILL_TWO_LEVEL=1, or the port where it runs
+      (``_prefill_window_port``) and a shape
       ``indexer_route.prefill_two_level`` takes (``candidate_topk`` > 0 marks
       the candidate source);
     - 1 <= topk <= 512 (the fused select's capacity);
@@ -115,7 +117,7 @@ def _two_level_route(
         if not 0 < rows <= _TWO_LEVEL_PREFILL_MAX_ROWS:
             return False
         if not indexer_route.prefill_two_level_forced() and not (
-            indexer_route.prefill_route_auto()
+            indexer_route.prefill_port(kind, rows, keys)
             and indexer_route.prefill_two_level(kind, rows, keys)
         ):
             return False
@@ -155,6 +157,21 @@ def _two_level_route(
         scratch = rows * columns * 4
     return (shared and candidate_blocks is None) or scratch <= tiled_index_logit_bytes(
         rows, columns
+    )
+
+
+def _prefill_window_port(page_table, candidate_blocks, candidate_topk) -> bool:
+    """Whether a gfx950 prefill window (one broadcast page-table row, stride
+    0) runs the port (``indexer_route.prefill_port``): its one-level path then
+    scores with prefill32 at the tiles ``indexer_route.prefill_scorer32``
+    takes."""
+    if page_table.ndim != 2 or page_table.stride(0) != 0 or not page_table.shape[1]:
+        return False
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    kind = indexer_route.layer_kind(candidate_blocks, candidate_topk)
+    return indexer_route.prefill_port(
+        kind, int(page_table.shape[0]), int(page_table.shape[1]) * _PAGE_SIZE
     )
 
 
@@ -739,6 +756,11 @@ def run_dsv41_csa2_index_topk(
             index_metadata,
             slots,
         )
+    if launch_logits is launch_gfx950_logits and _prefill_window_port(
+        page_table, candidate_blocks, candidate_topk
+    ):
+        # The window's one-level path: prefill32 where its tiles take it.
+        launch_logits = functools.partial(launch_gfx950_logits, prefill32=True)
     request_ids = None
     # A host bound on the rows' packed logits, from the metadata (or None).
     visible_total = None
@@ -1094,7 +1116,11 @@ def launch_gfx950_logits(
     request_ids,
     packed=None,
     block_max=None,
+    *,
+    prefill32=False,
 ):
+    """``dsv41_index_logits_gfx950``; ``prefill32``: a prefill window the port
+    serves (``_prefill_window_port``), whose tiles may score with prefill32."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
     )
@@ -1112,6 +1138,7 @@ def launch_gfx950_logits(
         request_ids,
         packed,
         block_max,
+        prefill32=prefill32,
     )
 
 
