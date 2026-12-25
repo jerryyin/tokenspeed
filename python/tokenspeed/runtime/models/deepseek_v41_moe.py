@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -436,51 +435,6 @@ def petit_eplb_route_hash(
     )
 
 
-SHARED_JOIN_MAIN_ENV = "TOKENSPEED_DSV41_SHARED_JOIN_MAIN"
-
-
-def shared_join_main_enabled() -> bool:
-    """Whether ``TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1`` (off unless set to "1";
-    read when a layer is built) forks a Gluon Petit layer's shared expert
-    before the router instead of after it, in every forward, eager and
-    captured: the router's GEMM and top-k are issued on main inside the
-    fork's scope, then the shared expert's branch on the auxiliary stream,
-    then the routed path on main (the placement's routing launch, where a
-    placement routes, then Petit).
-
-    The fork stays, and so does the sum (routed + shared, the same kernels on
-    the same inputs). What changes is where the HIP runtime (7.17's segmented
-    graph executor) replays the graph's two joins. It builds a replay's
-    linear segments from the graph's paths, a node's first successor
-    continuing its path on its hardware queue, and a join belongs to the
-    path that reaches it first. Forked after the router, the top-k's first
-    successor is the shared expert's branch (issued first): the shared
-    expert continues the top-k's queue and reaches the add first, so Petit
-    starts each layer on another queue behind the top-k's completion signal,
-    and the add and the rest of the layer replay back on the shared
-    expert's queue behind the combine's completion signal (the DEP8
-    token-time campaign, round 2: 13.56 us after each ``MegaMoECombine`` in
-    93 % of a decode pass's layer launches). Forked before the router, the
-    fork point's first successor is the router on main: the router, Petit,
-    the combine and the add stay on one queue, and the add waits only on the
-    shared expert's completion signal; the shared expert starts on the other
-    queue while the router runs, still ahead of Petit's persistent launch.
-
-    Measured with the toolkit's ``petit_layer.py`` (``--shared-expert
-    fork-before-router`` against ``fork --router-standin``: DeepSeek V4.1
-    Flash's MXFP8 shared expert and a router stand-in beside 40 Petit calls
-    a graph replay, 451 rows a GPU, EP8 on eight MI355X): Petit followed the
-    router in its graph segment with no gap (14.8 us from the top-k's end on
-    another queue before), the add resumed on the combine's queue 6.4 us
-    after it (11.2 us on the shared expert's queue before), and a call took
-    0.3525 against 0.3731 ms (median of 9 repetitions each, ranges
-    disjoint), every replay's sum equal to one stream's bit for bit.
-
-    Off by default until a served measurement weighs it. Other MoE backends
-    are unchanged."""
-    return os.environ.get(SHARED_JOIN_MAIN_ENV, "0") == "1"
-
-
 def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Tensor:
     """The router's ids clamped into the placement's logical range.
 
@@ -507,10 +461,6 @@ class DeepseekV4MoE(nn.Module):
     replica_dispatch: tuple[ExpertDispatch, int] | None = None
     # Gluon Petit under online EPLB (petit_eplb_route_hash), else None.
     eplb_route_hash: tuple[ExpertDispatch, int, LayerExpertLoad] | None = None
-    # TOKENSPEED_DSV41_SHARED_JOIN_MAIN on a Gluon Petit layer
-    # (shared_join_main_enabled): the shared expert's branch forks before the
-    # router.
-    shared_join_main: bool = False
 
     def __init__(
         self,
@@ -536,8 +486,6 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = moe_backend.is_mega_moe()
         self.use_gluon_petit = moe_backend.is_gluon_petit()
         self.owns_ep_communication = self.use_mega_moe or self.use_gluon_petit
-        if self.use_gluon_petit and shared_join_main_enabled():
-            self.shared_join_main = True
         self.stream_fork = StreamFork(aux_stream)
         placement = get_global_expert_location_metadata()
         self.eplb_routing: tuple[EplbDispatch, ExpertLoadRowMask] | None = None
@@ -1155,17 +1103,7 @@ class DeepseekV4MoE(nn.Module):
             and self.shared_experts is not None
             and not self.experts.overlaps_shared_experts
         )
-        early_fork = self.experts.overlaps_shared_experts
-        # TOKENSPEED_DSV41_SHARED_JOIN_MAIN on a Gluon Petit layer
-        # (shared_join_main_enabled): the router is issued inside the fork's
-        # scope too, before the shared expert's branch, so the fork point's
-        # first successor is the router on main and a HIP graph replays the
-        # router, Petit (behind the placement's routing launch in
-        # _forward_routed_experts) and the add after the join on one queue.
-        route_in_fork = router_fork or (
-            early_fork and getattr(self, "shared_join_main", False)
-        )
-        if not route_in_fork:
+        if not router_fork:
             with nvtx_range("moe_select_experts"):
                 topk_output = self._compute_topk_output(hidden_states, input_ids)
         shared = None
@@ -1176,11 +1114,12 @@ class DeepseekV4MoE(nn.Module):
         # branch has no collective, and it reads nothing the kernel writes; the
         # scope joins it once, before the sum. Other kernels fork under capture
         # only, after the routed experts.
+        early_fork = self.experts.overlaps_shared_experts
         with self.stream_fork.scope(
             enable=early_fork or get_is_capture_mode(),
             fork_in_hip_graph=early_fork or router_fork,
         ) as fork:
-            if route_in_fork:
+            if router_fork:
                 with nvtx_range("moe_select_experts"):
                     topk_output = self._compute_topk_output(hidden_states, input_ids)
             if early_fork:
