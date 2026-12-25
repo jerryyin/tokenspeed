@@ -102,16 +102,21 @@ _MODEL = "deepseek_v41"
 _HEADS = Span(64, 64)
 
 # Prefill windows: the port where Part 2 timed it faster than main's path
-# (r2-kref "Prefill indexer", r2c-kdecide 1.1), keyed by the layer kind (in
-# the layout), the window's rows and the tokens cached before it. A window
-# that only the port's corners would route but no row covers keeps main's
-# path until it is timed.
+# (r2-kref "Prefill indexer", r2c-kdecide 1.1) and where the triage round's
+# edge timings (r3-gputests E1: the port against main, 5 repetitions
+# round-robin on one GPU, port / main of the medians [the repetitions'
+# bounds]) found it faster beyond the repetitions' spread, keyed by the layer
+# kind (in the layout), the window's rows and the tokens cached before it.
+# Rows and contexts between timed windows are covered only where every
+# neighbouring timed window was faster. A window that only the port's corners
+# would route but no row covers keeps main's path until it is timed.
 _PREFILL_EVIDENCE = (
     "r2-kref Prefill indexer, r2c-kdecide 1.1: 8,192-row windows after "
     "24,832 / 67,328 / 133,376 / 238,080 cached tokens (P1) 150,661 -> "
     "75,124 us, 0.499 [0.497, 0.503]; after 597,760 (P3) 159,727 -> 59,120 us, "
     "0.370; screen pidx-a2 x1.0169"
 )
+_E1 = "r3-gputests E1"
 PREFILL_INDEX_REGIONS = RegionTable(
     name="dsv41-prefill-indexer",
     switch=PREFILL_INDEX_ENV,
@@ -122,10 +127,66 @@ PREFILL_INDEX_REGIONS = RegionTable(
             _MODEL,
             f"kvp1/{DENSE}",
             heads=_HEADS,
+            rows=Span(1024, 8192),
+            context=Span(0, 238080),
+            evidence=(
+                f"{_E1} full-csa2, after 0 / 8,192 / 24,832 / 67,328 / 238,080 "
+                "cached: 1,024 rows 0.975 [0.955, 0.997] / 0.912 / 0.652 / "
+                "0.492 / 0.385; 2,048 rows 0.974 [0.949, 0.998] / 0.768 / 0.540 "
+                "/ 0.457 / 0.395; 4,096 rows 0.818 / 0.609 / 0.477 / 0.465 / "
+                "0.357; 8,192 rows after 0 / 8,192 0.728 / 0.563 (every case "
+                "faster; rows and contexts between them interpolated); "
+                + _PREFILL_EVIDENCE
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{DENSE}",
+            heads=_HEADS,
             rows=Span(8192, 8192),
-            context=Span(24832, 597760),
-            evidence=_PREFILL_EVIDENCE
-            + "; full-csa2 at 597,760 cached 30,862 -> 10,395 us",
+            context=Span(0, 800000),
+            evidence=(
+                f"{_E1} full-csa2 8,192 rows after 0 cached 0.728 [0.721, "
+                "0.732], after 8,192 0.563 [0.561, 0.569], after 800,000 0.334 "
+                "[0.328, 0.339] (597,761-799,999 interpolated); "
+                + _PREFILL_EVIDENCE
+                + "; full-csa2 at 597,760 cached 30,862 -> 10,395 us"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{SOURCE}",
+            heads=_HEADS,
+            rows=Span(4096, 8192),
+            context=Span(0, 238080),
+            evidence=(
+                f"{_E1} full-candidates-csa1, 4,096 rows after 0 / 8,192 / "
+                "24,832 / 67,328 / 238,080 cached 0.816 [0.810, 0.818] / 0.599 "
+                "/ 0.551 / 0.421 / 0.362; 8,192 rows after 0 / 8,192 0.703 / "
+                "0.569 (every case faster; rows and contexts between them "
+                "interpolated); " + _PREFILL_EVIDENCE
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{SOURCE}",
+            heads=_HEADS,
+            rows=Span(1024, 4095),
+            context=Span(8192, 238080),
+            evidence=(
+                f"{_E1} full-candidates-csa1 after 8,192 / 24,832 / 67,328 / "
+                "238,080 cached: 1,024 rows 0.803 [0.787, 0.813] / 0.618 / "
+                "0.437 / 0.392; 2,048 rows 0.664 / 0.572 / 0.423 / 0.359; "
+                "4,096 rows faster (the row above); after 0 cached main's: "
+                "1,024 rows 1.002 [0.965, 1.018], 2,048 rows 0.988 [0.958, "
+                "1.010] (unresolved)"
+            ),
         ),
         RegionRow(
             PORT,
@@ -134,9 +195,14 @@ PREFILL_INDEX_REGIONS = RegionTable(
             f"kvp1/{SOURCE}",
             heads=_HEADS,
             rows=Span(8192, 8192),
-            context=Span(24832, 597760),
-            evidence=_PREFILL_EVIDENCE
-            + "; full-candidates-csa1 at 597,760 cached 61,370 -> 21,552 us",
+            context=Span(0, 800000),
+            evidence=(
+                f"{_E1} full-candidates-csa1 8,192 rows after 0 cached 0.703 "
+                "[0.693, 0.705], after 8,192 0.569 [0.560, 0.605], after "
+                "800,000 0.352 [0.347, 0.355] (597,761-799,999 interpolated); "
+                + _PREFILL_EVIDENCE
+                + "; full-candidates-csa1 at 597,760 cached 61,370 -> 21,552 us"
+            ),
         ),
         RegionRow(
             MAIN,

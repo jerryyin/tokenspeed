@@ -692,9 +692,11 @@ def _served_dep8_server_args(**overrides):
 def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
     """A gfx950 DEP8 server (attention TP 1 at 64 heads, KV parallelism 1)
     with nothing set runs the prefill indexer's port inside the rows its
-    table holds only (8,192-row dense and source windows after
-    24,832-597,760 cached tokens); TOKENSPEED_DSV41_PREFILL_INDEX=0 routes
-    nothing, =1 every dense and source window the port's corners accept."""
+    table holds only (dense windows of 1,024-8,192 rows after up to 238,080
+    cached tokens, source windows of 4,096-8,192 rows after up to 238,080 and
+    of 1,024-4,095 after 8,192-238,080, 8,192-row windows of both after up
+    to 800,000); TOKENSPEED_DSV41_PREFILL_INDEX=0 routes nothing, =1 every
+    dense and source window the port's corners accept."""
     from dataclasses import replace
 
     ir = pytest.importorskip(
@@ -713,20 +715,24 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
         ratio = dict(ratios)[kind]
         return -(-((prefix + rows) // ratio) // 64) * 64
 
-    inside = [(8192, p) for p in (24832, 67328, 133376, 238080, 597760)]
-    outside = [(8192, 24704), (8192, 597888), (4096, 133376), (1024, 0), (64, 0)]
+    inside = [(8192, p) for p in (0, 24832, 67328, 133376, 238080, 597760, 800000)]
+    inside += [(4096, 0), (1024, 8192), (2048, 238080), (4096, 133376)]
+    outside = [(8192, 800128), (4096, 238208), (1023, 133376), (512, 0)]
+    outside += [(64, 0)]
+    # source windows of 1,024 / 2,048 rows after 0 cached: unresolved, main's
+    by_kind = {ir.DENSE: ([(1024, 0), (2048, 0)], []), ir.SOURCE: ([], [(1024, 0)])}
     for forced in (None, False, True):
         monkeypatch.setattr(ir, "PREFILL_FORCED", forced)
         with ir.server_scope(key, ratios):
             for kind in (ir.DENSE, ir.SOURCE):
-                for rows, prefix in inside:
+                for rows, prefix in inside + by_kind[kind][0]:
                     assert ir.prefill_port(kind, rows, keys(kind, rows, prefix)) == (
                         forced is not False
                     )
-                for rows, prefix in outside:
+                for rows, prefix in outside + by_kind[kind][1]:
                     assert ir.prefill_port(kind, rows, keys(kind, rows, prefix)) == (
                         forced is True
-                    )
+                    ), (kind, rows, prefix)
             # consumers: main's path whatever the switch (the port's corners
             # never take them)
             for rows, prefix in inside:

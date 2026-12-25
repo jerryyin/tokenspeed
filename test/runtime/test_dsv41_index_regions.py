@@ -62,6 +62,42 @@ RATIOS = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
 # r2-kref's prefill indexer shapes: 8,192-row chunks after these cached tokens
 # (P1's four, P3's one).
 SERVED_PREFIXES = (24832, 67328, 133376, 238080, 597760)
+# The prefill table's port region by layer kind: (rows, cached tokens before
+# the window) spans, inclusive (r2-kref and r3-gputests E1).
+PREFILL_PORT = {
+    ir.DENSE: (((1024, 8192), (0, 238080)), ((8192, 8192), (0, 800000))),
+    ir.SOURCE: (
+        ((4096, 8192), (0, 238080)),
+        ((1024, 4095), (8192, 238080)),
+        ((8192, 8192), (0, 800000)),
+    ),
+}
+# r3-gputests E1's windows (rows, cached tokens before them) where the port was
+# faster beyond its repetitions' spread, by layer kind; at 1,024 and 2,048
+# source rows after 0 cached it was unresolved (main's).
+E1_FASTER = {
+    ir.DENSE: tuple(
+        (rows, prefix)
+        for rows in (1024, 2048, 4096)
+        for prefix in (0, 8192, 24832, 67328, 238080)
+    )
+    + ((8192, 0), (8192, 8192), (8192, 800000)),
+    ir.SOURCE: tuple(
+        (rows, prefix)
+        for rows in (1024, 2048)
+        for prefix in (8192, 24832, 67328, 238080)
+    )
+    + tuple((4096, prefix) for prefix in (0, 8192, 24832, 67328, 238080))
+    + ((8192, 0), (8192, 8192), (8192, 800000)),
+}
+E1_UNRESOLVED = {ir.DENSE: (), ir.SOURCE: ((1024, 0), (2048, 0))}
+
+
+def _in_prefill_port(kind, rows, context):
+    return any(
+        lo <= rows <= hi and clo <= context <= chi
+        for (lo, hi), (clo, chi) in PREFILL_PORT.get(kind, ())
+    )
 
 
 def _keys(kind, rows, prefix):
@@ -109,14 +145,20 @@ def test_prefill_table_rows_and_evidence():
     assert table.forced_impl == ir.PORT
     records = table.records()
     assert [(r["layout"], r["impl"], r["rows"], r["context"]) for r in records] == [
-        ("kvp1/dense", ir.PORT, "8192-8192", "24832-597760"),
-        ("kvp1/source", ir.PORT, "8192-8192", "24832-597760"),
+        ("kvp1/dense", ir.PORT, "1024-8192", "0-238080"),
+        ("kvp1/dense", ir.PORT, "8192-8192", "0-800000"),
+        ("kvp1/source", ir.PORT, "4096-8192", "0-238080"),
+        ("kvp1/source", ir.PORT, "1024-4095", "8192-238080"),
+        ("kvp1/source", ir.PORT, "8192-8192", "0-800000"),
         ("kvp1/consumer", MAIN, "0-", "0-"),
     ]
     for r in records:
         assert r["platform"] == "gfx950" and r["model"] == "deepseek_v41"
         assert r["heads"] == "64-64"
-        assert r["evidence"].startswith("r2-kref")
+        # each port row cites the edge timings behind it, the main row r2-kref
+        assert r["evidence"].startswith(
+            "r3-gputests E1" if r["impl"] == ir.PORT else "r2-kref"
+        )
 
 
 def test_prefill_table_boundary_probes():
@@ -124,23 +166,50 @@ def test_prefill_table_boundary_probes():
     probes = list(table.boundary_probes())
     assert all(table.lookup(k) == impl for k, impl in probes)
     verdict = {(k.platform, k.layout, k.heads, k.rows, k.context): v for k, v in probes}
-    for kind in (ir.DENSE, ir.SOURCE):
+    # every probe's verdict is the port region's
+    for (platform, layout, heads, rows, context), v in verdict.items():
+        kind = layout.partition("/")[2]
+        inside = platform == "gfx950" and heads == 64
+        inside = inside and _in_prefill_port(kind, rows, context)
+        assert v == (ir.PORT if inside else MAIN), (layout, heads, rows, context)
+    # each row's edges inside, one past each outside (where no other row
+    # covers it: the 8,192-row rows continue the wider rows' contexts)
+    edges = {
+        ir.DENSE: (
+            [(1024, 0), (8192, 0), (1024, 238080), (8192, 800000)],
+            [(1023, 0), (8193, 0), (1024, 238081), (8193, 800000), (8192, 800001)],
+        ),
+        ir.SOURCE: (
+            [(4096, 0), (8192, 0), (4096, 238080), (1024, 8192), (4095, 8192)]
+            + [(1024, 238080), (8192, 800000)],
+            [(4095, 0), (8193, 0), (4096, 238081), (1023, 8192), (1024, 8191)]
+            + [(1024, 238081), (8193, 800000), (8192, 800001)],
+        ),
+    }
+    for kind, (inside, outside) in edges.items():
         layout = f"kvp1/{kind}"
-        # both edges inside
-        for context in (24832, 597760):
-            assert verdict[("gfx950", layout, 64, 8192, context)] == ir.PORT
-        # one past each edge outside
-        assert verdict[("gfx950", layout, 64, 8191, 24832)] == MAIN
-        assert verdict[("gfx950", layout, 64, 8193, 24832)] == MAIN
-        assert verdict[("gfx950", layout, 64, 8192, 24831)] == MAIN
-        assert verdict[("gfx950", layout, 64, 8192, 597761)] == MAIN
-        assert verdict[("gfx950", layout, 63, 8192, 24832)] == MAIN
-        assert verdict[("gfx950", layout, 65, 8192, 24832)] == MAIN
-        assert verdict[("not-gfx950", layout, 64, 8192, 24832)] == MAIN
-    # every probe off the two port rows is main's
+        for rows, context in inside:
+            key = replace(DEP8, layout=layout, rows=rows, context=context)
+            assert table.lookup(key) == ir.PORT, key
+        for rows, context in outside:
+            key = replace(DEP8, layout=layout, rows=rows, context=context)
+            assert table.lookup(key) == MAIN, key
+        lo = edges[kind][0][0]
+        assert verdict[("gfx950", layout, 63) + lo] == MAIN
+        assert verdict[("gfx950", layout, 65) + lo] == MAIN
+        assert verdict[("not-gfx950", layout, 64) + lo] == MAIN
+        # between rows: the 8,192-row row past the wider rows' contexts
+        key = replace(DEP8, layout=layout, rows=8191, context=238081)
+        assert table.lookup(key) == MAIN
+        assert table.lookup(replace(key, rows=8192)) == ir.PORT
+    # source windows of 1,024-4,095 rows after fewer than 8,192 cached tokens
+    # (unresolved at 1,024 and 2,048 rows after 0): main's
+    key = replace(DEP8, layout="kvp1/source", rows=2048, context=0)
+    assert table.lookup(key) == MAIN
+    assert table.lookup(replace(key, context=8191)) == MAIN
+    assert table.lookup(replace(key, layout="kvp1/dense")) == ir.PORT
     port = [k for k, v in probes if v == ir.PORT]
     assert {k.layout for k in port} == {"kvp1/dense", "kvp1/source"}
-    assert all(k.rows == 8192 and 24832 <= k.context <= 597760 for k in port)
     # other models and layouts: main
     key = replace(DEP8, layout="kvp1/dense", rows=8192, context=133376)
     assert table.lookup(key) == ir.PORT
@@ -151,7 +220,7 @@ def test_prefill_table_boundary_probes():
 def test_prefill_forcing_switch_three_values(monkeypatch):
     table = ir.PREFILL_INDEX_REGIONS
     inside = replace(DEP8, layout="kvp1/dense", rows=8192, context=133376)
-    outside = replace(inside, rows=4096)
+    outside = replace(inside, rows=512)
     consumer = replace(inside, layout="kvp1/consumer")
     for env, want in (({}, None), ({ir.PREFILL_INDEX_ENV: ""}, None)):
         assert table.forced(env) is want
@@ -221,10 +290,47 @@ def test_served_prefill_windows_take_the_port_with_nothing_set(unforced, kind, p
 
 
 @pytest.mark.parametrize(
-    "rows,prefix",
-    [(8191, 133376), (4096, 133376), (1024, 0), (8192, 24704), (8192, 597888)],
+    "kind,rows,prefix",
+    [
+        (kind, rows, prefix)
+        for kind in (ir.DENSE, ir.SOURCE)
+        for rows, prefix in E1_FASTER[kind]
+    ],
 )
-@pytest.mark.parametrize("kind", [ir.DENSE, ir.SOURCE])
+def test_e1_prefill_windows_take_the_port_with_nothing_set(
+    unforced, kind, rows, prefix
+):
+    """r3-gputests E1's windows where the port was faster run it with the
+    switch unset (the corners then choose its path), main's with =0."""
+    window = _window(kind, rows, prefix)
+    keys = window.shape[1] * 64
+    assert not _route(window, kind)
+    with ir.server_scope(DEP8, RATIOS):
+        key = ir.prefill_key(kind, rows, keys)
+        assert (key.rows, key.context) == (rows, prefix)
+        assert ir.prefill_port(kind, rows, keys)
+        assert _route(window, kind) == ir.prefill_two_level(kind, rows, keys)
+        unforced.setattr(ir, "PREFILL_FORCED", False)
+        assert not ir.prefill_port(kind, rows, keys)
+        assert not _route(window, kind)
+
+
+@pytest.mark.parametrize(
+    "kind,rows,prefix",
+    [
+        (kind, rows, prefix)
+        for kind in (ir.DENSE, ir.SOURCE)
+        for rows, prefix in [
+            (512, 0),
+            (1023, 133376),
+            (4096, 238208),
+            (8192, 800128),
+            (8064, 238208),
+        ]
+        + list(E1_UNRESOLVED[kind])
+        + ([(2048, 4096), (4032, 0)] if kind == ir.SOURCE else [])
+    ],
+)
 def test_prefill_windows_outside_the_region_keep_main(unforced, kind, rows, prefix):
     """Windows the table does not cover take main's path with nothing set,
     and the port's corners under TOKENSPEED_DSV41_PREFILL_INDEX=1."""
