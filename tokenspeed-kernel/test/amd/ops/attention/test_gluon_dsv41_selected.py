@@ -661,6 +661,20 @@ def _amdhsa(asm, field):
 # failure there can be placed on it.
 
 
+def _rope_pairs_close(actual, expected, rope_dim, rtol, atol):
+    """The RoPE tail compared as the (even, odd) pairs it rotates, each pair's
+    error norm held to sqrt(2) * atol + rtol * |pair|."""
+    a = actual[..., -rope_dim:].float()
+    e = expected[..., -rope_dim:].float()
+    err = torch.hypot(a[..., 0::2] - e[..., 0::2], a[..., 1::2] - e[..., 1::2])
+    bound = atol * 2**0.5 + rtol * torch.hypot(e[..., 0::2], e[..., 1::2])
+    bad = err > bound
+    assert not bool(bad.any()), (
+        f"{int(bad.sum())} of {bad.numel()} RoPE pairs outside sqrt(2)*{atol} + "
+        f"{rtol}*|pair|; worst excess {float((err - bound).max())}"
+    )
+
+
 def _launch_default(q, sink, segments, rope=None):
     """main's kernel, the launch over the V4.1 rows."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
