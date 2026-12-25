@@ -34,11 +34,9 @@ from tokenspeed_kernel.ops.moe import (
     ExpertDispatch,
     MaskedGateRouting,
     MegaMoEStagingBuffers,
-    dispatch_topk_ids_eplb,
     dispatch_topk_ids_hashed,
     moe_topk,
     replica_hash_salt,
-    warmup_dispatch_topk_ids_eplb,
 )
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -498,8 +496,8 @@ def _routable_logical_ids(topk_ids: torch.Tensor, num_logical: int) -> torch.Ten
     first replay with load recording on). Clamping keeps every real id and
     gives a filler row an id the gather can read; nothing consumes it.
     Since Petit zeroes a captured call's filler output rows (#5011) such ids
-    are unlikely, not impossible. Online EPLB under Petit clamps the same way
-    before its routing launch, which would map the id to no slot (-1).
+    are unlikely, not impossible. Online EPLB under Petit needs no clamp here:
+    its per-route hash launch (``dispatch_topk_ids_hashed``) clamps the ids.
     """
     return topk_ids.clamp(0, num_logical - 1)
 
@@ -746,15 +744,6 @@ class DeepseekV4MoE(nn.Module):
             else:
                 dispatch, _ = self.eplb_routing
                 warmup(self.experts.plan, self.experts, eplb_dispatch=dispatch)
-        if (
-            not self.use_mega_moe
-            and self.eplb_routing is not None
-            and getattr(self, "eplb_route_hash", None) is None
-        ):
-            # Gluon Petit's online-EPLB routing launch (_forward_routed_experts).
-            warmup_dispatch_topk_ids_eplb(
-                self.eplb_routing[0], self.config.num_experts_per_tok
-            )
 
     def _routing_inputs(
         self,
@@ -862,23 +851,7 @@ class DeepseekV4MoE(nn.Module):
             topk_output = topk_output._replace(topk_ids=ids)
         elif self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
-            record_rows = row_mask.rows(topk_output.topk_ids.shape[0])
-            if not self.use_mega_moe:
-                # Gluon Petit (the other backend check_v41_expert_placement
-                # admits) takes slot ids and stages no routing: one launch maps
-                # the logical ids to the live placement's replicas by
-                # MegaMoE's per-row hash and counts the live routes.
-                ids = dispatch_topk_ids_eplb(
-                    _routable_logical_ids(
-                        topk_output.topk_ids, dispatch.replicas.shape[0]
-                    ),
-                    topk_output.topk_weights,
-                    dispatch,
-                    record_rows,
-                )
-                topk_output = topk_output._replace(topk_ids=ids)
-            else:
-                routing_prepared = dispatch, record_rows
+            routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
         elif (replica := getattr(self, "replica_dispatch", None)) is not None:
             # One launch: the filler rows' clamp and the per-route replica.
             ids = dispatch_topk_ids_hashed(topk_output.topk_ids, *replica)

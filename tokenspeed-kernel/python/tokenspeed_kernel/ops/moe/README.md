@@ -217,14 +217,6 @@ Only the first hidden-dimension tile handles routes. Short sampling windows
 use a device flag, and CUDA graph replay reads the current replica tables
 and row mask at stable addresses.
 
-Gluon Petit takes slot ids and stages no routing of its own, so under online
-EPLB V4.1 calls `dispatch_topk_ids_eplb(topk_ids, topk_weights, dispatch,
-record_rows)` before it: the same kernel's routing-only launch
-(`stage_mega_moe_routing_inputs`) writes the slot ids and counts the
-recorded routes, so the replica choice, the counters and the recording
-window are MegaMoE's. The same arithmetic runs in tensor ops on the host;
-`warmup_dispatch_topk_ids_eplb` compiles the launch's token tiles.
-
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
 reads each expert's first replica and replica count before its PDL wait and

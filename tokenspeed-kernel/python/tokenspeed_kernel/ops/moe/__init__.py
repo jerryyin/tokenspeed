@@ -59,8 +59,6 @@ __all__ = [
     "MegaMoEStagingBuffers",
     "MaskedGateRouting",
     "dispatch_topk_ids",
-    "dispatch_topk_ids_eplb",
-    "warmup_dispatch_topk_ids_eplb",
     "dispatch_topk_ids_hashed",
     "replica_hash_salt",
     "record_expert_load",
@@ -387,116 +385,6 @@ def dispatch_topk_ids(topk_ids: torch.Tensor, dispatch: ExpertDispatch) -> torch
     count = dispatch.num_replicas.long()[logical]
     physical = dispatch.replicas.long()[logical, (rows + ranks) % count]
     return physical.to(topk_ids.dtype)
-
-
-# Online EPLB for a kernel that takes slot ids and stages no routing of its
-# own (Gluon Petit): MegaMoE's routing-only staging launch
-# (``stage_mega_moe_routing_inputs``) maps the logical ids to the live
-# placement's replicas by its per-row hash and counts the recorded routes in
-# the same launch, so the replica choice, the counters and the recording
-# window are the ones MegaMoE serves under ``--enable-eplb``.
-
-_EPLB_ROW_HASH = 2654435769
-# Row counts that select each of the staging launch's token tiles
-# (``_stage_block_m``: 1, 16 and 64 rows).
-_EPLB_WARMUP_ROWS = (1, 64, 512)
-
-
-def _dispatch_topk_ids_eplb_tensor_ops(
-    topk_ids: torch.Tensor, dispatch: EplbDispatch, record_rows: torch.Tensor
-) -> torch.Tensor:
-    num_logical = dispatch.replicas.shape[0]
-    expert = topk_ids.long()
-    # As the staging kernel: negative ids index from the end, others are -1.
-    expert = torch.where(expert < 0, expert + num_logical, expert)
-    valid = (expert >= 0) & (expert < num_logical)
-    expert = expert.clamp(0, num_logical - 1)
-    rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)[:, None]
-    row_hash = ((rows + dispatch.source_rank) * _EPLB_ROW_HASH) & 0xFFFFFFFF
-    column = row_hash % dispatch.num_replicas.long()[expert]
-    ids = dispatch.replicas.long()[expert, column]
-    ids = torch.where(valid, ids, -1)
-    enabled = dispatch.recording_enabled is None or bool(dispatch.recording_enabled)
-    if enabled:
-        counted = valid & record_rows[: topk_ids.shape[0], None] & (ids >= 0)
-        dispatch.physical_load.index_add_(
-            0,
-            ids[counted],
-            torch.ones_like(ids[counted], dtype=dispatch.physical_load.dtype),
-        )
-    return ids.to(topk_ids.dtype)
-
-
-def dispatch_topk_ids_eplb(
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    dispatch: EplbDispatch,
-    record_rows: torch.Tensor,
-    *,
-    tensor_ops: bool = False,
-) -> torch.Tensor:
-    """Map logical top-k ids onto the live EPLB placement and count the routes.
-
-    Row ``t`` of source rank ``r`` takes column
-    ``((t + r) * 2654435769) mod 2**32 mod count`` of each of its experts'
-    replicas, MegaMoE's online-EPLB choice, and the routes of the rows
-    ``record_rows`` marks are added to ``dispatch.physical_load`` at their
-    slots while ``dispatch.recording_enabled`` (if any) is set. Ids outside
-    ``[-num_logical, num_logical)`` map to ``-1`` and are not counted; the
-    caller clamps a padded replay's filler ids into range first. One launch
-    on a GPU (MegaMoE's routing-only staging kernel), graph-capturable: it
-    reads the tables and the gate at replay, so an in-place placement switch
-    reaches captured graphs. The same arithmetic in tensor ops on the host.
-
-    Args:
-        topk_ids: ``[tokens, top_k]`` logical ids, int32 or int64.
-        topk_weights: ``[tokens, top_k]`` route weights. The launch rewrites
-            them (a contiguous copy, if they are not contiguous) in place with
-            their own values, as the staging kernel stores weights beside
-            ids; the tensor ops do not read them.
-        dispatch: The layer's live replica tables, counters and gate, with
-            this rank as ``source_rank``.
-        record_rows: 1-D bool mask of the rows whose routes are counted (the
-            live rows), at least ``tokens`` long, contiguous.
-        tensor_ops: Use the tensor-op form on a GPU too (a reference).
-
-    Returns:
-        ``[tokens, top_k]`` slot ids in ``topk_ids``' dtype.
-    """
-    if topk_ids.ndim != 2 or topk_weights.shape != topk_ids.shape:
-        raise ValueError("topk_ids and topk_weights must be the same [tokens, top_k]")
-    if not topk_ids.is_cuda or tensor_ops:
-        return _dispatch_topk_ids_eplb_tensor_ops(topk_ids, dispatch, record_rows)
-    from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (
-        stage_mega_moe_routing_inputs,
-    )
-
-    # The kernel specializes on its weight and output strides: keep them
-    # [top_k, 1] whatever the batch, so no token count recompiles it.
-    weights = topk_weights.contiguous()
-    ids = torch.empty(topk_ids.shape, dtype=topk_ids.dtype, device=topk_ids.device)
-    stage_mega_moe_routing_inputs(
-        weights, topk_ids, ids, weights, None, (dispatch, record_rows)
-    )
-    return ids
-
-
-def warmup_dispatch_topk_ids_eplb(dispatch: EplbDispatch, top_k: int) -> None:
-    """Compile ``dispatch_topk_ids_eplb``'s launches for every row tile.
-
-    For int32 and int64 ids, at one row count per token tile, with no row
-    recorded: the counters are not touched.
-    """
-    device = dispatch.replicas.device
-    if device.type != "cuda":
-        return
-    rows = max(_EPLB_WARMUP_ROWS)
-    record_rows = torch.zeros(rows, dtype=torch.bool, device=device)
-    for dtype in (torch.int32, torch.int64):
-        ids = torch.zeros((rows, top_k), dtype=dtype, device=device)
-        weights = torch.zeros((rows, top_k), dtype=torch.float32, device=device)
-        for count in _EPLB_WARMUP_ROWS:
-            dispatch_topk_ids_eplb(ids[:count], weights[:count], dispatch, record_rows)
 
 
 # All-to-all EP (Gluon Petit) routes each rank's own rows, so the replica

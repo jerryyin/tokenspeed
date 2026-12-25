@@ -341,112 +341,6 @@ def _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank=0, windowed=False)
 _REPLICATED = torch.tensor([[0, 1, 0, 2, 1, 3]])
 
 
-@pytest.mark.parametrize(
-    "physical_to_logical", [_REPLICATED, torch.tensor([[2, 3, 0, 1]])]
-)
-@pytest.mark.parametrize("ep_rank", [0, 1])
-def test_v41_petit_eplb_routes_by_the_row_hash_and_counts_once(
-    monkeypatch, physical_to_logical, ep_rank
-):
-    """Verify Petit under online EPLB gets MegaMoE's replica choice, counted.
-
-    Petit has no routing stage of its own, so the layer maps the router's
-    logical ids to the live placement's slots before Petit, with MegaMoE's
-    per-row hash offset by the source rank, and counts each route once at
-    its slot; Petit is called with the slot ids and no ``routing_prepared``.
-    A permutation (R = 0) has one replica per expert: the hash picks it.
-    """
-    moe, placed = _petit_eplb_moe(monkeypatch, physical_to_logical, ep_rank)
-    rows = 16
-    moe.forward_normal(torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows)
-
-    ((experts_kwargs),) = moe.experts.calls
-    topk = experts_kwargs["topk_output"]
-    assert experts_kwargs["routing_prepared"] is None
-    logical = torch.arange(rows * 2).view(rows, 2) % 4
-    slots = topk.topk_ids.long()
-    assert topk.topk_ids.dtype == torch.int32
-    assert torch.equal(physical_to_logical[0][slots], logical)
-    assert torch.equal(slots, _row_hash_slots(physical_to_logical, logical, ep_rank))
-    if physical_to_logical.shape[1] == 6:
-        # With two replicas the column is the parity of t + r (the multiplier
-        # is odd); the fake router sends logical 0 from even rows only, so
-        # this rank's routes of it land on one replica and the next rank's on
-        # the other.
-        held = {0: 0, 1: 2}[ep_rank]
-        assert set(slots[logical == 0].tolist()) == {held}
-    assert torch.equal(topk.topk_weights, torch.full((rows, 2), 0.5))
-    assert torch.equal(
-        placed.physical_load[0],
-        torch.bincount(slots.flatten(), minlength=physical_to_logical.shape[1]),
-    )
-
-
-def test_v41_petit_eplb_counts_live_rows_only_and_clamps_filler_ids(monkeypatch):
-    """Verify filler rows reach Petit with a real slot but are not counted.
-
-    A padded replay's filler rows are not routes (``ExpertLoadRowMask``), and
-    a non-finite filler row's router may still write ``n_routed_experts`` as
-    its ids; the clamp before the routing launch gives it a slot Petit can
-    hold (Petit dispatches only the live rows).
-    """
-    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED)
-    rows = 4
-
-    def router(router_logits, top_k, *args, **kwargs):
-        ids = torch.arange(rows * top_k).view(rows, top_k) % 4
-        ids[1:] = 4  # n_routed_experts: out of range
-        return torch.full((rows, top_k), 0.5), ids.to(torch.int32)
-
-    monkeypatch.setattr(v4, "moe_topk", router)
-    with placed.load_rows.local_replay(rows, 1):
-        moe.forward_normal(
-            torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows
-        )
-    ((experts_kwargs),) = moe.experts.calls
-    slots = experts_kwargs["topk_output"].topk_ids.long()
-    # Row 0 routes logical (0, 1) to slots (0, 1); the filler rows' clamped
-    # id 3 has one slot, 5.
-    assert slots.tolist() == [[0, 1], [5, 5], [5, 5], [5, 5]]
-    assert placed.physical_load[0].tolist() == [1, 1, 0, 0, 0, 0]
-
-
-def test_v41_petit_eplb_counts_only_inside_the_recording_window(monkeypatch):
-    """Verify the device gate of a short window (W < N) gates Petit's counts."""
-    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED, windowed=True)
-    gate = placed.load_rows.recording_enabled
-    assert gate is not None
-    rows = 2
-    x = torch.randn(rows, 256, dtype=torch.bfloat16)
-    gate.fill_(False)
-    moe.forward_normal(x, None, rows, rows)
-    assert int(placed.physical_load.sum()) == 0
-    gate.fill_(True)
-    moe.forward_normal(x, None, rows, rows)
-    assert int(placed.physical_load[0].sum()) == rows * 2
-
-
-def test_v41_petit_eplb_follows_an_in_place_placement_switch(monkeypatch):
-    """Verify the layer reads the live tables: a switch reaches the next forward.
-
-    The rebalance rewrites the placement's rows in place
-    (``ExpertLocationMetadata.switch_layer``) after moving the slots' bytes;
-    the layer built at the first placement must route by the second without
-    being rebuilt, as a captured graph replays it.
-    """
-    moe, placed = _petit_eplb_moe(monkeypatch, _REPLICATED)
-    new_map = torch.tensor([[3, 0, 1, 0, 2, 1]])
-    prepared = placed.prepare_layers((0,), new_map)
-    placed.switch_layer(prepared, 0)
-    rows = 8
-    moe.forward_normal(torch.randn(rows, 256, dtype=torch.bfloat16), None, rows, rows)
-    ((experts_kwargs),) = moe.experts.calls
-    slots = experts_kwargs["topk_output"].topk_ids.long()
-    logical = torch.arange(rows * 2).view(rows, 2) % 4
-    assert torch.equal(new_map[0][slots], logical)
-    assert torch.equal(slots, _row_hash_slots(new_map, logical, 0))
-
-
 def _petit_eplb_route_hash_moe(
     monkeypatch, physical_to_logical, ep_rank=0, windowed=False, layer_index=0
 ):
@@ -455,11 +349,6 @@ def _petit_eplb_route_hash_moe(
     moe.eplb_route_hash = v4.petit_eplb_route_hash(
         *moe.eplb_routing, layer_index=layer_index
     )
-
-    def per_row(*args, **kwargs):
-        raise AssertionError("the per-row routing launch ran")
-
-    monkeypatch.setattr(v4, "dispatch_topk_ids_eplb", per_row)
     return moe, placed
 
 
@@ -701,23 +590,6 @@ def test_v41_petit_eplb_route_hash_counts_a_dspark_draft_apart(monkeypatch):
     assert torch.equal(
         target_placed.physical_load[0], torch.bincount(slots.flatten(), minlength=6)
     )
-
-
-@pytest.mark.parametrize("route_hash", [False, True])
-def test_v41_petit_eplb_warms_the_per_row_launch_only_when_it_routes(
-    monkeypatch, route_hash
-):
-    """The per-row routing launch is warmed only for a layer that routes by
-    it; a layer with the per-route hash never runs it, so it is not compiled
-    at startup."""
-    builder = _petit_eplb_route_hash_moe if route_hash else _petit_eplb_moe
-    moe, _ = builder(monkeypatch, _REPLICATED)
-    warmed = []
-    monkeypatch.setattr(
-        v4, "warmup_dispatch_topk_ids_eplb", lambda *a: warmed.append(a)
-    )
-    moe.warmup()
-    assert len(warmed) == (0 if route_hash else 1)
 
 
 def test_v41_petit_routes_a_permutation_through_the_static_map_only(monkeypatch):
