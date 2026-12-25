@@ -105,6 +105,14 @@ from tokenspeed_kernel.ops.metadata.ngram import (
     engram_hash_reciprocals,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.regions import (
+    MAIN,
+    RegionKey,
+    RegionRow,
+    RegionTable,
+    Span,
+    platform_tag,
+)
 from torch import nn
 
 from tokenspeed.runtime.distributed import Mapping
@@ -883,6 +891,58 @@ def engram_iris_shards_enabled() -> bool:
     return os.environ.get(ENGRAM_IRIS_SHARDS_ENV) == "1"
 
 
+# Where the Engram tables are row-sharded over the node's GPUs in one Iris
+# heap (EngramIrisShards) by default; every other key keeps main's layout
+# (each attention-TP rank holds its tables' rows on its GPU). Read once, when
+# the model is built (EngramIrisShards.serves). Its forcing switch,
+# TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS: unset, this table; "1", the Iris shards
+# wherever they can run (AMD, attention DP, one Iris heap mapping the world),
+# refused at build elsewhere; "0", main's layout everywhere.
+# --engram-host-table and an Engram group take precedence either way.
+ENGRAM_REGIONS = RegionTable(
+    name="engram_iris_shards",
+    switch=ENGRAM_IRIS_SHARDS_ENV,
+    rows=(
+        RegionRow(
+            impl="iris_row_shards",
+            platform="gfx950",
+            model="deepseek_v41",
+            layout="attn_dp8",
+            heads=Span(64, 64),
+            evidence=(
+                "dsv41-mi355-dep8-rebuild-on-main: the reference configuration "
+                "served the Iris row shards at DEP8 C=1024 (r2c-lease2: r1 "
+                "340,971 / r2 340,613 total tok/s per GPU), and every screen "
+                "of r2c-screens-s1/s2 served them; the campaign's no "
+                "host-memory pinning ruling keeps the tables in GPU memory"
+            ),
+        ),
+    ),
+)
+
+
+def engram_region_layout(mapping: Mapping) -> str:
+    """The Engram table's layout name of a mapping: ``attn_dp<D>`` at
+    attention TP 1 (one rank a DP group, so no KV parallelism), else
+    ``attn_tp<T>_dp<D>``."""
+    tp, dp = mapping.attn.tp_size, mapping.attn.dp_size
+    return f"attn_dp{dp}" if tp == 1 else f"attn_tp{tp}_dp{dp}"
+
+
+def engram_region_key(mapping: Mapping, num_attention_heads: int) -> RegionKey:
+    """The ``ENGRAM_REGIONS`` key of a DeepSeek V4.1 model built under
+    ``mapping``: this platform, the attention layout and the query heads a
+    rank (``num_attention_heads`` over the attention head-TP width, the
+    attention TP size unless heads are sharded wider). Rows and context are
+    not keys: the layout is chosen once, before any call."""
+    return RegionKey(
+        platform=platform_tag(current_platform()),
+        model="deepseek_v41",
+        layout=engram_region_layout(mapping),
+        heads=num_attention_heads // mapping.attn.head_tp_size,
+    )
+
+
 class EngramIrisShards:
     """Row shards of every Engram table over the node's ranks in one Iris heap.
 
@@ -917,18 +977,30 @@ class EngramIrisShards:
         )
 
     @staticmethod
-    def serves(mapping: Mapping) -> bool:
-        """Whether the tables shard this way: under
-        ``TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1`` on AMD under attention DP,
-        where every DP rank would otherwise hold whole tables, when one Iris
-        heap maps the world."""
-        return (
-            engram_iris_shards_enabled()
-            and current_platform().is_amd
+    def serves(mapping: Mapping, num_attention_heads: int) -> bool:
+        """Whether the tables shard this way: where ``ENGRAM_REGIONS`` (or
+        its forcing switch, read now, at model build) selects the Iris row
+        shards and they can run: on AMD under attention DP, where every DP
+        rank would otherwise hold whole tables, when one Iris heap maps the
+        world. Inside the region with the switch unset a model that cannot
+        run them keeps main's layout; forced on (``1``) it is refused."""
+        forced = ENGRAM_REGIONS.forced()
+        key = engram_region_key(mapping, num_attention_heads)
+        if ENGRAM_REGIONS.resolve(key, forced) == MAIN:
+            return False
+        runs = (
+            current_platform().is_amd
             and mapping.attn.has_dp
             and torch.distributed.is_initialized()
             and bool(iris_maps_world())
         )
+        if not runs and forced:
+            raise RuntimeError(
+                f"{ENGRAM_REGIONS.switch}=1 needs the Engram tables' Iris row "
+                "shards, which run only on AMD under attention DP with one "
+                f"Iris heap mapping the world; {key} has none"
+            )
+        return runs
 
     def publish_loaded(self) -> None:
         """Make every rank's loaded and canonicalized rows visible to peers."""

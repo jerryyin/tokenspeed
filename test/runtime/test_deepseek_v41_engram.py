@@ -2498,21 +2498,125 @@ def test_engram_iris_shards_switch_is_opt_in(monkeypatch, value, on):
     assert engram.engram_iris_shards_enabled() is on
 
 
-@pytest.mark.parametrize("switch", [None, "1"])
-def test_engram_iris_shards_serve_only_under_the_switch(monkeypatch, switch):
-    """Where the Iris row shards could serve (AMD, attention DP, one Iris
-    heap mapping the world), a model without --engram-host-table takes them
-    only under TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1; off, main's layout."""
-    if switch is None:
-        monkeypatch.delenv(engram.ENGRAM_IRIS_SHARDS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(engram.ENGRAM_IRIS_SHARDS_ENV, switch)
-    monkeypatch.setattr(
-        engram, "current_platform", lambda: SimpleNamespace(is_amd=True)
+def _engram_mapping(tp: int, dp: int, head_tp: int | None = None):
+    """The attention fields of a Mapping that ENGRAM_REGIONS' key reads."""
+    return SimpleNamespace(
+        attn=SimpleNamespace(
+            tp_size=tp, dp_size=dp, head_tp_size=head_tp or tp, has_dp=dp > 1
+        )
     )
-    monkeypatch.setattr(engram, "iris_maps_world", lambda: True, raising=False)
+
+
+def _iris_can_run(monkeypatch, runs: bool = True) -> None:
+    """Stand in for an Iris heap that maps the world (or none)."""
+    monkeypatch.setattr(engram, "iris_maps_world", lambda: runs, raising=False)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=True))
-    assert engram.EngramIrisShards.serves(mapping) is (switch == "1")
-    mapping = SimpleNamespace(attn=SimpleNamespace(has_dp=False))
-    assert not engram.EngramIrisShards.serves(mapping)
+
+
+def _set_engram_switch(monkeypatch, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv(engram.ENGRAM_REGIONS.switch, raising=False)
+    else:
+        monkeypatch.setenv(engram.ENGRAM_REGIONS.switch, value)
+
+
+def test_engram_regions_table_rows_and_probes():
+    """ENGRAM_REGIONS: one row, DeepSeek V4.1 on gfx950 at attention TP 1 and
+    DP 8 with 64 heads a rank, served by every DEP8 reference and screen;
+    its probes reach one past every bounded edge and another platform."""
+    table = engram.ENGRAM_REGIONS
+    assert table.switch == "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS"
+    assert table.implementations == ("iris_row_shards",)
+    assert all(row.evidence for row in table.rows)
+    probes = {
+        (key.platform, key.layout, key.heads): impl
+        for key, impl in table.boundary_probes()
+    }
+    assert probes == {
+        ("gfx950", "attn_dp8", 64): "iris_row_shards",
+        ("gfx950", "attn_dp8", 63): engram.MAIN,
+        ("gfx950", "attn_dp8", 65): engram.MAIN,
+        ("not-gfx950", "attn_dp8", 64): engram.MAIN,
+    }
+
+
+def test_engram_region_key_at_dep8():
+    """A DeepSeek V4.1 model at attention TP 1 / DP 8 (64 heads a rank) on the
+    MI350 platform the CPU tests stand in for is the table's row."""
+    key = engram.engram_region_key(_engram_mapping(1, 8), 64)
+    assert (key.model, key.layout, key.heads) == ("deepseek_v41", "attn_dp8", 64)
+    assert key.platform == engram.platform_tag(engram.current_platform())
+    assert engram.engram_region_key(_engram_mapping(4, 2), 64).layout == "attn_tp4_dp2"
+    assert engram.engram_region_key(_engram_mapping(4, 2), 64).heads == 16
+    assert engram.engram_region_key(_engram_mapping(1, 8, head_tp=8), 64).heads == 8
+
+
+@pytest.mark.parametrize(
+    "switch,tp,dp,expected",
+    [
+        # unset: the table (gfx950, attn_dp8, 64 heads) decides
+        (None, 1, 8, True),
+        (None, 1, 4, False),
+        (None, 4, 2, False),
+        (None, 2, 4, False),
+        # 0: main's layout everywhere
+        ("0", 1, 8, False),
+        ("0", 1, 4, False),
+        # 1: the Iris shards wherever they can run
+        ("1", 1, 8, True),
+        ("1", 1, 4, True),
+        ("1", 4, 2, True),
+    ],
+)
+def test_engram_iris_shards_follow_the_region(monkeypatch, switch, tp, dp, expected):
+    """A model without --engram-host-table takes the Iris row shards by the
+    table, or as TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS forces (read when the
+    model is built); elsewhere it keeps main's layout."""
+    monkeypatch.setattr(engram, "platform_tag", lambda platform=None: "gfx950")
+    _set_engram_switch(monkeypatch, switch)
+    _iris_can_run(monkeypatch)
+    assert engram.EngramIrisShards.serves(_engram_mapping(tp, dp), 64) is expected
+
+
+def test_engram_iris_shards_keep_main_at_every_main_probe(monkeypatch):
+    """The off-region check from the table: at every boundary probe whose
+    verdict is main, a model with Iris able to run keeps main's layout with
+    the switch unset; at the probes inside, it takes the shards."""
+    _set_engram_switch(monkeypatch, None)
+    _iris_can_run(monkeypatch)
+    probes = list(engram.ENGRAM_REGIONS.boundary_probes())
+    assert any(impl == engram.MAIN for _, impl in probes)
+    for key, impl in probes:
+        monkeypatch.setattr(engram, "engram_region_key", lambda m, h, key=key: key)
+        serves = engram.EngramIrisShards.serves(_engram_mapping(1, 8), 64)
+        assert serves is (impl != engram.MAIN), key
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+def test_engram_iris_shards_need_an_iris_world(monkeypatch, switch):
+    """In the region a model that cannot run the shards (no attention DP, or
+    no Iris heap mapping the world) keeps main's layout with the switch
+    unset; forced on it is refused at build."""
+    monkeypatch.setattr(engram, "platform_tag", lambda platform=None: "gfx950")
+    _set_engram_switch(monkeypatch, switch)
+    _iris_can_run(monkeypatch, runs=False)
+    mapping = _engram_mapping(1, 8)
+    if switch is None:
+        assert not engram.EngramIrisShards.serves(mapping, 64)
+    else:
+        with pytest.raises(RuntimeError, match="ENGRAM_IRIS_SHARDS=1"):
+            engram.EngramIrisShards.serves(mapping, 64)
+    _iris_can_run(monkeypatch)
+    no_dp = _engram_mapping(8, 1)
+    if switch is None:
+        assert not engram.EngramIrisShards.serves(no_dp, 64)
+    else:
+        with pytest.raises(RuntimeError):
+            engram.EngramIrisShards.serves(no_dp, 64)
+
+
+@pytest.mark.parametrize("value", ["on", "true", "2", " 1"])
+def test_engram_iris_shards_switch_refuses_other_values(monkeypatch, value):
+    _set_engram_switch(monkeypatch, value)
+    with pytest.raises(ValueError, match="ENGRAM_IRIS_SHARDS"):
+        engram.EngramIrisShards.serves(_engram_mapping(1, 8), 64)

@@ -5381,7 +5381,9 @@ class DeepseekV41Model(nn.Module):
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
             engram_storage = resolve_engram_host_alloc(mapping.attn.tp_size)
-        elif config.engram_layer_ids and EngramIrisShards.serves(mapping):
+        elif config.engram_layer_ids and EngramIrisShards.serves(
+            mapping, config.num_attention_heads
+        ):
             engram_storage = EngramIrisShards(config, device)
         self.engram_host_layout: str | None = (
             engram_storage.layout
