@@ -447,7 +447,7 @@ _SHORT_WINDOWS = [
 def test_two_level_short_rows_window_runs_in_one_tile(start, chunk, ratio, monkeypatch):
     """A prefill window that fits the one-level peak with its rows' token
     logits runs in one tile (one walk), and its short rows select exactly
-    what the block path selects (TOKENSPEED_DSV41_TWO_LEVEL_SHORT=0), bit for
+    what the block path selects (short rows off: ``two_level_short_keys`` 0), bit for
     bit; a window whose table is wider than the short limit (s32768 r2,
     s8192 r1: only the first rows short; s49152 r2, s73728 r1: none) takes no
     token buffer and walks exactly as with short rows off."""
@@ -464,10 +464,11 @@ def test_two_level_short_rows_window_runs_in_one_tile(start, chunk, ratio, monke
         return real(*args, **kwargs)
 
     monkeypatch.setattr(w32, "dsv41_index_walk32_gfx950", counted)
-    monkeypatch.delenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", raising=False)
     short = select(x, "two_level", candidates, monkeypatch)
     assert calls == [chunk], calls
-    monkeypatch.setenv("TOKENSPEED_DSV41_TWO_LEVEL_SHORT", "0")
+    import tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_two_level as m
+
+    monkeypatch.setattr(m, "two_level_short_keys", lambda source=False: 0)
     block = select(x, "two_level", candidates, monkeypatch)
     for i, (a, b) in enumerate(zip(short, block)):
         assert torch.equal(a, b), f"output {i}"
@@ -487,7 +488,7 @@ def test_prefill_two_level_route_needs_the_port(monkeypatch):
     route = lambda t, topk=512: gi._two_level_route(  # noqa: E731
         t, cache, None, topk, None, gi.launch_gfx950_logits
     )
-    monkeypatch.delenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", raising=False)
+    monkeypatch.setattr(indexer_route, "DECODE_FORCED", None)
     monkeypatch.setattr(indexer_route, "PREFILL_FORCED", None)
     assert not route(shared) and not route(paged)
     monkeypatch.setattr(indexer_route, "PREFILL_FORCED", True)
@@ -504,5 +505,6 @@ def test_prefill_two_level_route_needs_the_port(monkeypatch):
     # tiles whose block maxima stay within that peak
     assert route(torch.zeros((1, 2368), dtype=torch.int32).expand(8192, -1))
     monkeypatch.setattr(indexer_route, "PREFILL_FORCED", False)
-    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    monkeypatch.setattr(indexer_route, "DECODE_FORCED", True)
+    monkeypatch.setattr(indexer_route, "decode_two_level", lambda *args: True)
     assert route(paged) and not route(shared)

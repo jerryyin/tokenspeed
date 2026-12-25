@@ -356,9 +356,24 @@ def _adversarial_logits(queries, width, generator, kind):
     return x
 
 
-def _radix(monkeypatch, mode, reg_chunks):
-    monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", mode)
+def _radix(monkeypatch, reg_chunks):
+    """Vectors a lane may hold in registers (0: every row's keys in LDS)."""
     monkeypatch.setattr(gfx950_indexer, "_RADIX_REG_CHUNKS", reg_chunks)
+
+
+def _radix_select(logits, candidates, live_widths, topk, rows, lens, take=None):
+    """The one-read radix select forced at the call (its rule bypassed): the
+    launcher the two-level consumer select takes by that rule."""
+    gfx950_indexer._launch_radix_select(
+        logits,
+        candidates,
+        live_widths,
+        rows,
+        lens,
+        topk,
+        topk if take is None else take,
+        force=True,
+    )
 
 
 _RADIX_WIDTHS = [64, 1000, 4096, 4097, 12288, 16384, 16385, 20480, 36864]
@@ -373,9 +388,8 @@ def test_radix_select_is_the_two_pass_selection(monkeypatch, width, kind, keys):
     """Both one-read radix selects (register and LDS keys) write exactly the
     two-pass select's rows and lengths, and both are the exact rule
     (_exact_select), on adversarial boundaries and live widths."""
-    reg_chunks = 4 if keys == "regs" else 0
-    _radix(monkeypatch, "1", reg_chunks)
-    kernel = gfx950_indexer.radix_select_kernel(64, width)
+    _radix(monkeypatch, 4 if keys == "regs" else 0)
+    kernel = gfx950_indexer.radix_select_kernel(64, width, force=True)
     if keys == "regs" and kernel != "regs":
         pytest.skip("rows this wide keep their keys in LDS")
     assert kernel == keys
@@ -388,10 +402,8 @@ def test_radix_select_is_the_two_pass_selection(monkeypatch, width, kind, keys):
     visible[0], visible[1], visible[2] = width, 0, min(width, 511)
     visible = visible.to(torch.int32)
     for live in (None, visible):
-        rows, lens = _select(launch_select, logits, None, 512, live)
-        _radix(monkeypatch, "0", reg_chunks)
+        rows, lens = _select(_radix_select, logits, None, 512, live)
         old_rows, old_lens = _select(launch_select, logits, None, 512, live)
-        _radix(monkeypatch, "1", reg_chunks)
         ref_rows, ref_lens = _exact_select(logits, None, live, 512)
         assert torch.equal(old_lens, ref_lens) and torch.equal(old_rows, ref_rows)
         assert torch.equal(lens, old_lens)
@@ -406,13 +418,12 @@ def test_radix_select_candidates_and_take(monkeypatch, candidates, kind, keys):
     """Candidate consumers (16,384 candidate columns, ids through their
     blocks, sorted) and the source's block select (take below topk, 2,048
     picks) select as the two-pass select does."""
-    _radix(monkeypatch, "1", 4 if keys == "regs" else 0)
+    _radix(monkeypatch, 4 if keys == "regs" else 0)
     generator = torch.Generator(device=DEVICE).manual_seed(11 + len(kind))
     queries, width = 48, 16384
     logits = _adversarial_logits(queries, width, generator, kind)
     blocks = _candidates(queries, width, candidates == "ordered", generator)
-    rows, lens = _select(launch_select, logits, blocks, 512)
-    _radix(monkeypatch, "0", 4)
+    rows, lens = _select(_radix_select, logits, blocks, 512)
     old_rows, old_lens = _select(launch_select, logits, blocks, 512)
     ref_rows, ref_lens = _exact_select(logits, blocks, None, 512)
     assert torch.equal(old_rows, ref_rows) and torch.equal(old_lens, ref_lens)
@@ -425,11 +436,10 @@ def test_radix_select_candidates_and_take(monkeypatch, candidates, kind, keys):
     )
     visible = visible.to(torch.int32)
     out = {}
-    for mode in ("1", "0"):
-        _radix(monkeypatch, mode, 4 if keys == "regs" else 0)
+    for mode, launch in (("1", _radix_select), ("0", launch_select)):
         r = torch.empty(queries, 2048, dtype=torch.int32, device=DEVICE)
         n = torch.empty(queries, dtype=torch.int32, device=DEVICE)
-        launch_select(logits, None, visible, 2048, r, n, take=1500)
+        launch(logits, None, visible, 2048, r, n, take=1500)
         out[mode] = (r, n)
     ref_rows, ref_lens = _exact_select(logits, None, visible, 2048, take=1500)
     assert torch.equal(out["0"][0], ref_rows) and torch.equal(out["0"][1], ref_lens)
@@ -441,45 +451,39 @@ def test_radix_select_candidates_and_take(monkeypatch, candidates, kind, keys):
 @pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
 def test_radix_select_window_rows(monkeypatch):
     """A prefill window's call: 288+ rows, live widths growing with the row,
-    taken by the radix select when forced (=1; the default keeps the two-pass
-    select there), selects as the two-pass select does."""
-    _radix(monkeypatch, "1", 4)
+    taken by the radix select when forced (the served selects keep the
+    two-pass select there), selects as the two-pass select does."""
+    _radix(monkeypatch, 4)
     generator = torch.Generator(device=DEVICE).manual_seed(12)
     for queries, width in ((288, 12288), (1024, 20480), (512, 36864)):
-        assert gfx950_indexer.radix_select_acts(queries, width)
+        assert gfx950_indexer.radix_select_acts(queries, width, force=True)
+        assert not gfx950_indexer.radix_select_acts(queries, width)
         logits = torch.randn(queries, width, device=DEVICE, generator=generator)
         visible = torch.linspace(width // 2, width, queries, device=DEVICE).to(
             torch.int32
         )
-        rows, lens = _select(launch_select, logits, None, 512, visible)
-        _radix(monkeypatch, "0", 4)
+        rows, lens = _select(_radix_select, logits, None, 512, visible)
         old_rows, old_lens = _select(launch_select, logits, None, 512, visible)
-        _radix(monkeypatch, "1", 4)
         assert torch.equal(lens, old_lens) and torch.equal(rows, old_rows)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
-def test_radix_select_mode_unset_keeps_the_one_level_select(monkeypatch):
-    """TOKENSPEED_DSV41_RADIX_SELECT unset: the one-level path's selects keep
-    the row select ("0"), the two-level path's consumer select takes the rule
-    ("auto"); set, both read its value."""
-    import os
+def test_radix_select_only_in_the_two_level_consumer_select():
+    """The one-read radix select has no switch: the two-level path's consumer
+    select takes it by its rule (288+ candidate rows whose keys fit); the
+    one-level path's selects keep the two-pass select (no radix arm)."""
+    import inspect
 
-    if "TOKENSPEED_DSV41_RADIX_SELECT" not in os.environ:
-        assert gfx950_indexer._RADIX_ENV is None
-        assert gfx950_indexer._RADIX_MODE == "0"
+    for name in ("_RADIX_ENV", "_RADIX_MODE", "radix_select_mode"):
+        assert not hasattr(gfx950_indexer, name)
+    assert gfx950_indexer._RADIX_REG_CHUNKS == 4
     k = gfx950_indexer.radix_select_kernel
-    mode = gfx950_indexer.radix_select_mode
-    monkeypatch.setattr(gfx950_indexer, "_RADIX_REG_CHUNKS", 4)
-    monkeypatch.setattr(gfx950_indexer, "_RADIX_ENV", None)
-    monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", "0")
-    assert mode() == "0" and mode(two_level=True) == "auto"
-    assert k(540, 16384, 512, True) is None
-    assert k(540, 16384, 512, True, mode(two_level=True)) == "regs"
-    for value in ("0", "1", "auto"):
-        monkeypatch.setattr(gfx950_indexer, "_RADIX_ENV", value)
-        monkeypatch.setattr(gfx950_indexer, "_RADIX_MODE", value)
-        assert mode() == mode(two_level=True) == value
+    assert k(540, 16384, 512, True) == "regs" and k(287, 16384, 512, True) is None
+    for fn in (
+        gfx950_indexer.launch_gluon_dsv41_index_topk_select_gfx950,
+        gfx950_indexer._launch_select,
+    ):
+        assert "_launch_radix_select" not in inspect.getsource(fn)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the gfx950 one-read radix select")
@@ -487,22 +491,20 @@ def test_radix_select_route(monkeypatch):
     """Which select an unsplit call takes: by default (auto) the radix select
     for 288+ rows of candidates or more than 512 picks while its keys fit
     (registers to 16,384 columns, LDS to 36,864; with candidates to 32,768,
-    or 28,672 at 2,048 picks), else the two-pass select; =1 for every call
-    whose keys fit."""
+    or 28,672 at 2,048 picks), else the two-pass select; forced (tests) for
+    every call whose keys fit."""
     k = gfx950_indexer.radix_select_kernel
-    _radix(monkeypatch, "auto", 4)
+    _radix(monkeypatch, 4)
     assert k(8192, 12288) is None and k(8192, 36864) is None
     assert k(287, 16384, 512, True) is None and k(288, 16384, 512, True) == "regs"
     assert k(540, 16384, 512, True) == "regs" and k(8192, 8192, 2048) == "regs"
     assert k(8192, 36864, 2048) == "lds" and k(8192, 36865, 2048) is None
     assert k(8192, 36864, 512, True) is None and k(8192, 32768, 512, True) == "lds"
     assert k(8192, 32768, 2048, True) is None and k(8192, 28672, 2048, True) == "lds"
-    _radix(monkeypatch, "1", 4)
-    assert k(288, 12288) == "regs" and k(8192, 16385) == "lds"
-    assert k(8192, 36864) == "lds" and k(8192, 36865) is None
-    _radix(monkeypatch, "1", 4)
-    assert k(1, 64) == "regs"
-    _radix(monkeypatch, "1", 0)
-    assert k(1, 64) == "lds"
-    _radix(monkeypatch, "0", 4)
-    assert k(8192, 12288) is None
+    assert k(288, 12288, force=True) == "regs"
+    assert k(8192, 16385, force=True) == "lds"
+    assert k(8192, 36864, force=True) == "lds"
+    assert k(8192, 36865, force=True) is None
+    assert k(1, 64, force=True) == "regs"
+    _radix(monkeypatch, 0)
+    assert k(1, 64, force=True) == "lds"

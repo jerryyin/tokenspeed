@@ -66,7 +66,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_walk32 import (
     _SCALES,
     _row_order_rank,
     _walk32_query,
-    walk32_fp_fusion,
     walk32_logits,
 )
 
@@ -95,7 +94,7 @@ _ORDER_ROWS = 8192  # most rows ordered longest first (O(rows) a row)
 _ORDER_BLOCK = 16  # rows a row-order workgroup ranks (4 a lane in each of its waves)
 _ORDER_WARPS = 4
 # Rows of at most indexer_route.two_level_short_keys() visible keys select
-# from the walk's token logits (TOKENSPEED_DSV41_TWO_LEVEL_SHORT).
+# from the walk's token logits.
 # Most keys of a short row: two of the select's 8 * _KB-key chunks.
 _SHORT_MAX = 16 * _KB
 assert (
@@ -1383,5 +1382,5 @@ def dsv41_index_two_level_select_gfx950(
         tok_stride=0 if tokens is None else tokens.stride(0),
         SHORT=short,
         num_warps=warps,
-        enable_fp_fusion=walk32_fp_fusion(),
+        enable_fp_fusion=False,
     )

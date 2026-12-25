@@ -37,8 +37,6 @@ per-row scorer and selects exactly.
 
 from __future__ import annotations
 
-import os
-
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
@@ -507,26 +505,13 @@ def _row_order_rank(
     gl.store(order + rank, j, mask=j < rows)
 
 
-def walk32_fp_fusion() -> bool:
-    """Whether the kernels that score keys for the two-level selection (the
-    walk, cand32, the fused select's rescoring) contract the head sum's
-    multiply-adds into FMAs: all of them or none, so a key keeps the same
-    bits in each (TOKENSPEED_WALK32_FMA=1; default off, the per-row
-    scorer's unfused arithmetic)."""
-    return os.environ.get("TOKENSPEED_WALK32_FMA", "0") == "1"
-
-
 def walk32_segments(table_width: int, requests: int) -> int:
     """Segments a request's history is split into: by the page-table capacity
-    (static under graph capture), at most _SEG_TILES pages a segment
-    (TOKENSPEED_WALK32_SEG_TILES overrides it, for tuning). A call of few
+    (static under graph capture), at most _SEG_TILES pages a segment. A call of few
     requests takes more, shorter segments, up to _SEG_GRID segment columns
     over all its requests and at least _SEG_MIN_TILES pages a segment (vLLM's
     kernel_scores sizes its segments the same way), so one request's long
     history is walked by more than one workgroup a CU."""
-    override = os.environ.get("TOKENSPEED_WALK32_SEG_TILES")
-    if override:
-        return max(1, triton.cdiv(int(table_width), int(override)))
     base = max(1, triton.cdiv(int(table_width), _SEG_TILES))
     few = min(
         triton.cdiv(int(table_width), _SEG_MIN_TILES),
@@ -537,14 +522,8 @@ def walk32_segments(table_width: int, requests: int) -> int:
 
 def walk32_rows(next_n: int) -> int:
     """Rows a workgroup scores: _ROWS when it divides ``next_n``, else all of
-    them (one key pass a request); TOKENSPEED_WALK32_ROWS (a divisor of
-    next_n) overrides it, for tuning."""
-    rows = int(os.environ.get("TOKENSPEED_WALK32_ROWS", 0)) or (
-        _ROWS if next_n % _ROWS == 0 else next_n
-    )
-    if next_n % rows:
-        raise ValueError("TOKENSPEED_WALK32_ROWS must divide next_n")
-    return rows
+    them (one key pass a request)."""
+    return _ROWS if next_n % _ROWS == 0 else next_n
 
 
 def dsv41_index_walk32_gfx950(
@@ -637,7 +616,7 @@ def dsv41_index_walk32_gfx950(
         SHORT=short,
         ORDER_BLOCK=_ORDER_BLOCK if order is not None else 0,
         num_warps=_WARPS,
-        enable_fp_fusion=walk32_fp_fusion(),
+        enable_fp_fusion=False,
     )
 
 
@@ -648,95 +627,9 @@ _CAND_SEG_BLOCKS = 128
 
 
 @gluon.jit
-def _cand32_rows(
-    candidates,
-    page_table,
-    row,
-    first_block,
-    cand_stride,
-    table_stride,
-    vis,
-    num_pages,
-    table_width,
-    layout: gl.constexpr,
-):
-    """The tile's 64 keys (8 candidate blocks from ``first_block``) in
-    ``layout`` (a 1-D slice): byte offset of each key's row in the cache, and
-    whether it is live."""
-    keys = gl.arange(0, _TILE, layout=layout)
-    block = gl.load(
-        candidates + row.to(gl.int64) * cand_stride + first_block + keys // 8
-    )
-    logical = block * 8 + keys % 8
-    live = (block >= 0) & (logical < vis)
-    page_col = gl.minimum(gl.maximum(logical // _PAGE, 0), table_width - 1)
-    page = gl.load(
-        page_table + row.to(gl.int64) * table_stride + page_col, mask=live, other=0
-    )
-    live = live & (page >= 0) & (page < num_pages)
-    page = gl.where(live, page, 0).to(gl.int64)
-    return page, logical % _PAGE, live
-
-
-@gluon.jit
-def _cand32_keys(
-    cache,
-    candidates,
-    page_table,
-    row,
-    first_block,
-    cand_stride,
-    table_stride,
-    vis,
-    page_stride_bytes,
-    num_pages,
-    table_width,
-    dot_b_layout: gl.constexpr,
-    b_scale_layout: gl.constexpr,
-):
-    page, slot, live = _cand32_rows(
-        candidates,
-        page_table,
-        row,
-        first_block,
-        cand_stride,
-        table_stride,
-        vis,
-        num_pages,
-        table_width,
-        gl.SliceLayout(0, dot_b_layout),
-    )
-    dims = gl.arange(0, _PACKED, layout=gl.SliceLayout(1, dot_b_layout))[:, None]
-    base = page * page_stride_bytes + slot * _PACKED
-    codes = gl.load(cache + base[None, :] + dims, mask=live[None, :], other=0)
-    page_s, slot_s, live_s = _cand32_rows(
-        candidates,
-        page_table,
-        row,
-        first_block,
-        cand_stride,
-        table_stride,
-        vis,
-        num_pages,
-        table_width,
-        gl.SliceLayout(1, b_scale_layout),
-    )
-    groups = gl.arange(0, _SCALES, layout=gl.SliceLayout(0, b_scale_layout))[None, :]
-    scales = gl.load(
-        cache
-        + (page_s * page_stride_bytes + _PAGE * _PACKED + slot_s * _SCALES)[:, None]
-        + groups,
-        mask=live_s[:, None],
-        other=127,
-    )
-    return codes, scales
-
-
-@gluon.jit
 def _cand32_staged_rows(blk_smem, pg_smem, t, vis, num_pages, layout: gl.constexpr):
     """Tile ``t``'s 64 keys (8 staged candidate blocks) in ``layout``: page,
-    row in page and liveness, from the segment's block ids and pages in LDS
-    (the same values ``_cand32_rows`` loads)."""
+    row in page and liveness, from the segment's block ids and pages in LDS."""
     keys = gl.arange(0, _TILE, layout=layout)
     slot = t * 8 + keys // 8
     block = blk_smem.gather(slot, axis=0)
@@ -809,16 +702,14 @@ def gluon_dsv41_index_cand32_gfx950(
     table_width,
     SEG_BLOCKS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    STAGED: gl.constexpr,
 ):
     """Logits of row ``program_id(0)``'s candidate keys: column 8 b + i is key
     i of candidate block b (``candidates[row, b]``, -1 for none), -inf where it
     maps to no visible key; workgroup s writes blocks [s * SEG_BLOCKS, ...).
 
-    STAGED: the segment's block ids and their pages are loaded once, up
-    front, into LDS, so a tile's key loads wait on LDS instead of two
-    dependent global loads (the candidate ids, then the page-table entries);
-    the same keys, the same arithmetic, the same logits."""
+    The segment's block ids and their pages are loaded once, up front, into
+    LDS, so a tile's key loads wait on LDS instead of two dependent global
+    loads (the candidate ids, then the page-table entries)."""
     row = gl.program_id(0)
     segment = gl.program_id(1)
     capacity = table_width * _PAGE
@@ -834,106 +725,50 @@ def gluon_dsv41_index_cand32_gfx950(
     )
     b0 = segment * SEG_BLOCKS
     columns = gl.arange(0, _TILE, layout=gl.SliceLayout(0, mfma_layout))
-    if STAGED:
-        SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-        LS: gl.constexpr = gl.BlockedLayout(
-            [max(1, SEG_BLOCKS // (64 * NUM_WARPS))], [64], [NUM_WARPS], [0]
-        )
-        jb = gl.arange(0, SEG_BLOCKS, layout=LS)
-        cb = gl.load(candidates + row.to(gl.int64) * cand_stride + b0 + jb)
-        pcol = gl.minimum(gl.maximum(cb // 8, 0), table_width - 1)
-        pg = gl.load(
-            page_table + row.to(gl.int64) * table_stride + pcol, mask=cb >= 0, other=-1
-        )
-        blk_smem = gl.allocate_shared_memory(gl.int32, [SEG_BLOCKS], SL)
-        pg_smem = gl.allocate_shared_memory(gl.int32, [SEG_BLOCKS], SL)
-        blk_smem.store(cb)
-        pg_smem.store(pg)
-        gl.barrier()
-        codes, scales = _cand32_staged_keys(
-            index_k_cache,
-            blk_smem,
-            pg_smem,
-            0,
-            vis,
-            page_stride_bytes,
-            num_pages,
-            dot_b_layout,
-            b_scale_layout,
-        )
-        for t in range(0, SEG_BLOCKS // 8):
-            nxt = gl.minimum(t + 1, SEG_BLOCKS // 8 - 1)
-            next_codes, next_scales = _cand32_staged_keys(
-                index_k_cache,
-                blk_smem,
-                pg_smem,
-                nxt,
-                vis,
-                page_stride_bytes,
-                num_pages,
-                dot_b_layout,
-                b_scale_layout,
-            )
-            scores = walk32_logits(
-                codes, scales, query, query_scales, head_weights, mfma_layout
-            )
-            page, slot, live = _cand32_staged_rows(
-                blk_smem, pg_smem, t, vis, num_pages, gl.SliceLayout(0, mfma_layout)
-            )
-            gl.store(
-                logits + row.to(gl.int64) * logits_stride + (b0 + t * 8) * 8 + columns,
-                gl.where(live, scores, -float("inf")),
-            )
-            codes = next_codes
-            scales = next_scales
-        return
-    codes, scales = _cand32_keys(
+    SL: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    LS: gl.constexpr = gl.BlockedLayout(
+        [max(1, SEG_BLOCKS // (64 * NUM_WARPS))], [64], [NUM_WARPS], [0]
+    )
+    jb = gl.arange(0, SEG_BLOCKS, layout=LS)
+    cb = gl.load(candidates + row.to(gl.int64) * cand_stride + b0 + jb)
+    pcol = gl.minimum(gl.maximum(cb // 8, 0), table_width - 1)
+    pg = gl.load(
+        page_table + row.to(gl.int64) * table_stride + pcol, mask=cb >= 0, other=-1
+    )
+    blk_smem = gl.allocate_shared_memory(gl.int32, [SEG_BLOCKS], SL)
+    pg_smem = gl.allocate_shared_memory(gl.int32, [SEG_BLOCKS], SL)
+    blk_smem.store(cb)
+    pg_smem.store(pg)
+    gl.barrier()
+    codes, scales = _cand32_staged_keys(
         index_k_cache,
-        candidates,
-        page_table,
-        row,
-        b0,
-        cand_stride,
-        table_stride,
+        blk_smem,
+        pg_smem,
+        0,
         vis,
         page_stride_bytes,
         num_pages,
-        table_width,
         dot_b_layout,
         b_scale_layout,
     )
     for t in range(0, SEG_BLOCKS // 8):
         nxt = gl.minimum(t + 1, SEG_BLOCKS // 8 - 1)
-        next_codes, next_scales = _cand32_keys(
+        next_codes, next_scales = _cand32_staged_keys(
             index_k_cache,
-            candidates,
-            page_table,
-            row,
-            b0 + nxt * 8,
-            cand_stride,
-            table_stride,
+            blk_smem,
+            pg_smem,
+            nxt,
             vis,
             page_stride_bytes,
             num_pages,
-            table_width,
             dot_b_layout,
             b_scale_layout,
         )
         scores = walk32_logits(
             codes, scales, query, query_scales, head_weights, mfma_layout
         )
-        # Liveness in the output layout: the same block lookups, cached.
-        page, slot, live = _cand32_rows(
-            candidates,
-            page_table,
-            row,
-            b0 + t * 8,
-            cand_stride,
-            table_stride,
-            vis,
-            num_pages,
-            table_width,
-            gl.SliceLayout(0, mfma_layout),
+        page, slot, live = _cand32_staged_rows(
+            blk_smem, pg_smem, t, vis, num_pages, gl.SliceLayout(0, mfma_layout)
         )
         gl.store(
             logits + row.to(gl.int64) * logits_stride + (b0 + t * 8) * 8 + columns,
@@ -981,17 +816,9 @@ def dsv41_index_cand32_gfx950(
         int(table.shape[1]),
         SEG_BLOCKS=seg,
         NUM_WARPS=_WARPS,
-        STAGED=cand32_staged(),
         num_warps=_WARPS,
-        enable_fp_fusion=walk32_fp_fusion(),
+        enable_fp_fusion=False,
     )
-
-
-def cand32_staged() -> bool:
-    """Whether cand32 stages each segment's candidate block ids and pages in
-    LDS first (TOKENSPEED_CAND32_STAGED, default 1; 0 the per-tile lookups):
-    the same logits either way."""
-    return os.environ.get("TOKENSPEED_CAND32_STAGED", "1") != "0"
 
 
 # Prefill windows (one request's rows sharing a page-table row): vLLM's prefill
@@ -1173,5 +1000,5 @@ def dsv41_index_prefill32_gfx950(values, scales, w, cache_2d, table, visible, lo
         SEG_TILES=seg,
         NUM_WARPS=_WARPS,
         num_warps=_WARPS,
-        enable_fp_fusion=walk32_fp_fusion(),
+        enable_fp_fusion=False,
     )

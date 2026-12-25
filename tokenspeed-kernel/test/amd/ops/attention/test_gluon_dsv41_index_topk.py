@@ -1212,11 +1212,15 @@ def test_index_topk_deferred_query_graph_replay(candidate_topk):
 def test_index_topk_two_level_takes_every_query_form(
     monkeypatch, tokens, visible, candidate_topk
 ):
-    # With TOKENSPEED_DSV41_INDEX_TWO_LEVEL=1 the call runs the two-level
-    # path, which must take the query forms main's one-level path takes: a
-    # rotated BF16 query, an IndexQueryInput (rotated and scaled by the pack)
-    # and a PreparedIndexQuery, with the same selections.
-    monkeypatch.setenv("TOKENSPEED_DSV41_INDEX_TWO_LEVEL", "1")
+    # With the port forced (TOKENSPEED_DSV41_DECODE_INDEX=1) and its kind
+    # floors lifted the call runs the two-level path, which must take the
+    # query forms main's one-level path takes: a rotated BF16 query, an
+    # IndexQueryInput (rotated and scaled by the pack) and a
+    # PreparedIndexQuery, with the same selections.
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    monkeypatch.setattr(indexer_route, "DECODE_FORCED", True)
+    monkeypatch.setattr(indexer_route, "decode_two_level", lambda *args: True)
     routed = []
     two_level = gluon_indexer.run_dsv41_csa2_index_topk_two_level
 
