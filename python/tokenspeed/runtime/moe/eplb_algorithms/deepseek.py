@@ -187,7 +187,7 @@ def rebalance_experts_hierarchical(
     num_groups: int,
     num_nodes: int,
     num_gpus: int,
-    refine: bool,
+    refine: bool = False,
 ):
     """
     Parameters:
@@ -198,6 +198,7 @@ def rebalance_experts_hierarchical(
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
         refine: whether pairwise exchanges (``refine_packing``) lower each
             node's busiest GPU after the greedy packing of physical experts
+            (default off: main's greedy packing alone)
 
     Returns:
         physical_to_logical_map: [num_moe_layers, num_physical_experts]
@@ -292,7 +293,7 @@ def rebalance_experts(
     num_nodes: int,
     num_gpus: int,
     enable_hierarchical: bool,
-    refine: bool,
+    refine: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Entry point for expert-parallelism load balancer.
@@ -304,7 +305,8 @@ def rebalance_experts(
         num_nodes: number of server nodes, where the intra-node network (e.g, NVLink) is faster
         num_gpus: number of GPUs, must be a multiple of `num_nodes`
         enable_hierarchical: pack expert groups to nodes first
-        refine: refine each GPU packing by pairwise exchanges (``refine_packing``)
+        refine: refine each GPU packing by pairwise exchanges (``refine_packing``);
+            default off, main's greedy packing alone
 
     Returns:
         physical_to_logical_map: [layers, num_replicas], the expert index of each replica

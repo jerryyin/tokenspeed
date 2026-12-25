@@ -185,6 +185,20 @@ def test_refined_plan_is_deterministic_and_keeps_an_already_balanced_packing():
     )
 
 
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_rebalance_experts_without_refine_is_mains_greedy_packing(hierarchical):
+    # main's signature has no refine: a caller that omits it gets main's plan,
+    # the greedy packing alone, exactly as refine=False gives it.
+    load = _skewed_load(3, 64, 1.2, 13)
+    args = (load, 72, 8, 2 if hierarchical else 1, 8, hierarchical)
+    omitted = deepseek.rebalance_experts(*args)
+    off = deepseek.rebalance_experts(*args, refine=False)
+    assert all(torch.equal(x, y) for x, y in zip(omitted, off))
+    # A load the refinement changes, so the default is seen to be off.
+    refined = deepseek.rebalance_experts(*args, refine=True)
+    assert not torch.equal(refined[0], off[0])
+
+
 # ----------------------------------------------------------------------
 # vector_lpt: several loads of one layer as separate objectives (decode-only
 # and prefill-carrying steps), vLLM's static plan objective.
