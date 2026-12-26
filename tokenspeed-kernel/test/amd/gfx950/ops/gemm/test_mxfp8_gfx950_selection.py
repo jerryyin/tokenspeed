@@ -534,6 +534,40 @@ def test_launch_options_run_in_the_region_only(monkeypatch, forced):
                     assert options == [on, on], (value, n, k, m)
 
 
+# r2-kwin's region rows by projection: the ramp rows (6 x the busiest rank's
+# decode requests) where the forced tables were timed faster than main's path.
+_KWIN_REGIONS = {
+    "wq_b": (120, 240),
+    "wo_b": (120, 240),
+    "shared_gate_up": (120, 240),
+    "shared_down": (120, 240),
+    "dspark_main_proj": (120, 240),
+    "engram_wkv": (120, 180),
+    "dspark_context_wkv": (120, 120),
+}
+
+
+def test_ramp_rows_launch_the_forced_tables_in_kwin_regions_and_main_outside(
+    monkeypatch, forced
+):
+    """Unset, at the decode ramp's launched rows (multiples of 6 to 288, and
+    each region edge and its neighbours): inside r2-kwin's regions the
+    kernel, config and launch options TOKENSPEED_DSV41_MXFP8_DEP8=1 gives
+    (what r2-kwin timed); elsewhere below 288 rows main's ("0")."""
+    rows = set(range(96, 289, 6)) | {
+        m for lo, hi in _KWIN_REGIONS.values() for m in (lo - 1, lo, hi, hi + 1)
+    }
+    for name, (n, k) in _DSV41_DEP8.items():
+        lo, hi = _KWIN_REGIONS.get(name, (0, -1))
+        for m in sorted(rows):
+            if m >= 257 and dep8_regions.resolve(n, k, m) != MAIN:
+                continue
+            forced(lo <= m <= hi)
+            expected = _launch_options(monkeypatch, m, n, k)
+            forced(None)
+            assert _launch_options(monkeypatch, m, n, k) == expected, (name, m)
+
+
 def test_unset_switch_serves_the_screened_selection_at_the_served_rows(
     monkeypatch, forced
 ):

@@ -42,9 +42,13 @@ kernel runs, T5b where the 256x256 tile does) or ``MAIN`` (main's tile and
 launch). Each row's range is a range r2-kref timed (rows 426, 492, 570 and
 32,768) or the triage round's edge timings found faster beyond their
 repetitions' spread (r3-gputests E3: 288, 336, 384, 800, 960 and 1,024
-rows), bridging untimed rows only between faster timed rows; a row a timed
-case left unresolved or slower runs main's, so the entries outside the rows
-stay in the tables without running by default. ``TOKENSPEED_DSV41_MXFP8_DEP8`` (``SWITCH``,
+rows) or the kernel window's ramp rows found faster (r2-kwin: 120, 150, 180,
+210 and 240 rows), bridging untimed rows only between faster timed rows; a
+row a timed case left unresolved or slower runs main's, so the entries
+outside the rows stay in the tables without running by default. Up to 256
+rows the tables hold no entry (their decode buckets start at 512 rows, their
+large-tile ranges at 257), so there the forced tables run main's tile with
+the launch options: ``LAUNCH``. ``TOKENSPEED_DSV41_MXFP8_DEP8`` (``SWITCH``,
 read once at import) forces the tables: unset, the regions; "1", ``TABLES``
 at every shape and row (every entry, the launch options wherever a launch
 allows them); "0", main everywhere.
@@ -236,15 +240,62 @@ _MAIN_PROJ_HIGH = (
     "unresolved 0.986 [0.968, 1.004] (main's)"
 )
 
+# r2-kwin (dsv41-mi355-dep8-catch-up-vllm): the decode ramp's rows, each
+# projection alone, the forced tables (TOKENSPEED_DSV41_MXFP8_DEP8=1) against
+# the served regions (main's path at these rows), 5 repetitions round-robin on
+# one GPU at r1-ts-matched-H's served shapes; tables / served of the medians
+# [the repetitions' bounds]. 120-240 rows hold no DEP8 entry, so the forced
+# tables ran main's tile with the launch options (LAUNCH) there. 241-287 no
+# case timed: main's.
+_KWIN = "r2-kwin ramp rows"
+_KWIN_WQ_B = (
+    f"{_KWIN}: 120 rows 0.973 [0.888, 0.993], 150 0.883 [0.832, 0.900], 180 "
+    "0.861 [0.827, 0.884], 210 0.839 [0.811, 0.862], 240 0.870 [0.839, 0.880]"
+)
+_KWIN_WO_B = (
+    f"{_KWIN}: 120 rows 0.614 [0.581, 0.633], 150 0.791 [0.749, 0.805], 180 "
+    "0.709 [0.690, 0.743], 210 0.539 [0.530, 0.557], 240 0.578 [0.573, 0.595]"
+)
+_KWIN_GATE_UP = (
+    f"{_KWIN}: 120 rows 0.644 [0.623, 0.661], 150 0.805 [0.779, 0.824], 180 "
+    "0.723 [0.697, 0.743], 210 0.587 [0.573, 0.599], 240 0.620 [0.604, 0.630]"
+)
+_KWIN_DOWN = (
+    f"{_KWIN}: 120 rows 0.915 [0.893, 0.946], 150 0.924 [0.895, 0.964], 180 "
+    "0.900 [0.853, 0.971], 210 0.807 [0.759, 0.875], 240 0.829 [0.778, 0.926]"
+)
+_KWIN_CONTEXT = (
+    f"{_KWIN}: 120 rows 0.898 [0.870, 0.915]; 150 1.000 [0.919, 1.089], 180 "
+    "0.998, 210 1.010, 240 1.021 unresolved (main's)"
+)
+_KWIN_ENGRAM = (
+    f"{_KWIN}: 120 rows 0.918 [0.892, 0.944], 150 0.927 [0.885, 0.969], 180 "
+    "0.923 [0.877, 0.963]; 210 0.981 [0.926, 1.051], 240 0.973 [0.931, 1.042] "
+    "unresolved (main's)"
+)
+_KWIN_MAIN_PROJ = (
+    f"{_KWIN}: 120 rows 0.873 [0.860, 0.890], 150 0.893 [0.856, 0.909], 180 "
+    "0.873 [0.839, 0.919], 210 0.885 [0.835, 0.952], 240 0.934 [0.829, 0.956]"
+)
 
-def _row(impl: str, shape: tuple[int, int], lo: int, hi: int, evidence: str):
+
+def _row(
+    impl: str,
+    shape: tuple[int, int],
+    lo: int,
+    hi: int,
+    evidence: str,
+    screen: bool = True,
+):
+    """A gfx950 row; ``screen``: the r2c-screens-s2 screen of the rows
+    r2-kref and E3 timed (not of r2-kwin's ramp rows)."""
     return RegionRow(
         impl,
         platform="gfx950",
         model="*",
         rows=Span(lo, hi),
         shape=shape,
-        evidence=evidence + _SCREEN,
+        evidence=evidence + (_SCREEN if screen else ""),
     )
 
 
@@ -261,12 +312,15 @@ DEP8_MXFP8_REGIONS = RegionTable(
         _row(LAUNCH, (1792, 5120), 385, 512, f"{_SCALES_512}; {_WQ_A_LOW}"),
         _row(TABLES, (1792, 5120), 513, 1024, f"{_TILE_768}; {_WQ_A_HIGH}"),
         _row(LAUNCH, (1792, 5120), 1025, 32768, _T5B),
-        # wq_b: 128x256 split 1 at 513-768; the 256x256 tile with T5b.
+        # wq_b: the launch options at 120-240 and 288-512; 128x256 split 1 at
+        # 513-768; the 256x256 tile with T5b.
+        _row(LAUNCH, (32768, 1280), 120, 240, _KWIN_WQ_B, screen=False),
         _row(LAUNCH, (32768, 1280), 288, 512, f"{_T5B}; {_WQ_B_LOW}"),
         _row(TABLES, (32768, 1280), 513, 768, _TILE_768),
         _row(LAUNCH, (32768, 1280), 769, 32768, _T5B),
-        # wo_b: 128x256 split 4 and 3 at 288-512, the decode 768 bucket,
-        # 128x256 split 1 at 769-1,024.
+        # wo_b: the launch options at 120-240; 128x256 split 4 and 3 at
+        # 288-512, the decode 768 bucket, 128x256 split 1 at 769-1,024.
+        _row(LAUNCH, (5120, 8192), 120, 240, _KWIN_WO_B, screen=False),
         _row(
             TABLES,
             (5120, 8192),
@@ -280,8 +334,9 @@ DEP8_MXFP8_REGIONS = RegionTable(
         _row(LAUNCH, (4096, 1280), 426, 512, f"{_SCALES_512}; {_IDX_WQ_B_LOW}"),
         _row(TABLES, (4096, 1280), 513, 1024, f"{_TILE_768}; {_IDX_WQ_B_HIGH}"),
         _row(LAUNCH, (4096, 1280), 1025, 32768, _T5B),
-        # Shared expert gate_up: 128x256 split 4, 3 and 2; 128x128 and
-        # 128x256 split 1 at 769-1,024.
+        # Shared expert gate_up: the launch options at 120-240; 128x256 split
+        # 4, 3 and 2; 128x128 and 128x256 split 1 at 769-1,024.
+        _row(LAUNCH, (4608, 5120), 120, 240, _KWIN_GATE_UP, screen=False),
         _row(
             TABLES,
             (4608, 5120),
@@ -290,7 +345,9 @@ DEP8_MXFP8_REGIONS = RegionTable(
             f"{_NATIVE_385}; {_TILE_768}; {_GATE_UP}",
         ),
         _row(LAUNCH, (4608, 5120), 1025, 32768, _T5B),
-        # Shared expert down: the decode 512 bucket; 128x256 at 513-1,024.
+        # Shared expert down: the launch options at 120-240; the decode 512
+        # bucket; 128x256 at 513-1,024.
+        _row(LAUNCH, (5120, 2304), 120, 240, _KWIN_DOWN, screen=False),
         _row(
             TABLES,
             (5120, 2304),
@@ -299,19 +356,24 @@ DEP8_MXFP8_REGIONS = RegionTable(
             f"{_DECODE_512}; {_TILE_768}; {_DOWN}",
         ),
         _row(LAUNCH, (5120, 2304), 1025, 32768, _T5B),
-        # DSpark context_wkv: the decode 512 bucket; 128x64 split 2 at
-        # 513-640; the decode 1,024 bucket at 769-1,024.
+        # DSpark context_wkv: the launch options at 120; the decode 512
+        # bucket; 128x64 split 2 at 513-640; the decode 1,024 bucket at
+        # 769-1,024.
+        _row(LAUNCH, (1536, 5120), 120, 120, _KWIN_CONTEXT, screen=False),
         _row(TABLES, (1536, 5120), 257, 640, f"{_DECODE_512}; {_TILE_640}"),
         _row(LAUNCH, (1536, 5120), 641, 768, _T5B),
         _row(TABLES, (1536, 5120), 769, 1024, _CONTEXT_HIGH),
         _row(LAUNCH, (1536, 5120), 1025, 32768, _T5B),
-        # Engram wkv: 128x256 split 1 at 513-640 (1,024 rows main's).
+        # Engram wkv: the launch options at 120-180; 128x256 split 1 at
+        # 513-640 (1,024 rows main's).
+        _row(LAUNCH, (25600, 6144), 120, 180, _KWIN_ENGRAM, screen=False),
         _row(LAUNCH, (25600, 6144), 426, 512, _T5B),
         _row(TABLES, (25600, 6144), 513, 640, _TILE_640),
         _row(LAUNCH, (25600, 6144), 641, 1023, f"{_T5B}; {_ENGRAM_HIGH}"),
         _row(LAUNCH, (25600, 6144), 1025, 32768, f"{_T5B}; {_ENGRAM_HIGH}"),
-        # DSpark main_proj: 128x256 split 4 and 3 at 288-512 (1,024 rows
-        # main's).
+        # DSpark main_proj: the launch options at 120-240; 128x256 split 4
+        # and 3 at 288-512 (1,024 rows main's).
+        _row(LAUNCH, (5120, 15360), 120, 240, _KWIN_MAIN_PROJ, screen=False),
         _row(TABLES, (5120, 15360), 288, 512, f"{_NATIVE_385}; {_MAIN_PROJ_LOW}"),
         _row(LAUNCH, (5120, 15360), 513, 1023, f"{_T5B}; {_MAIN_PROJ_HIGH}"),
         _row(LAUNCH, (5120, 15360), 1025, 32768, f"{_T5B}; {_MAIN_PROJ_HIGH}"),

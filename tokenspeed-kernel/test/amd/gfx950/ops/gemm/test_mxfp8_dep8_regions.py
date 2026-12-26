@@ -42,18 +42,20 @@ SERVED_ROWS = (426, 492, 570, 32768)
 # (N, K) -> the rows (inside 1-32,768) main keeps by default: the spec's
 # "rows left to main" below the region (r3-rw-spec PR 5'), moved to the edge
 # rows r3-gputests E3 timed faster (288 rows) or not faster (idx_wq_b's
-# 288-384), and the rows E3 left unresolved inside it (wq_a_wkv's 384,
-# Engram wkv's and DSpark main_proj's 1,024).
+# 288-384), the rows E3 left unresolved inside it (wq_a_wkv's 384, Engram
+# wkv's and DSpark main_proj's 1,024), and around the ramp rows r2-kwin timed
+# faster (120-240; Engram wkv's 120-180, DSpark context_wkv's 120) the rows
+# below 120 and the untimed 241-287 (241-256 below a region at 257).
 MAIN_SPANS = {
     (1792, 5120): [Span(1, 256), Span(384, 384)],
-    (32768, 1280): [Span(1, 287)],
-    (5120, 8192): [Span(1, 287)],
+    (32768, 1280): [Span(1, 119), Span(241, 287)],
+    (5120, 8192): [Span(1, 119), Span(241, 287)],
     (4096, 1280): [Span(1, 425)],
-    (4608, 5120): [Span(1, 287)],
-    (5120, 2304): [Span(1, 256)],
-    (1536, 5120): [Span(1, 256)],
-    (25600, 6144): [Span(1, 425), Span(1024, 1024)],
-    (5120, 15360): [Span(1, 287), Span(1024, 1024)],
+    (4608, 5120): [Span(1, 119), Span(241, 287)],
+    (5120, 2304): [Span(1, 119), Span(241, 256)],
+    (1536, 5120): [Span(1, 119), Span(121, 256)],
+    (25600, 6144): [Span(1, 119), Span(181, 425), Span(1024, 1024)],
+    (5120, 15360): [Span(1, 119), Span(241, 287), Span(1024, 1024)],
 }
 # r3-gputests E3's edge rows by (N, K): the implementation the table runs at
 # each with nothing set (main's where the port was unresolved).
@@ -72,6 +74,26 @@ E3_EDGES = {
     | {800: LAUNCH, 960: LAUNCH, 1024: MAIN},
     (5120, 15360): {288: TABLES, 336: TABLES, 384: TABLES}
     | {800: LAUNCH, 960: LAUNCH, 1024: MAIN},
+}
+
+# r2-kwin's ramp rows (6 x the busiest rank's decode requests) by (N, K): the
+# forced tables against the served regions, LAUNCH where they were faster
+# beyond the repetitions' spread and main's where unresolved (wq_a_wkv and
+# idx_wq_b at every ramp row, Engram wkv at 210-240, DSpark context_wkv at
+# 150-240); 288 was inside the regions already.
+KWIN_RAMP = (120, 150, 180, 210, 240)
+KWIN_EDGES = {
+    (1792, 5120): dict.fromkeys(KWIN_RAMP, MAIN) | {288: LAUNCH},
+    (32768, 1280): dict.fromkeys(KWIN_RAMP, LAUNCH) | {288: LAUNCH},
+    (5120, 8192): dict.fromkeys(KWIN_RAMP, LAUNCH) | {288: TABLES},
+    (4096, 1280): dict.fromkeys(KWIN_RAMP + (288,), MAIN),
+    (4608, 5120): dict.fromkeys(KWIN_RAMP, LAUNCH) | {288: TABLES},
+    (5120, 2304): dict.fromkeys(KWIN_RAMP, LAUNCH) | {288: TABLES},
+    (1536, 5120): {120: LAUNCH, 150: MAIN, 180: MAIN, 210: MAIN, 240: MAIN}
+    | {288: TABLES},
+    (25600, 6144): {120: LAUNCH, 150: LAUNCH, 180: LAUNCH, 210: MAIN, 240: MAIN}
+    | {288: MAIN},
+    (5120, 15360): dict.fromkeys(KWIN_RAMP, LAUNCH) | {288: TABLES},
 }
 
 
@@ -137,6 +159,31 @@ def test_e3_edge_rows_run_what_was_measured_faster(shape):
     assert {
         rows: dep8_regions.resolve(*shape, rows) for rows in E3_EDGES[shape]
     } == E3_EDGES[shape]
+
+
+@pytest.mark.parametrize("shape", sorted(KWIN_EDGES))
+def test_kwin_ramp_rows_run_what_was_measured_faster(shape):
+    """At r2-kwin's ramp rows the table runs the forced tables' launch where
+    they were faster beyond the repetitions' spread and main's where not."""
+    assert {
+        rows: dep8_regions.resolve(*shape, rows) for rows in KWIN_EDGES[shape]
+    } == KWIN_EDGES[shape]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [row for row in TABLE.rows if row.rows.hi <= 256],
+    ids=lambda r: f"{r.shape}-{r.rows}",
+)
+def test_ramp_rows_are_launch_rows_the_tables_hold_no_entry_at(row):
+    """Up to 256 rows no DEP8 entry applies (decode buckets from 512 rows,
+    large-tile ranges from 257), so what "1" runs there is main's tile with
+    the launch options: the ramp rows are LAUNCH rows, not TABLES."""
+    assert row.impl == LAUNCH
+    decode = dep8_regions.DEP8_DECODE_CONFIGS.get(row.shape, {})
+    native = dep8_regions.DEP8_NATIVE_CONFIGS.get(row.shape, ())
+    assert all(bucket > 256 for bucket in decode)
+    assert all(lo > 256 for lo, _, _ in native)
 
 
 @pytest.mark.parametrize("shape", sorted(MAIN_SPANS))
