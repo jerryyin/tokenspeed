@@ -130,9 +130,11 @@ def test_unset_switches_follow_the_servers_scope(clean_env):
     decode = torch.zeros((90 * _NEXT_N, _PAGES["consumer"]), dtype=torch.int32)
     # an 8,192-row dense window after 133,376 cached tokens (the region's)
     window = torch.zeros((1, 1106), dtype=torch.int32).expand(8192, -1)
-    # a 512-row one (outside it: main's path unless forced)
-    short = torch.zeros((1, 1074), dtype=torch.int32).expand(512, -1)
-    assert ir.prefill_two_level(ir.DENSE, 512, 1074 * 64)
+    # a 256-row one after 137,216 cached tokens (outside it: main's path
+    # unless forced; r2-scr's N4b rows take 512-1,023 rows from 65,536 cached
+    # and 128-511 rows from 262,144)
+    short = torch.zeros((1, 1074), dtype=torch.int32).expand(256, -1)
+    assert ir.prefill_two_level(ir.DENSE, 256, 1074 * 64)
     assert not _route(decode, "consumer") and not _route(window, "dense")
     key = RegionKey("gfx950", "deepseek_v41", "kvp1", heads=64, context=1048576)
     ratios = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
