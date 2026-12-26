@@ -2457,3 +2457,140 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             module.kShareW2Forced,
         ) = initial
     assert pair.tolist() == [1, 1]
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash",))
+def test_distributed_petit_prompt_logical_width_bit_exact(profile_name):
+    """The prompt rows' logical width changes no output bit.
+
+    Calls of more than 1,024 rows a rank, which the decode modes leave to
+    main's kernels, computing only the logical 2,304 intermediate columns of
+    the zero-padded 2,560 (PETIT_PROMPT_LOGICAL_WIDTH_REGIONS, forced on
+    here: 9 stage-1 tiles a block and 9 stage-2 K steps, stage two in its own
+    launch) must equal main's kernels bit for bit, reduced and as routes,
+    with dense random weights and with the sparse weights of the exact
+    reference, which both must also pass; ranks of one call may differ in
+    rows and so in width (a rank at 1,024 rows or fewer takes the decode
+    modes' table at EP8, main's at EP4).
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    capacity = _capacity(profile, ws)
+    initial = (module.kDecodeModesForced, module.kPromptLogicalWidthForced)
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    try:
+        module.kDecodeModesForced = None
+        cases = [
+            ("prompt-1025", [1025] * ws),
+            ("prompt-4096", [4096] * ws),
+            ("mixed", [4096, 1025, 0, 1164, 466, 2048, 1, 3000][:ws]),
+        ]
+        for case, counts in cases:
+            count = counts[rank]
+            assert max(counts) <= capacity, (case, capacity)
+            values = torch.arange(count * profile.hidden, device=device)
+            x = (
+                ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+                .reshape(count, profile.hidden)
+                .to(torch.bfloat16)
+            )
+            if count >= 3:
+                x[0] = 0
+                x[1, 96:128] = 0
+                x[2] = (x[2].float() * 2.0**-100).to(torch.bfloat16)
+            ids, weights = _routing(count, rank, profile, ws, device)
+            for kind, layer in layers.items():
+                outputs = {}
+                workspace = petit._get_workspace(
+                    device, layer._moe_backend_state.profile
+                )
+                assert workspace.config.logical_inter_dim == 2304
+                for name, forced in (("main", False), ("logical_width", True)):
+                    module.kPromptLogicalWidthForced = forced
+                    if count > 1024:
+                        solution = workspace.config._solution_id_for_tokens(count)
+                        assert not module.MegaMoEDecodeModes(solution, count)
+                        assert module.MegaMoEStage2Tile(solution, count) == "m32"
+                        assert module.MegaMoEComputeInterDim(
+                            solution, count, workspace.config.logical_inter_dim
+                        ) == (2304 if forced else 0)
+
+                    def call(do_finalize=True):
+                        out = kernel_moe_apply(
+                            plan,
+                            x,
+                            layer,
+                            x.new_empty((count, 0)),
+                            topk_weights=weights,
+                            topk_ids=ids,
+                            num_tokens_global=sum(counts),
+                            max_num_tokens_per_gpu=max(counts),
+                            do_finalize=do_finalize,
+                            low_latency=None,
+                            overlap_fn=None,
+                            shared_input=None,
+                            shared_weight=None,
+                            shared_out=None,
+                            routing_staged=False,
+                        )
+                        return out if do_finalize else out[0]
+
+                    outputs[name] = {
+                        "eager": call().clone(),
+                        "routes": call(False).clone(),
+                    }
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                base = outputs["main"]
+
+                def check():
+                    for key, value in outputs["logical_width"].items():
+                        torch.testing.assert_close(
+                            value, base[key], atol=0, rtol=0, msg=f"{case} {key}"
+                        )
+                    assert torch.isfinite(base["eager"]).all()
+                    if kind == "sparse" and count:
+                        expected = _reference(x, ids, weights, profile)
+                        for name in outputs:
+                            torch.testing.assert_close(
+                                outputs[name]["eager"], expected, atol=2e-6, rtol=8e-3
+                            )
+
+                all_ranks(check)
+                dist.barrier()
+    finally:
+        module.kDecodeModesForced, module.kPromptLogicalWidthForced = initial

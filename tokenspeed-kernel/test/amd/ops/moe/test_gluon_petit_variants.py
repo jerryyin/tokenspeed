@@ -36,6 +36,7 @@ def _petit_switches_off(monkeypatch):
     # sets it.
     monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
     monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
+    monkeypatch.setattr(_launch_module(), "kPromptLogicalWidthForced", False)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
@@ -469,6 +470,193 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                         l1.TokenDispatch.kPipelinedDispatch
                         == b1.TokenDispatch.kPipelinedDispatch
                     )
+
+
+def _prompt_region(module, ranks, experts, top_k, n) -> bool:
+    # Whether PETIT_PROMPT_LOGICAL_WIDTH_REGIONS' rows cover an EP``ranks``
+    # call of ``n`` rows a rank at this geometry (hidden 5120, padded
+    # intermediate 2560): the table's data, read independently of the
+    # adapter's RegionKey and resolve.
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    return any(
+        row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and n in row.rows
+        for row in table.rows
+    )
+
+
+def test_petit_prompt_logical_width_regions_rows_and_probes() -> None:
+    # PETIT_PROMPT_LOGICAL_WIDTH_REGIONS: gfx950, EP8, the target's two Petit
+    # geometries at most (not the DSpark draft's), rows a rank above the
+    # decode modes' (1,025-32,768 proposed by r2-n1; none until the EP8
+    # screen times them faster: off by default); every row cites its
+    # evidence, and the boundary probes reach one past each edge and another
+    # platform. The switch's "1" forces the logical width with or without
+    # rows.
+    module = _launch_module()
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"
+    assert table.forced_impl == "logical_width"
+    assert table.implementations == (("logical_width",) if table.rows else ())
+    assert {row.shape for row in table.rows} <= {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+    }
+    assert all(
+        row.evidence
+        and row.layout == "ep8"
+        and row.platform == "gfx950"
+        and row.rows.lo >= 1025
+        and row.rows.hi is not None
+        and row.rows.hi <= 32768
+        for row in table.rows
+    )
+    decode = module.PETIT_DECODE_REGIONS
+    assert all(
+        not a.overlaps(b) for a in table.rows for b in decode.rows
+    ), "the prompt rows' table starts above the decode modes' rows"
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
+    expected = {}
+    for row in table.rows:
+        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
+        expected[("gfx950", shape, lo)] = {"logical_width"}
+        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
+        expected[("gfx950", shape, hi)] = {"logical_width"}
+        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
+        expected[("not-gfx950", shape, lo)] = {module.MAIN}
+    assert probes == expected
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_logical_width_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("2304", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"):
+            table.forced({table.switch: bad})
+
+
+_PROMPT_ROWS = (1025, 1164, 4096, 8192, 25568, 32768)
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("decode", (None, False))
+@pytest.mark.parametrize("forced", (None, True, False))
+def test_petit_prompt_logical_width_follows_the_region(
+    monkeypatch, ranks, experts, top_k, decode, forced
+) -> None:
+    # With both switches unset, EP8 calls of the target's geometries compute
+    # the logical 2,304 columns at 1-1,024 rows a rank with the decode modes
+    # (fused stage two, pipelined dispatch) and at the rows this table holds
+    # above them (stage two in its own launch, main's dispatch; none until
+    # the EP8 screen). The draft's geometry, EP4, the empty call and every
+    # row the table does not hold keep main's 2,560 columns above 1,024
+    # rows. "1" narrows every call of at least one row the decode modes leave,
+    # "0" none; the decode modes' own rows never change.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kPromptLogicalWidthForced", forced)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    padded = _config(ranks, experts, top_k, 32768)
+    for n in (0, 1, 466, 1024, *_PROMPT_ROWS):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        decoding = (
+            ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
+        )
+        in_region = _prompt_region(module, ranks, experts, top_k, n)
+        prompt = (
+            not decoding and n > 0 and (in_region if forced is None else bool(forced))
+        )
+        assert adapter.DecodeModes(n) is decoding, n
+        assert adapter.PromptLogicalWidth(n) is prompt, n
+        narrow = decoding or prompt
+        assert adapter.ComputeInterDim(n, 2304) == (2304 if narrow else 0), n
+        assert ops.mega_moe_compute_inter_dim(solution, n, 2304) == (
+            2304 if narrow else 0
+        )
+        # The prompt rows keep stage two in its own launch and main's
+        # dispatch: only the logical width's kernels (/li) are their own.
+        assert module.MegaMoEStage2Tile(solution, n) == ("fused" if decoding else "m32")
+        assert adapter.PipelinedDispatch(n) is decoding
+        tile = module.MegaMoEStage1Tile(solution, n)
+        suffix = "/f12/pd" if decoding else ""
+        assert config.variant_key(n, reduce_routes=True)[1] == tile + suffix + (
+            "/li" if narrow else ""
+        ), n
+        # Weights at their padded width (no logical width) compute every
+        # column whatever the tables say.
+        assert padded.variant_key(n, reduce_routes=True)[1] == tile + suffix, n
+
+
+def test_petit_prompt_logical_width_keeps_main_at_every_main_probe(
+    monkeypatch,
+) -> None:
+    # The off-region check from the table: every boundary probe whose verdict
+    # is main computes every column with the switches unset (an adapter keyed
+    # at the probe; the decode modes' own table answers at 1,024 rows), and
+    # every probe inside computes the logical width.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptLogicalWidthForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        decoding = adapter.DecodeModes(key.rows)
+        assert adapter.PromptLogicalWidth(key.rows) is (
+            impl != module.MAIN and not decoding
+        ), key
+        assert adapter.ComputeInterDim(key.rows, 2304) == (
+            2304 if impl != module.MAIN or decoding else 0
+        ), key
+
+
+def test_petit_prompt_logical_width_variants_are_compiled(monkeypatch) -> None:
+    # Startup compiles every variant a rank can launch (variant_token_counts):
+    # with the table, the prompt rows' logical-width stage-1 and stage-2
+    # kernels (/li without /f12) are among them at the target's EP8 geometry
+    # where the table holds the row (main's kernels elsewhere), each prompt
+    # row's key is one of them, and the decode modes' keys are unchanged.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptLogicalWidthForced", False)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    monkeypatch.setattr(module, "kPromptLogicalWidthForced", None)
+    counts = config.variant_token_counts(reduce_routes=True)
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    for n, key in main_keys.items():
+        assert config.variant_key(n, reduce_routes=True) == key
+    for n in _PROMPT_ROWS:
+        key = config.variant_key(n, reduce_routes=True)
+        narrow = _prompt_region(module, 8, 384, 6, n)
+        assert key in keys and key[1].endswith("/li") is narrow, n
+        assert "/f12" not in key[1], n
+    # Every prompt-row variant is its main variant, with /li where the table
+    # holds the row: the same counts, the same producer geometry, stage-1
+    # tile and Triton classes.
+    solution = config._solution_id_for_tokens(4096)
+    for n in counts:
+        key = config.variant_key(n, reduce_routes=True)
+        if n > 1024:
+            tile = module.MegaMoEStage1Tile(solution, n)
+            suffix = "/li" if _prompt_region(module, 8, 384, 6, n) else ""
+            assert key[1] == tile + suffix, (n, key)
+    assert counts == main_counts
 
 
 def test_petit_share_w2_regions_rows_and_probes() -> None:

@@ -210,6 +210,56 @@ def _share_w2_forced(decode_modes_forced, environ=os.environ):
 kShareW2Forced = _share_w2_forced(kDecodeModesForced)
 
 
+# The logical intermediate width at prompt rows: a call the decode modes do
+# not cover (more than 1,024 rows a rank: an eager prompt-carrying forward, up
+# to the 32,768-token chunk) computes only the weights' logical intermediate
+# columns too (MegaMoEComputeInterConfig: DeepSeek V4.1 Flash's 2,304 of the
+# padded 2,560, 9 stage-1 tiles a block and 9 stage-2 K steps instead of 10),
+# with stage two in its own launch and main's dispatch as before (no fused
+# stage two, no pipelined dispatch). The padded weight rows and columns are
+# zero, so every output equals main's bit for bit, and the padded weight
+# bytes are no longer streamed. vLLM's fused EP MoE computes the 2,304
+# columns at every row.
+# By default it runs only in PETIT_PROMPT_LOGICAL_WIDTH_REGIONS' rows
+# (_PROMPT_LOGICAL_WIDTH_ROWS: gfx950, EP8, a Petit geometry and the rows a
+# rank the EP8 screen timed faster). The table holds no row until that
+# screen, so it is off by default; the rows proposed (r2-n1) are the
+# target's two geometries (384 slots, and the 416-slot replicated placement)
+# at 1,025-32,768 rows a rank. Its forcing switch,
+# TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH (read once at import): unset, the
+# table; "1", every call of at least one row the decode modes do not cover;
+# "0", none (the decode modes keep their own logical width).
+_PROMPT_LOGICAL_WIDTH_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r2-n1 (predicted, screened with "
+    "petit_layer.py at EP8 before an hour): r2-trace's prompt-carrying round "
+    "at h2's 200-240k summed prompt tokens spends 115.45 ms in "
+    "MegaMoEStage1 and 146.48 ms in MegaMoEStage2 on the setter rank, each "
+    "computing 10 of the padding's 2,560-column tiles where 9 hold the "
+    "logical 2,304; outputs bit-identical "
+    "(test_distributed_petit_prompt_logical_width_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_PROMPT_LOGICAL_WIDTH_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_LOGICAL_WIDTH_REGIONS = RegionTable(
+    name="petit_prompt_logical_width",
+    switch="TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH",
+    rows=tuple(
+        RegionRow(
+            impl="logical_width",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_LOGICAL_WIDTH_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_LOGICAL_WIDTH_ROWS
+    ),
+    forced_impl="logical_width",
+)
+kPromptLogicalWidthForced = PETIT_PROMPT_LOGICAL_WIDTH_REGIONS.forced()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -481,14 +531,30 @@ class MegaMoESolutionAdapter:
         rows pipelined (a decode mode)."""
         return self.DecodeModes(num_tokens)
 
+    def PromptLogicalWidth(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank that the decode modes
+        do not cover computes only the logical intermediate width: where
+        ``PETIT_PROMPT_LOGICAL_WIDTH_REGIONS`` or its forcing switch selects
+        it, never for an empty call."""
+        if num_tokens <= 0 or self.DecodeModes(num_tokens):
+            return False
+        key = self.RegionKey(num_tokens)
+        return (
+            PETIT_PROMPT_LOGICAL_WIDTH_REGIONS.resolve(key, kPromptLogicalWidthForced)
+            != MAIN
+        )
+
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them): a
-        call the decode modes cover and the weights' logical width
+        call the decode modes cover, or one the prompt rows' logical width
+        covers (``PromptLogicalWidth``), and the weights' logical width
         ``logical_inter_dim`` (rounded up to the 256-column tile) below
         ``kInterDim``."""
         C = self.Config
-        if not self.DecodeModes(num_tokens) or logical_inter_dim <= 0:
+        if logical_inter_dim <= 0 or not (
+            self.DecodeModes(num_tokens) or self.PromptLogicalWidth(num_tokens)
+        ):
             return 0
         compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
         return compute if compute < C.kInterDim else 0

@@ -464,8 +464,9 @@ class MegaMoeConfig:
         # The decode modes' pipelined dispatch: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"
-        # The decode modes' logical width: stage-1 and stage-2 kernels of
-        # their own, computing only the logical intermediate columns.
+        # The logical width (a decode mode, or the prompt rows' table):
+        # stage-1 and stage-2 kernels of their own, computing only the
+        # logical intermediate columns.
         if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(
             solution_id, num_tokens, self.logical_inter_dim
         ):
