@@ -2660,9 +2660,13 @@ the prefill32 scorer and the two-level selection too.
 Prefill windows run this port by default only in the region it was timed
 faster than `main`'s one-level path in, the region table
 `indexer_route.PREFILL_INDEX_REGIONS` (`tokenspeed_kernel.regions`): gfx950,
-DeepSeek V4.1, KV parallelism 1 at 64 attention heads a rank, dense and
-candidate-source windows of 8,192 rows after 24,832-597,760 cached tokens;
-candidate consumers keep `main`'s path. A server's index calls carry their
+DeepSeek V4.1, KV parallelism 1 at 64 attention heads a rank: dense windows
+of 1,024-8,192 rows after up to 238,080 cached tokens; candidate-source
+windows of 4,096-8,192 rows after up to 238,080 and of 1,024-4,095 rows after
+8,192-238,080; and 8,192-row windows of both after up to 800,000 (the table
+is the reference: `python -m tokenspeed_kernel.regions
+tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route:PREFILL_INDEX_REGIONS`
+lists its rows); candidate consumers keep `main`'s path. A server's index calls carry their
 keys (`dsv41.index_route_defaults`, `indexer_route.server_scope`); the
 forcing switch `TOKENSPEED_DSV41_PREFILL_INDEX` (read at import) is `1` for
 the port at every window, `0` for `main`'s path at every window. Where the
@@ -2674,7 +2678,7 @@ Decode and verify calls run the port by default only in their own region,
 `indexer_route.DECODE_INDEX_REGIONS`: gfx950, DeepSeek V4.1, KV parallelism 1
 at 64 attention heads a rank, decode tables of 1,048,576 tokens (8,192
 ratio-2 and 16,384 ratio-1 pages, the served `--max-model-len`) and calls
-of 276-570 launched rows (graphs of 46-95 requests). The key holds only
+of 276-762 launched rows (graphs of 46-127 requests). The key holds only
 quantities a captured graph fixes (launched rows, the layer kind, table
 widths), never live lengths. Its forcing switch
 `TOKENSPEED_DSV41_DECODE_INDEX` (read at import) is `1` for the port at
