@@ -35,11 +35,13 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     select_parts_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
+    e4m3_mxfp8_output_served,
     launch_gluon_dsv41_selected_attention_gfx950,
 )
 
 __all__ = [
     "PackedLogits",
+    "e4m3_mxfp8_output_served",
     "launch_gluon_dsv41_dense_prefill_gfx950",
     "launch_gluon_dsv41_dense_prefill_fp8_gfx950",
     "dsv41_index_logits_gfx950",

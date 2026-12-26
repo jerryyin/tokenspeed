@@ -86,6 +86,13 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     rope_quantize_fp8_grouped,
     rope_weights_inplace,
 )
+from tokenspeed_kernel.ops.attention.dsv41.regions import (
+    WO_A_MXFP8,
+    WO_A_MXFP8_GROUPS,
+    WO_A_MXFP8_REGIONS,
+    wo_a_mxfp8_key,
+    wo_a_mxfp8_may_run,
+)
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
@@ -133,6 +140,7 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.regions import platform_tag
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
 from torch import nn
 
@@ -1843,9 +1851,12 @@ class DeepseekV41Attention(nn.Module):
         self.register_buffer("wo_a_scales", None, persistent=False)
         # CDNA4 decode: an E4M3 copy of the BF16 wo_a (exact for an FP8
         # checkpoint) and its UE8M0 scales, for the grouped MXFP8 kernel; set
-        # by prepare_output_projections when a kernel serves it.
+        # by prepare_output_projections when a kernel serves it and, at
+        # attention TP 1's eight groups, when WO_A_MXFP8_REGIONS can run it
+        # (its switch, TOKENSPEED_DSV41_WO_A_MXFP8, read once here).
         self.register_buffer("wo_a_decode_weight", None, persistent=False)
         self.register_buffer("wo_a_decode_scales", None, persistent=False)
+        self._wo_a_mxfp8_forced = WO_A_MXFP8_REGIONS.forced()
         # Decided by the first prepare_output_projections once wo_a runs in
         # FP8: True when wo_b reads wo_a's FP8 output through an FP8 kernel,
         # with wo_b_scales derived from its loaded scales; False keeps wo_b's
@@ -2001,7 +2012,11 @@ class DeepseekV41Attention(nn.Module):
                 torch.bfloat16, solution="triton"
             )
         if not self.wo_a_fp8:
-            if self.wo_a.weight.is_cuda and current_platform().is_cdna4:
+            if (
+                self.wo_a.weight.is_cuda
+                and current_platform().is_cdna4
+                and self._wo_a_mxfp8_may_run()
+            ):
                 self._prepare_wo_a_decode_weight()
             return
         prepared = prepare_grouped_fp8_projection(
@@ -2064,6 +2079,33 @@ class DeepseekV41Attention(nn.Module):
                     self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
                     self.wo_b.weight,
                 )
+
+    def _wo_a_mxfp8_may_run(self) -> bool:
+        """Whether some decode row count may take the MXFP8 wo_a (so the layer
+        keeps its E4M3 copy): always at group counts other than
+        WO_A_MXFP8_GROUPS (main's choice), else where WO_A_MXFP8_REGIONS has
+        a row for this layer or its switch forces it."""
+        if self.n_local_groups != WO_A_MXFP8_GROUPS:
+            return True
+        return wo_a_mxfp8_may_run(
+            platform_tag(current_platform()),
+            self.mapping.attn.kvp_size,
+            self.n_local_heads,
+            self._wo_a_mxfp8_forced,
+        )
+
+    def _wo_a_mxfp8_rows(self, rows: int) -> bool:
+        """Whether a decode call of ``rows`` launched rows takes the MXFP8 wo_a
+        by WO_A_MXFP8_REGIONS (main's choice at other group counts)."""
+        if self.n_local_groups != WO_A_MXFP8_GROUPS:
+            return True
+        key = wo_a_mxfp8_key(
+            platform_tag(current_platform()),
+            self.mapping.attn.kvp_size,
+            self.n_local_heads,
+            rows,
+        )
+        return WO_A_MXFP8_REGIONS.resolve(key, self._wo_a_mxfp8_forced) == WO_A_MXFP8
 
     def _prepare_wo_a_decode_weight(self) -> None:
         prepared = prepare_grouped_mxfp8_projection(
@@ -3524,6 +3566,7 @@ class DeepseekV41Attention(nn.Module):
             and backend.supports_mxfp8_output
             and isinstance(self.wo_b.quant_method, _ReferenceFp8LinearMethod)
             and self.wo_b.quant_method.prepared_weight_scales is None
+            and self._wo_a_mxfp8_rows(q.shape[0])
             and has_grouped_mxfp8_projection(
                 q.shape[0],
                 self.n_local_groups,

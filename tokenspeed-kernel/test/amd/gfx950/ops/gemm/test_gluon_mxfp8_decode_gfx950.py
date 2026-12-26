@@ -349,9 +349,10 @@ def test_preshuffled_swiglu_matches_the_canonical_launch(
     assert bool((error <= bound).all())
 
 
-def _grouped_operands(m: int):
-    # DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups.
-    groups, n, k = 2, 1024, 4096
+def _grouped_operands(m: int, groups: int = 2):
+    # DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups (eight at attention
+    # TP 1, DEP8).
+    n, k = 1024, 4096
     a = (torch.randn((m, groups, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
     b = (torch.randn((groups * n, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
     a_scales = torch.randint(
@@ -378,10 +379,20 @@ def _run_grouped(a, b_preshuffled, a_scales, b_scales):
     )
 
 
-@pytest.mark.parametrize("m", [1, 12, 16, 32, 54, 96, 192, 384, 512])
-def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
+@pytest.mark.parametrize(
+    "m,groups",
+    [(m, 2) for m in (1, 12, 16, 32, 54, 96, 192, 384, 512)]
+    # DEP8's eight groups at H1's (r1-ts-matched-H) launched decode rows and
+    # every bucket edge of the (8, 1024, 4096) table.
+    + [
+        (m, 8)
+        for m in (1, 16, 120, 128, 129, 150, 240, 256, 288, 426, 510, 512)
+        + (522, 558, 594, 636, 768, 769, 1024)
+    ],
+)
+def test_grouped_quant_matches_dequantized_reference(m: int, groups: int) -> None:
     torch.manual_seed(m)
-    a, b, a_scales, b_scales = _grouped_operands(m)
+    a, b, a_scales, b_scales = _grouped_operands(m, groups)
     groups, n, k = a.shape[1], b.shape[0] // a.shape[1], a.shape[2]
     codes, scales = _run_grouped(
         a, preshuffle_mxfp8_decode_weight(b), a_scales, b_scales
@@ -413,6 +424,30 @@ def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
     torch.testing.assert_close(
         got, reference, atol=float(group_scale.max()) * 2**-8, rtol=2**-3
     )
+
+
+def test_eight_group_graph_replay_matches_eager() -> None:
+    """DEP8's eight groups at the served 558-row graph: a captured launch
+    replayed on new codes and scales equals the eager launch bit for bit
+    (one K split: no counters to leave zeroed)."""
+    torch.manual_seed(7)
+    a, b, a_scales, b_scales = _grouped_operands(558, 8)
+    b_preshuffled = preshuffle_mxfp8_decode_weight(b)
+    _run_grouped(a, b_preshuffled, a_scales, b_scales)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        codes, scales = _run_grouped(a, b_preshuffled, a_scales, b_scales)
+    for seed in (11, 13):
+        torch.manual_seed(seed)
+        fresh, _, fresh_scales, _ = _grouped_operands(558, 8)
+        a.copy_(fresh)
+        a_scales.copy_(fresh_scales)
+        graph.replay()
+        want_codes, want_scales = _run_grouped(a, b_preshuffled, a_scales, b_scales)
+        torch.cuda.synchronize()
+        assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+        assert torch.equal(scales, want_scales)
 
 
 @pytest.mark.parametrize("max_tokens", [96, 512])

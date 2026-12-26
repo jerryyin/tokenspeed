@@ -852,8 +852,10 @@ if platform.is_amd:
         ),
         priority=Priority.SPECIALIZED,
         traits={
-            # Shapes with measured configs (V4.1 wo_a TP4).
-            "batch": frozenset({2}),
+            # Shapes with configs: V4.1 wo_a at TP4 (two groups) and at
+            # attention TP 1 (eight groups; the model runs those only inside
+            # its wo_a region table, WO_A_MXFP8_REGIONS).
+            "batch": frozenset({2, 8}),
             "n": frozenset({1024}),
             "k": frozenset({4096}),
             "problem_filter": frozenset(

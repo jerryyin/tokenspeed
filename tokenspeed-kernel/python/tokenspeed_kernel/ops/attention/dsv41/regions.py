@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Where DeepSeek V4.1's FP8 attention runs by default (a region table).
+"""Where DeepSeek V4.1's FP8 attention and its MXFP8 wo_a run by default
+(two region tables).
 
 FP8 attention is E4M3 KV rows at unit scale (``v41_e4m3``: the SWA and
 global rows as 512 E4M3 codes, vLLM's per-tensor FP8 rows), the gfx950
@@ -41,9 +42,27 @@ server start (the rows size the KV pool): unset, the table decides; ``1``,
 FP8 attention wherever its kernels can serve (refused at start elsewhere:
 another target, KV parallelism); ``0``, ``main``'s V4.1 rows and BF16
 attention everywhere.
+
+``WO_A_MXFP8_REGIONS`` says at which decode rows the attention output's
+projection runs as vLLM's ROCm model runs it at attention TP 1 (eight wo_a
+groups a rank): the decode attention writes wo_a's input as group-32 MXFP8
+in its epilogue (the gfx950 eight-wave kernel over E4M3 rows, where a row
+runs in one split) and one grouped MXFP8 GEMM, whose epilogue writes wo_b's
+group-32 input, takes it (``grouped_mxfp8_projection_quantize_fp8`` on the
+E4M3 copy of wo_a). ``main`` at eight groups keeps the BF16 bmm and wo_b's
+quantize; at TP4's two groups ``main`` already runs the MXFP8 path, which
+the table does not key. The key's ``rows`` are the launched (graph-padded)
+decode rows. Its forcing switch ``TOKENSPEED_DSV41_WO_A_MXFP8`` is read
+once where a layer is built: unset, the table decides; ``1``, wherever the
+kernels serve the rows (the attention falls back to its BF16 output, and
+wo_a to main's BF16 path, at rows its epilogue cannot write: split rows);
+``0``, main everywhere (no E4M3 copy of wo_a is made then, nor where no row
+of the table can run).
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 from tokenspeed_kernel.regions import MAIN, RegionKey, RegionRow, RegionTable, Span
 
@@ -52,7 +71,13 @@ __all__ = [
     "FP8_ATTENTION_REGIONS",
     "FP8_ATTENTION_SWITCH",
     "MAIN",
+    "WO_A_MXFP8",
+    "WO_A_MXFP8_GROUPS",
+    "WO_A_MXFP8_REGIONS",
+    "WO_A_MXFP8_SWITCH",
     "fp8_attention_key",
+    "wo_a_mxfp8_key",
+    "wo_a_mxfp8_may_run",
 ]
 
 # The implementation the rows name: E4M3 KV rows, FP8 decode and prefill.
@@ -96,4 +121,51 @@ def fp8_attention_key(platform: str, kvp_size: int, heads: int) -> RegionKey:
     attention TP size)."""
     return RegionKey(
         platform=platform, model=MODEL, layout=f"kvp{kvp_size}", heads=heads
+    )
+
+
+# The implementation WO_A_MXFP8_REGIONS names: the attention's group-32 MXFP8
+# epilogue feeding the grouped MXFP8 wo_a with its MXFP8 epilogue for wo_b.
+WO_A_MXFP8 = "mxfp8_wo_a"
+WO_A_MXFP8_SWITCH = "TOKENSPEED_DSV41_WO_A_MXFP8"
+# The wo_a groups a rank the table keys: attention TP 1's eight (64 heads a
+# rank). Other group counts keep main's own choice (TP4's two run main's
+# grouped MXFP8 GEMM already), whatever the table says.
+WO_A_MXFP8_GROUPS = 8
+
+# No row yet: the table runs main everywhere until a single-GPU window times
+# the pair (attention with the group-32 epilogue + grouped MXFP8 wo_a)
+# faster than the served pair (attention BF16 rows + BF16 bmm + wo_b's
+# quantize) at a launched row count; each such row count, bridged only
+# between faster timed rows, becomes a row here with its evidence.
+WO_A_MXFP8_REGIONS = RegionTable(
+    name="dsv41-wo-a-mxfp8",
+    switch=WO_A_MXFP8_SWITCH,
+    rows=(),
+    forced_impl=WO_A_MXFP8,
+)
+
+
+def wo_a_mxfp8_key(platform: str, kvp_size: int, heads: int, rows: int) -> RegionKey:
+    """``WO_A_MXFP8_REGIONS``' key for one decode call: the platform tag
+    (``tokenspeed_kernel.regions.platform_tag``), the KV-parallel size, the
+    query heads one rank attends and the call's launched rows."""
+    return RegionKey(
+        platform=platform, model=MODEL, layout=f"kvp{kvp_size}", heads=heads, rows=rows
+    )
+
+
+def wo_a_mxfp8_may_run(
+    platform: str, kvp_size: int, heads: int, forced: bool | None
+) -> bool:
+    """Whether ``WO_A_MXFP8_REGIONS`` can run the MXFP8 wo_a at some row count
+    of a layer with this key (rows aside) under ``forced`` (the switch as
+    read once by ``WO_A_MXFP8_REGIONS.forced``): the layer then keeps an E4M3
+    copy of its wo_a."""
+    if forced is not None:
+        return forced
+    key = wo_a_mxfp8_key(platform, kvp_size, heads, 0)
+    return any(
+        row.impl == WO_A_MXFP8 and row.covers(replace(key, rows=row.rows.lo))
+        for row in WO_A_MXFP8_REGIONS.rows
     )

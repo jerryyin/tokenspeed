@@ -4084,9 +4084,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         With mxfp8_out, paged decode rotated back by out_rope_cache may instead
         return E4M3 codes [T,Hlocal,512] and UE8M0 scales [T,Hlocal*16] of the
-        BF16 output (group 32) where a kernel serves it; callers handle both.
-        Over E4M3 cache rows (FP8 attention), whose attention has no MXFP8
-        epilogue, it returns the BF16 output.
+        BF16 output (group 32) where a kernel's epilogue writes them; callers
+        handle both. Over E4M3 cache rows (FP8 attention) the gfx950
+        eight-wave kernel writes them where a row runs in one split; other
+        launches return the BF16 output (never a separate quantize).
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -4465,9 +4466,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     out_rope_cache,
                     query_rope_cache,
                 )
-                # No kernel writes MXFP8 output over E4M3 rows (the gfx950
-                # epilogue reads the V4.1 rows only): they return BF16.
-                if mxfp8_out and self.swa_format != "swa_e4m3":
+                # The MXFP8 epilogue's kernel returns None where it cannot
+                # serve the call (over E4M3 rows: split rows, nothing run).
+                if mxfp8_out:
                     quantized = dsv41.selected_attention_rope_mxfp8(*args)
                     if quantized is not None:
                         return quantized

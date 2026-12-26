@@ -1393,3 +1393,237 @@ def test_selected_e4m3_query_rope_graph_replays_new_queries_and_positions():
     replays after new queries, positions and live rows equal the eager
     separate-RoPE call bit for bit."""
     _assert_query_rope_graph_replays()
+
+
+# wo_a's MXFP8 input written by the eight-wave kernel over E4M3 rows (the
+# launcher's out_scales): in a row's one split the epilogue stores the
+# group-32 E4M3 codes and UE8M0 bytes quantize_fp8 (token groups of 32,
+# UE8M0) writes for the BF16 rows it would have stored, as vLLM's sparse MLA
+# decode hands its grouped MXFP8 wo_a its input. Split rows have no such
+# epilogue: the launcher refuses them and the op returns None, so the model
+# keeps the BF16 output and main's BF16 wo_a (a quantize launch after the
+# attention lost: the rebuild campaign's r3-place).
+
+
+@pytest.mark.parametrize(
+    ("rows", "heads", "swa_width", "global_width", "served"),
+    [
+        (129, 64, 128, 512, True),  # one split from 129 rows a block
+        (128, 64, 128, 512, False),
+        (120, 64, 128, 512, False),  # H1's smallest ramp graph: two splits
+        (150, 64, 128, 512, True),
+        (558, 64, 128, 512, True),
+        (636, 64, 128, 0, True),  # SWA-only layers
+        (1024, 64, 128, 512, True),
+        (65, 128, 128, 512, True),  # two 64-head blocks
+        (64, 128, 128, 512, False),
+        (705, 48, 128, 512, False),  # the portable path
+        (705, 64, 257, 512, False),
+        (0, 64, 128, 512, False),
+    ],
+)
+def test_e4m3_mxfp8_output_served_rows(rows, heads, swa_width, global_width, served):
+    selected, _ = _gfx950_selected()
+    assert (
+        selected.e4m3_mxfp8_output_served(rows, heads, swa_width, global_width)
+        is served
+    )
+
+
+def _host_e4m3_mxfp8_args(rows, heads, with_global, with_rope):
+    args, rope = _host_e4m3_args(rows, heads, with_global, with_rope)
+    args[9] = _host(torch.zeros((rows, heads, 512), dtype=torch.float8_e4m3fn))
+    scales = _host(torch.zeros((rows, heads * 16), dtype=torch.uint8))
+    return args, rope, scales
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global"), [(705, True), (705, False), (129, True), (558, True)]
+)
+def test_selected_e4m3_mxfp8_dispatch(monkeypatch, rows, with_global):
+    """With out_scales over E4M3 rows in one split: the eight-wave kernel
+    alone (no reduce) with the group-32 epilogue's constexprs, writing the
+    codes into out and the bytes into out_scales; without out_scales the
+    launch's keywords are unchanged (test_selected_e4m3_dispatch)."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    args, rope, scales = _host_e4m3_mxfp8_args(rows, 64, with_global, True)
+    out = selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args, **rope, query_cos_sin=rope["rope_cos_sin"], out_scales=scales
+    )
+    assert out is args[9]
+    assert [name for name, _, _, _ in launches] == [
+        "gluon_dsv41_selected_attention_waves_gfx950"
+    ]
+    _, grid, launch_kwargs, _ = launches[0]
+    assert grid == (rows, 1, 1)
+    assert launch_kwargs["OUT_GROUP32"] is True
+    assert launch_kwargs["out_scales"] is scales
+    assert launch_kwargs["STRIDE_OS_T"] == 64 * 16
+    assert launch_kwargs["Q_ROPE"] == 64
+
+
+@pytest.mark.parametrize(("rows", "heads"), [(128, 64), (6, 64), (705, 48)])
+def test_selected_e4m3_mxfp8_refuses_split_and_portable_rows(monkeypatch, rows, heads):
+    """Split rows (and the portable path) have no group-32 epilogue over
+    E4M3 rows: the launcher refuses before any launch."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(monkeypatch, selected, selected_waves)
+    portable = []
+    monkeypatch.setattr(
+        selected, "_e4m3_portable", lambda *a: portable.append(a) or a[9]
+    )
+    args, rope, scales = _host_e4m3_mxfp8_args(rows, heads, True, True)
+    with pytest.raises(ValueError, match="one split"):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            *args, **rope, out_scales=scales
+        )
+    assert not launches and not portable
+
+
+@pytest.mark.parametrize("rows", [6, 128])
+def test_selected_e4m3_mxfp8_op_returns_none_on_split_rows(rows):
+    """dsv41.selected_attention_rope_mxfp8 over E4M3 split rows: None, with
+    nothing run, so the backend calls the BF16 op instead."""
+    _gfx950_selected()
+    args, rope = _host_e4m3_args(rows, 64, True, True)
+    q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink = args[:8]
+    result = dsv41.selected_attention_rope_mxfp8(
+        q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
+        512**-0.5, None, rope["rope_positions"], rope["rope_cos_sin"], None,
+    )  # fmt: skip
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("rows", "with_global", "with_query_rope"),
+    [(705, True, True), (705, False, True), (129, True, True), (705, True, False)],
+)
+def test_selected_e4m3_mxfp8_compiles_at_two_waves_a_simd(
+    monkeypatch, rows, with_global, with_query_rope
+):
+    """The group-32 epilogue compiled for gfx950 without a device: at most
+    256 registers a wave, no spill or scratch, LDS within 160 KiB, scaled FP8
+    MFMAs only; the codes and bytes leave by buffer stores and no BF16 row is
+    stored (one split: no partials either)."""
+    selected, selected_waves = _gfx950_selected()
+    launches = _record_launches(
+        monkeypatch, selected, selected_waves, compile_kernels=True
+    )
+    args, rope, scales = _host_e4m3_mxfp8_args(rows, 64, with_global, True)
+    selected.launch_gluon_dsv41_selected_attention_gfx950(
+        *args,
+        **rope,
+        out_scales=scales,
+        **({"query_cos_sin": rope["rope_cos_sin"]} if with_query_rope else {}),
+    )
+    name, _, launch_kwargs, compiled = launches[0]
+    assert name == "gluon_dsv41_selected_attention_waves_gfx950"
+    assert launch_kwargs["OUT_GROUP32"] is True
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert "v_mfma_f32_16x16x32_bf16" not in asm
+    assert "buffer_store_byte" in asm or "buffer_store_b8" in asm
+
+
+@pytest.mark.parametrize(
+    ("tokens", "live", "with_global"),
+    [
+        (129, None, True),
+        (192, None, True),
+        (450, None, True),
+        (522, None, False),
+        (558, 450, True),
+        (705, 588, True),
+        (1024, 1000, True),
+    ],
+)
+def test_selected_e4m3_mxfp8_is_quantize_fp8_of_bf16_output(tokens, live, with_global):
+    """GPU only: the group-32 epilogue's codes and bytes equal quantize_fp8
+    (token groups of 32, UE8M0) of the same launch's BF16 output bit for bit,
+    into poisoned destinations (every byte must be written), with the
+    query RoPE in the prologue and the inverse RoPE on the output's tail, at
+    served launched rows (H1's 450 / 558, 588 live of 705 at graph padding)."""
+    _gfx950_device()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(tokens, device, 113))
+    if not with_global:
+        segments = segments[:1]
+    _kill_rows(segments, tokens, live, None, device)
+    q, sink = _padded_query(tokens, 64, 64, device, 127)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, live, device, 131)
+    rope = {"rope_positions": positions, "rope_cos_sin": inverse}
+    bf16 = _launch_e4m3(q, sink, segments, None, rope, query_cos_sin=forward)
+    codes = torch.full((tokens, 64, 512), 0x7F, dtype=torch.uint8, device=device)
+    scales = torch.full((tokens, 64 * 16), 0xFF, dtype=torch.uint8, device=device)
+    out = _launch_e4m3(
+        q,
+        sink,
+        segments,
+        codes.view(torch.float8_e4m3fn),
+        rope,
+        query_cos_sin=forward,
+        out_scales=scales,
+    )
+    want_codes, want_scales = quantize_fp8(
+        bf16.reshape(tokens, -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    torch.cuda.synchronize()
+    assert out.data_ptr() == codes.data_ptr()
+    assert torch.equal(codes.reshape(tokens, -1), want_codes.view(torch.uint8))
+    assert torch.equal(scales, want_scales.view(torch.uint8))
+
+
+def test_selected_e4m3_mxfp8_graph_replays_new_queries():
+    """GPU only: the epilogue captured once at the served 705-row graph
+    (588 live) through dsv41.selected_attention_rope_mxfp8 replays new
+    queries, positions and live rows into the same codes and bytes as the
+    eager call, bit for bit."""
+    _gfx950_device()
+    device = torch.device("cuda:0")
+    tokens = 705
+    segments = _e4m3_segments(_decode_inputs(tokens, device, 137))
+    lens_full = [seg[2].clone() for seg in segments]
+    q, sink = _padded_query(tokens, 64, 64, device, 139)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, 588, device, 149)
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+
+    def call():
+        return dsv41.selected_attention_rope_mxfp8(
+            q, swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink,
+            512**-0.5, None, positions, inverse, forward,
+        )  # fmt: skip
+
+    def set_step(live, seed):
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        q.copy_(torch.randn(q.shape, generator=generator).bfloat16())
+        positions.copy_(_query_rope_positions(tokens, live, device, seed + 1))
+        for (_, _, lens, _), full in zip(segments, lens_full):
+            lens.copy_(full)
+            lens[live:] = 0
+
+    set_step(588, 151)
+    call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        codes, scales = call()
+    for live, seed in ((588, 157), (222, 163), (705, 167)):
+        set_step(live, seed)
+        codes.view(torch.uint8).fill_(0x7F)
+        scales.fill_(0xFF)
+        graph.replay()
+        want_codes, want_scales = call()
+        torch.cuda.synchronize()
+        assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+        assert torch.equal(scales, want_scales), live

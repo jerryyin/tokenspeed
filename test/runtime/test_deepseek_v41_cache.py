@@ -8254,18 +8254,21 @@ def _decode_with_output_rope(backend, q, swa, sink, out_rope, **kwargs):
     )
 
 
+@pytest.mark.parametrize("served", [True, False])
 @pytest.mark.parametrize("mxfp8_out", [False, True])
 @pytest.mark.parametrize("cache_format", ["v41", "v41_e4m3"])
 def test_decode_mxfp8_output_route_by_cache_rows(
-    request, monkeypatch, cache_format, mxfp8_out
+    request, monkeypatch, cache_format, mxfp8_out, served
 ):
-    """CPU: with mxfp8_out (the model asks for it when main's grouped MXFP8
-    wo_a serves the rows), paged decode takes main's MXFP8-epilogue attention
-    over the V4.1 rows. That epilogue refuses E4M3 rows (FP8 attention: "FP8
-    output needs the V4.1 cache rows"), so over them the BF16 attention runs
-    with the same arguments and returns its output, which the caller
-    projects as BF16. Without mxfp8_out both formats take the BF16 attention
-    and return its output as it is."""
+    """CPU: with mxfp8_out (the model asks for it where its grouped MXFP8
+    wo_a runs the rows), paged decode takes the MXFP8-epilogue attention op
+    over either row format: main's epilogue over the V4.1 rows, the
+    eight-wave kernel's over E4M3 rows (FP8 attention), and returns its codes
+    and scales. Where no epilogue serves the call (``served`` False: over
+    E4M3 rows a split row) the op returns None having run nothing, and the
+    BF16 attention runs with the same arguments and returns its output, which
+    the caller projects as BF16 (no quantize after it). Without mxfp8_out
+    both formats take the BF16 attention and return its output as it is."""
     e4m3 = cache_format == "v41_e4m3"
     if e4m3:
         request.getfixturevalue("e4m3_config")
@@ -8296,7 +8299,7 @@ def test_decode_mxfp8_output_route_by_cache_rows(
 
     def mxfp8_attention(*args):
         calls.append(("mxfp8", args))
-        return epilogue
+        return epilogue if served else None
 
     monkeypatch.setattr(dsv41, "selected_attention_rope", bf16_attention)
     monkeypatch.setattr(dsv41, "selected_attention_rope_mxfp8", mxfp8_attention)
@@ -8313,10 +8316,11 @@ def test_decode_mxfp8_output_route_by_cache_rows(
     if not mxfp8_out:
         assert kinds == ["bf16"] and out is attended
         return
-    if not e4m3:
+    if served:
         assert kinds == ["mxfp8"] and out is epilogue
-        return
-    assert kinds == ["bf16"] and out is attended
+    else:
+        assert kinds == ["mxfp8", "bf16"] and out is attended
+        assert all(a is b for a, b in zip(calls[1][1], calls[0][1], strict=True))
     args = calls[0][1]
     assert len(args) == 13 and args[0] is q and args[11] is out_rope
 

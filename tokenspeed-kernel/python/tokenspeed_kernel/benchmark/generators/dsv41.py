@@ -690,8 +690,9 @@ def prepare_dsv41_selected_attention(
     ``dsv41_selected_attention_rope_mxfp8`` instead, whose gfx950 kernel
     writes the output as group-32 E4M3 codes and UE8M0 scales in its
     epilogue: the CDNA4 decode call whose codes the grouped MXFP8 wo_a reads
-    (main's at TP4's two groups; the eight-group DEP8 wo_a is not on this
-    branch); validation dequantizes
+    (main's at TP4's two groups; at DEP8's eight inside WO_A_MXFP8_REGIONS,
+    over E4M3 rows the eight-wave kernel's epilogue where a row runs in one
+    split); validation dequantizes
     them against the same reference (``selected_attention_mxfp8``'s
     tolerance: one more E4M3 rounding).
     ``context_lengths`` (one per request, a comma-separated string) gives

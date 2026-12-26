@@ -717,14 +717,14 @@ def wo_a(side: str) -> Cases:
 
 def wo_a_port(cases: Cases) -> Cases:
     """T2 ported onto main: at the decode rows main's grouped MXFP8 GEMM at
-    eight groups, whose epilogue writes wo_b's input, and the decode
-    attention that writes its E4M3 input in its own epilogue (main's
-    MXFP8-output call; against main's BF16 decode-attention twins, it gives
-    the epilogue's cost). This branch does not carry the eight-group GEMM
-    (FP8 wo_a dropped: main's grouped kernel takes TP4's two groups only),
-    so here the GEMM cases select no kernel; they stay for a tree that
-    carries it. The Mix rows keep main's BF16 path on the port (its MXFP8
-    path is decode-only), so they have no case."""
+    eight groups, whose epilogue writes wo_b's input, and the served decode
+    attention over E4M3 rows (FP8 attention) that writes its group-32 MXFP8
+    input in its own epilogue (the eight-wave kernel's, where a row runs in
+    one split: main's MXFP8-output call, ``-mxfp8``), each beside the same
+    call with its BF16 output (``-e4m3``: their difference is the
+    epilogue's cost). The model runs the pair inside WO_A_MXFP8_REGIONS
+    (TOKENSPEED_DSV41_WO_A_MXFP8). The Mix rows keep main's BF16 path (the
+    MXFP8 path is decode-only), so they have no case."""
     for m in WO_A_DECODE_M:
         cases.add(
             "gemm", "grouped_mxfp8_projection_fp8",
@@ -734,15 +734,20 @@ def wo_a_port(cases: Cases) -> Cases:
     # DSV41_COMMON in each case: the file's GEMM cases take no model profile.
     for name, batch, graph in DECODE_ROWS:
         for ratio in RATIOS:
+            shape = {**DSV41_COMMON, "batch": batch, "q_len_per_req": Q_LEN,
+                     "context_lengths": contexts(batch), "graph_batch": graph,
+                     "compress_ratio": ratio, "output_rope": True,
+                     "query_rope": "prologue", "cache_format": "e4m3"}  # fmt: skip
+            label = f"{name}-b{batch}-g{graph}-{ratio_name(ratio)}-served"
             cases.add(
-                "attention", "dsv41_selected_attention",
-                f"{name}-b{batch}-g{graph}-{ratio_name(ratio)}-served-mxfp8",
-                {**DSV41_COMMON, "batch": batch, "q_len_per_req": Q_LEN,
-                 "context_lengths": contexts(batch), "graph_batch": graph,
-                 "compress_ratio": ratio, "output_rope": True,
-                 "query_rope": "prologue", "mxfp8_out": True,
-                 "validation": attention_validation("mxfp8")},
+                "attention", "dsv41_selected_attention", f"{label}-mxfp8",
+                {**shape, "mxfp8_out": True, "validation": VALIDATE},
                 "gluon_dsv41_selected_attention_rope_mxfp8_gfx950",
+            )  # fmt: skip
+            cases.add(
+                "attention", "dsv41_selected_attention", f"{label}-e4m3",
+                {**shape, "validation": VALIDATE},
+                "gluon_dsv41_selected_attention_rope_gfx950",
             )  # fmt: skip
     return cases
 
@@ -922,12 +927,12 @@ PORT_DESCRIPTIONS = {
         "DeepSeek V4.1 Flash DEP8 C=1024 wo-a at the served decode rows "
         "(r5-hours-h1) for the port of the DEP8 final build's T2 onto main: "
         "main's grouped MXFP8 quantizing GEMM at eight groups "
-        "(gluon_grouped_mxfp8_projection_fp8_gfx950; this branch does not "
-        "carry the eight-group registration, FP8 wo_a dropped, so these "
-        "cases select no kernel here) and main's MXFP8-output decode "
-        "attention that writes its input (against the main decode-attention "
-        "suite's BF16 twins: the epilogue's cost), each case checked against "
-        "its reference. The Mix rows keep main's BF16 path on the port. "
+        "(gluon_grouped_mxfp8_projection_fp8_gfx950) and the served decode "
+        "attention over E4M3 rows writing its input in the eight-wave "
+        "kernel's epilogue (-mxfp8) beside the same call with its BF16 "
+        "output (-e4m3: the epilogue's cost), each case checked against its "
+        "reference; the model runs them inside WO_A_MXFP8_REGIONS "
+        "(TOKENSPEED_DSV41_WO_A_MXFP8). The Mix rows keep main's BF16 path. "
         "Written by dep8_served_cases.py."
     ),
 }

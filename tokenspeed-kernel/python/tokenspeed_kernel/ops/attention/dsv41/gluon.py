@@ -50,6 +50,9 @@ if current_platform().is_amd:
         dense_prefill as gfx950_dense_prefill,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        e4m3_mxfp8_output_served as _e4m3_mxfp8_output_served_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_fp8_gfx950 as _dsv41_dense_prefill_fp8_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
@@ -277,7 +280,22 @@ if current_platform().is_amd:
         cos_sin_cache,
         query_cos_sin,
     ):
-        # The kernel quantizes the rotated output in its epilogue.
+        # The kernel quantizes the rotated output in its epilogue: main's
+        # kernel over the V4.1 rows, the eight-wave kernel over E4M3 rows
+        # (512-byte rows) where a row runs in one split. Other E4M3 launches
+        # have no epilogue: None (nothing has run), so the caller keeps the
+        # BF16 output rather than quantizing it in a launch of its own.
+        if (
+            swa_cache.ndim == 3
+            and swa_cache.shape[2] == 512
+            and not _e4m3_mxfp8_output_served_gfx950(
+                q.shape[0],
+                q.shape[1],
+                swa_slots.shape[1],
+                global_slots.shape[1] if global_cache is not None else 0,
+            )
+        ):
+            return None
         codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
         scales = torch.empty(
             (q.shape[0], q.shape[1] * q.shape[2] // 32),

@@ -71,8 +71,9 @@ _CASES = {
     ("final", "prefill-indexer"): 15,
     ("final", "dense-gemm"): 37 + 174,
     ("final", "mhc"): 8 + 110,
-    # The port of T2 onto main: 7 grouped GEMM rows, 9 MXFP8-output attentions.
-    ("final", "wo-a"): 7 + 9,
+    # The port of T2 onto main: 7 grouped GEMM rows, 9 MXFP8-output attentions
+    # over E4M3 rows and their 9 BF16-output twins.
+    ("final", "wo-a"): 7 + 9 + 9,
     ("final", "router"): 8 + 24,
 }
 # Registrations of the DEP8 final build's kernels and the trees that carry
@@ -84,7 +85,7 @@ _FINAL_BUILD_KERNELS = {
     "gluon_dsv41_index_topk_walk32_gfx950": "walk32",
 }
 # Variants a final suite adds beside a case named as its main twin.
-_VARIANT_SUFFIXES = ("-walk32", "-pr5091")
+_VARIANT_SUFFIXES = ("-walk32", "-pr5091", "-e4m3")
 # Case kinds the generators have no correctness reference for (the reason is
 # the generator's refusal): main's cache gathers and its standalone q norm.
 _UNCHECKED_MAIN = {
@@ -356,8 +357,9 @@ def test_dep8_served_contexts_follow_the_served_distribution() -> None:
 def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
     """Every final new case's shape has a main case of the same name, so the
     two trees are timed at the same shapes (the reused files aside). The
-    wo-a port's MXFP8-output attentions pair with main's BF16 decode
-    attentions (their difference is the epilogue's cost)."""
+    wo-a port's MXFP8-output attentions and their BF16-output twins over
+    E4M3 rows pair with main's BF16 decode attentions by shape (the two
+    port cases' difference is the epilogue's cost)."""
     for area in _AREAS:
         key = area.replace("-", "_")
         main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
@@ -369,7 +371,11 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
             for suffix in _VARIANT_SUFFIXES:
                 name = name.removesuffix(suffix)
             twins = names
-            if case["definition"]["parameters"].get("mxfp8_out"):
+            if area == "wo-a" and case["definition"]["mode"] == (
+                "dsv41_selected_attention"
+            ):
+                # The MXFP8-output attentions (-mxfp8) and their BF16-output
+                # twins over E4M3 rows (-e4m3, stripped above).
                 name = name.removesuffix("-mxfp8")
                 attention = _AMD / "gfx950-dsv41-dep8-main-decode-attention.json"
                 twins = {c.id.split("/", 1)[1] for c in load_suite(attention).cases}

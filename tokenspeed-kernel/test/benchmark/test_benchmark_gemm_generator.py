@@ -1734,6 +1734,8 @@ def _grouped_mxfp8_request(**updates) -> BenchmarkRequest:
         ({"K": 4100}, "whole 32-wide"),
         ({"validation": {"runs": 0}}, "runs must be positive"),
         ({"validation": {"exact": True}}, "validation takes"),
+        ({"decode_config": [64, 128, 256]}, "list of 8 positive integers"),
+        ({"M": 1100, "decode_config": [64, 128, 256, 1, 4, 3, 1, 8]}, "1,024 rows"),
     ],
 )
 def test_grouped_mxfp8_projection_rejects_invalid_parameters(updates, match):
@@ -1773,3 +1775,29 @@ def test_grouped_mxfp8_projection_selection_matches_operation_api(monkeypatch):
             _grouped_mxfp8_request(), None
         )
     assert captured["operation"] == captured["generator"]
+
+
+def test_grouped_quant_config_alias_forces_one_bucket_and_restores() -> None:
+    """decode_config: the forced tile replaces the eight-group wo_a's entry of
+    the bucket covering M (558 rows: the 768 bucket) while the block runs;
+    the served table comes back after it (no entry added for a new key)."""
+    pytest.importorskip("tokenspeed_kernel_amd")
+    if not current_platform().is_cdna4:
+        pytest.skip("the gfx950 grouped MXFP8 decode table")
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+
+    table = decode._GROUPED_QUANT_DECODE_CONFIGS
+    served = {key: dict(value) for key, value in table.items()}
+    forced = (128, 128, 128, 1, 4, 4, 1, 8)
+    with gemm_generator._grouped_quant_config_alias(8, 1024, 4096, 558, forced):
+        assert decode._choose_grouped_quant_config(558, 8, 1024, 4096) == forced
+        assert (
+            decode._choose_grouped_quant_config(510, 8, 1024, 4096)
+            == served[(8, 1024, 4096)][512]
+        )
+    assert table == served
+    with gemm_generator._grouped_quant_config_alias(3, 1024, 4096, 100, forced):
+        assert decode._choose_grouped_quant_config(100, 3, 1024, 4096) == forced
+    assert table == served
+    with gemm_generator._grouped_quant_config_alias(8, 1024, 4096, 558, None):
+        assert table == served

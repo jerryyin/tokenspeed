@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "amd-gfx950-dsv41-dep8-final-wo-a",
-  "description": "DeepSeek V4.1 Flash DEP8 C=1024 wo-a at the served decode rows (r5-hours-h1) for the port of the DEP8 final build's T2 onto main: main's grouped MXFP8 quantizing GEMM at eight groups (gluon_grouped_mxfp8_projection_fp8_gfx950; this branch does not carry the eight-group registration, FP8 wo_a dropped, so these cases select no kernel here) and main's MXFP8-output decode attention that writes its input (against the main decode-attention suite's BF16 twins: the epilogue's cost), each case checked against its reference. The Mix rows keep main's BF16 path on the port. Written by dep8_served_cases.py.",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 wo-a at the served decode rows (r5-hours-h1) for the port of the DEP8 final build's T2 onto main: main's grouped MXFP8 quantizing GEMM at eight groups (gluon_grouped_mxfp8_projection_fp8_gfx950) and the served decode attention over E4M3 rows writing its input in the eight-wave kernel's epilogue (-mxfp8) beside the same call with its BF16 output (-e4m3: the epilogue's cost), each case checked against its reference; the model runs them inside WO_A_MXFP8_REGIONS (TOKENSPEED_DSV41_WO_A_MXFP8). The Mix rows keep main's BF16 path. Written by dep8_served_cases.py.",
   "environment": {
     "vendor": "amd",
     "arch": "9.5"

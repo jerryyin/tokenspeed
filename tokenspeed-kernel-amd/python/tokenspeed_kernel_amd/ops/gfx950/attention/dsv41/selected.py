@@ -46,6 +46,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
 )
 
 __all__ = [
+    "e4m3_mxfp8_output_served",
     "launch_gluon_dsv41_selected_attention_gfx950",
     "selected_waves_plan",
 ]
@@ -95,6 +96,22 @@ def selected_waves_plan(heads, swa_width, global_width):
     if swa_tiles > _WAVES_MAX_SWA_TILES or global_tiles > _WAVES_MAX_GLOBAL_TILES:
         return None
     return swa_tiles, global_tiles
+
+
+def e4m3_mxfp8_output_served(tokens, heads, swa_width, global_width):
+    """Whether a paged launch over E4M3 rows takes ``out_scales``: the
+    eight-wave kernel writes the group-32 MXFP8 output in its epilogue only
+    where ``selected_waves_plan`` admits the shape and a row runs in one
+    split (``_splits``: from ``_TARGET_CTAS // head blocks + 1`` rows, 129
+    at 64 heads). Elsewhere the caller keeps the BF16 output, since a
+    separate quantize after the attention costs more than the MXFP8 wo_a
+    saves (dsv41-mi355-dep8-rebuild-on-main r3-place: attwoa-c against
+    att-c x0.99704)."""
+    plan = selected_waves_plan(heads, swa_width, global_width)
+    if plan is None or tokens < 1:
+        return False
+    max_tiles = triton.cdiv(swa_width, _TILE_K) + triton.cdiv(global_width, _TILE_K)
+    return _splits(tokens, heads // 64, max_tiles) == 1
 
 
 @gluon.jit
@@ -1421,7 +1438,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     operands (E4M3 queries, keys, values and P) and rotates ``query_cos_sin``
     in its prologue; other shapes over E4M3 rows take the portable gather
     and dense attention (exact: the codes at unit scale) with ``q`` rotated
-    in a copy. ``out_scales`` needs the V4.1 rows.
+    in a copy. ``out_scales`` over E4M3 rows needs the eight-wave kernel in
+    one split (``e4m3_mxfp8_output_served``), whose epilogue writes it.
     """
     attn_sink = attn_sink[: q.shape[1]]
     quant_out = out_scales is not None
@@ -1602,8 +1620,13 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         # The eight-wave FP8 kernel reads E4M3 rows in place wherever its plan
         # admits the shape; every other shape takes the portable gather and
         # dense attention.
-        if quant_out:
-            raise ValueError("FP8 output needs the V4.1 cache rows")
+        if quant_out and not e4m3_mxfp8_output_served(
+            q.shape[0], q.shape[1], swa_slots_i.shape[1], global_width
+        ):
+            raise ValueError(
+                "FP8 output over E4M3 rows needs the eight-wave kernel in one "
+                "split (e4m3_mxfp8_output_served)"
+            )
         plan = selected_waves_plan(q.shape[1], swa_slots_i.shape[1], global_width)
         if plan is None:
             if query_rope:
@@ -1648,6 +1671,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             plan,
             query_cos_sin,
             rope_positions,
+            out_scales,
         )
 
     head_groups = min(_HEAD_GROUPS_PER_CTA, triton.cdiv(q.shape[1], _BLOCK_H))
@@ -1892,10 +1916,13 @@ def _launch_waves(
     plan,
     query_cos_sin=None,
     query_positions=None,
+    out_scales=None,
 ):
     """Launch the eight-wave FP8 kernel over E4M3 cache rows (and the reduce
     for split rows); ``query_cos_sin``: its query RoPE prologue at
-    ``query_positions``."""
+    ``query_positions``; ``out_scales``: ``out`` takes the group-32 E4M3
+    codes and ``out_scales`` their UE8M0 bytes, written by the one-split
+    epilogue (``e4m3_mxfp8_output_served``)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected_waves import (
         WAVES_NUM_WARPS,
         gluon_dsv41_selected_attention_waves_gfx950,
@@ -1908,6 +1935,8 @@ def _launch_waves(
         global_width, _TILE_K
     )
     splits = _splits(tokens, head_blocks, max_tiles)
+    if out_scales is not None and splits != 1:
+        raise ValueError("the group-32 epilogue needs one split a row")
     if splits > 1:
         part_stats = torch.empty(
             (tokens, splits, heads, 2), dtype=torch.float32, device=q.device
@@ -1967,6 +1996,15 @@ def _launch_waves(
         **(
             {"q_rope_cos_sin": query_cos_sin, "Q_ROPE": query_cos_sin.shape[1]}
             if query_cos_sin is not None
+            else {}
+        ),
+        **(
+            {
+                "out_scales": out_scales,
+                "STRIDE_OS_T": out_scales.stride(0),
+                "OUT_GROUP32": True,
+            }
+            if out_scales is not None
             else {}
         ),
         num_warps=WAVES_NUM_WARPS,

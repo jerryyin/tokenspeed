@@ -1331,3 +1331,34 @@ def test_main_refuses_a_tuned_file_the_loader_skips(tmp_path, monkeypatch):
             ]
         )
     assert raised.value.code == 2
+
+
+def test_gfx950_dsv41_woa_tiles_suite_sweeps_the_eight_group_wo_a():
+    """The eight-group wo_a's grouped MXFP8 quantizing GEMM at H1's launched
+    decode rows from one attention split (150-636): the served table's tile
+    and nine forced decode-kernel candidates (decode_config), cold cache and
+    validated, one case a row and tile (its ID names both, as
+    kernel_spans.py --kwin-woa reads them)."""
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-woa-tiles.json")
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-woa-tiles"
+    rows = [150, 180, 210, 240, 288, 426, 468, 486, 510, 522, 558, 594, 636]
+    assert len(suite.cases) == len(rows) * 10
+    configs = set()
+    for case in suite.cases:
+        request = case.request
+        assert (request.family, request.mode) == (
+            "gemm",
+            "grouped_mxfp8_projection_fp8",
+        )
+        assert request.parameters["groups"] == 8
+        assert (request.parameters["N"], request.parameters["K"]) == (1024, 4096)
+        assert request.parameters["M"] in rows
+        assert request.parameters["validation"] == {"runs": 1}
+        assert request.cold_cache is True
+        assert f"-m{request.parameters['M']}-n1024-k4096" in case.id
+        config = request.parameters.get("decode_config")
+        if config is not None:
+            assert len(config) == 8 and 1024 % config[1] == 0 and 4096 % config[2] == 0
+            configs.add(tuple(config))
+    assert len(configs) == 9

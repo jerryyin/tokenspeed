@@ -2125,10 +2125,15 @@ def prepare_grouped_mxfp8_projection_fp8(
     on the weight ``prepare_grouped_mxfp8_projection`` makes from the BF16 wo_a
     (a seeded weight cast to E4M3 with 32 x 32 power-of-two blocks 2**-9 ..
     2**-4: exact in BF16, so the preparation keeps it); the output is wo_b's
-    group-32 E4M3 codes and UE8M0 scales. The gfx950 registration (main's)
-    takes TP4's two groups only: at eight groups (the DEP8 final build's
-    wo_a, not on this branch) no kernel takes the case, which is then not
-    applicable.
+    group-32 E4M3 codes and UE8M0 scales. The gfx950 registration takes
+    TP4's two groups and attention TP 1's eight (DeepSeek V4.1's wo_a at
+    DEP8, which the model runs inside WO_A_MXFP8_REGIONS); elsewhere no
+    kernel takes the case, which is then not applicable.
+
+    ``decode_config``: force the gfx950 grouped quantizing decode tile (the
+    decode kernel's eight ints, decode._GROUPED_QUANT_DECODE_CONFIGS) of the
+    bucket covering M (at most 1,024 rows) while the case runs, for sweeps;
+    the served table is restored after each call.
 
     ``validation`` (``_grouped_mxfp8_validation_config``) checks the
     dequantized codes against the FP32 projection of the dequantized
@@ -2136,7 +2141,9 @@ def prepare_grouped_mxfp8_projection_fp8(
     quantization (test_gluon_mxfp8_decode_gfx950.py's grouped reference).
     """
 
-    _reject_unknown_parameters(request, {"groups", "M", "N", "K", "validation"})
+    _reject_unknown_parameters(
+        request, {"groups", "M", "N", "K", "validation", "decode_config"}
+    )
     groups = _positive_int(request.parameters.get("groups"), "groups")
     M = _positive_int(request.parameters.get("M"), "M")
     N = _positive_int(request.parameters.get("N"), "N")
@@ -2147,6 +2154,16 @@ def prepare_grouped_mxfp8_projection_fp8(
             "gemm.grouped_mxfp8_projection_fp8 N and K must hold whole 32-wide "
             "scale groups",
         )
+    forced = None
+    if request.parameters.get("decode_config") is not None:
+        forced = _parse_int_list(
+            request.parameters["decode_config"], "decode_config", 8
+        )
+        if M > 1024:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "decode_config covers at most 1,024 rows",
+            )
     validation_config = _grouped_mxfp8_validation_config(
         request.parameters.get("validation")
     )
@@ -2201,9 +2218,11 @@ def prepare_grouped_mxfp8_projection_fp8(
     x, x_scales, _, (weight, weight_scales) = operands(request.seed)
 
     def invoke() -> object:
-        return gemm_ops.grouped_mxfp8_projection_quantize_fp8(
-            x, x_scales, weight, weight_scales
-        )
+        # The launch reads its tile when called (eagerly and at capture).
+        with _grouped_quant_config_alias(groups, N, K, M, forced):
+            return gemm_ops.grouped_mxfp8_projection_quantize_fp8(
+                x, x_scales, weight, weight_scales
+            )
 
     validation = None
     if validation_config is not None:
@@ -2214,9 +2233,10 @@ def prepare_grouped_mxfp8_projection_fp8(
             )
 
             def candidate() -> tuple[torch.Tensor, torch.Tensor]:
-                codes, scales = gemm_ops.grouped_mxfp8_projection_quantize_fp8(
-                    run_x, run_scales, *prepared
-                )
+                with _grouped_quant_config_alias(groups, N, K, M, forced):
+                    codes, scales = gemm_ops.grouped_mxfp8_projection_quantize_fp8(
+                        run_x, run_scales, *prepared
+                    )
                 group = torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
                 return codes.float() * group, scales.float()
 
@@ -2257,6 +2277,7 @@ def prepare_grouped_mxfp8_projection_fp8(
             "x_layout": "MGK",
             "weight_layout": "GNK (preshuffled)",
             "out": "E4M3 [M, groups * N] + UE8M0 [M, groups * N / 32]",
+            **({"decode_config": list(forced)} if forced is not None else {}),
             **(
                 {"validation": validation_config}
                 if validation_config is not None
@@ -2265,6 +2286,26 @@ def prepare_grouped_mxfp8_projection_fp8(
         },
         validation=validation,
     )
+
+
+@contextlib.contextmanager
+def _grouped_quant_config_alias(
+    groups: int, N: int, K: int, M: int, forced: tuple[int, ...] | None
+) -> Iterator[None]:
+    """Install a forced gfx950 grouped quantizing decode tile
+    (``decode._GROUPED_QUANT_DECODE_CONFIGS``) for ``(groups, N, K)`` at the
+    bucket covering ``M`` while the block runs, then restore the table.
+    Benchmark only."""
+    if forced is None:
+        yield
+        return
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+
+    table = decode._GROUPED_QUANT_DECODE_CONFIGS
+    key = (groups, N, K)
+    bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
+    with _table_entries([(table, key, {**table.get(key, {}), bucket: forced})]):
+        yield
 
 
 @contextlib.contextmanager

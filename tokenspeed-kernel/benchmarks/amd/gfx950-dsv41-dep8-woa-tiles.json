@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "suite_id": "amd-gfx950-dsv41-dep8-woa-tiles",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 wo_a's eight-group grouped MXFP8 quantizing GEMM (gluon_grouped_mxfp8_projection_fp8_gfx950) at r1-ts-matched-H's launched decode rows 150-636 (one split of the eight-wave attention: from 129 rows): the served table's tile and nine forced candidates (decode_config: amd_kernels' mxfp8_grouped_g8_n1024_k4096 row-window tiles on this kernel's tuple and their neighbours), cold cache, validated, for the (8, 1024, 4096) entries of decode._GROUPED_QUANT_DECODE_CONFIGS.",
+  "environment": {
+    "vendor": "amd",
+    "arch": "9.5"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "cases": [],
+  "case_files": [
+    "gfx950/dsv41_flash/dep8_woa_tiles.json"
+  ]
+}

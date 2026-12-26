@@ -2289,6 +2289,16 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
 # Grouped quantizing-epilogue configs keyed by (groups, N, K), then M bucket;
 # the weight is read preshuffled. Swept on MI355X under graph replay with cold
 # weights (DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups).
+#
+# (8, 1024, 4096) is DeepSeek V4.1's wo_a at attention TP 1 (DEP8): eight
+# 1024 x 4096 groups. Its tiles are the DEP8 C=1,024 campaign's (T2) as the
+# rebuild campaign ported them onto this kernel (6698a3ec; dropped with the
+# switch in 6a4ad261), the 16-1,024 buckets of amd_kernels'
+# mxfp8_grouped_g8_n1024_k4096 row windows on this kernel's tile tuple; not
+# yet swept on it (the rebuild's r2c-kdecide timed it at 45.4 / 47.0 / 57.0
+# us at 426 / 492 / 570 rows against main's BF16 bmm and quantize 78.6 /
+# 71.5 / 74.3). The model runs it only inside the wo_a region table
+# (tokenspeed_kernel.ops.attention.dsv41.regions.WO_A_MXFP8_REGIONS).
 _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
     (2, 1024, 4096): {
         16: (16, 32, 256, 1, 1, 4, 2, 8),
@@ -2297,6 +2307,16 @@ _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = 
         128: (32, 32, 512, 1, 2, 4, 1, 8),
         256: (32, 64, 512, 1, 4, 4, 1, 8),
         512: (32, 64, 512, 1, 4, 3, 1, 8),
+    },
+    (8, 1024, 4096): {
+        16: (16, 32, 256, 1, 2, 5, 1, 8),
+        32: (32, 32, 256, 1, 2, 5, 1, 8),
+        64: (64, 32, 128, 4, 1, 5, 1, 8),
+        128: (64, 64, 256, 2, 2, 3, 1, 8),
+        256: (64, 128, 256, 1, 4, 3, 1, 8),
+        512: (64, 128, 256, 1, 4, 3, 1, 8),
+        768: (64, 128, 256, 1, 4, 3, 1, 8),
+        1024: (128, 256, 128, 1, 4, 3, 1, 8),
     },
 }
 
