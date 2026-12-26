@@ -225,6 +225,78 @@ def test_dep8_maker_writes_under_out_with_or_without_validation(tmp_path) -> Non
         maker.main(["--no-validation"])
 
 
+def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
+    """--shapes FILE (only with --out) writes the suites at FILE's served
+    shapes (SHAPES_RULE): its rows, graph rows, contexts and GEMM rows in the
+    case IDs and parameters, every suite's description naming FILE, the
+    suites loading; a key it does not know, a wrong kind or a missing name is
+    a usage error; and the tree's own suites are left as they are."""
+    import hashlib
+    import json
+
+    contexts = {
+        "5": [1000, 2000, 3000, 4000, 5000],
+        "7": [100 * k + 50 for k in range(1, 8)],
+    }
+    shapes = {
+        "name": "test-hour",
+        "source": "a test",
+        "DECODE_ROWS": [["p50", 5, 6], ["p90", 7, 9]],
+        "MIX_DECODE_ROWS": 7,
+        "SERVED_CONTEXTS": contexts,
+        "UNIFORM_CONTEXT": 4321,
+        "DECODE_M": [468, 558],
+        "MHC_DECODE_M": [468],
+        "WO_A_DECODE_M": [120, 558],
+        "EDGE_DENSE_M": [120, 240],
+    }
+    path = tmp_path / "shapes.json"
+    path.write_text(json.dumps(shapes))
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    maker = _maker()
+    assert maker.main(["--shapes", str(path), "--out", str(tmp_path / "out")]) == 0
+    amd = tmp_path / "out"
+    note = f"Shapes: test-hour (a test; --shapes shapes.json, SHA-256 {sha})."
+    for suite in amd.glob("gfx950-dsv41-dep8-*.json"):
+        assert json.loads(suite.read_text())["description"].endswith(note), suite
+    dense = load_suite(amd / "gfx950-dsv41-dep8-main-dense-gemm.json")
+    rows = {c.request.parameters["M"] for c in dense.cases if c.request.mode == "mm"}
+    assert {468, 558, 32768} <= rows and not rows & {426, 492, 570}
+    edge = load_suite(amd / "gfx950-dsv41-dep8-edge-dense-gemm.json")
+    assert {c.request.parameters["M"] for c in edge.cases} == {120, 240}
+    woa = load_suite(amd / "gfx950-dsv41-dep8-main-wo-a.json")
+    assert {c.request.parameters["M"] for c in woa.cases} >= {120, 558}
+    attention = load_suite(amd / "gfx950-dsv41-dep8-final-decode-attention.json")
+    served = {
+        c.id: c.request.parameters
+        for c in attention.cases
+        if c.id.endswith("-served") or "-served_" in c.id
+    }
+    assert any("/p50-b5-g6-csa2-served" in i for i in served)
+    for i, p in served.items():
+        if "/p90-b7-g9-" in i:
+            assert p["context_lengths"] == ",".join(map(str, contexts["7"]))
+            assert p["graph_batch"] == 9
+    uniform = [c for c in attention.cases if "-uniform" in c.id]
+    assert uniform and all(
+        c.request.parameters["context_length"] == 4321 for c in uniform
+    )
+    # the tree's own suites stay as the maker writes them without --shapes
+    assert _maker().main(["--check"]) == 0
+    for bad in (
+        {**shapes, "NOT_A_SHAPE": [1]},
+        {**shapes, "DECODE_M": [0]},
+        {**shapes, "DECODE_ROWS": [["p50", 6, 5]]},
+        {**shapes, "SERVED_CONTEXTS": {"5": [1, 2]}},
+        {k: v for k, v in shapes.items() if k != "name"},
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(SystemExit):
+            _maker().main(["--shapes", str(path), "--out", str(tmp_path / "bad")])
+    with pytest.raises(SystemExit):
+        _maker().main(["--shapes", str(path)])
+
+
 @pytest.mark.parametrize("side", ["main", "final"])
 @pytest.mark.parametrize("area", _AREAS)
 def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:

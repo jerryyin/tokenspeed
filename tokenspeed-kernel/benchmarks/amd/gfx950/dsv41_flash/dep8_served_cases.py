@@ -88,7 +88,9 @@ e.g. under the toolkit's run_cpu_tests.sh CPU_TESTS_SCRIPT).
 bound); ``--out DIR`` writes the files under ``DIR`` (its
 ``benchmarks/amd`` layout) instead of this tree, and ``--no-validation``
 (with ``--out``) writes every case without its ``validation``, for timing
-repetitions after a validated one.
+repetitions after a validated one; ``--shapes FILE`` (with ``--out``) writes
+them at another hour's served shapes (``SHAPES_RULE``: rows, graph rows,
+contexts, GEMM rows, edge rows), each suite's description naming FILE.
 
 The ports of the final build's kernels onto main time the final-* suite of
 their area on the port's tree with the area's forcing switches on
@@ -104,6 +106,7 @@ the IDs as the case files hold them) and then each final case without a twin
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -280,11 +283,133 @@ def suite_text(area: str, side: str, description: str, case_files) -> str:
         "cases": [],
         "case_files": [f"{CASE_DIR}/{name}.json" for name in case_files],
     }
+    if _SHAPES["note"]:
+        suite["description"] += " " + _SHAPES["note"]
     return json.dumps(suite, indent=2) + "\n"
 
 
+# ----------------------------------------------------------------- --shapes
+
+# The served shapes a --shapes FILE replaces (SHAPES_RULE), by module
+# constant, with the kind each value must have.
+SHAPE_KEYS = {
+    "DECODE_ROWS": "rowsets",
+    "MIX_DECODE_ROWS": "int",
+    "SERVED_CONTEXTS": "contexts",
+    "UNIFORM_CONTEXT": "int",
+    "PREFILL_WINDOWS": "windows",
+    "DECODE_M": "ints",
+    "MIX_M": "int",
+    "MHC_DECODE_M": "ints",
+    "WO_A_DECODE_M": "ints",
+    "ROUTER_M": "ints",
+    "EDGE_DECODE_REQUESTS": "ints",
+    "EDGE_DENSE_M": "ints",
+}
+SHAPES_RULE = (
+    '--shapes FILE (with --out): FILE is JSON {"name": NAME, "source": '
+    "TEXT, KEY: VALUE, ...}, each KEY one of SHAPE_KEYS, whose module "
+    "constant VALUE replaces before any file is written: DECODE_ROWS a list "
+    "of [label, rows a rank, graph rows] (graph >= rows), SERVED_CONTEXTS "
+    "{rows: [rows contexts]} in place of the module's lists (one "
+    "distribution's quantiles: a rows count without a list takes "
+    "served_contexts' interpolation over FILE's lists), PREFILL_WINDOWS {label: \"PREFIX:TOKENS,...\"}, "
+    "the others a positive integer or a list of them (case rows, kept in "
+    "the order given). A key outside SHAPE_KEYS, a value of the wrong kind "
+    "or a missing name or source is a usage error. Every suite's description "
+    "then ends in the note 'Shapes: NAME (SOURCE; --shapes FILE, SHA-256 "
+    "...)', so a suite names the shapes it times; without --shapes nothing "
+    "changes."
+)
+_SHAPES = {"note": ""}
+
+
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def load_shapes(path: Path) -> dict:
+    """SHAPES_RULE: FILE's checked constants (ValueError on a bad FILE)."""
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: not a JSON object")
+    for key in ("name", "source"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise ValueError(f"{path}: no {key!r} (a non-empty string)")
+    out = {}
+    for key, value in data.items():
+        if key in ("name", "source"):
+            continue
+        kind = SHAPE_KEYS.get(key)
+        if kind is None:
+            raise ValueError(f"{path}: {key!r} is not one of {sorted(SHAPE_KEYS)}")
+        ok = False
+        if kind == "int":
+            ok = _positive_int(value)
+        elif kind == "ints":
+            ok = isinstance(value, list) and value and all(map(_positive_int, value))
+            value = tuple(value)
+        elif kind == "rowsets":
+            ok = (
+                isinstance(value, list)
+                and value
+                and all(
+                    isinstance(r, list)
+                    and len(r) == 3
+                    and isinstance(r[0], str)
+                    and _positive_int(r[1])
+                    and _positive_int(r[2])
+                    and r[2] >= r[1]
+                    for r in value
+                )
+            )
+            value = tuple(tuple(r) for r in value) if ok else value
+        elif kind == "contexts":
+            ok = isinstance(value, dict) and all(
+                k.isdigit()
+                and isinstance(v, list)
+                and len(v) == int(k)
+                and all(map(_positive_int, v))
+                for k, v in value.items()
+            )
+            value = {int(k): list(v) for k, v in value.items()} if ok else value
+        elif kind == "windows":
+            ok = isinstance(value, dict) and all(
+                isinstance(v, str)
+                and v
+                and all(
+                    len(p.split(":")) == 2 and all(x.isdigit() for x in p.split(":"))
+                    for p in v.split(",")
+                )
+                for v in value.values()
+            )
+        if not ok:
+            raise ValueError(f"{path}: {key!r} is not a valid {kind} value: {value!r}")
+        out[key] = value
+    sha = hashlib.sha256(raw).hexdigest()
+    out["_note"] = (
+        f"Shapes: {data['name']} ({data['source']}; --shapes {path.name}, "
+        f"SHA-256 {sha})."
+    )
+    return out
+
+
+def apply_shapes(shapes: dict) -> None:
+    """Replace the module's served-shape constants with load_shapes' values."""
+    module = globals()
+    for key, value in shapes.items():
+        if key == "_note":
+            _SHAPES["note"] = value
+        else:
+            module[key] = value
+
+
 def contexts(rows: int) -> str:
-    return ",".join(str(c) for c in SERVED_CONTEXTS[rows])
+    """``rows`` per-row contexts as a comma list: SERVED_CONTEXTS' list for
+    ``rows``, else served_contexts' interpolation (a --shapes file's row
+    counts)."""
+    return ",".join(str(c) for c in served_contexts(rows))
 
 
 def ratio_name(ratio: int) -> str:
@@ -1056,6 +1181,12 @@ def main(argv: list[str] | None = None) -> int:
         "of this tree",
     )
     parser.add_argument(
+        "--shapes",
+        type=Path,
+        help="with --out: the served shapes of FILE in place of this file's "
+        "(SHAPES_RULE)",
+    )
+    parser.add_argument(
         "--no-validation",
         action="store_true",
         help="with --out: every case without its validation (timing "
@@ -1101,6 +1232,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.no_validation and args.out is None:
         parser.error("--no-validation writes only under --out")
+    if args.shapes is not None:
+        if args.out is None:
+            parser.error("--shapes writes only under --out")
+        try:
+            apply_shapes(load_shapes(args.shapes))
+        except (OSError, ValueError) as exc:
+            parser.error(f"--shapes: {exc}")
     _SERVED["on"] = args.served_tolerance
     if args.final_generators is not None:
         missing = check_final_parameters(args.final_generators)
