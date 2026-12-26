@@ -212,9 +212,9 @@ def wo_a_mxfp8_may_run(
 # rotated inside the FP8 prefill kernel, the decode rows inside the decode
 # attention, bit-identical to the separate launches. The key is the mixed
 # call's: platform, model, ``kvp<N>``, query heads a rank and the rows the
-# call launches. The table holds no row until a single-GPU screen times the
-# mixed call fused against separate at the served shapes, so unset it runs
-# main's separate launches everywhere (off by default); its forcing switch
+# call launches. Its rows are where a single-GPU screen timed the mixed call
+# fused faster than separate at the served shapes (r2-scr); unset, main's
+# separate launches run everywhere else; its forcing switch
 # TOKENSPEED_DSV41_MIXED_QUERY_ROPE (read once, at backend start): ``1``
 # fuses wherever the backend serves it (KV parallelism 1, no operator query
 # group), ``0`` main's everywhere.
@@ -224,7 +224,33 @@ MIXED_QUERY_ROPE_SWITCH = "TOKENSPEED_DSV41_MIXED_QUERY_ROPE"
 MIXED_QUERY_ROPE_REGIONS = RegionTable(
     name="dsv41-mixed-query-rope",
     switch=MIXED_QUERY_ROPE_SWITCH,
-    rows=(),
+    rows=(
+        RegionRow(
+            MIXED_QUERY_ROPE,
+            "gfx950",
+            MODEL,
+            "kvp1",
+            heads=Span(64, 64),
+            rows=Span(8192, 32768),
+            evidence=(
+                "r2-scr (dsv41-mi355-dep8-catch-up-vllm round 2) single-GPU "
+                "area n4a-mixed-prefill-attention (inputs/r2-n4/areas.json), "
+                "5 repetitions round-robin, every window admissible: the FP8 "
+                "prefill call with the query and output RoPE fused against "
+                "the Mix pass's separate launches (-pr5091, op_mixed), fused / "
+                "separate of the medians [conservative bounds], every case "
+                "lower: P1 (32,400 rows after 24,832-238,080 cached) "
+                "window-only 0.806 [0.798, 0.816], ratio-1 0.887 [0.865, "
+                "0.904], ratio-2 0.890 [0.884, 0.947]; P2 (32,400 rows, six "
+                "requests to 597,760 cached) 0.804 / 0.888 / 0.900; P3 (8,192 "
+                "rows after 597,760) 0.791 / 0.885 / 0.885; 40 layers (2 + 20 + "
+                "18) at P1: separate - fused 13.38 ms a prompt-carrying round. "
+                "Rows 8,192-32,400 timed, 32,401-32,768 (the 32,768-token "
+                "chunk's cap) the same per-row work; below 8,192 untimed, "
+                "main's"
+            ),
+        ),
+    ),
     forced_impl=MIXED_QUERY_ROPE,
 )
 

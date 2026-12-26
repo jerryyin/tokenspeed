@@ -695,8 +695,11 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
     table holds only (dense windows of 1,024-8,192 rows after up to 238,080
     cached tokens, source windows of 4,096-8,192 rows after up to 238,080 and
     of 1,024-4,095 after 8,192-238,080, 8,192-row windows of both after up
-    to 800,000); TOKENSPEED_DSV41_PREFILL_INDEX=0 routes nothing, =1 every
-    dense and source window the port's corners accept."""
+    to 800,000; r2-scr's N4b rows: 1,024-8,191-row windows of both after
+    238,081-800,000, dense 128-1,023 rows after 262,144-800,000 and 512-1,023
+    after 65,536-262,143, source 128-1,023 after 65,536-800,000);
+    TOKENSPEED_DSV41_PREFILL_INDEX=0 routes nothing, =1 every dense and
+    source window the port's corners accept."""
     from dataclasses import replace
 
     ir = pytest.importorskip(
@@ -717,7 +720,8 @@ def test_served_dep8_server_takes_the_prefill_port(monkeypatch):
 
     inside = [(8192, p) for p in (0, 24832, 67328, 133376, 238080, 597760, 800000)]
     inside += [(4096, 0), (1024, 8192), (2048, 238080), (4096, 133376)]
-    outside = [(8192, 800128), (4096, 238208), (1023, 133376), (512, 0)]
+    inside += [(4096, 238208), (1023, 400000), (512, 800000)]
+    outside = [(8192, 800128), (4096, 800128), (1023, 16384), (512, 0)]
     outside += [(64, 0)]
     # source windows of 1,024 / 2,048 rows after 0 cached: unresolved, main's
     by_kind = {ir.DENSE: ([(1024, 0), (2048, 0)], []), ir.SOURCE: ([], [(1024, 0)])}

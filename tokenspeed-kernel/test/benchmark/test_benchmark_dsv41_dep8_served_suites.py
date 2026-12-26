@@ -675,11 +675,25 @@ def test_dep8_n4b_suite_loads_and_resolves() -> None:
         assert registry.get_by_name(request.registration) is not None, case.id
 
 
-def test_n4b_windows_lie_outside_the_prefill_region_table() -> None:
-    """Every N4b window is one PREFILL_INDEX_REGIONS leaves to main's path
-    (the table's own key: the layer kind, the window's rows and the tokens
-    cached before it), so the suite times only windows the region does not
-    yet cover."""
+# r2-scr's N4b screen (port / main, range_compare.py lower) gave
+# PREFILL_INDEX_REGIONS rows for these windows (kind, rows, cached tokens):
+# 1,024-6,144 rows of both kinds after 262,144-800,000; dense 128-512 rows
+# after 262,144-800,000 and 512 rows after 65,536; source 128-512 rows after
+# 65,536-800,000. Every other N4b window stays main's (unresolved, slower, or
+# the qtile controls).
+def _n4b_in_rows(kind: str, rows: int, context: int) -> bool:
+    if rows >= 1024:
+        return context >= 262144
+    if kind == "dense":
+        return context >= 262144 or (rows == 512 and context == 65536)
+    return context >= 65536
+
+
+def test_n4b_windows_follow_the_screened_prefill_rows() -> None:
+    """Every N4b window resolves (the table's own key: the layer kind, the
+    window's rows and the tokens cached before it) to the port exactly where
+    r2-scr's screen timed it faster and PREFILL_INDEX_REGIONS holds it, and to
+    main's path everywhere else."""
     if not _has_walk32():
         pytest.skip("this tree has no walk32 / two-level indexer")
     from tokenspeed_kernel.regions import MAIN, RegionKey
@@ -687,21 +701,26 @@ def test_n4b_windows_lie_outside_the_prefill_region_table() -> None:
 
     maker = _maker()
     kinds = {"full": indexer_route.DENSE, "full_candidates": indexer_route.SOURCE}
-    windows = 0
+    windows = inside = 0
     for case in maker.prefill_indexer_n4b().cases:
         p = case["definition"]["parameters"]
         rows = p["q_len_per_req"]
+        kind = kinds[p["selection"]]
+        context = int(p["context_lengths"]) - rows
         key = RegionKey(
             "gfx950",
             "deepseek_v41",
-            f"kvp1/{kinds[p['selection']]}",
+            f"kvp1/{kind}",
             heads=64,
             rows=rows,
-            context=int(p["context_lengths"]) - rows,
+            context=context,
         )
-        assert indexer_route.PREFILL_INDEX_REGIONS.lookup(key) == MAIN, case["id"]
+        want = indexer_route.PORT if _n4b_in_rows(kind, rows, context) else MAIN
+        assert indexer_route.PREFILL_INDEX_REGIONS.lookup(key) == want, case["id"]
         windows += 1
+        inside += want == indexer_route.PORT
     assert windows == _N4B_CASES
+    assert inside == 54
 
 
 def test_n4b_indexer_cases_take_the_routes_paths() -> None:

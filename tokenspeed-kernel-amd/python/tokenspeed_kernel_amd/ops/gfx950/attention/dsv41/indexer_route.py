@@ -117,6 +117,16 @@ _PREFILL_EVIDENCE = (
     "0.370; screen pidx-a2 x1.0169"
 )
 _E1 = "r3-gputests E1"
+# N4b (dsv41-mi355-dep8-catch-up-vllm r2-n4, screened by r2-scr): the windows
+# r2-trace's served prompt-carrying rounds scored on main's qtile path, timed
+# with TOKENSPEED_DSV41_PREFILL_INDEX=1 against =0 (campaign tools
+# inputs/r2-n4/areas.json area n4b-prefill-indexer, 5 repetitions
+# round-robin on one GPU, every window admissible), port / main of the
+# medians [conservative bounds].
+_N4B = (
+    "r2-scr N4b (TOKENSPEED_DSV41_PREFILL_INDEX=1 / =0, 5 repetitions "
+    "round-robin, port / main of the medians, every window admissible)"
+)
 PREFILL_INDEX_REGIONS = RegionTable(
     name="dsv41-prefill-indexer",
     switch=PREFILL_INDEX_ENV,
@@ -202,6 +212,89 @@ PREFILL_INDEX_REGIONS = RegionTable(
                 "800,000 0.352 [0.347, 0.355] (597,761-799,999 interpolated); "
                 + _PREFILL_EVIDENCE
                 + "; full-candidates-csa1 at 597,760 cached 61,370 -> 21,552 us"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{DENSE}",
+            heads=_HEADS,
+            rows=Span(1024, 8191),
+            context=Span(238081, 800000),
+            evidence=(
+                f"{_N4B} full-csa2 after 262,144 / 400,000 / 597,760 / 800,000 "
+                "cached: 1,024 rows 0.375 [0.373, 0.403] / 0.389 / 0.370 / "
+                "0.360; 2,048 rows 0.387 / 0.390 / 0.349 / 0.331; 4,096 rows "
+                "0.360 / 0.366 / 0.346 / 0.335; 6,144 rows 0.361 / 0.392 / "
+                "0.344 / 0.334 [0.326, 0.337] (every case lower; 6,145-8,191 "
+                "rows bridged to the 8,192-row row, 238,081-262,143 cached to "
+                "E1's 238,080)"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{DENSE}",
+            heads=_HEADS,
+            rows=Span(128, 1023),
+            context=Span(262144, 800000),
+            evidence=(
+                f"{_N4B} full-csa2 128 / 256 / 512 rows after 262,144 cached "
+                "0.699 [0.685, 0.720] / 0.495 / 0.407, after 524,288 0.565 / "
+                "0.405 / 0.360, after 800,000 0.529 / 0.418 / 0.360 (every case "
+                "lower; 513-1,023 rows bridged to the 1,024-row windows)"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{DENSE}",
+            heads=_HEADS,
+            rows=Span(512, 1023),
+            context=Span(65536, 262143),
+            evidence=(
+                f"{_N4B} full-csa2 512 rows after 65,536 cached 0.651 [0.642, "
+                "0.659], after 262,144 0.407 (lower; E1's 1,024-row windows "
+                "after 67,328-238,080 faster); 128-511 rows stay main's there "
+                "(256 rows after 65,536 0.888 [0.665, 1.527] unresolved)"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{SOURCE}",
+            heads=_HEADS,
+            rows=Span(1024, 8191),
+            context=Span(238081, 800000),
+            evidence=(
+                f"{_N4B} full-candidates-csa1 after 262,144 / 400,000 / 597,760 "
+                "/ 800,000 cached: 1,024 rows 0.390 [0.382, 0.401] / 0.371 / "
+                "0.381 / 0.347; 2,048 rows 0.351 / 0.348 / 0.395 / 0.357; 4,096 "
+                "rows 0.361 / 0.352 / 0.364 / 0.348; 6,144 rows 0.360 / 0.351 / "
+                "0.359 / 0.351 (every case lower; 6,145-8,191 rows bridged to "
+                "the 8,192-row row, 238,081-262,143 cached to E1's 238,080)"
+            ),
+        ),
+        RegionRow(
+            PORT,
+            _PLATFORM,
+            _MODEL,
+            f"kvp1/{SOURCE}",
+            heads=_HEADS,
+            rows=Span(128, 1023),
+            context=Span(65536, 800000),
+            evidence=(
+                f"{_N4B} full-candidates-csa1 128 / 256 / 512 rows after 65,536 "
+                "cached 0.861 [0.839, 0.875] / 0.672 / 0.506, after 262,144 "
+                "0.575 / 0.439 / 0.374, after 524,288 0.494 / 0.395 / 0.385, "
+                "after 800,000 0.513 / 0.405 / 0.376 (every case lower; "
+                "513-1,023 rows bridged to the 1,024-row windows); after 16,384 "
+                "main's (128 rows 1.038 [1.018, 1.066] higher, 256 rows 0.995 "
+                "overlap)"
             ),
         ),
         RegionRow(
