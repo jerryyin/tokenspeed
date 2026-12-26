@@ -63,13 +63,22 @@ RATIOS = ((ir.DENSE, 2), (ir.SOURCE, 1), (ir.CONSUMER, 1))
 # (P1's four, P3's one).
 SERVED_PREFIXES = (24832, 67328, 133376, 238080, 597760)
 # The prefill table's port region by layer kind: (rows, cached tokens before
-# the window) spans, inclusive (r2-kref and r3-gputests E1).
+# the window) spans, inclusive (r2-kref and r3-gputests E1; r2-scr's N4b
+# screen the rows after 65,536-800,000 cached tokens).
 PREFILL_PORT = {
-    ir.DENSE: (((1024, 8192), (0, 238080)), ((8192, 8192), (0, 800000))),
+    ir.DENSE: (
+        ((1024, 8192), (0, 238080)),
+        ((8192, 8192), (0, 800000)),
+        ((1024, 8191), (238081, 800000)),
+        ((128, 1023), (262144, 800000)),
+        ((512, 1023), (65536, 262143)),
+    ),
     ir.SOURCE: (
         ((4096, 8192), (0, 238080)),
         ((1024, 4095), (8192, 238080)),
         ((8192, 8192), (0, 800000)),
+        ((1024, 8191), (238081, 800000)),
+        ((128, 1023), (65536, 800000)),
     ),
 }
 # r3-gputests E1's windows (rows, cached tokens before them) where the port was
@@ -91,6 +100,31 @@ E1_FASTER = {
     + ((8192, 0), (8192, 8192), (8192, 800000)),
 }
 E1_UNRESOLVED = {ir.DENSE: (), ir.SOURCE: ((1024, 0), (2048, 0))}
+# r2-scr's N4b windows (rows, cached tokens before them) where the port was
+# faster beyond its repetitions' spread and its rows hold them, by layer kind.
+N4B_FASTER = {
+    ir.DENSE: tuple(
+        (rows, prefix)
+        for rows in (1024, 2048, 4096, 6144)
+        for prefix in (262144, 400000, 597760, 800000)
+    )
+    + tuple(
+        (rows, prefix)
+        for rows in (128, 256, 512)
+        for prefix in (262144, 524288, 800000)
+    )
+    + ((512, 65536),),
+    ir.SOURCE: tuple(
+        (rows, prefix)
+        for rows in (1024, 2048, 4096, 6144)
+        for prefix in (262144, 400000, 597760, 800000)
+    )
+    + tuple(
+        (rows, prefix)
+        for rows in (128, 256, 512)
+        for prefix in (65536, 262144, 524288, 800000)
+    ),
+}
 
 
 def _in_prefill_port(kind, rows, context):
@@ -150,14 +184,20 @@ def test_prefill_table_rows_and_evidence():
         ("kvp1/source", ir.PORT, "4096-8192", "0-238080"),
         ("kvp1/source", ir.PORT, "1024-4095", "8192-238080"),
         ("kvp1/source", ir.PORT, "8192-8192", "0-800000"),
+        ("kvp1/dense", ir.PORT, "1024-8191", "238081-800000"),
+        ("kvp1/dense", ir.PORT, "128-1023", "262144-800000"),
+        ("kvp1/dense", ir.PORT, "512-1023", "65536-262143"),
+        ("kvp1/source", ir.PORT, "1024-8191", "238081-800000"),
+        ("kvp1/source", ir.PORT, "128-1023", "65536-800000"),
         ("kvp1/consumer", MAIN, "0-", "0-"),
     ]
     for r in records:
         assert r["platform"] == "gfx950" and r["model"] == "deepseek_v41"
         assert r["heads"] == "64-64"
-        # each port row cites the edge timings behind it, the main row r2-kref
+        # each port row cites the edge timings behind it (E1, or r2-scr's
+        # N4b screen), the main row r2-kref
         assert r["evidence"].startswith(
-            "r3-gputests E1" if r["impl"] == ir.PORT else "r2-kref"
+            ("r3-gputests E1", "r2-scr N4b") if r["impl"] == ir.PORT else "r2-kref"
         )
 
 
@@ -176,14 +216,20 @@ def test_prefill_table_boundary_probes():
     # covers it: the 8,192-row rows continue the wider rows' contexts)
     edges = {
         ir.DENSE: (
-            [(1024, 0), (8192, 0), (1024, 238080), (8192, 800000)],
-            [(1023, 0), (8193, 0), (1024, 238081), (8193, 800000), (8192, 800001)],
+            [(1024, 0), (8192, 0), (1024, 238080), (8192, 800000)]
+            + [(1024, 238081), (8191, 800000), (128, 262144), (1023, 800000)]
+            + [(512, 65536), (1023, 262143)],
+            [(1023, 0), (8193, 0), (8193, 800000), (8192, 800001)]
+            + [(1024, 800001), (127, 262144), (128, 262143), (511, 65536)]
+            + [(512, 65535), (128, 800001)],
         ),
         ir.SOURCE: (
             [(4096, 0), (8192, 0), (4096, 238080), (1024, 8192), (4095, 8192)]
-            + [(1024, 238080), (8192, 800000)],
-            [(4095, 0), (8193, 0), (4096, 238081), (1023, 8192), (1024, 8191)]
-            + [(1024, 238081), (8193, 800000), (8192, 800001)],
+            + [(1024, 238080), (8192, 800000), (1024, 238081), (4096, 238081)]
+            + [(8191, 800000), (128, 65536), (1023, 800000)],
+            [(4095, 0), (8193, 0), (1023, 8192), (1024, 8191)]
+            + [(8193, 800000), (8192, 800001), (1024, 800001), (127, 65536)]
+            + [(128, 65535), (128, 800001)],
         ),
     }
     for kind, (inside, outside) in edges.items():
@@ -198,10 +244,12 @@ def test_prefill_table_boundary_probes():
         assert verdict[("gfx950", layout, 63) + lo] == MAIN
         assert verdict[("gfx950", layout, 65) + lo] == MAIN
         assert verdict[("not-gfx950", layout, 64) + lo] == MAIN
-        # between rows: the 8,192-row row past the wider rows' contexts
+        # between rows: N4b's 1,024-8,191-row rows continue the 8,192-row
+        # row's contexts to 800,000, none past it
         key = replace(DEP8, layout=layout, rows=8191, context=238081)
-        assert table.lookup(key) == MAIN
+        assert table.lookup(key) == ir.PORT
         assert table.lookup(replace(key, rows=8192)) == ir.PORT
+        assert table.lookup(replace(key, context=800001)) == MAIN
     # source windows of 1,024-4,095 rows after fewer than 8,192 cached tokens
     # (unresolved at 1,024 and 2,048 rows after 0): main's
     key = replace(DEP8, layout="kvp1/source", rows=2048, context=0)
@@ -220,7 +268,7 @@ def test_prefill_table_boundary_probes():
 def test_prefill_forcing_switch_three_values(monkeypatch):
     table = ir.PREFILL_INDEX_REGIONS
     inside = replace(DEP8, layout="kvp1/dense", rows=8192, context=133376)
-    outside = replace(inside, rows=512)
+    outside = replace(inside, rows=512, context=16384)
     consumer = replace(inside, layout="kvp1/consumer")
     for env, want in (({}, None), ({ir.PREFILL_INDEX_ENV: ""}, None)):
         assert table.forced(env) is want
@@ -320,12 +368,37 @@ def test_e1_prefill_windows_take_the_port_with_nothing_set(
     [
         (kind, rows, prefix)
         for kind in (ir.DENSE, ir.SOURCE)
+        for rows, prefix in N4B_FASTER[kind]
+    ],
+)
+def test_n4b_prefill_windows_take_the_port_with_nothing_set(
+    unforced, kind, rows, prefix
+):
+    """r2-scr's N4b windows where the port was faster run it with the switch
+    unset (the corners then choose its path), main's with =0."""
+    window = _window(kind, rows, prefix)
+    keys = window.shape[1] * 64
+    with ir.server_scope(DEP8, RATIOS):
+        key = ir.prefill_key(kind, rows, keys)
+        assert (key.rows, key.context) == (rows, prefix)
+        assert ir.prefill_port(kind, rows, keys)
+        assert _route(window, kind) == ir.prefill_two_level(kind, rows, keys)
+        unforced.setattr(ir, "PREFILL_FORCED", False)
+        assert not ir.prefill_port(kind, rows, keys)
+        assert not _route(window, kind)
+
+
+@pytest.mark.parametrize(
+    "kind,rows,prefix",
+    [
+        (kind, rows, prefix)
+        for kind in (ir.DENSE, ir.SOURCE)
         for rows, prefix in [
             (512, 0),
-            (1023, 133376),
-            (4096, 238208),
+            (1023, 16384),
+            (4096, 800128),
             (8192, 800128),
-            (8064, 238208),
+            (8064, 800128),
         ]
         + list(E1_UNRESOLVED[kind])
         + ([(2048, 4096), (4032, 0)] if kind == ir.SOURCE else [])

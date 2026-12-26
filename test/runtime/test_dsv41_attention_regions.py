@@ -274,34 +274,57 @@ if __name__ == "__main__":
 
 
 # N4a's table (MIXED_QUERY_ROPE_REGIONS): a mixed round's query RoPE inside its
-# attention, off by default until a screen gives it a measured row.
+# attention, by default only at the mixed rows r2-scr's screen timed it faster
+# (8,192-32,768 rows at 64 heads, KV parallelism 1).
+_N4A_ROWS = (8192, 32768)
 
 
-def test_the_mixed_query_rope_table_is_empty_and_its_switch_forces_the_fused_path():
+def _n4a_unset(key) -> str:
+    lo, hi = _N4A_ROWS
+    inside = (
+        key.platform == "gfx950"
+        and key.layout == "kvp1"
+        and key.heads == 64
+        and lo <= key.rows <= hi
+    )
+    return MIXED_QUERY_ROPE if inside else MAIN
+
+
+def test_the_mixed_query_rope_table_holds_the_screened_rows_and_its_switch_forces_the_fused_path():
     assert MIXED_QUERY_ROPE_REGIONS.switch == MIXED_QUERY_ROPE_SWITCH
     assert MIXED_QUERY_ROPE_SWITCH == "TOKENSPEED_DSV41_MIXED_QUERY_ROPE"
-    assert MIXED_QUERY_ROPE_REGIONS.records() == []
+    records = MIXED_QUERY_ROPE_REGIONS.records()
+    assert [(r["layout"], r["heads"], r["rows"]) for r in records] == [
+        ("kvp1", "64-64", "8192-32768")
+    ]
+    assert all(r["evidence"].startswith("r2-scr") for r in records)
     assert MIXED_QUERY_ROPE_REGIONS.forced_impl == MIXED_QUERY_ROPE
-    assert list(MIXED_QUERY_ROPE_REGIONS.boundary_probes()) == []
-    # Main's path over every row count: the off-region check's whole span.
+    for key, impl in MIXED_QUERY_ROPE_REGIONS.boundary_probes():
+        assert impl == _n4a_unset(key), key
+    # Main's separate launches below the screened rows: the off-region
+    # check's span.
     key = mixed_query_rope_key("gfx950", 1, 64, 1)
     assert key == RegionKey("gfx950", "deepseek_v41", "kvp1", 64, 1, 0)
-    assert [str(s) for s in MIXED_QUERY_ROPE_REGIONS.outside_spans(key)] == ["1-32768"]
+    assert [str(s) for s in MIXED_QUERY_ROPE_REGIONS.outside_spans(key)] == ["1-8191"]
 
 
 @pytest.mark.parametrize(
     "value, expected",
-    [(None, MAIN), ("", MAIN), ("1", MIXED_QUERY_ROPE), ("0", MAIN)],
+    [(None, _n4a_unset), ("", _n4a_unset), ("1", MIXED_QUERY_ROPE), ("0", MAIN)],
 )
 def test_mixed_query_rope_switch_values(value, expected):
     environ = {} if value is None else {MIXED_QUERY_ROPE_SWITCH: value}
     for key in (
         mixed_query_rope_key("gfx950", 1, 64, 32768),
+        mixed_query_rope_key("gfx950", 1, 64, 8192),
+        mixed_query_rope_key("gfx950", 1, 64, 8191),
         mixed_query_rope_key("gfx950", 1, 64, 1),
         mixed_query_rope_key("gfx950", 2, 32, 4096),
         mixed_query_rope_key("sm90", 1, 64, 4096),
+        mixed_query_rope_key("sm90", 1, 64, 32768),
     ):
-        assert MIXED_QUERY_ROPE_REGIONS.select(key, environ) == expected
+        want = expected(key) if callable(expected) else expected
+        assert MIXED_QUERY_ROPE_REGIONS.select(key, environ) == want
 
 
 @pytest.mark.parametrize("value", ["auto", "2", "on"])
