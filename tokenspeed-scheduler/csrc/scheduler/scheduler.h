@@ -151,6 +151,18 @@ public:
         // including after a resident chunk. Resident chunks ignore pressure.
         // False preserves ordinary admission when delay is disabled.
         bool apply_prefill_watermark;
+        // --prefill-chunk-balance (docs/design/prefill-delay.md): the most
+        // prompt tokens the fused role's prefill work may compute this round,
+        // resident chunks and new prompts together, replay included; decode
+        // tokens do not count. The control plane computes it from every
+        // attention-DP rank's PrefillGateProbe::prefill_tokens_ready, so one
+        // rank's chunk does not set the round's length alone. Raised to the
+        // smallest chunk the budget itself may be (MinPrefillChunkTokens, an
+        // aligned State checkpoint segment); one at or above
+        // max_scheduled_tokens, and 0 (the default), plan as without it. The
+        // tokens it leaves stay resident or waiting for the next open round.
+        // The P and D roles ignore it.
+        std::int32_t prefill_token_cap{0};
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
     // Take the writes that can run immediately after feedback. The next
@@ -173,8 +185,13 @@ public:
         // or a decoding request. A rank with none has nothing to protect
         // from a prefill round, so the vote does not count it as a blocker.
         bool has_decode_work;
+        // With count_ready (--prefill-chunk-balance): the prompt tokens this
+        // rank's next open round would compute without a prefill_token_cap
+        // (prefillTokensReady), which the control plane gathers to set the
+        // cap. 0 without count_ready, and on the P and D roles.
+        std::int32_t prefill_tokens_ready{0};
     };
-    PrefillGateProbe ProbePrefillGate() const;
+    PrefillGateProbe ProbePrefillGate(bool count_ready = false) const;
 
     // Above this pressure hold new prompts back when delay is enabled.
     // Resident chunks must be able to consume their own reservations.
@@ -864,6 +881,11 @@ private:
         // (SchedulerConfig::long_prefill_token_threshold while more than one
         // request is live, LongPrefillCap); 0 is no cap.
         std::int32_t long_prefill_cap{0};
+        // The most prompt tokens all prefill work may compute this round
+        // (PlanOptions::prefill_token_cap after prefillTokenCap); 0 is no cap.
+        // prefill_tokens counts what the round's prefill chunks took so far.
+        std::int32_t prefill_token_cap{0};
+        std::int32_t prefill_tokens{0};
         // Prefill chunks this round that the cap shortened: each wanted more
         // than the cap, and the budget left had room for more.
         std::int32_t capped_prefills{0};
@@ -895,6 +917,7 @@ private:
         // decode steps run against no chunk budget.
         if constexpr (std::is_same_v<Operation, PrefillOperation>) {
             build.token_budget -= operation.input_length;
+            build.prefill_tokens += operation.input_length;
             if (config_.max_kv_page_num > 0) {
                 const std::int64_t end =
                     static_cast<std::int64_t>(operation.extend_prefix_len) + operation.input_length;
@@ -1063,6 +1086,19 @@ private:
     // while more than one request is live on this scheduler (vLLM counts its
     // running and waiting requests, decoding ones included), else 0.
     std::int32_t longPrefillCap() const;
+    // PlanOptions::prefill_token_cap as the round applies it on the fused
+    // role: raised to MinPrefillChunkTokens and to a whole State checkpoint
+    // segment, so a capped rank can always advance; 0 (no cap) when it does
+    // not bind below max_scheduled_tokens, or on another role.
+    std::int32_t prefillTokenCap(std::int32_t requested) const;
+    // PrefillGateProbe::prefill_tokens_ready: what the serial prefill policy
+    // would compute next round with no prefill_token_cap, in its order --
+    // resident chunks, then new prompts (only below the watermark, one per
+    // free request slot) less their cached prefix -- each at most the
+    // per-request cap, all within max_scheduled_tokens less the decode
+    // rows' tokens (mixed mode), stopping where an uncapped chunk would hold
+    // the line.
+    std::int32_t prefillTokensReady() const;
     // Counts a prefill chunk scheduled under the cap's quota as capped when
     // the request wanted more than the quota (input_length tokens now and
     // unscheduled_after still to come).

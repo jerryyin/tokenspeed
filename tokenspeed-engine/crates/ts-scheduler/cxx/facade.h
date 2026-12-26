@@ -79,7 +79,8 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
-                                                               bool allow_prefill, bool apply_prefill_watermark);
+                                                               bool allow_prefill, bool apply_prefill_watermark,
+                                                               std::int32_t prefill_token_cap);
 rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
@@ -109,7 +110,7 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
-PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
+PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler, bool count_ready);
 CacheGroupPages cache_group_pages(const tokenspeed::Scheduler& scheduler, rust::Str group_id);
 std::unique_ptr<tokenspeed::KvEventBatch> drain_kv_events(tokenspeed::Scheduler& scheduler);
 std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const KvEventView> events);

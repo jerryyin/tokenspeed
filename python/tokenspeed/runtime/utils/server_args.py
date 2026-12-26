@@ -598,6 +598,13 @@ class ServerArgs:
     # an ALL point while any rank decodes, so a backlog does not drain in
     # consecutive prefill rounds. Requires prefill_attempt_interval.
     prefill_single_round: bool = False
+    # "ALPHA[:KEEP]": in a round the gate opens while some rank decodes, no
+    # attention-DP rank's prompt chunk exceeds ceil(ALPHA x the ranks' mean
+    # ready prompt tokens); the rest waits for the next open round. With KEEP,
+    # tokens held back KEEP open rounds are not held back again. Requires the
+    # gate and attention DP. None (the default) keeps every open round's
+    # prefill as without it. See prefill_chunk_balance_setting.
+    prefill_chunk_balance: str | None = None
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4468,6 +4475,7 @@ class ServerArgs:
 
     def validate_prefill_delay(self) -> None:
         intervals = self.prefill_delay
+        _ = self.prefill_chunk_balance_setting  # its value checks
         if intervals is None:
             return
         attempt, any_attempt, _ = intervals
@@ -4494,6 +4502,37 @@ class ServerArgs:
                     "local decode intervals and the attention-DP gate use "
                     "different prefill windows"
                 )
+        if self.prefill_chunk_balance is not None and not self.mapping.has_attn_dp:
+            raise ValueError(
+                "--prefill-chunk-balance balances the attention-DP ranks' prompt "
+                "chunks: it needs --data-parallel-size > 1"
+            )
+
+    @property
+    def prefill_chunk_balance_setting(self) -> tuple[float, int] | None:
+        """``--prefill-chunk-balance ALPHA[:KEEP]`` as ``(ALPHA, KEEP)``
+        (KEEP 0 when not given), or None; reject a malformed value and one
+        without the prefill delay gate (``prefill_delay``)."""
+        value = self.prefill_chunk_balance
+        if value is None:
+            return None
+        if self.prefill_attempt_interval is None:
+            raise ValueError(
+                "--prefill-chunk-balance requires --prefill-attempt-interval "
+                "and --prefill-any-attempt-interval"
+            )
+        alpha_text, _, keep_text = str(value).partition(":")
+        try:
+            alpha = float(alpha_text)
+            keep = int(keep_text) if keep_text else 0
+        except ValueError:
+            alpha, keep = float("nan"), -1
+        if not (math.isfinite(alpha) and alpha >= 1.0) or (keep_text and keep < 1):
+            raise ValueError(
+                "--prefill-chunk-balance takes ALPHA[:KEEP], ALPHA >= 1 and KEEP "
+                f">= 1 open rounds, got {value!r}"
+            )
+        return (alpha, keep)
 
     @property
     def prefill_delay(self) -> tuple[int, int, bool] | None:
@@ -5395,6 +5434,21 @@ class ServerArgs:
             "rounds; the next ALL point is --prefill-attempt-interval rounds "
             "later. An idle engine still admits at once. Requires "
             "--prefill-attempt-interval.",
+        )
+        parser.add_argument(
+            "--prefill-chunk-balance",
+            metavar="ALPHA[:KEEP]",
+            type=str,
+            default=ServerArgs.prefill_chunk_balance,
+            help="Prefill delay: balance the attention-DP ranks' prompt "
+            "chunks. In a round the gate opens while some rank would decode, "
+            "every rank's prompt chunk is at most ceil(ALPHA x the mean over "
+            "the ranks of the prompt tokens each would run), so one rank's "
+            "chunk does not set the round's length alone; the tokens left "
+            "wait for the next open round. ALPHA >= 1. With KEEP (>= 1), "
+            "tokens already held back KEEP open rounds are not held back "
+            "again. Off by default. Requires --prefill-attempt-interval and "
+            "attention DP (--data-parallel-size > 1).",
         )
         # Other runtime options
         parser.add_argument(

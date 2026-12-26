@@ -328,10 +328,12 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
-                                                            bool apply_prefill_watermark) {
+                                                            bool apply_prefill_watermark,
+                                                            std::int32_t prefill_token_cap) {
     return std::make_unique<tokenspeed::ExecutionPlan>(
-        scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{
-            .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
+        scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{.allow_prefill = allow_prefill,
+                                                                       .apply_prefill_watermark = apply_prefill_watermark,
+                                                                       .prefill_token_cap = prefill_token_cap}));
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler) {
@@ -540,11 +542,12 @@ std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { retur
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
 
-PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
-    const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();
+PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler, bool count_ready) {
+    const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate(count_ready);
     return PrefillGateProbe{
         .wants_prefill = probe.wants_prefill,
         .has_decode_work = probe.has_decode_work,
+        .prefill_tokens_ready = probe.prefill_tokens_ready,
     };
 }
 

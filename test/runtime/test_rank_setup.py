@@ -666,6 +666,65 @@ def test_prefill_single_round_requires_the_gate():
         )
 
 
+_GATE = ["--prefill-attempt-interval", "16", "--prefill-any-attempt-interval", "16"]
+_DP = ["--data-parallel-size", "2", "--attn-tp-size", "1"]
+
+
+@pytest.mark.parametrize(
+    "value,setting",
+    [(None, None), ("1.3", (1.3, 0)), ("1.4:1", (1.4, 1)), ("1", (1.0, 0))],
+)
+def test_prefill_chunk_balance_is_off_by_default_and_parses_alpha_and_keep(
+    value, setting
+):
+    flags = [] if value is None else ["--prefill-chunk-balance", value]
+    args = prepare_server_args(["--model", "x", *_DP, *_GATE, *flags])
+    assert args.prefill_chunk_balance_setting == setting
+    # The gate's own settings are unchanged by it.
+    assert args.prefill_delay == (16, 16, False)
+
+
+def test_prefill_chunk_balance_requires_the_gate():
+    with pytest.raises(
+        ValueError, match="--prefill-chunk-balance requires --prefill-attempt-interval"
+    ):
+        prepare_server_args(["--model", "x", *_DP, "--prefill-chunk-balance", "1.3"])
+
+
+def test_prefill_chunk_balance_requires_attention_dp():
+    with pytest.raises(ValueError, match="it needs --data-parallel-size > 1"):
+        prepare_server_args(["--model", "x", *_GATE, "--prefill-chunk-balance", "1.3"])
+
+
+@pytest.mark.parametrize("value", ["0.9", "abc", "1.3:0", "1.3:x", "nan", "inf"])
+def test_prefill_chunk_balance_refuses_a_malformed_value(value):
+    with pytest.raises(ValueError, match="takes ALPHA\\[:KEEP\\]"):
+        prepare_server_args(
+            ["--model", "x", *_DP, *_GATE, "--prefill-chunk-balance", value]
+        )
+
+
+def test_prefill_chunk_balance_is_refused_with_disaggregation():
+    # The gate it needs applies to a fused engine only.
+    with pytest.raises(ValueError, match="applies to a fused engine"):
+        ServerArgs(
+            model="x",
+            data_parallel_size=2,
+            attn_tp_size=1,
+            prefill_attempt_interval=16,
+            prefill_any_attempt_interval=16,
+            prefill_chunk_balance="1.3",
+            disaggregation_mode="prefill",
+        )
+
+
+def test_prefill_chunk_balance_is_rejected_without_the_gate_after_changes():
+    args = ServerArgs(model="x", max_num_seqs=8)
+    args.prefill_chunk_balance = "1.3"
+    with pytest.raises(ValueError, match="--prefill-chunk-balance requires"):
+        _ = args.prefill_chunk_balance_setting
+
+
 def test_prefill_single_round_is_rejected_without_the_gate_after_changes():
     args = ServerArgs(model="x", max_num_seqs=8)
     args.prefill_single_round = True

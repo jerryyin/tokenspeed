@@ -725,7 +725,7 @@ pub struct LoopConfig {
 /// round that scheduled prefill work. Every attention-DP rank runs the same
 /// counter and the same vote, so the intervals count the same rounds
 /// everywhere. See `docs/design/prefill-delay.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefillDelay {
     /// Rounds between ALL attempt points: the gate opens when every rank
     /// that would decode also has prefill work to batch into the round, so
@@ -742,6 +742,90 @@ pub struct PrefillDelay {
     /// the next ALL point is `attempt_interval` rounds later. An idle engine
     /// still admits at once.
     pub single_round: bool,
+    /// `--prefill-chunk-balance ALPHA[:KEEP]`, `(ALPHA, KEEP)` with KEEP 0
+    /// when not given: in a round the gate opens while some rank would
+    /// decode, every attention-DP rank's prompt chunk is at most
+    /// `ceil(ALPHA x mean over the ranks of the prompt tokens each would
+    /// run)` ([`chunk_balance_cap`], from the gathered probes, so the cap is
+    /// the same on every rank); the tokens it leaves wait for the next open
+    /// round. With KEEP, a rank's cap is never below the tokens the cap
+    /// already held back KEEP open rounds ([`ChunkCarry`]). `None` (the
+    /// default) plans every open round's prefill as before. Only with
+    /// attention DP: one rank has no other rank to balance against.
+    pub chunk_balance: Option<(f64, u32)>,
+}
+
+/// `--prefill-chunk-balance`'s cap for one open round: `ceil(alpha x
+/// mean(ready))`, `ready` every attention-DP rank's gathered
+/// `prefill_tokens_ready` (rank-identical: it reads only the gathered rows);
+/// 0 (no cap) when no rank has prompt tokens ready. The replay that sized it
+/// is the toolkit's `batch_log.py itl-budget --hold-replay LABEL=count/ALPHA`
+/// (QUEUE_REPLAY_RULE).
+pub fn chunk_balance_cap(alpha: f64, ready: &[i64]) -> i64 {
+    let sum: i64 = ready.iter().map(|&tokens| tokens.max(0)).sum();
+    if sum == 0 {
+        return 0;
+    }
+    (alpha * sum as f64 / ready.len() as f64).ceil() as i64
+}
+
+/// One rank's prompt tokens `--prefill-chunk-balance` held back, oldest
+/// first, each with the open rounds it has waited: what KEEP reads.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ChunkCarry {
+    /// `(open rounds carried, tokens)`, oldest first.
+    segments: Vec<(u32, i64)>,
+}
+
+impl ChunkCarry {
+    /// This rank's cap for an open round in which it would run `ready`
+    /// prompt tokens and the group's cap is `cap`: at least the tokens it
+    /// carried `keep` or more open rounds. Records what the round leaves:
+    /// the oldest tokens run first, the rest wait one more open round.
+    pub fn open_round(&mut self, keep: u32, cap: i64, ready: i64) -> i64 {
+        let ready = ready.max(0);
+        // Carried tokens that are no longer ready (a finished or aborted
+        // prompt) leave the newest segments first.
+        let mut excess = self.carried() - ready;
+        while excess > 0 {
+            let Some(last) = self.segments.last_mut() else {
+                break;
+            };
+            let cut = excess.min(last.1);
+            last.1 -= cut;
+            excess -= cut;
+            if last.1 == 0 {
+                self.segments.pop();
+            }
+        }
+        let must: i64 = self
+            .segments
+            .iter()
+            .filter(|(age, _)| keep > 0 && *age >= keep)
+            .map(|(_, tokens)| tokens)
+            .sum();
+        let rank_cap = cap.max(must);
+        let fresh = ready - self.carried();
+        if fresh > 0 {
+            self.segments.push((0, fresh));
+        }
+        let mut run = ready.min(rank_cap);
+        let mut left = Vec::with_capacity(self.segments.len());
+        for (age, tokens) in self.segments.drain(..) {
+            let used = run.min(tokens);
+            run -= used;
+            if tokens > used {
+                left.push((age + 1, tokens - used));
+            }
+        }
+        self.segments = left;
+        rank_cap
+    }
+
+    /// The tokens carried now.
+    pub fn carried(&self) -> i64 {
+        self.segments.iter().map(|(_, tokens)| tokens).sum()
+    }
 }
 
 impl PrefillDelay {
@@ -921,6 +1005,13 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    /// With `--prefill-chunk-balance`, every rank's prompt tokens ready at
+    /// the last gather (`PrefillGateProbe::prefill_tokens_ready`); zeros
+    /// without it.
+    dp_prefill_ready: Vec<i64>,
+    /// With `--prefill-chunk-balance ALPHA:KEEP`, what the cap held back on
+    /// this rank.
+    chunk_carry: ChunkCarry,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1062,6 +1153,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            dp_prefill_ready: Vec::new(),
+            chunk_carry: ChunkCarry::default(),
             epd_copies_pending: false,
         }
     }
@@ -1454,12 +1547,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 busy |= self.dispatch_prefetch(&plan)?;
             } else {
                 let allow_prefill = self.prefill_delay_allows_prefill();
+                let prefill_token_cap = if allow_prefill {
+                    self.chunk_balance_round_cap()
+                } else {
+                    0
+                };
                 let (dispatched, depth) = self.plan_and_dispatch(
                     &mut stop,
                     &mut events,
                     &mut outputs,
                     &mut released,
                     allow_prefill,
+                    prefill_token_cap,
                 )?;
                 busy |= dispatched;
                 if !async_complete && self.in_flight.len() > depth {
@@ -1812,11 +1911,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
         allow_prefill: bool,
+        prefill_token_cap: i32,
     ) -> Result<(bool, usize), LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
-        let plan = self
-            .scheduler
-            .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
+        let plan = self.scheduler.next_execution_plan_capped(
+            allow_prefill,
+            self.config.prefill_delay.is_some(),
+            prefill_token_cap,
+        );
         let has_device_copies = plan.has_pages_to_copy();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
@@ -4705,16 +4807,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // prefill work the next round could take, and whether it would decode
         // instead. Gathered with the batch counts so every rank votes on the
         // same observations without a second collective. An engine without
-        // the gate publishes zeros and never pays the probe's scan.
-        let (wants_prefill, has_decode_work) = if self.config.prefill_delay.is_some() {
-            let probe = self.scheduler.probe_prefill_gate();
-            (probe.wants_prefill, probe.has_decode_work)
-        } else {
-            (false, false)
+        // the gate publishes zeros and never pays the probe's scan; one
+        // without --prefill-chunk-balance publishes no ready prompt tokens
+        // and never pays that count.
+        let (wants_prefill, has_decode_work, prefill_ready) = match &self.config.prefill_delay {
+            Some(delay) => {
+                let probe = if delay.chunk_balance.is_some() {
+                    self.scheduler.probe_prefill_gate_counting()
+                } else {
+                    self.scheduler.probe_prefill_gate()
+                };
+                (
+                    probe.wants_prefill,
+                    probe.has_decode_work,
+                    i64::from(probe.prefill_tokens_ready),
+                )
+            }
+            None => (false, false, 0),
         };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
+            self.dp_prefill_ready = vec![prefill_ready];
             self.note_prefill_round(num_extends, batch_size);
             return Ok(None);
         };
@@ -4727,6 +4841,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
+            prefill_ready,
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4747,6 +4862,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        self.dp_prefill_ready = rows.iter().map(|row| row[7]).collect();
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -4828,6 +4944,52 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             "prefill gate"
         );
         open
+    }
+
+    /// `--prefill-chunk-balance`'s cap on this rank's prompt tokens in a
+    /// round its gate opens (`PlanOptions::prefill_token_cap`; 0 is none).
+    ///
+    /// The cap is [`chunk_balance_cap`] over the ranks' gathered ready
+    /// tokens, so every rank computes the same one; KEEP raises only this
+    /// rank's, to the tokens it carried KEEP open rounds ([`ChunkCarry`]).
+    /// No cap without the option, without attention DP (nothing to balance
+    /// against), or when no rank would decode (a prefill round then holds
+    /// no decode back).
+    fn chunk_balance_round_cap(&mut self) -> i32 {
+        let Some((alpha, keep)) = self
+            .config
+            .prefill_delay
+            .as_ref()
+            .and_then(|delay| delay.chunk_balance)
+        else {
+            return 0;
+        };
+        let Some(world) = &self.ranks.dp else {
+            return 0;
+        };
+        if self.dp_prefill_ready.len() != world.size()
+            || !self.dp_has_decode_work.iter().any(|decodes| *decodes)
+        {
+            return 0;
+        }
+        let cap = chunk_balance_cap(alpha, &self.dp_prefill_ready);
+        if cap == 0 {
+            return 0;
+        }
+        let rank_cap = if keep > 0 {
+            let ready = self.dp_prefill_ready[world.index()];
+            self.chunk_carry.open_round(keep, cap, ready)
+        } else {
+            cap
+        };
+        tracing::debug!(
+            cap,
+            rank_cap,
+            ready = ?self.dp_prefill_ready,
+            carried = self.chunk_carry.carried(),
+            "prefill chunk balance"
+        );
+        i32::try_from(rank_cap).unwrap_or(i32::MAX)
     }
 
     /// Whether this rank plans prefill this round: the group's permission
@@ -5699,6 +5861,7 @@ mod tests {
             attempt_interval: 3,
             any_interval: 6,
             single_round,
+            chunk_balance: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -5716,5 +5879,60 @@ mod tests {
             .filter(|&r| delay(true).attempt_points(r, true).0)
             .collect();
         assert_eq!(any_points, [6, 12]);
+    }
+
+    #[test]
+    fn the_chunk_balance_cap_from_gathered_rows_is_rank_identical() {
+        // Four ranks' ready prompt tokens as one gather hands them to every
+        // rank, in world order: each rank computes the cap from the same rows.
+        let rows: Vec<[i64; 8]> = [30_000, 12_000, 0, 22_000]
+            .iter()
+            .map(|&ready| [0, 0, 0, 0, 1, 1, 0, ready])
+            .collect();
+        let gathered: Vec<i64> = rows.iter().map(|row| row[7]).collect();
+        let caps: Vec<i64> = (0..rows.len())
+            .map(|_rank| chunk_balance_cap(1.3, &gathered))
+            .collect();
+        // ceil(1.3 x 64,000 / 4) = 20,800 on every rank.
+        assert_eq!(caps, [20_800; 4]);
+        // Each rank then runs min(ready, cap): the busiest at most the cap,
+        // the others unchanged.
+        let runs: Vec<i64> = gathered.iter().map(|&r| r.min(caps[0])).collect();
+        assert_eq!(runs, [20_800, 12_000, 0, 20_800]);
+        // ALPHA 1 caps at the mean, rounded up; nothing ready is no cap.
+        assert_eq!(chunk_balance_cap(1.0, &[1, 2]), 2);
+        assert_eq!(chunk_balance_cap(1.3, &[0, 0, 0]), 0);
+        // A cap at or above every rank's ready tokens binds no rank.
+        assert_eq!(chunk_balance_cap(2.0, &[10, 10]), 20);
+    }
+
+    #[test]
+    fn keep_never_holds_back_tokens_carried_keep_open_rounds() {
+        // Without KEEP the group's cap is the rank's, and the carry only grows.
+        let mut carry = ChunkCarry::default();
+        assert_eq!(carry.open_round(0, 4, 10), 4);
+        assert_eq!(carry.open_round(0, 4, 12), 4);
+        assert_eq!(carry.carried(), 8);
+        // KEEP 1: tokens the cap held back once run in the next open round.
+        let mut carry = ChunkCarry::default();
+        assert_eq!(carry.open_round(1, 4, 10), 4);
+        assert_eq!(carry.carried(), 6);
+        // 6 carried + 6 fresh: the rank's cap rises to the 6 carried, which
+        // run first; the 6 fresh wait.
+        assert_eq!(carry.open_round(1, 4, 12), 6);
+        assert_eq!(carry.segments, [(1, 6)]);
+        assert_eq!(carry.open_round(1, 2, 6), 6);
+        assert_eq!(carry.carried(), 0);
+        // KEEP 2: held back once may wait again; twice may not.
+        let mut carry = ChunkCarry::default();
+        assert_eq!(carry.open_round(2, 4, 10), 4);
+        assert_eq!(carry.open_round(2, 4, 12), 4);
+        assert_eq!(carry.segments, [(2, 2), (1, 6)]);
+        assert_eq!(carry.open_round(2, 1, 8), 2);
+        assert_eq!(carry.segments, [(2, 6)]);
+        // Carried tokens no longer ready (a prompt finished elsewhere) leave
+        // the carry, newest first.
+        assert_eq!(carry.open_round(2, 1, 3), 3);
+        assert_eq!(carry.carried(), 0);
     }
 }

@@ -1024,8 +1024,8 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
     return curve;
 }
 
-Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
-    PrefillGateProbe probe{.wants_prefill = false, .has_decode_work = false};
+Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate(bool count_ready) const {
+    PrefillGateProbe probe{.wants_prefill = false, .has_decode_work = false, .prefill_tokens_ready = 0};
     if (config_.role != Role::kFused) {
         // Only the fused role has both kinds of work to choose between: a P
         // node is all prefill and a D node's prompts are its peer's.
@@ -1045,6 +1045,9 @@ Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
         }
     }
     probe.wants_prefill = resident_prefill || (pending_prefill && belowPrefillWatermark());
+    if (count_ready && probe.wants_prefill) {
+        probe.prefill_tokens_ready = prefillTokensReady();
+    }
     return probe;
 }
 

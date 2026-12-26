@@ -163,3 +163,41 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+<a id="5-balanced-prompt-chunks"></a>
+<a id="_5-balanced-prompt-chunks"></a>
+## Balanced prompt chunks
+
+An open round lasts as long as its busiest rank, and with the gate every
+rank's prompt tokens land in the same rounds. `--prefill-chunk-balance
+ALPHA[:KEEP]` (off by default) caps each rank's share of such a round:
+
+* With the option, `dp_round` asks the probe for `prefill_tokens_ready` too:
+  the prompt tokens the rank's next open round would compute without a cap,
+  in the serial policy's order (resident chunks, then new prompts below the
+  watermark less their cached prefix, one per free request slot), each at
+  most the per-request cap, all within `max_scheduled_tokens` less the
+  decode rows' tokens in mixed mode. It rides the same all-gather as an
+  eighth column (0 without the option).
+* In a round the gate opens while some rank would decode, every rank computes
+  `cap = ceil(ALPHA x mean(ready))` from the gathered rows, so the cap is the
+  same everywhere, and plans with `PlanOptions::prefill_token_cap = cap`.
+  `PrefillContext::Budget()` then hands the policy at most the cap's tokens
+  left: the round's prefill chunks together compute at most `cap` prompt
+  tokens; decode tokens do not count. The scheduler raises the cap to the
+  smallest chunk a round may cut (`MinPrefillChunkTokens`, a whole State
+  checkpoint segment), so a capped rank always advances.
+* The tokens the cap leaves stay resident or waiting, as behind a closed
+  gate, and the next open round resumes them. The cap adds no prefill rounds.
+* With KEEP, a rank's cap is never below the tokens the cap already held back
+  KEEP open rounds (`ChunkCarry`), which bounds a token's extra wait to KEEP
+  open rounds.
+* No cap applies without attention DP (`ServerArgs` refuses the option),
+  without the gate (refused), or in a round no rank would decode: such a
+  round holds no decode back.
+
+The cap only shortens the busiest ranks' chunks; it never moves work to
+another rank. A rank that carries more than its share of the prompts (a
+skewed router) therefore builds a backlog under it. The replay that sized the
+setting is the toolkit's `batch_log.py itl-budget --hold-replay
+LABEL=count/ALPHA[:KEEP]` (`QUEUE_REPLAY_RULE`).

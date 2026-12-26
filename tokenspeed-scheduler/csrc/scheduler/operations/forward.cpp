@@ -2417,6 +2417,64 @@ std::int32_t Scheduler::longPrefillCap() const {
     return 0;
 }
 
+std::int32_t Scheduler::prefillTokenCap(std::int32_t requested) const {
+    if (requested <= 0 || config_.role != Role::kFused) return 0;
+    std::int64_t cap = requested;
+    // The floors long_prefill_token_threshold obeys (SchedulerConfig): below
+    // them a capped rank's chunk could never advance.
+    if (const std::int32_t segment = coordinator_.CheckpointGranularity(); segment > 1) {
+        cap = CeilDiv(cap, std::int64_t{segment}) * segment;
+    }
+    cap = std::max<std::int64_t>(cap, MinPrefillChunkTokens(coordinator_));
+    return cap >= config_.max_scheduled_tokens ? 0 : CheckedInt32(cap);
+}
+
+std::int32_t Scheduler::prefillTokensReady() const {
+    if (config_.role != Role::kFused) return 0;
+    std::int64_t decode_rows = 0;
+    for (const auto& request : requests_) {
+        if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) ++decode_rows;
+    }
+    // Mixed mode plans the decodes first and leaves the prefill the rest,
+    // never less than the chunk a pending prefill needs (buildFusedPlan).
+    std::int64_t left = config_.max_scheduled_tokens;
+    if (config_.enable_mixed_prefill_decode) {
+        left = std::max<std::int64_t>(left - decode_rows * config_.decode_input_tokens,
+                                      MinPrefillChunkTokens(coordinator_));
+    }
+    const std::int32_t request_cap = longPrefillCap();
+    std::int64_t ready = 0;
+    // One chunk as the serial policy cuts it; false once the line is held
+    // (an uncapped chunk that leaves its prompt incomplete) or the budget
+    // is spent.
+    const auto take = [&](std::int64_t wanted) {
+        if (left <= 0 || wanted <= 0) return left > 0;
+        const bool capped = request_cap > 0 && request_cap < left;
+        const std::int64_t run = std::min(wanted, capped ? std::int64_t{request_cap} : left);
+        ready += run;
+        left -= run;
+        return left > 0 && (run == wanted || capped);
+    };
+    for (const auto& request : requests_) {
+        if (request->Is<fsm::Prefilling>() && !take(request->UnscheduledPrefillSize())) {
+            return CheckedInt32(ready);
+        }
+    }
+    if (!belowPrefillWatermark()) return CheckedInt32(ready);
+    std::int32_t slots = req_pool_allocator_.AvailableSlots();
+    for (const auto& request : requests_) {
+        if (slots <= 0) break;
+        const auto* waiting = request->GetIf<fsm::Submitted>();
+        if (waiting == nullptr) continue;
+        --slots;
+        // The cached prefix the admission probe last found (at submission,
+        // or at an earlier round's admission attempt), as the load report
+        // counts it (PendingPrefillTokens).
+        if (!take(std::int64_t{request->PrefillSize()} - waiting->admission.cached_prefix_tokens)) break;
+    }
+    return CheckedInt32(ready);
+}
+
 void Scheduler::noteCappedPrefill(PlanBuild& build, std::int32_t quota, std::int32_t input_length,
                                   std::int32_t unscheduled_after) {
     if (std::int64_t{input_length} + unscheduled_after > quota) ++build.capped_prefills;
@@ -2738,6 +2796,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;
     build.long_prefill_cap = longPrefillCap();
+    build.prefill_token_cap = prefillTokenCap(options.prefill_token_cap);
     switch (config_.role) {
         case Role::kP:
             buildPrefillWorkerPlan(feedback, build, candidates);

@@ -783,6 +783,11 @@ class HostConfig:
             (attempt, any) intervals in rounds and whether a window is one
             prefill round; None plans prefill every round
             (``ServerArgs.prefill_delay``).
+        prefill_chunk_balance: With the gate, ``--prefill-chunk-balance``'s
+            (ALPHA, KEEP): the attention-DP ranks' prompt chunks are capped at
+            ceil(ALPHA x their mean) in each open round; None plans each open
+            round's prefill as without it
+            (``ServerArgs.prefill_chunk_balance_setting``).
     """
 
     handshake_address: str
@@ -858,6 +863,9 @@ class HostConfig:
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
+    # ``--prefill-chunk-balance``'s (ALPHA, KEEP), with the gate only. See
+    # ``ServerArgs.prefill_chunk_balance_setting``.
+    prefill_chunk_balance: tuple[float, int] | None = None
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2227,6 +2235,7 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
+                prefill_chunk_balance=server_args.prefill_chunk_balance_setting,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,

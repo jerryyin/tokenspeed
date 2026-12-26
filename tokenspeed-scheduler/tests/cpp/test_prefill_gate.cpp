@@ -20,10 +20,14 @@
 
 // The prefill-delay gate's scheduler half (docs/design/prefill-delay.md):
 // ProbePrefillGate's answers, and PlanOptions::allow_prefill holding the fused
-// role's prefill work while decode continues.
+// role's prefill work while decode continues; --prefill-chunk-balance's half:
+// the probe's ready prompt tokens and PlanOptions::prefill_token_cap.
 
+#include <functional>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -48,6 +52,23 @@ protected:
     ExecutionPlan Plan(bool allow_prefill) {
         return scheduler_->NextExecutionPlan(
             Scheduler::PlanOptions{.allow_prefill = allow_prefill, .apply_prefill_watermark = true});
+    }
+
+    // An open round under --prefill-chunk-balance's cap (0: none).
+    ExecutionPlan PlanCapped(std::int32_t prefill_token_cap) {
+        return scheduler_->NextExecutionPlan(Scheduler::PlanOptions{
+            .allow_prefill = true, .apply_prefill_watermark = true, .prefill_token_cap = prefill_token_cap});
+    }
+
+    // Each extend row's (request, prefix, tokens), in batch order.
+    static std::vector<std::tuple<std::string, std::int32_t, std::int32_t>> Extends(
+        const std::optional<ForwardBatch>& batch) {
+        std::vector<std::tuple<std::string, std::int32_t, std::int32_t>> rows;
+        if (!batch) return rows;
+        for (std::size_t i = 0; i < batch->NumExtends(); ++i) {
+            rows.emplace_back(batch->request_ids[i], batch->extend_prefix_lens[i], batch->input_lengths[i]);
+        }
+        return rows;
     }
 
     static std::optional<ForwardBatch> Batch(const ExecutionPlan& plan) {
@@ -129,6 +150,97 @@ TEST_F(PrefillGateSuite, ClosedGateHoldsAResidentChunkToo) {
 
     ExecutionPlan resumed = Plan(true);
     EXPECT_TRUE(InBatch(Batch(resumed), "long"));
+}
+
+using Row = std::tuple<std::string, std::int32_t, std::int32_t>;
+
+TEST_F(PrefillGateSuite, ProbeCountsReadyPromptTokensOnlyWhenAsked) {
+    // 12 prompt tokens against an 8-token round: the round would run 8.
+    Submit(MakeRequestSpec("long", /*num_pages=*/6, /*start=*/1));
+    EXPECT_EQ(scheduler_->ProbePrefillGate().prefill_tokens_ready, 0);  // not asked: no scan
+    EXPECT_EQ(scheduler_->ProbePrefillGate(/*count_ready=*/true).prefill_tokens_ready, 8);
+    EXPECT_TRUE(scheduler_->ProbePrefillGate(true).wants_prefill);
+
+    // Its first chunk ran: 4 resident tokens, then a new 2-token prompt.
+    ASSERT_EQ(Extends(Batch(Plan(true))), (std::vector<Row>{{"long", 0, 8}}));
+    SendForwardDone("long");
+    Submit(MakeRequestSpec("short", /*num_pages=*/1, /*start=*/100));
+    EXPECT_EQ(scheduler_->ProbePrefillGate(true).prefill_tokens_ready, 6);
+
+    // Both land and decode: nothing is left to prefill, so nothing is ready.
+    ASSERT_EQ(Extends(Batch(Plan(true))), (std::vector<Row>{{"long", 8, 4}, {"short", 0, 2}}));
+    SendForwardDone("long", {42});
+    SendForwardDone("short", {43});
+    EXPECT_FALSE(scheduler_->ProbePrefillGate(true).wants_prefill);
+    EXPECT_EQ(scheduler_->ProbePrefillGate(true).prefill_tokens_ready, 0);
+
+    // A new 12-token prompt now gets the round less the two decode rows'
+    // tokens: mixed mode plans the decodes first.
+    Submit(MakeRequestSpec("next", /*num_pages=*/6, /*start=*/200));
+    const auto probe = scheduler_->ProbePrefillGate(true);
+    EXPECT_TRUE(probe.has_decode_work);
+    EXPECT_EQ(probe.prefill_tokens_ready, 8 - 2);
+    const auto batch = Batch(Plan(true));
+    EXPECT_EQ(Extends(batch), (std::vector<Row>{{"next", 0, 6}}));
+    EXPECT_TRUE(InBatch(batch, "long"));
+    EXPECT_TRUE(InBatch(batch, "short"));
+}
+
+TEST_F(PrefillGateSuite, ThePlanHonoursThePrefillTokenCapAndTheNextOpenRoundResumes) {
+    // A 12-token prompt and two 2-token prompts behind it.
+    Submit({MakeRequestSpec("long", /*num_pages=*/6, /*start=*/1), MakeRequestSpec("a", /*num_pages=*/1, /*start=*/100),
+            MakeRequestSpec("b", /*num_pages=*/1, /*start=*/200)});
+    // The cap holds the round's prompt tokens to 4: "long"'s chunk is cut
+    // there, and holds the line, so "a" and "b" wait.
+    ASSERT_EQ(Extends(Batch(PlanCapped(4))), (std::vector<Row>{{"long", 0, 4}}));
+    SendForwardDone("long");
+    // A closed gate holds the resident chunk; the next open round resumes it
+    // where the cap cut it.
+    EXPECT_FALSE(InBatch(Batch(Plan(false)), "long"));
+    ASSERT_EQ(Extends(Batch(PlanCapped(6))), (std::vector<Row>{{"long", 4, 6}}));
+    SendForwardDone("long");
+    // The cap covers every prompt of the round together: "long"'s last two
+    // tokens and "a" fill 4, and "b" waits for the next open round.
+    ASSERT_EQ(Extends(Batch(PlanCapped(4))), (std::vector<Row>{{"long", 10, 2}, {"a", 0, 2}}));
+    SendForwardDone("long", {42});
+    SendForwardDone("a", {43});
+    // Decode tokens do not count against the cap: both decodes run beside
+    // "b"'s whole prompt under a cap of 2.
+    const auto batch = Batch(PlanCapped(2));
+    ASSERT_EQ(Extends(batch), (std::vector<Row>{{"b", 0, 2}}));
+    EXPECT_TRUE(InBatch(batch, "long"));
+    EXPECT_TRUE(InBatch(batch, "a"));
+}
+
+TEST_F(PrefillGateSuite, NoCapPlansExactlyAsBefore) {
+    // The same requests on two schedulers, one planned without the option
+    // (as every caller before --prefill-chunk-balance), one with a cap of 0
+    // or one at or above max_scheduled_tokens (8): the same plans.
+    const auto script = [this](const std::function<ExecutionPlan()>& plan) {
+        SetUp();
+        Submit({MakeRequestSpec("long", /*num_pages=*/6, /*start=*/1),
+                MakeRequestSpec("a", /*num_pages=*/1, /*start=*/100)});
+        std::vector<std::vector<Row>> rows;
+        std::vector<std::vector<std::string>> ids;
+        for (int round = 0; round < 4; ++round) {
+            const auto batch = Batch(plan());
+            rows.push_back(Extends(batch));
+            ids.push_back(batch ? batch->request_ids : std::vector<std::string>{});
+            for (const auto& [id, prefix, tokens] : rows.back()) {
+                const std::int32_t prompt = id == "long" ? 12 : id == "late" ? 6 : 2;
+                SendForwardDone(
+                    id, prefix + tokens == prompt ? std::vector<std::int32_t>{42} : std::vector<std::int32_t>{});
+            }
+            if (round == 1) Submit(MakeRequestSpec("late", /*num_pages=*/3, /*start=*/300));
+        }
+        return std::pair{rows, ids};
+    };
+    const auto before = script([this] { return Plan(true); });
+    EXPECT_EQ(before.first[0], (std::vector<Row>{{"long", 0, 8}}));
+    for (const std::int32_t cap : {0, 8, 64}) {
+        SCOPED_TRACE(cap);
+        EXPECT_EQ(script([this, cap] { return PlanCapped(cap); }), before);
+    }
 }
 
 class PrefillWatermarkSuite : public PrefillGateSuite, public ::testing::WithParamInterface<bool> {

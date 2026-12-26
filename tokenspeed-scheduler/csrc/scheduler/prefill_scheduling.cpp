@@ -49,11 +49,22 @@ const SchedulerConfig& Scheduler::PrefillContext::Config() const {
 }
 
 PrefillBudget Scheduler::PrefillContext::Budget() const {
-    return {.tokens = build_.token_budget,
+    // Under --prefill-chunk-balance's cap the prefill work spends at most the
+    // cap's tokens left, whatever the round's budget still holds; a spent
+    // cap stops the round's prefill as a spent budget does. Without the cap
+    // (0) this is the round's budget as before.
+    std::int32_t tokens = build_.token_budget;
+    bool cap_spent = false;
+    if (build_.prefill_token_cap > 0) {
+        const std::int32_t cap_left = std::max(build_.prefill_token_cap - build_.prefill_tokens, 0);
+        tokens = std::min(tokens, cap_left);
+        cap_spent = cap_left == 0;
+    }
+    return {.tokens = tokens,
             .kv_pages = build_.kv_page_budget,
             .request_slots = scheduler_.req_pool_allocator_.AvailableSlots(),
             .batch_slots = Config().max_batch_size - CheckedInt32(build_.operations.size()),
-            .stopped = build_.Full(Config().max_batch_size) || scheduler_.lone_requests_.ActedInPlan(),
+            .stopped = build_.Full(Config().max_batch_size) || scheduler_.lone_requests_.ActedInPlan() || cap_spent,
             .request_cap = build_.long_prefill_cap};
 }
 

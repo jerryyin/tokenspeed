@@ -4711,6 +4711,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         attempt_interval: 2,
                         any_interval: 4,
                         single_round,
+                        chunk_balance: None,
                     }),
                     ..Setup::default()
                 },
@@ -4727,6 +4728,63 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
             );
         }
     }
+}
+
+/// `--prefill-chunk-balance`: two attention-DP ranks behind the gate, one
+/// with a long prompt (720 tokens, 256 a round) and one with a short prompt
+/// that then decodes. The first round plans before any gather, so the long
+/// prompt's first chunk is whole; in every later open round its chunk is at
+/// most `ceil(ALPHA x mean)` of the ranks' ready tokens (128 the first time:
+/// 256 and 0 ready, ALPHA 1), the rest waiting for the next open round, and
+/// every request completes. Without the option the same script runs the
+/// prompt in whole chunks.
+#[test]
+fn chunk_balance_caps_the_busy_ranks_chunk_and_every_request_completes() {
+    let script = |rid: &str, prompt_len: usize, output: i64| -> Script {
+        let mut script: Script = vec![Vec::new(); 400];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            rid,
+            prompt_len,
+            budget(output),
+        ))));
+        script
+    };
+    let busy_chunks = |chunk_balance: Option<(f64, u32)>| -> Vec<i32> {
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 2,
+                    any_interval: 4,
+                    single_round: false,
+                    chunk_balance,
+                }),
+                ..Setup::default()
+            },
+            vec![script("busy", 720, 4), script("light", 40, 60)],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "busy", 4);
+        assert_scripted_tokens(&ranks[1], "light", 60);
+        let mut ends: Vec<i32> = ranks[0]
+            .prefixes
+            .iter()
+            .filter(|(_, rid, _)| rid == "busy")
+            .map(|&(_, _, prefix)| prefix)
+            .collect();
+        ends.push(720);
+        ends.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    };
+    assert_eq!(busy_chunks(None), [256, 256, 208]);
+    let balanced = busy_chunks(Some((1.0, 0)));
+    assert_eq!(balanced[..2], [256, 128], "{balanced:?}");
+    assert!(
+        balanced[1..].iter().all(|&chunk| chunk <= 128),
+        "{balanced:?}"
+    );
+    assert_eq!(balanced.iter().sum::<i32>(), 720);
 }
 
 #[tokio::test(flavor = "multi_thread")]

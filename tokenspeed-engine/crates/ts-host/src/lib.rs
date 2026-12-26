@@ -437,8 +437,8 @@ struct HostConfig {
     /// The data plane fills bitmasks from the matchers' committed state.
     eager_grammar: bool,
     /// The fused role's prefill-delay gate, `(attempt_interval,
-    /// any_interval)` in rounds plus `--prefill-single-round`, when
-    /// `--prefill-attempt-interval` is set.
+    /// any_interval)` in rounds plus `--prefill-single-round` and
+    /// `--prefill-chunk-balance`, when `--prefill-attempt-interval` is set.
     prefill_delay: Option<PrefillDelay>,
 }
 
@@ -784,23 +784,49 @@ impl HostConfig {
                 }
             },
             eager_grammar: config.getattr("eager_grammar")?.extract()?,
-            prefill_delay: match config
-                .getattr("prefill_delay")?
-                .extract::<Option<(u64, u64, bool)>>()?
-            {
-                None => None,
-                Some((attempt_interval, any_interval, single_round)) => {
-                    if attempt_interval < 1 || any_interval < attempt_interval {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "prefill delay needs 1 <= attempt_interval <= any_interval, got \
-                             {attempt_interval} and {any_interval}"
-                        )));
+            prefill_delay: {
+                // `HostConfig.prefill_chunk_balance`: `(ALPHA, KEEP)` or
+                // None; a HostConfig from before the option has none.
+                let chunk_balance = if config.hasattr("prefill_chunk_balance")? {
+                    config
+                        .getattr("prefill_chunk_balance")?
+                        .extract::<Option<(f64, u32)>>()?
+                } else {
+                    None
+                };
+                match config
+                    .getattr("prefill_delay")?
+                    .extract::<Option<(u64, u64, bool)>>()?
+                {
+                    None => {
+                        if chunk_balance.is_some() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "prefill chunk balance needs the prefill delay gate",
+                            ));
+                        }
+                        None
                     }
-                    Some(PrefillDelay {
-                        attempt_interval,
-                        any_interval,
-                        single_round,
-                    })
+                    Some((attempt_interval, any_interval, single_round)) => {
+                        if attempt_interval < 1 || any_interval < attempt_interval {
+                            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                                "prefill delay needs 1 <= attempt_interval <= any_interval, got \
+                                 {attempt_interval} and {any_interval}"
+                            )));
+                        }
+                        if let Some((alpha, _)) = chunk_balance {
+                            if !(alpha.is_finite() && alpha >= 1.0) {
+                                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                                    "prefill chunk balance needs a finite ALPHA >= 1, got {alpha}"
+                                )));
+                            }
+                        }
+                        Some(PrefillDelay {
+                            attempt_interval,
+                            any_interval,
+                            single_round,
+                            chunk_balance,
+                        })
+                    }
                 }
             },
             batch_log: BatchLogConfig {

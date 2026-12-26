@@ -623,6 +623,10 @@ mod ffi {
         wants_prefill: bool,
         /// Decode work the round would otherwise run.
         has_decode_work: bool,
+        /// Asked for (`Scheduler::probe_prefill_gate_counting`): the prompt
+        /// tokens the rank's next open round would compute without a
+        /// prefill token cap; else 0.
+        prefill_tokens_ready: i32,
     }
 
     /// Bounded historical shared-store publication proof.
@@ -1019,6 +1023,7 @@ mod ffi {
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
             apply_prefill_watermark: bool,
+            prefill_token_cap: i32,
         ) -> UniquePtr<ExecutionPlan>;
         fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
@@ -1085,7 +1090,7 @@ mod ffi {
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
-        fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
+        fn probe_prefill_gate(scheduler: &Scheduler, count_ready: bool) -> PrefillGateProbe;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
         type KvEventBatch;
@@ -1376,11 +1381,27 @@ impl Scheduler {
         allow_prefill: bool,
         apply_prefill_watermark: bool,
     ) -> ExecutionPlan {
+        self.next_execution_plan_capped(allow_prefill, apply_prefill_watermark, 0)
+    }
+
+    /// `next_execution_plan` under `--prefill-chunk-balance`'s cap: the fused
+    /// role's prefill work computes at most `prefill_token_cap` prompt tokens
+    /// this round (raised to the smallest chunk a round may cut; 0, or a cap
+    /// at or above the round's budget, plans exactly as
+    /// `next_execution_plan`). The tokens it leaves stay resident or waiting
+    /// for the next open round.
+    pub fn next_execution_plan_capped(
+        &mut self,
+        allow_prefill: bool,
+        apply_prefill_watermark: bool,
+        prefill_token_cap: i32,
+    ) -> ExecutionPlan {
         let _span = profile::span("Scheduler::next_execution_plan");
         ExecutionPlan(ffi::next_execution_plan(
             self.pinned(),
             allow_prefill,
             apply_prefill_watermark,
+            prefill_token_cap,
         ))
     }
 
@@ -1591,7 +1612,14 @@ impl Scheduler {
     /// What the prefill-delay vote should publish for this rank.
     pub fn probe_prefill_gate(&self) -> PrefillGateProbe {
         let _span = profile::span("Scheduler::probe_prefill_gate");
-        ffi::probe_prefill_gate(self.get())
+        ffi::probe_prefill_gate(self.get(), false)
+    }
+
+    /// `probe_prefill_gate` with the prompt tokens the rank's next open round
+    /// would compute (`prefill_tokens_ready`), for `--prefill-chunk-balance`.
+    pub fn probe_prefill_gate_counting(&self) -> PrefillGateProbe {
+        let _span = profile::span("Scheduler::probe_prefill_gate");
+        ffi::probe_prefill_gate(self.get(), true)
     }
 
     /// One cache group's page counts.
