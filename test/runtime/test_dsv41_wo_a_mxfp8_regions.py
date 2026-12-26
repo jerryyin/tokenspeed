@@ -70,29 +70,48 @@ def _with_rows(monkeypatch, *rows):
     return table
 
 
-def test_the_table_has_no_row_until_a_window_times_the_pair():
+# The launched rows r2-scr's window timed the pair faster at (150-636,
+# bridged between them); main's below and above.
+_TIMED = Span(150, 636)
+
+
+def _unset(rows: int) -> str:
+    return WO_A_MXFP8 if rows in _TIMED else MAIN
+
+
+def test_the_table_runs_the_pair_only_where_the_window_timed_it_faster():
     """Keep both: the pair runs by default only where it was measured
-    faster, and on this tree it has not been timed, so every key is main's;
-    the switch forces it for tests and A/B."""
+    faster (r2-scr's window: every timed row of H1's 150-636), main's
+    everywhere else; the switch forces it for tests and A/B."""
     assert WO_A_MXFP8_REGIONS.switch == WO_A_MXFP8_SWITCH
     assert WO_A_MXFP8_SWITCH == "TOKENSPEED_DSV41_WO_A_MXFP8"
     assert WO_A_MXFP8_REGIONS.forced_impl == WO_A_MXFP8
-    assert WO_A_MXFP8_REGIONS.rows == ()
+    assert [(r.layout, r.heads, r.rows) for r in WO_A_MXFP8_REGIONS.rows] == [
+        ("kvp1", Span(64, 64), _TIMED)
+    ]
+    assert all(r.evidence for r in WO_A_MXFP8_REGIONS.rows)
     assert WO_A_MXFP8_GROUPS == 8
-    for rows in SERVED_ROWS + (1, 1024, 32768):
+    for rows in SERVED_ROWS + (1, 129, 149, 637, 1024, 32768):
         key = wo_a_mxfp8_key("gfx950", 1, 64, rows)
+        assert WO_A_MXFP8_REGIONS.lookup(key) == _unset(rows)
+    for key in (
+        wo_a_mxfp8_key("gfx950", 1, 16, 558),
+        wo_a_mxfp8_key("gfx950", 2, 64, 558),
+        wo_a_mxfp8_key("sm90", 1, 64, 558),
+    ):
         assert WO_A_MXFP8_REGIONS.lookup(key) == MAIN
 
 
 @pytest.mark.parametrize(
     "value, expected",
-    [(None, MAIN), ("", MAIN), ("1", WO_A_MXFP8), ("0", MAIN)],
+    [(None, _unset), ("", _unset), ("1", WO_A_MXFP8), ("0", MAIN)],
 )
 def test_forcing_switch_values(value, expected):
     environ = {} if value is None else {WO_A_MXFP8_SWITCH: value}
     for rows in SERVED_ROWS:
         key = wo_a_mxfp8_key("gfx950", 1, 64, rows)
-        assert WO_A_MXFP8_REGIONS.select(key, environ) == expected
+        want = expected(rows) if callable(expected) else expected
+        assert WO_A_MXFP8_REGIONS.select(key, environ) == want
 
 
 @pytest.mark.parametrize("value", ["auto", "2", "on"])

@@ -137,15 +137,37 @@ WO_A_MXFP8_SWITCH = "TOKENSPEED_DSV41_WO_A_MXFP8"
 # grouped MXFP8 GEMM already), whatever the table says.
 WO_A_MXFP8_GROUPS = 8
 
-# No row yet: the table runs main everywhere until a single-GPU window times
-# the pair (attention with the group-32 epilogue + grouped MXFP8 wo_a)
-# faster than the served pair (attention BF16 rows + BF16 bmm + wo_b's
-# quantize) at a launched row count; each such row count, bridged only
-# between faster timed rows, becomes a row here with its evidence.
+# The rows a single-GPU window timed the pair (attention with the group-32
+# epilogue + grouped MXFP8 wo_a) faster than the served pair (attention BF16
+# rows + BF16 bmm + wo_b's quantize) at a launched row count, bridged only
+# between faster timed rows; main everywhere else.
 WO_A_MXFP8_REGIONS = RegionTable(
     name="dsv41-wo-a-mxfp8",
     switch=WO_A_MXFP8_SWITCH,
-    rows=(),
+    rows=(
+        RegionRow(
+            WO_A_MXFP8,
+            "gfx950",
+            MODEL,
+            "kvp1",
+            heads=Span(64, 64),
+            rows=Span(150, 636),
+            evidence=(
+                "r2-scr (dsv41-mi355-dep8-catch-up-vllm round 2) single-GPU "
+                "window w2-woa (inputs/r2-woa/areas.json) at H1's served "
+                "shapes, 5 repetitions round-robin, every window admissible: "
+                "new (eight-group grouped MXFP8 wo_a + the attention epilogue's "
+                "cost) / served (BF16 bmm + wo_b's quantize), medians "
+                "[conservative bounds], every timed row lower: 150 0.668 "
+                "[0.649, 0.702], 180 0.508, 210 0.497, 240 0.488, 288 0.639, "
+                "426 0.569, 468 0.677, 486 0.674, 510 0.666, 522 0.761, 558 "
+                "0.761 [0.730, 0.833], 594 0.749, 636 0.720 [0.693, 0.773] "
+                "(rows between them bridged; 129-149 untimed and 637 up "
+                "untimed stay main's); D1n -0.8478 [-0.9325, -0.6832] ms a "
+                "decode-only round"
+            ),
+        ),
+    ),
     forced_impl=WO_A_MXFP8,
 )
 
