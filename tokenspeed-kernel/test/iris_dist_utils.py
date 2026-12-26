@@ -21,6 +21,7 @@
 """Spawn helpers shared by the multi-GPU Iris tests."""
 
 import importlib.util
+import os
 import socket
 
 import pytest
@@ -30,9 +31,28 @@ from tokenspeed_kernel.platform import current_platform
 
 
 def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
+    """A free TCP port: the first of TOKENSPEED_TEST_PORT_RANGE=LO-HI that binds
+    when it is set (a host whose rules give each job a port block), else one
+    the OS picks."""
+    port_range = os.environ.get("TOKENSPEED_TEST_PORT_RANGE")
+    if not port_range:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("", 0))
+            return sock.getsockname()[1]
+    low, _, high = port_range.partition("-")
+    if not (low.isdigit() and high.isdigit() and 0 < int(low) <= int(high) < 65536):
+        raise ValueError(
+            f"TOKENSPEED_TEST_PORT_RANGE={port_range!r}: expected LO-HI, "
+            "1 <= LO <= HI <= 65535"
+        )
+    for port in range(int(low), int(high) + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError(f"no free port in TOKENSPEED_TEST_PORT_RANGE={port_range}")
 
 
 def require_iris() -> None:
