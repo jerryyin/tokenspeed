@@ -201,3 +201,54 @@ another rank. A rank that carries more than its share of the prompts (a
 skewed router) therefore builds a backlog under it. The replay that sized the
 setting is the toolkit's `batch_log.py itl-budget --hold-replay
 LABEL=count/ALPHA[:KEEP]` (`QUEUE_REPLAY_RULE`).
+
+<a id="6-a-window-held-in-time"></a>
+<a id="_6-a-window-held-in-time"></a>
+## A window held in time
+
+The count points space windows in rounds, and a round's length follows its
+load: light decode rounds come quickly and bring the next window early, full
+ones late. The spacing in seconds therefore spreads, and each long interval
+fills the next prompt-carrying round, which sets the tail of the time between
+output tokens. `--prefill-hold-ms MS[@FLOOR]` (off by default) spaces the
+windows in time instead:
+
+* With the option, each rank publishes its own clock (microseconds since its
+  loop started) as a ninth column of the per-round all-gather (0 without the
+  option). Every rank reads the **first gathered rank's** clock, so the
+  group's time is the same on every rank whatever each rank's own clock says
+  (`HoldClock`). A gather that resets `rounds_since_prefill` (some rank
+  scheduled prefill, or every rank was idle) sets the anchor; every gather
+  sets the elapsed time since it.
+* While some rank would decode, the window opens at round `q` since the last
+  round that scheduled prefill when `q - 1 >= FLOOR` (`rounds_since_prefill
+  >= FLOOR`; FLOOR is 1 when not given) and the group's time since that
+  round, read at round `q - 1`'s gather, is at least MS. There one rank's
+  backlog opens it (the ANY vote).
+* The hold **replaces** the ALL and ANY points as the release; it still
+  needs `--prefill-attempt-interval` and `--prefill-any-attempt-interval`,
+  which turn the gate on (the probe, the gathered votes, the counter), but
+  their values no longer time a window. The release takes the ANY vote
+  because the served gate (`--prefill-attempt-interval 16
+  --prefill-any-attempt-interval 16`) already takes it at every point (ANY
+  wins when both fall on one round), and no ALL point opens a window early,
+  since an early window is what brings back the spread the hold removes. MS
+  0 is the count gate at FLOOR with that vote.
+* The round after a prefill round is decided as the count gate decides it:
+  with `--prefill-single-round` it is shut while any rank decodes; without
+  it, it is the ALL point at which a window continues while every decoding
+  rank still wants prefill. FLOOR >= 1 therefore keeps
+  `--prefill-single-round`'s one round a window.
+* A round in which no rank would decode opens as an idle engine's does: it
+  holds no decode back.
+* `--prefill-chunk-balance` caps the chunks of whatever round the hold
+  opens, as it caps a count point's.
+* `ServerArgs` refuses the option without the gate, without attention DP (one
+  rank has no group time to agree on) and, through the gate, with
+  disaggregation; the host refuses it when the control plane gathers no DP
+  rows.
+
+The decision reads only gathered values (`prefill_gate_open`), so every rank
+opens the same rounds. The replay that sized it is the toolkit's
+`batch_log.py itl-budget --hold-replay LABEL=MS[@FLOOR]` (`HOLD_REPLAY_RULE`),
+whose `match` setting is the hold with the count gate's mean spacing.

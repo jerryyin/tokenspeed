@@ -788,6 +788,11 @@ class HostConfig:
             ceil(ALPHA x their mean) in each open round; None plans each open
             round's prefill as without it
             (``ServerArgs.prefill_chunk_balance_setting``).
+        prefill_hold: With the gate, ``--prefill-hold-ms``'s (MS, FLOOR):
+            the window opens once FLOOR rounds and MS milliseconds of the
+            group's time have passed since the last prefill round, instead of
+            at the attempt points; None keeps the attempt points
+            (``ServerArgs.prefill_hold_setting``).
     """
 
     handshake_address: str
@@ -866,6 +871,9 @@ class HostConfig:
     # ``--prefill-chunk-balance``'s (ALPHA, KEEP), with the gate only. See
     # ``ServerArgs.prefill_chunk_balance_setting``.
     prefill_chunk_balance: tuple[float, int] | None = None
+    # ``--prefill-hold-ms``'s (MS, FLOOR), with the gate only. See
+    # ``ServerArgs.prefill_hold_setting``.
+    prefill_hold: tuple[float, int] | None = None
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2236,6 +2244,7 @@ class HostBootstrap:
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
                 prefill_chunk_balance=server_args.prefill_chunk_balance_setting,
+                prefill_hold=server_args.prefill_hold_setting,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,

@@ -58,7 +58,8 @@ use ts_control::{
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
     event_loop::{
-        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
+        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, PrefillHold,
+        Ranks, Subsystems,
     },
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
     ingress::{IngressLimits, LogprobServability},
@@ -437,8 +438,9 @@ struct HostConfig {
     /// The data plane fills bitmasks from the matchers' committed state.
     eager_grammar: bool,
     /// The fused role's prefill-delay gate, `(attempt_interval,
-    /// any_interval)` in rounds plus `--prefill-single-round` and
-    /// `--prefill-chunk-balance`, when `--prefill-attempt-interval` is set.
+    /// any_interval)` in rounds plus `--prefill-single-round`,
+    /// `--prefill-chunk-balance` and `--prefill-hold-ms`, when
+    /// `--prefill-attempt-interval` is set.
     prefill_delay: Option<PrefillDelay>,
 }
 
@@ -794,6 +796,15 @@ impl HostConfig {
                 } else {
                     None
                 };
+                // `HostConfig.prefill_hold`: `(MS, FLOOR)` or None; a
+                // HostConfig from before the option has none.
+                let hold = if config.hasattr("prefill_hold")? {
+                    config
+                        .getattr("prefill_hold")?
+                        .extract::<Option<(f64, u64)>>()?
+                } else {
+                    None
+                };
                 match config
                     .getattr("prefill_delay")?
                     .extract::<Option<(u64, u64, bool)>>()?
@@ -802,6 +813,11 @@ impl HostConfig {
                         if chunk_balance.is_some() {
                             return Err(pyo3::exceptions::PyValueError::new_err(
                                 "prefill chunk balance needs the prefill delay gate",
+                            ));
+                        }
+                        if hold.is_some() {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "the prefill hold needs the prefill delay gate",
                             ));
                         }
                         None
@@ -820,11 +836,36 @@ impl HostConfig {
                                 )));
                             }
                         }
+                        let hold = match hold {
+                            None => None,
+                            Some((ms, floor)) => {
+                                if !(ms.is_finite() && ms >= 0.0) || floor < 1 {
+                                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                                        "the prefill hold needs a finite MS >= 0 and FLOOR >= 1, \
+                                         got {ms} and {floor}"
+                                    )));
+                                }
+                                let dp_ranks = config
+                                    .getattr("dp_ranks")?
+                                    .extract::<Option<Vec<usize>>>()?;
+                                if dp_ranks.is_none_or(|ranks| ranks.len() < 2) {
+                                    return Err(pyo3::exceptions::PyValueError::new_err(
+                                        "the prefill hold needs attention DP: it is the group's \
+                                         time, read from the gathered rows",
+                                    ));
+                                }
+                                Some(PrefillHold {
+                                    hold_us: (ms * 1000.0).round() as u64,
+                                    floor,
+                                })
+                            }
+                        };
                         Some(PrefillDelay {
                             attempt_interval,
                             any_interval,
                             single_round,
                             chunk_balance,
+                            hold,
                         })
                     }
                 }

@@ -753,6 +753,96 @@ pub struct PrefillDelay {
     /// default) plans every open round's prefill as before. Only with
     /// attention DP: one rank has no other rank to balance against.
     pub chunk_balance: Option<(f64, u32)>,
+    /// `--prefill-hold-ms MS[@FLOOR]`: the window opens in time instead of
+    /// at the count points ([`PrefillHold`]). `None` (the default) keeps
+    /// the count points.
+    pub hold: Option<PrefillHold>,
+}
+
+/// `--prefill-hold-ms MS[@FLOOR]`: while some rank would decode, the
+/// group's prefill window opens at round `q` since the last round that
+/// scheduled prefill when `q - 1 >= floor` and the group's time since that
+/// round, read at round `q - 1`'s gather, is at least `hold_us`. The time is
+/// the first gathered rank's clock ([`HoldClock`]), so every rank reads the
+/// same value. It replaces the ALL and ANY points as the release: at the
+/// release one rank's backlog opens the window (the ANY vote, which the
+/// served gate takes wherever both points fall on one round), and no ALL
+/// point opens it early. The round after a prefill round is decided as the
+/// count gate decides it (closed with `single_round` while any rank
+/// decodes), and a round in which no rank would decode opens as an idle
+/// engine's does. See `docs/design/prefill-delay.md` section 6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillHold {
+    /// MS in microseconds.
+    pub hold_us: u64,
+    /// FLOOR: the decode-only rounds a window waits at least (>= 1).
+    pub floor: u64,
+}
+
+/// The group's time since the last round that scheduled prefill, from the
+/// gathered rows: each rank publishes its own clock and every rank reads
+/// the first gathered row's, so the anchor and the elapsed time are the
+/// same on every rank whatever each rank's own clock says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HoldClock {
+    /// The first rank's clock at the last resetting gather, microseconds.
+    anchor_us: i64,
+    /// The first rank's clock at the last gather less the anchor.
+    elapsed_us: u64,
+}
+
+impl HoldClock {
+    /// One gather: `reset` when the round reset the gate's counter (some
+    /// rank scheduled prefill, or every rank was idle), `leader_us` the
+    /// first gathered rank's clock.
+    pub fn observe(&mut self, reset: bool, leader_us: i64) {
+        if reset {
+            self.anchor_us = leader_us;
+        }
+        self.elapsed_us = u64::try_from(leader_us.saturating_sub(self.anchor_us)).unwrap_or(0);
+    }
+
+    /// The group's microseconds since the last resetting gather, read at the
+    /// last gather.
+    pub fn elapsed_us(&self) -> u64 {
+        self.elapsed_us
+    }
+}
+
+/// Whether the group's prefill gate opens this round: `rounds` since the
+/// last round that scheduled prefill, `held_us` the group's time since it
+/// ([`HoldClock`], read only with a hold), and every rank's gathered probe.
+/// It reads only gathered values, so every attention-DP rank decides alike.
+pub fn prefill_gate_open(
+    delay: &PrefillDelay,
+    rounds: u64,
+    held_us: u64,
+    wants: &[bool],
+    decodes: &[bool],
+) -> bool {
+    let (any_point, all_point) = delay.window_points(rounds, held_us, decodes.iter().any(|d| *d));
+    (any_point || all_point) && prefill_gate_vote(any_point, wants, decodes)
+}
+
+/// The group's vote at an attempt point (`any_point` false: an ALL point).
+fn prefill_gate_vote(any_point: bool, wants: &[bool], decodes: &[bool]) -> bool {
+    if any_point {
+        // Anti-starvation: one rank's backlog opens the group's gate, so
+        // eligible prefill waits at most `any_interval` rounds (with a hold,
+        // the hold's release). New prompts above the watermark must also
+        // wait for capacity.
+        wants.iter().any(|want| *want)
+    } else {
+        // ALL: a rank with nothing to decode protects nothing, so only a
+        // rank that would decode is a blocker. (A strict conjunction over
+        // `want` would hold a prompt in an idle engine for a whole
+        // `any_interval`, and would stall every rank at the tail of a
+        // batch whose other ranks already finished.)
+        wants
+            .iter()
+            .zip(decodes)
+            .all(|(want, decodes)| *want || !*decodes)
+    }
 }
 
 /// `--prefill-chunk-balance`'s cap for one open round: `ceil(alpha x
@@ -837,6 +927,22 @@ impl PrefillDelay {
         let all_point =
             rounds % self.attempt_interval == 0 && !(self.single_round && rounds == 0 && decoding);
         (any_point, all_point)
+    }
+
+    /// [`Self::attempt_points`], or with a hold ([`PrefillHold`]) the
+    /// hold's: the release is an ANY point once `rounds >= floor` and
+    /// `held_us >= hold_us` while some rank decodes; the round after a
+    /// prefill round is an ALL point exactly when the count gate's is; a
+    /// round in which no rank decodes is an ALL point (it holds no decode
+    /// back).
+    fn window_points(&self, rounds: u64, held_us: u64, decoding: bool) -> (bool, bool) {
+        let Some(hold) = self.hold else {
+            return self.attempt_points(rounds, decoding);
+        };
+        if rounds == 0 || !decoding {
+            return (false, !(self.single_round && rounds == 0 && decoding));
+        }
+        (rounds >= hold.floor && held_us >= hold.hold_us, false)
     }
 }
 
@@ -1012,6 +1118,12 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// With `--prefill-chunk-balance ALPHA:KEEP`, what the cap held back on
     /// this rank.
     chunk_carry: ChunkCarry,
+    /// With `--prefill-hold-ms`, the group's time since the last round that
+    /// reset `rounds_since_prefill`, from the gathered clocks.
+    hold_clock: HoldClock,
+    /// With `--prefill-hold-ms`, the origin of the clock this rank publishes
+    /// in the gathered row (only the first rank's is read).
+    hold_epoch: Instant,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1155,6 +1267,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             dp_has_decode_work: Vec::new(),
             dp_prefill_ready: Vec::new(),
             chunk_carry: ChunkCarry::default(),
+            hold_clock: HoldClock::default(),
+            hold_epoch: Instant::now(),
             epd_copies_pending: false,
         }
     }
@@ -4825,11 +4939,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             None => (false, false, 0),
         };
+        // With --prefill-hold-ms, this rank's clock; every rank reads the
+        // first gathered row's, so the hold's time is the same everywhere.
+        // Without it, 0 and never read.
+        let hold_on = self
+            .config
+            .prefill_delay
+            .as_ref()
+            .is_some_and(|delay| delay.hold.is_some());
+        let hold_clock_us = if hold_on {
+            i64::try_from(self.hold_epoch.elapsed().as_micros()).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
             self.dp_prefill_ready = vec![prefill_ready];
             self.note_prefill_round(num_extends, batch_size);
+            if hold_on {
+                self.hold_clock
+                    .observe(self.rounds_since_prefill == 0, hold_clock_us);
+            }
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
@@ -4842,6 +4973,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
             prefill_ready,
+            hold_clock_us,
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4864,12 +4996,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
         self.dp_prefill_ready = rows.iter().map(|row| row[7]).collect();
         // The counter is rank-identical: it reads only the gathered rows.
-        self.rounds_since_prefill =
-            if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
-                0
-            } else {
-                self.rounds_since_prefill.saturating_add(1)
-            };
+        let reset = rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0);
+        self.rounds_since_prefill = if reset {
+            0
+        } else {
+            self.rounds_since_prefill.saturating_add(1)
+        };
+        // So is the hold's time: the first gathered rank's clock.
+        if hold_on {
+            self.hold_clock.observe(reset, rows[0][8]);
+        }
         Ok(Some(DpRound {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
@@ -4913,29 +5049,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return true;
         }
         let rounds = self.rounds_since_prefill;
+        let held_us = self.hold_clock.elapsed_us();
         let (any_point, all_point) =
-            delay.attempt_points(rounds, self.dp_has_decode_work.iter().any(|d| *d));
+            delay.window_points(rounds, held_us, self.dp_has_decode_work.iter().any(|d| *d));
         if !any_point && !all_point {
             return false;
         }
-        let open = if any_point {
-            // Anti-starvation: one rank's backlog opens the group's gate, so
-            // eligible prefill waits at most `any_interval` rounds. New
-            // prompts above the watermark must also wait for capacity.
-            self.dp_wants_prefill.iter().any(|want| *want)
-        } else {
-            // ALL: a rank with nothing to decode protects nothing, so only a
-            // rank that would decode is a blocker. (A strict conjunction over
-            // `want` would hold a prompt in an idle engine for a whole
-            // `any_interval`, and would stall every rank at the tail of a
-            // batch whose other ranks already finished.)
-            self.dp_wants_prefill
-                .iter()
-                .zip(&self.dp_has_decode_work)
-                .all(|(want, decodes)| *want || !*decodes)
-        };
+        let open = prefill_gate_vote(any_point, &self.dp_wants_prefill, &self.dp_has_decode_work);
         tracing::debug!(
             rounds,
+            held_us,
             any_point,
             all_point,
             open,
@@ -5862,6 +5985,7 @@ mod tests {
             any_interval: 6,
             single_round,
             chunk_balance: None,
+            hold: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -5934,5 +6058,264 @@ mod tests {
         // the carry, newest first.
         assert_eq!(carry.open_round(2, 1, 3), 3);
         assert_eq!(carry.carried(), 0);
+    }
+
+    /// The count gate's decision as it was before `--prefill-hold-ms`
+    /// (`EventLoop::prefill_allowed` at `90bf6844`), for the flag-off check.
+    fn count_gate_before_hold(
+        delay: &PrefillDelay,
+        rounds: u64,
+        wants: &[bool],
+        decodes: &[bool],
+    ) -> bool {
+        let (any_point, all_point) = delay.attempt_points(rounds, decodes.iter().any(|d| *d));
+        if !any_point && !all_point {
+            return false;
+        }
+        if any_point {
+            wants.iter().any(|want| *want)
+        } else {
+            wants
+                .iter()
+                .zip(decodes)
+                .all(|(want, decodes)| *want || !*decodes)
+        }
+    }
+
+    /// Every probe of `ranks` ranks: each rank's (want, decodes).
+    fn every_probe(ranks: usize) -> Vec<(Vec<bool>, Vec<bool>)> {
+        (0..1u32 << (2 * ranks))
+            .map(|bits| {
+                let wants = (0..ranks).map(|r| bits >> r & 1 == 1).collect();
+                let decodes = (0..ranks).map(|r| bits >> (ranks + r) & 1 == 1).collect();
+                (wants, decodes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_a_hold_the_count_gate_decides_exactly_as_before() {
+        // Every interval pair, single-round setting, chunk balance, round
+        // and probe of three ranks; the hold's time takes values that would
+        // open a hold, so a decision that read it would differ somewhere.
+        let mut checked = 0;
+        for attempt_interval in 1..=4 {
+            for any_interval in attempt_interval..=6 {
+                for single_round in [false, true] {
+                    for chunk_balance in [None, Some((1.3, 0)), Some((1.0, 2))] {
+                        let delay = PrefillDelay {
+                            attempt_interval,
+                            any_interval,
+                            single_round,
+                            chunk_balance,
+                            hold: None,
+                        };
+                        for rounds in 0..14 {
+                            for (wants, decodes) in every_probe(3) {
+                                let before =
+                                    count_gate_before_hold(&delay, rounds, &wants, &decodes);
+                                for held_us in [0, 1, 999, 1_000_000, u64::MAX] {
+                                    assert_eq!(
+                                        prefill_gate_open(&delay, rounds, held_us, &wants, &decodes),
+                                        before,
+                                        "{delay:?} rounds {rounds} held {held_us} {wants:?} {decodes:?}"
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 18 * 2 * 3 * 14 * 64 * 5);
+    }
+
+    #[test]
+    fn a_hold_opens_at_the_first_gather_held_long_enough_after_floor_rounds() {
+        let delay = |floor, single_round| PrefillDelay {
+            attempt_interval: 16,
+            any_interval: 16,
+            single_round,
+            chunk_balance: None,
+            hold: Some(PrefillHold {
+                hold_us: 1_013_930,
+                floor,
+            }),
+        };
+        // One rank of two decodes and wants prefill, the other decodes: the
+        // release is an ANY vote, so this backlog opens it.
+        let (wants, decodes) = ([true, false], [true, true]);
+        // Gathers 100 ms apart from a prefill round's gather at 0: round q
+        // reads round q - 1's gather, held (q - 1) x 100 ms.
+        let first_open = |delay: &PrefillDelay| {
+            (0..64u64).find(|&rounds| {
+                prefill_gate_open(delay, rounds, rounds * 100_000, &wants, &decodes)
+            })
+        };
+        // 11 x 100 ms >= 1,013.93 ms; 10 x 100 ms is not: the count points
+        // (16) play no part.
+        assert_eq!(first_open(&delay(1, true)), Some(11));
+        assert_eq!(first_open(&delay(1, false)), Some(11));
+        // FLOOR binds when the time is already there.
+        assert_eq!(first_open(&delay(14, true)), Some(14));
+        // Rounds of 2 s: the time is there at the first decode-only round,
+        // and FLOOR 1 still keeps the round after the prefill round shut
+        // with --prefill-single-round.
+        let slow = |rounds: u64| rounds * 2_000_000;
+        let open_slow = |delay: &PrefillDelay| -> Vec<u64> {
+            (0..4)
+                .filter(|&r| prefill_gate_open(delay, r, slow(r), &wants, &decodes))
+                .collect()
+        };
+        assert_eq!(open_slow(&delay(1, true)), [1, 2, 3]);
+        // Without --prefill-single-round the round after a prefill round is
+        // the count gate's ALL point: a window continues while every
+        // decoding rank still wants prefill, and only then.
+        assert_eq!(open_slow(&delay(1, false)), [1, 2, 3]);
+        assert!(prefill_gate_open(
+            &delay(1, false),
+            0,
+            0,
+            &[true, true],
+            &decodes
+        ));
+        assert!(!prefill_gate_open(&delay(1, false), 0, 0, &wants, &decodes));
+        assert!(!prefill_gate_open(
+            &delay(1, true),
+            0,
+            0,
+            &[true, true],
+            &decodes
+        ));
+        // Held long enough but nobody wants prefill: shut.
+        assert!(!prefill_gate_open(
+            &delay(1, true),
+            12,
+            2_000_000,
+            &[false, false],
+            &decodes
+        ));
+        // Nobody decodes: nothing to protect, open at once (as an idle
+        // engine's ALL point), whatever the time.
+        for rounds in 0..4 {
+            assert!(prefill_gate_open(
+                &delay(8, true),
+                rounds,
+                0,
+                &[true, false],
+                &[false, false]
+            ));
+        }
+        // MS 0: the hold is the count gate at FLOOR with the ANY vote.
+        let count_like = PrefillDelay {
+            hold: Some(PrefillHold {
+                hold_us: 0,
+                floor: 5,
+            }),
+            ..delay(1, true)
+        };
+        assert_eq!(first_open(&count_like), Some(5));
+    }
+
+    #[test]
+    fn every_rank_takes_the_same_hold_decisions_from_the_same_rows() {
+        // Four ranks whose clocks started seconds apart, each publishing its
+        // own clock as it reaches the gather (some late by a few ms), see the
+        // same gathered rows: column 2 (extend rows), 1 (batch rows) and 8
+        // (the clock). Every rank reads the first row's clock.
+        let delay = PrefillDelay {
+            attempt_interval: 16,
+            any_interval: 16,
+            single_round: true,
+            chunk_balance: None,
+            hold: Some(PrefillHold {
+                hold_us: 50_000,
+                floor: 1,
+            }),
+        };
+        let epochs: [i64; 4] = [0, 7_000_000, 3_500_000, 12_250_000];
+        // How late each rank reaches each round's gather, microseconds.
+        let mut late = [[0i64; 12]; 4];
+        late[1][3] = 2_000;
+        late[2][8] = 4_000;
+        late[3][4] = 1_500;
+        // The rounds' lengths on the first rank's clock.
+        let lengths: [i64; 12] = [
+            9_000, 21_000, 4_000, 30_000, 8_000, 12_000, 33_000, 2_000, 26_000, 1_000, 17_000,
+            40_000,
+        ];
+        // Whether the group opens round r + 1, for each rank, reading the
+        // first rank's clock (`group`) or, wrongly, its own.
+        let run = |group: bool| -> Vec<Vec<usize>> {
+            let mut rounds = [0u64; 4];
+            let mut clocks = [HoldClock::default(); 4];
+            let mut opened: Vec<Vec<usize>> = vec![Vec::new(); 4];
+            let (wants, decodes) = ([false, true, false, false], [true; 4]);
+            let (mut now, mut prefill) = (1_000, true); // round 0 runs prefill
+            for (round, length) in lengths.iter().enumerate() {
+                let rows: Vec<[i64; 9]> = (0..4)
+                    .map(|r| {
+                        [
+                            0,
+                            1,
+                            i64::from(prefill),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            now + epochs[r] + late[r][round],
+                        ]
+                    })
+                    .collect();
+                let mut decisions = Vec::new();
+                for rank in 0..4 {
+                    let reset =
+                        rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0);
+                    rounds[rank] = if reset { 0 } else { rounds[rank] + 1 };
+                    let clock = if group { rows[0][8] } else { rows[rank][8] };
+                    clocks[rank].observe(reset, clock);
+                    let open = prefill_gate_open(
+                        &delay,
+                        rounds[rank],
+                        clocks[rank].elapsed_us(),
+                        &wants,
+                        &decodes,
+                    );
+                    if open {
+                        opened[rank].push(round + 1);
+                    }
+                    decisions.push(open);
+                }
+                // The next round runs prefill where the first rank opened.
+                prefill = decisions[0];
+                now += length;
+            }
+            opened
+        };
+        let opened = run(true);
+        for rank in 1..4 {
+            assert_eq!(opened[rank], opened[0], "rank {rank}");
+        }
+        // Gathers (first rank's clock) at 1,000 (round 0, prefill), 10,000,
+        // 31,000, 35,000 and 65,000: 64 ms held at round 4's gather opens
+        // round 5. Round 5's gather (73,000) is the new anchor; 12, 45 and
+        // 47 ms are short, 73 ms at round 9's gather opens round 10.
+        assert_eq!(opened[0], [5, 10]);
+        // Each rank's own clock would split the group: rank 2, 4 ms late at
+        // round 8's gather, would read 51 ms and open round 9 alone.
+        let own = run(false);
+        assert_eq!(own[0], [5, 10]);
+        assert_eq!(own[2], [5, 9, 10]);
+        // The clock: the anchor moves with each resetting gather.
+        let mut clock = HoldClock::default();
+        clock.observe(true, 5_000);
+        clock.observe(false, 5_000 + 49_999);
+        assert_eq!(clock.elapsed_us(), 49_999);
+        clock.observe(false, 5_000 + 50_000);
+        assert_eq!(clock.elapsed_us(), 50_000);
+        clock.observe(true, 90_000);
+        assert_eq!(clock.elapsed_us(), 0);
     }
 }
