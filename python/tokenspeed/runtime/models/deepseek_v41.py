@@ -3415,11 +3415,15 @@ class DeepseekV41Attention(nn.Module):
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
             # Where the attention rotates its output back, pure prefill (and
             # decode that wrote its SWA rows with the q latent's norm) also
-            # hands it the query unrotated: the kernel rotates both.
+            # hands it the query unrotated: the kernel rotates both. A mixed
+            # round does where its backend serves it (defers_mixed_query_rope,
+            # TOKENSPEED_DSV41_MIXED_QUERY_ROPE); otherwise it is rotated here.
             defer_query_rope = decode_query_rope or (
                 not fused_output
-                and mode.is_extend()
-                and not mode.is_mixed()
+                and (
+                    mode.is_extend()
+                    or (mode.is_mixed() and _defers_mixed_query_rope(backend, q))
+                )
                 and query_gather is None
                 and self._out_rope_cache(q) is not None
             )
@@ -3670,6 +3674,15 @@ class DeepseekV41Attention(nn.Module):
         )
         out, _ = self.wo_b(out.flatten(1), scale=None, out=target)
         return out
+
+
+def _defers_mixed_query_rope(backend, q: torch.Tensor) -> bool:
+    """Whether a mixed round hands ``q`` [rows, heads, 512] to ``backend``
+    before its RoPE: the backend's ``defers_mixed_query_rope`` (the V4.1
+    backend's region table and forcing switch); a backend without it rotates
+    nothing itself, so the layer rotates q."""
+    defers = getattr(backend, "defers_mixed_query_rope", None)
+    return defers is not None and bool(defers(q.shape[0], q.shape[1]))
 
 
 def _warmup_query_projections(

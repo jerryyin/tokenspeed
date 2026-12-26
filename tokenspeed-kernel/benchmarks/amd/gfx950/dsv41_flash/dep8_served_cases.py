@@ -897,6 +897,63 @@ EDGE_AREAS = {
     "prefill-indexer": prefill_indexer_edges,
     "dense-gemm": dense_gemm_edges,
 }
+
+# N4b (dsv41-mi355-dep8-catch-up-vllm, r2-n4): the prefill windows the
+# starting build's served prompt-carrying rounds (r2-trace) score on main's
+# qtile path because PREFILL_INDEX_REGIONS has no row for them: windows of
+# fewer than 1,024 rows at any history, and dense and source windows of
+# 1,024-8,191 rows after more than 238,080 cached tokens (13.28 ms of qtile a
+# prompt rank-step, 28.42 ms of the round's setter at 200-240k summed tokens;
+# with the port's corners 99 % of it would take the two-level path or
+# prefill32). Each window at cached prefixes across the served histories (the
+# E1 edge timings end at 238,080 below 8,192 rows); main's call, timed with
+# the prefill-indexer switch at 0 and 1 as the edge suites are.
+N4B_PREFILL_WINDOWS = (
+    (128, (16384, 65536, 262144, 524288, 800000)),
+    (256, (16384, 65536, 262144, 524288, 800000)),
+    (512, (16384, 65536, 262144, 524288, 800000)),
+    (1024, (262144, 400000, 597760, 800000)),
+    (2048, (262144, 400000, 597760, 800000)),
+    (4096, (262144, 400000, 597760, 800000)),
+    (6144, (262144, 400000, 597760, 800000)),
+)
+
+
+def prefill_indexer_n4b() -> Cases:
+    """N4b's windows (``N4B_PREFILL_WINDOWS``), the dense and source layers'
+    as ``prefill_indexer_edges`` makes them."""
+    cases = Cases("dsv41_flash.dep8n4b", 11000, DSV41_COMMON)
+    for rows, starts in N4B_PREFILL_WINDOWS:
+        for start in starts:
+            context = start + rows
+            for kind, ratio, selection, _ in _index_kinds():
+                if selection == "reindex":
+                    continue
+                cases.add(
+                    "attention", "dsv41_index_topk",
+                    f"prefill-{kind}-{ratio_name(ratio)}-c{rows}-s{start}",
+                    {"batch": 1, "q_len_per_req": rows,
+                     "context_lengths": str(context), "compress_ratio": ratio,
+                     "selection": selection,
+                     "table_pages": -(-(context // ratio) // 64),
+                     "query_chunk_size": rows, "shared_table": True,
+                     "validation": {"runs": 1, "query_rows": 64}},
+                    "gluon_dsv41_index_topk_gfx950", "eager",
+                )  # fmt: skip
+    return cases
+
+
+N4B_AREAS = {"prefill-indexer": prefill_indexer_n4b}
+N4B_DESCRIPTION = (
+    "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the windows the starting "
+    "build's served prompt-carrying rounds score on main's qtile path outside "
+    "PREFILL_INDEX_REGIONS (candidate N4b, r2-n4: fewer than 1,024 rows at "
+    "any history; 1,024-8,191 rows after more than 238,080 cached tokens): "
+    "main's served calls, each checked against main's reference; main's side "
+    "times them with the area's forcing switch at 0 (dep8_served_cases.py "
+    "--main-switches {area}), the port's with it at 1 (--port-switches "
+    "{area}). Written by dep8_served_cases.py."
+)
 EDGE_DESCRIPTION = (
     "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the served shapes the strict "
     "regions of the dispatch rework leave on main's path (r3-rw-spec section "
@@ -1008,6 +1065,12 @@ def outputs() -> dict[str, str]:
         files[f"gfx950-dsv41-dep8-edge-{area}.json"] = suite_text(
             area, "edge", EDGE_DESCRIPTION.format(area=area), (name,)
         )
+    for area, make in N4B_AREAS.items():
+        name = f"dep8_n4b_{area.replace('-', '_')}"
+        files[f"{CASE_DIR}/{name}.json"] = make().text()
+        files[f"gfx950-dsv41-dep8-n4b-{area}.json"] = suite_text(
+            area, "n4b", N4B_DESCRIPTION.format(area=area), (name,)
+        )
     return files
 
 
@@ -1025,7 +1088,9 @@ def route_decisions() -> list[tuple[str, str]]:
     ``qtile``, ``indexer_route.prefill_scorer32``) and ``one-level`` for
     decode. A window the one-level path splits into tiles picks its scorer a
     tile at a time; at these windows every tile is at least 1,024 rows. The
-    edge suites' indexer cases (``EDGE_AREAS``, main's call) follow."""
+    edge suites' indexer cases (``EDGE_AREAS``, main's call) and N4b's
+    (``N4B_AREAS``) follow; a N4b window the one-level path tiles is named by
+    its whole rows, as its first tile scores."""
     import torch
     from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gi
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
@@ -1039,6 +1104,7 @@ def route_decisions() -> list[tuple[str, str]]:
             prefill_indexer("final"),
             decode_indexer_edges(),
             prefill_indexer_edges(),
+            prefill_indexer_n4b(),
         ):
             for case in made.cases:
                 definition = case["definition"]

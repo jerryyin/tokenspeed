@@ -71,11 +71,15 @@ __all__ = [
     "FP8_ATTENTION_REGIONS",
     "FP8_ATTENTION_SWITCH",
     "MAIN",
+    "MIXED_QUERY_ROPE",
+    "MIXED_QUERY_ROPE_REGIONS",
+    "MIXED_QUERY_ROPE_SWITCH",
     "WO_A_MXFP8",
     "WO_A_MXFP8_GROUPS",
     "WO_A_MXFP8_REGIONS",
     "WO_A_MXFP8_SWITCH",
     "fp8_attention_key",
+    "mixed_query_rope_key",
     "wo_a_mxfp8_key",
     "wo_a_mxfp8_may_run",
 ]
@@ -168,4 +172,51 @@ def wo_a_mxfp8_may_run(
     return any(
         row.impl == WO_A_MXFP8 and row.covers(replace(key, rows=row.rows.lo))
         for row in WO_A_MXFP8_REGIONS.rows
+    )
+
+
+# A mixed round's query RoPE in the attention (candidate N4a of
+# dsv41-mi355-dep8-catch-up-vllm, request r2-n4). In a pure prefill round the
+# layer hands the attention its query before the RoPE and the FP8 prefill
+# kernel rotates it in its prologue and the output back in its epilogue. A
+# mixed round (prompt rows and decode rows in one forward, every
+# prompt-carrying round at DEP8 C=1024) instead rotates all its query rows in
+# place before the attention and the prompt rows' output after it: two eager
+# rope_inplace passes over [rows, 64 heads, 512] a layer, 14.0 ms of the
+# round's setter in r2-trace's prompt-carrying rounds of 200-240k summed prompt
+# tokens. ``MIXED_QUERY_ROPE`` hands a mixed round's query unrotated to both
+# halves (forward_v41's extend and decode children), as the old final build
+# (f1061d25, TOKENSPEED_DSV41_FUSED_ATTN_ROPE) did: the prefill rows are
+# rotated inside the FP8 prefill kernel, the decode rows inside the decode
+# attention, bit-identical to the separate launches. The key is the mixed
+# call's: platform, model, ``kvp<N>``, query heads a rank and the rows the
+# call launches. The table holds no row until a single-GPU screen times the
+# mixed call fused against separate at the served shapes, so unset it runs
+# main's separate launches everywhere (off by default); its forcing switch
+# TOKENSPEED_DSV41_MIXED_QUERY_ROPE (read once, at backend start): ``1``
+# fuses wherever the backend serves it (KV parallelism 1, no operator query
+# group), ``0`` main's everywhere.
+MIXED_QUERY_ROPE = "fused"
+MIXED_QUERY_ROPE_SWITCH = "TOKENSPEED_DSV41_MIXED_QUERY_ROPE"
+
+MIXED_QUERY_ROPE_REGIONS = RegionTable(
+    name="dsv41-mixed-query-rope",
+    switch=MIXED_QUERY_ROPE_SWITCH,
+    rows=(),
+    forced_impl=MIXED_QUERY_ROPE,
+)
+
+
+def mixed_query_rope_key(
+    platform: str, kvp_size: int, heads: int, rows: int
+) -> RegionKey:
+    """``MIXED_QUERY_ROPE_REGIONS``' key for one mixed attention call: the
+    platform tag, KV-parallel size, query heads a rank and the rows (prompt
+    and decode) the call launches."""
+    return RegionKey(
+        platform=platform,
+        model=MODEL,
+        layout=f"kvp{kvp_size}",
+        heads=heads,
+        rows=rows,
     )

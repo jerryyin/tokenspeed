@@ -162,8 +162,9 @@ def _maker():
 def test_dep8_served_files_are_what_the_maker_writes() -> None:
     maker = _maker()
     assert maker.main(["--check"]) == 0
-    # 8 areas x 2 sides x (suite, case file), and 3 edge suites with theirs.
-    assert len(maker.outputs()) == 32 + 6
+    # 8 areas x 2 sides x (suite, case file), 3 edge suites with theirs and
+    # N4b's prefill-indexer suite with its.
+    assert len(maker.outputs()) == 32 + 6 + 2
 
 
 def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
@@ -646,3 +647,87 @@ def test_edge_indexer_cases_take_the_routes_paths() -> None:
             assert path == "one-level", case_id
         else:
             assert path == "two-level", case_id
+
+
+# N4b's suite (r2-n4): main's served calls at the prefill windows the served
+# rounds score on main's qtile path outside PREFILL_INDEX_REGIONS, timed with
+# the prefill-indexer switch at 0 (main) and 1 (the port).
+_N4B_CASES = 62
+
+
+def test_dep8_n4b_suite_loads_and_resolves() -> None:
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    if _final_build_tree():
+        pytest.skip("the N4b suite names main's registrations")
+    suite = load_suite(_AMD / "gfx950-dsv41-dep8-n4b-prefill-indexer.json")
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-n4b-prefill-indexer"
+    assert len(suite.cases) == _N4B_CASES
+    _load_builtin_generators()
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    for case in suite.cases:
+        request = case.request
+        assert (request.family, request.mode) == ("attention", "dsv41_index_topk")
+        assert request.parameters["shared_table"] is True, case.id
+        assert request.parameters["selection"] in ("full", "full_candidates")
+        assert request.parameters.get("validation") is not None, case.id
+        assert registry.get_by_name(request.registration) is not None, case.id
+
+
+def test_n4b_windows_lie_outside_the_prefill_region_table() -> None:
+    """Every N4b window is one PREFILL_INDEX_REGIONS leaves to main's path
+    (the table's own key: the layer kind, the window's rows and the tokens
+    cached before it), so the suite times only windows the region does not
+    yet cover."""
+    if not _has_walk32():
+        pytest.skip("this tree has no walk32 / two-level indexer")
+    from tokenspeed_kernel.regions import MAIN, RegionKey
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer_route
+
+    maker = _maker()
+    kinds = {"full": indexer_route.DENSE, "full_candidates": indexer_route.SOURCE}
+    windows = 0
+    for case in maker.prefill_indexer_n4b().cases:
+        p = case["definition"]["parameters"]
+        rows = p["q_len_per_req"]
+        key = RegionKey(
+            "gfx950",
+            "deepseek_v41",
+            f"kvp1/{kinds[p['selection']]}",
+            heads=64,
+            rows=rows,
+            context=int(p["context_lengths"]) - rows,
+        )
+        assert indexer_route.PREFILL_INDEX_REGIONS.lookup(key) == MAIN, case["id"]
+        windows += 1
+    assert windows == _N4B_CASES
+
+
+def test_n4b_indexer_cases_take_the_routes_paths() -> None:
+    """With the prefill port forced, N4b's windows take the two-level path but
+    the short ones at the shortest histories: prefill32 where its corners
+    reach, and main's own qtile scorer below them (the same path either way:
+    the suite's control cases)."""
+    if not _has_walk32():
+        pytest.skip("this tree has no walk32 / two-level indexer")
+    prefix = "dsv41_flash.dep8n4b.dsv41_index_topk/prefill-"
+    decisions = {
+        case_id[len(prefix) :]: path
+        for case_id, path in _maker().route_decisions()
+        if case_id.startswith(prefix)
+    }
+    assert len(decisions) == _N4B_CASES
+    qtile = {"full-csa2-c128-s16384", "full-csa2-c256-s16384",
+             "full-candidates-csa1-c128-s16384"}  # fmt: skip
+    prefill32 = {"full-csa2-c128-s65536", "full-csa2-c256-s65536",
+                 "full-csa2-c512-s16384", "full-csa2-c512-s65536",
+                 "full-candidates-csa1-c256-s16384",
+                 "full-candidates-csa1-c512-s16384"}  # fmt: skip
+    for name, path in decisions.items():
+        if name in qtile:
+            assert path == "qtile", name
+        elif name in prefill32:
+            assert path == "prefill32", name
+        else:
+            assert path == "two-level", name

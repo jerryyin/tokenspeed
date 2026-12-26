@@ -32,7 +32,11 @@ from tokenspeed_kernel.ops.attention.dsv41.regions import (
     FP8_ATTENTION,
     FP8_ATTENTION_REGIONS,
     FP8_ATTENTION_SWITCH,
+    MIXED_QUERY_ROPE,
+    MIXED_QUERY_ROPE_REGIONS,
+    MIXED_QUERY_ROPE_SWITCH,
     fp8_attention_key,
+    mixed_query_rope_key,
 )
 from tokenspeed_kernel.platform import ArchVersion
 from tokenspeed_kernel.regions import MAIN, RegionKey
@@ -267,3 +271,40 @@ def test_the_server_reads_no_other_attention_switch():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# N4a's table (MIXED_QUERY_ROPE_REGIONS): a mixed round's query RoPE inside its
+# attention, off by default until a screen gives it a measured row.
+
+
+def test_the_mixed_query_rope_table_is_empty_and_its_switch_forces_the_fused_path():
+    assert MIXED_QUERY_ROPE_REGIONS.switch == MIXED_QUERY_ROPE_SWITCH
+    assert MIXED_QUERY_ROPE_SWITCH == "TOKENSPEED_DSV41_MIXED_QUERY_ROPE"
+    assert MIXED_QUERY_ROPE_REGIONS.records() == []
+    assert MIXED_QUERY_ROPE_REGIONS.forced_impl == MIXED_QUERY_ROPE
+    assert list(MIXED_QUERY_ROPE_REGIONS.boundary_probes()) == []
+    # Main's path over every row count: the off-region check's whole span.
+    key = mixed_query_rope_key("gfx950", 1, 64, 1)
+    assert key == RegionKey("gfx950", "deepseek_v41", "kvp1", 64, 1, 0)
+    assert [str(s) for s in MIXED_QUERY_ROPE_REGIONS.outside_spans(key)] == ["1-32768"]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, MAIN), ("", MAIN), ("1", MIXED_QUERY_ROPE), ("0", MAIN)],
+)
+def test_mixed_query_rope_switch_values(value, expected):
+    environ = {} if value is None else {MIXED_QUERY_ROPE_SWITCH: value}
+    for key in (
+        mixed_query_rope_key("gfx950", 1, 64, 32768),
+        mixed_query_rope_key("gfx950", 1, 64, 1),
+        mixed_query_rope_key("gfx950", 2, 32, 4096),
+        mixed_query_rope_key("sm90", 1, 64, 4096),
+    ):
+        assert MIXED_QUERY_ROPE_REGIONS.select(key, environ) == expected
+
+
+@pytest.mark.parametrize("value", ["auto", "2", "on"])
+def test_mixed_query_rope_switch_refuses_other_values(value):
+    with pytest.raises(ValueError, match=MIXED_QUERY_ROPE_SWITCH):
+        MIXED_QUERY_ROPE_REGIONS.forced({MIXED_QUERY_ROPE_SWITCH: value})

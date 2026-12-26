@@ -50,6 +50,11 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel.ops.attention.dsv41.regions import (
+    MIXED_QUERY_ROPE,
+    MIXED_QUERY_ROPE_REGIONS,
+    mixed_query_rope_key,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
@@ -609,6 +614,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # there directly and SWA keys are cast into it per batch.
         self._prefill_fp8 = spec.prefill_kv_fp8()
         self._prefill_kv_fp8: torch.Tensor | None = None
+        # A mixed round's query RoPE inside its attention
+        # (defers_mixed_query_rope): the forcing switch, read once, and the
+        # platform tag of the table's key, read at the first mixed call.
+        self._mixed_query_rope_forced = MIXED_QUERY_ROPE_REGIONS.forced()
+        self._mixed_query_rope_platform: str | None = None
         # Batch addressing per (SWA plan, compression ratio); cleared with the
         # SWA plans.
         self._prefill_layouts: dict[tuple[int, int], V41PrefillLayout] = {}
@@ -3987,6 +3997,33 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             len(self.spec.attention_query_group) == 1
         )
 
+    def defers_mixed_query_rope(self, rows: int, heads: int) -> bool:
+        """Whether a MIXED ``forward_v41`` of ``rows`` query rows (prompt and
+        decode) and ``heads`` heads a rank takes its query before the RoPE
+        (``query_rope_cache``) and hands it on to its extend and decode
+        children, whose kernels rotate it (the extend rows inside the FP8
+        prefill kernel, the decode rows inside the decode attention): where
+        ``MIXED_QUERY_ROPE_REGIONS`` (forcing switch
+        TOKENSPEED_DSV41_MIXED_QUERY_ROPE) runs ``MIXED_QUERY_ROPE`` and this
+        backend serves it (``supports_fused_prefill``: KV parallelism 1 and no
+        operator query group). Otherwise the layer rotates a mixed round's
+        query in place, main's path. The answer is the same for every call of
+        a shape, so a captured graph and its replays agree."""
+        if self._mixed_query_rope_forced is False or not self.supports_fused_prefill:
+            return False
+        platform = self._mixed_query_rope_platform
+        if platform is None:
+            from tokenspeed_kernel.platform import current_platform
+            from tokenspeed_kernel.regions import platform_tag
+
+            platform = platform_tag(current_platform())
+            self._mixed_query_rope_platform = platform
+        key = mixed_query_rope_key(platform, self.kvp_size, int(heads), int(rows))
+        return (
+            MIXED_QUERY_ROPE_REGIONS.resolve(key, self._mixed_query_rope_forced)
+            == MIXED_QUERY_ROPE
+        )
+
     @property
     def pads_decode_query_heads(self) -> bool:
         # Decode kernels take the 64-head padded query when local heads differ
@@ -4050,8 +4087,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
         With query_rope_cache (pure prefill or decode without a model query
-        shard), q is not yet rotated: its RoPE tail is rotated with that table,
-        inside the attention kernel where one serves it and otherwise in place.
+        shard, or a mixed round ``defers_mixed_query_rope`` serves, which hands
+        it to both children), q is not yet rotated: its RoPE tail is rotated
+        with that table, inside the attention kernel where one serves it and
+        otherwise in place.
 
         With grouped_decode, the post-RoPE heads return the canonical
         grouped FP8 input (codes and scales) after the complete local softmax.
@@ -4101,14 +4140,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         ):
             raise ValueError("Grouped FP8 output needs a complete local paged decode")
         if query_rope_cache is not None and (
-            not (forward_mode.is_extend() or forward_mode.is_decode())
-            or forward_mode.is_mixed()
+            not (
+                forward_mode.is_extend()
+                or forward_mode.is_decode()
+                or (
+                    forward_mode.is_mixed()
+                    and self.defers_mixed_query_rope(q.shape[0], q.shape[1])
+                )
+            )
             or key_rows is not None
             or fused_decode_groups is not None
         ):
             raise ValueError(
-                "A deferred query RoPE requires pure prefill or decode without a "
-                "query shard or fused output"
+                "A deferred query RoPE requires pure prefill, decode or a mixed "
+                "round defers_mixed_query_rope serves, without a query shard or "
+                "fused output"
             )
         if prefill_query_rope_cache is not None and (
             not forward_mode.is_extend() or fused_decode_groups is None
@@ -4276,6 +4322,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     fp8_out=child_out,
                     swa_prefix_snapshot=swa_prefix_snapshot,
                     **({} if child_bf16_out is None else {"bf16_out": child_bf16_out}),
+                    # A deferred query RoPE (defers_mixed_query_rope): each
+                    # child's kernels rotate its own rows.
+                    **(
+                        {}
+                        if query_rope_cache is None
+                        else {"query_rope_cache": query_rope_cache}
+                    ),
                 )
                 if fused_decode_groups is not None:
                     if child_out is None:

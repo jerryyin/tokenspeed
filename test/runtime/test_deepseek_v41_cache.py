@@ -3798,6 +3798,148 @@ def test_gpu_mixed_prefill_rows_attend_in_place(canonical, monkeypatch):
     _assert_prefill_rows_in_place(children, mixed, canonical)
 
 
+def _mixed_query_rope_backend(monkeypatch, value):
+    """A CPU backend built under TOKENSPEED_DSV41_MIXED_QUERY_ROPE=value (None:
+    unset), with a mixed round of three prompt rows and one decode row."""
+    from tokenspeed_kernel.ops.attention.dsv41.regions import MIXED_QUERY_ROPE_SWITCH
+
+    if value is None:
+        monkeypatch.delenv(MIXED_QUERY_ROPE_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(MIXED_QUERY_ROPE_SWITCH, value)
+    backend = _backend("cpu", 2)
+    backend.init_forward_metadata(
+        2,
+        1,
+        torch.tensor([23, 17]),
+        torch.tensor([5, 9]),
+        ForwardMode.MIXED,
+        block_tables=_tables("cpu"),
+        extend_seq_lens=torch.tensor([3]),
+        extend_seq_lens_cpu=torch.tensor([3]),
+        extend_prefix_lens=torch.tensor([2]),
+        extend_prefix_lens_cpu=torch.tensor([2]),
+        extend_replay_lens_cpu=torch.tensor([0]),
+        extend_prompt_lens_cpu=torch.tensor([5]),
+        extend_with_prefix=True,
+        query_shard=None,
+    )
+    return backend
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(None, False), ("", False), ("1", True), ("0", False)]
+)
+def test_mixed_query_rope_is_off_by_default(monkeypatch, value, expected):
+    """N4a: MIXED_QUERY_ROPE_REGIONS holds no row, so a mixed round keeps
+    main's separate RoPE launches unless TOKENSPEED_DSV41_MIXED_QUERY_ROPE=1
+    forces the deferral (read once, when the backend starts); =0 keeps them
+    too. A backend with an operator query group never defers."""
+    backend = _mixed_query_rope_backend(monkeypatch, value)
+    heads = backend.spec.num_attention_heads
+    for rows in (1, 4, 32768):
+        assert backend.defers_mixed_query_rope(rows, heads) is expected
+    # Read once: a later change of the variable does not move the answer.
+    monkeypatch.setenv(
+        "TOKENSPEED_DSV41_MIXED_QUERY_ROPE", "1" if not expected else "0"
+    )
+    assert backend.defers_mixed_query_rope(4, heads) is expected
+    backend.spec = replace(backend.spec, attention_query_group=(0, 1))
+    assert backend.defers_mixed_query_rope(4, heads) is False
+
+
+@pytest.mark.parametrize("value", [None, "1"])
+def test_mixed_round_hands_a_deferred_query_rope_to_both_children(monkeypatch, value):
+    """N4a: with the deferral on, a MIXED forward_v41 that takes its query
+    before the RoPE hands the forward table (and the inverse one) to its
+    extend and decode children, each of which rotates its own rows inside its
+    kernels; off (main's path), a deferred query RoPE in a mixed round is
+    refused as before."""
+    backend = _mixed_query_rope_backend(monkeypatch, value)
+    heads = backend.spec.num_attention_heads
+    children = []
+    forward = backend.forward_v41
+
+    def spy(q, swa, **kwargs):
+        if kwargs["forward_mode"].is_mixed():
+            return forward(q, swa, **kwargs)
+        children.append(kwargs)
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(backend, "forward_v41", spy)
+    meta = backend.query_metadata(ForwardMode.MIXED)
+    query_rope, out_rope = torch.ones(16, 64), torch.full((16, 64), 2.0)
+    kwargs = dict(
+        layer_id=0,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.MIXED,
+        index_q=None,
+        index_weights=None,
+        attn_sink=torch.zeros(heads),
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        out_rope_cache=out_rope,
+        key_rows=None,
+        query_rope_cache=query_rope,
+    )
+    q = torch.randn(4, heads, 512, dtype=torch.bfloat16)
+    swa = torch.randn(4, 512, dtype=torch.bfloat16)
+    if value is None:
+        with pytest.raises(ValueError, match="deferred query RoPE"):
+            backend.forward_v41(q, swa, **kwargs)
+        assert children == []
+        return
+    out = backend.forward_v41(q, swa, **kwargs)
+    assert out.shape == q.shape
+    assert [c["forward_mode"] for c in children] == [
+        ForwardMode.EXTEND,
+        ForwardMode.DECODE,
+    ]
+    for child in children:
+        assert child["query_rope_cache"] is query_rope
+        assert child["out_rope_cache"] is out_rope
+    # Without the deferred table the children get none (main's Mix pass: the
+    # layer rotated q).
+    children.clear()
+    del kwargs["query_rope_cache"]
+    backend.forward_v41(q, swa, **kwargs)
+    assert all("query_rope_cache" not in c for c in children) and len(children) == 2
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the prefill kernels' query and output RoPE are gfx950 only",
+)
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gpu_mixed_query_rope_matches_separate(canonical, monkeypatch):
+    """N4a on the device (TOKENSPEED_DSV41_MIXED_QUERY_ROPE=1, 64 heads): a
+    MIXED call handed q before its RoPE with both tables equals separate
+    extend and decode calls handed the same, output and cache bit for bit,
+    and its prefill rows are still written into the mixed output in place."""
+    from tokenspeed_kernel.ops.attention.dsv41.regions import MIXED_QUERY_ROPE_SWITCH
+
+    monkeypatch.setenv(MIXED_QUERY_ROPE_SWITCH, "1")
+    backend = _backend("cuda", 2)
+    children = _spy_mixed_children(backend, monkeypatch)
+    inverse = _inverse_rope_table(256, "cuda")
+    forward = torch.cat((inverse[:, :32], -inverse[:, 32:]), dim=1)
+    mixed = _check_mixed_swa_matches_separate(
+        backend,
+        _tables("cuda"),
+        layer=0,
+        rope=None,
+        canonical=canonical,
+        heads=64,
+        query_rope=(forward, inverse),
+    )
+    _assert_prefill_rows_in_place(children, mixed, canonical)
+
+
 def _inverse_rope_table(rows, device):
     """The inverse [rows, 64] RoPE table (cosine then negated sine halves)."""
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64))
