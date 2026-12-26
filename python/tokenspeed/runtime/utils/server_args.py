@@ -605,6 +605,15 @@ class ServerArgs:
     # gate and attention DP. None (the default) keeps every open round's
     # prefill as without it. See prefill_chunk_balance_setting.
     prefill_chunk_balance: str | None = None
+    # "MS[@FLOOR]": the gate's window opens in time instead of at the count
+    # points: while some rank decodes, at least FLOOR (default 1) rounds
+    # after the last round that scheduled prefill and once the group's time
+    # since that round, read at the previous round's gather (the first
+    # attention-DP rank's clock, the same on every rank), is at least MS
+    # milliseconds; then one rank's backlog opens it. Requires the gate and
+    # attention DP. None (the default) keeps the count points. See
+    # prefill_hold_setting.
+    prefill_hold_ms: str | None = None
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4476,6 +4485,7 @@ class ServerArgs:
     def validate_prefill_delay(self) -> None:
         intervals = self.prefill_delay
         _ = self.prefill_chunk_balance_setting  # its value checks
+        _ = self.prefill_hold_setting  # its value checks
         if intervals is None:
             return
         attempt, any_attempt, _ = intervals
@@ -4507,6 +4517,11 @@ class ServerArgs:
                 "--prefill-chunk-balance balances the attention-DP ranks' prompt "
                 "chunks: it needs --data-parallel-size > 1"
             )
+        if self.prefill_hold_ms is not None and not self.mapping.has_attn_dp:
+            raise ValueError(
+                "--prefill-hold-ms holds the attention-DP group's prefill window "
+                "on the group's time: it needs --data-parallel-size > 1"
+            )
 
     @property
     def prefill_chunk_balance_setting(self) -> tuple[float, int] | None:
@@ -4533,6 +4548,32 @@ class ServerArgs:
                 f">= 1 open rounds, got {value!r}"
             )
         return (alpha, keep)
+
+    @property
+    def prefill_hold_setting(self) -> tuple[float, int] | None:
+        """``--prefill-hold-ms MS[@FLOOR]`` as ``(MS, FLOOR)`` (FLOOR 1 when
+        not given), or None; reject a malformed value and one without the
+        prefill delay gate (``prefill_delay``)."""
+        value = self.prefill_hold_ms
+        if value is None:
+            return None
+        if self.prefill_attempt_interval is None:
+            raise ValueError(
+                "--prefill-hold-ms requires --prefill-attempt-interval "
+                "and --prefill-any-attempt-interval"
+            )
+        ms_text, at, floor_text = str(value).partition("@")
+        try:
+            ms = float(ms_text)
+            floor = int(floor_text) if at else 1
+        except ValueError:
+            ms, floor = float("nan"), 0
+        if not (math.isfinite(ms) and ms >= 0.0) or floor < 1:
+            raise ValueError(
+                "--prefill-hold-ms takes MS[@FLOOR], MS >= 0 milliseconds and "
+                f"FLOOR >= 1 rounds, got {value!r}"
+            )
+        return (ms, floor)
 
     @property
     def prefill_delay(self) -> tuple[int, int, bool] | None:
@@ -5449,6 +5490,23 @@ class ServerArgs:
             "tokens already held back KEEP open rounds are not held back "
             "again. Off by default. Requires --prefill-attempt-interval and "
             "attention DP (--data-parallel-size > 1).",
+        )
+        parser.add_argument(
+            "--prefill-hold-ms",
+            metavar="MS[@FLOOR]",
+            type=str,
+            default=ServerArgs.prefill_hold_ms,
+            help="Prefill delay: open the gate's window in time instead of at "
+            "the attempt points. While some rank would decode, the window "
+            "opens once at least FLOOR rounds (default 1) have passed since "
+            "the last round that scheduled prefill and the attention-DP "
+            "group's time since that round, read at the previous round's "
+            "gather from the first rank's clock (the same on every rank), "
+            "is at least MS milliseconds; then one rank's prefill work opens "
+            "it. --prefill-single-round still closes the round after a "
+            "prefill round. Off by default. Requires "
+            "--prefill-attempt-interval and attention DP "
+            "(--data-parallel-size > 1).",
         )
         # Other runtime options
         parser.add_argument(

@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
+        LoopError, PrefillDelay, PrefillHold, Ranks, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -385,6 +385,8 @@ struct FakeDevice {
     released: Arc<Mutex<Vec<(String, i32)>>>,
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    /// When each plan in `plans` ran.
+    plan_times: Arc<Mutex<Vec<Instant>>>,
     forward_gate: Arc<Gate>,
     finish_forward_on_admit: Option<&'static str>,
     /// Every prefill row's request ID and matching prefix length.
@@ -1119,6 +1121,7 @@ impl DataPlane for FakeDevice {
             forward.map_or_else(Vec::new, |batch| batch.request_ids.clone()),
             ops.clone(),
         ));
+        self.plan_times.lock().unwrap().push(Instant::now());
         self.unacknowledged
             .extend(ops.into_iter().map(|op| (self.ack_polls, op)));
         if let Some(wire) = &self.wire {
@@ -2916,6 +2919,8 @@ struct ScriptedRank {
     forwards: usize,
     /// Each prefill row the rank ran.
     prefixes: Vec<PrefillRow>,
+    /// When each of the rank's plans ran (a prefill row's plan index).
+    plan_times: Vec<Instant>,
     /// The device operations the rank ran (weight updates, reloads, ...).
     device_ops: Vec<String>,
     weight_load_versions: Vec<Option<String>>,
@@ -2999,6 +3004,7 @@ fn run_scripted_live(
             let (plans, idle_forwards) = (device.plans.clone(), device.idle_forwards.clone());
             let prefill_prefixes = device.prefill_prefixes.clone();
             let (device_ops, prefixes) = (device.device_ops.clone(), device.prefixes.clone());
+            let plan_times = device.plan_times.clone();
             let weight_load_versions = device.weight_load_versions.clone();
             let weight_commits = device.weight_commits.clone();
             let replies = Arc::new(Mutex::new(Vec::new()));
@@ -3067,6 +3073,7 @@ fn run_scripted_live(
                 idle_forwards,
                 device_ops,
                 prefixes,
+                plan_times,
                 weight_load_versions,
                 weight_commits,
                 scheduler_observer,
@@ -3096,6 +3103,7 @@ fn run_scripted_live(
                 idle_forwards,
                 device_ops,
                 prefixes,
+                plan_times,
                 weight_load_versions,
                 weight_commits,
                 scheduler_observer,
@@ -3125,6 +3133,7 @@ fn run_scripted_live(
                     idle_forwards: *idle_forwards.lock().unwrap(),
                     forwards: plans.iter().filter(|(_, rids, _)| !rids.is_empty()).count(),
                     prefixes: prefixes.lock().unwrap().clone(),
+                    plan_times: plan_times.lock().unwrap().clone(),
                     device_ops: device_ops.lock().unwrap().clone(),
                     weight_load_versions: weight_load_versions.lock().unwrap().clone(),
                     weight_commits: weight_commits.lock().unwrap().clone(),
@@ -4712,6 +4721,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         any_interval: 4,
                         single_round,
                         chunk_balance: None,
+                        hold: None,
                     }),
                     ..Setup::default()
                 },
@@ -4760,6 +4770,7 @@ fn chunk_balance_caps_the_busy_ranks_chunk_and_every_request_completes() {
                     any_interval: 4,
                     single_round: false,
                     chunk_balance,
+                    hold: None,
                 }),
                 ..Setup::default()
             },
@@ -4785,6 +4796,91 @@ fn chunk_balance_caps_the_busy_ranks_chunk_and_every_request_completes() {
         "{balanced:?}"
     );
     assert_eq!(balanced.iter().sum::<i32>(), 720);
+}
+
+/// `--prefill-hold-ms`: two attention-DP ranks behind the gate (one prefill
+/// round a window), one with a long prompt (720 tokens, 256 a round) and one
+/// with a short prompt that then decodes for longer than the windows take.
+/// The first round plans before any gather, so the long prompt's first chunk
+/// runs at once; each later chunk waits until the group's time since the last
+/// prefill round's gather (the first rank's clock) reaches the hold, though
+/// the count points (2 and 4 rounds) come every few 1 ms rounds. Every
+/// request completes. Without the hold the same script runs the chunks at
+/// the count points, a few rounds apart.
+#[test]
+fn a_prefill_hold_spaces_the_windows_in_time_and_every_request_completes() {
+    const HOLD: Duration = Duration::from_millis(40);
+    let script = |rid: &str, prompt_len: usize, output: i64| -> Script {
+        let mut script: Script = vec![Vec::new(); 1200];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            rid,
+            prompt_len,
+            budget(output),
+        ))));
+        script
+    };
+    // The busy prompt's chunks and the time between their plans.
+    let busy_chunks = |hold: Option<PrefillHold>,
+                       chunk_balance: Option<(f64, u32)>|
+     -> (Vec<i32>, Vec<Duration>) {
+        let ranks = run_scripted(
+            Layout::Dp(2),
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 2,
+                    any_interval: 4,
+                    single_round: true,
+                    chunk_balance,
+                    hold,
+                }),
+                ..Setup::default()
+            },
+            vec![script("busy", 720, 4), script("light", 40, 240)],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "busy", 4);
+        assert_scripted_tokens(&ranks[1], "light", 240);
+        let rows: Vec<(usize, i32)> = ranks[0]
+            .prefixes
+            .iter()
+            .filter(|(_, rid, _)| rid == "busy")
+            .map(|&(plan, _, prefix)| (plan, prefix))
+            .collect();
+        let mut ends: Vec<i32> = rows.iter().map(|&(_, prefix)| prefix).collect();
+        ends.push(720);
+        let chunks = ends.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let gaps = rows
+            .windows(2)
+            .map(|pair| ranks[0].plan_times[pair[1].0] - ranks[0].plan_times[pair[0].0])
+            .collect();
+        (chunks, gaps)
+    };
+    let hold = PrefillHold {
+        hold_us: u64::try_from(HOLD.as_micros()).unwrap(),
+        floor: 1,
+    };
+    let (chunks, gaps) = busy_chunks(Some(hold), None);
+    assert_eq!(chunks, [256, 256, 208]);
+    // Each window opens at the round after the gather at which the group
+    // had held HOLD since the last prefill round's gather; the busy rank is
+    // the first rank, whose clock the group reads, and its plan follows its
+    // gather, so its plans are HOLD apart less that round's
+    // gather-to-plan time (slack for a loaded host).
+    assert!(gaps.iter().all(|gap| *gap >= HOLD * 3 / 4), "{gaps:?}");
+    // The count gate alone runs the same chunks at its points, a few 1 ms
+    // rounds apart (about 6 ms here): the hold, not the count, spaced them.
+    let (chunks, gaps) = busy_chunks(None, None);
+    assert_eq!(chunks, [256, 256, 208]);
+    assert!(gaps.iter().all(|gap| *gap < HOLD * 3 / 4), "{gaps:?}");
+    // With --prefill-chunk-balance the window the hold opens is capped as a
+    // count point's is: ceil(1.0 x (256 + 0) / 2) = 128, HOLD after the
+    // first chunk.
+    let (chunks, gaps) = busy_chunks(Some(hold), Some((1.0, 0)));
+    assert_eq!(chunks[..2], [256, 128], "{chunks:?}");
+    assert_eq!(chunks.iter().sum::<i32>(), 720);
+    assert!(gaps[0] >= HOLD * 3 / 4, "{gaps:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

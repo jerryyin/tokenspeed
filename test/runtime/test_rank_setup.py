@@ -725,6 +725,88 @@ def test_prefill_chunk_balance_is_rejected_without_the_gate_after_changes():
         _ = args.prefill_chunk_balance_setting
 
 
+@pytest.mark.parametrize(
+    "value,setting",
+    [
+        (None, None),
+        ("1013.93", (1013.93, 1)),
+        ("1013.93@1", (1013.93, 1)),
+        ("1200@4", (1200.0, 4)),
+        ("0@16", (0.0, 16)),
+    ],
+)
+def test_prefill_hold_ms_is_off_by_default_and_parses_ms_and_floor(value, setting):
+    flags = [] if value is None else ["--prefill-hold-ms", value]
+    args = prepare_server_args(["--model", "x", *_DP, *_GATE, *flags])
+    assert args.prefill_hold_setting == setting
+    # The gate's own settings are unchanged by it.
+    assert args.prefill_delay == (16, 16, False)
+    assert args.prefill_chunk_balance_setting is None
+
+
+def test_prefill_hold_ms_composes_with_single_round_and_chunk_balance():
+    # The served gate (16/16, one round per window, S1's 1.3) with the hold.
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            *_DP,
+            *_GATE,
+            "--prefill-single-round",
+            "--prefill-chunk-balance",
+            "1.3",
+            "--prefill-hold-ms",
+            "1013.93@1",
+        ]
+    )
+    assert args.prefill_delay == (16, 16, True)
+    assert args.prefill_chunk_balance_setting == (1.3, 0)
+    assert args.prefill_hold_setting == (1013.93, 1)
+
+
+def test_prefill_hold_ms_requires_the_gate():
+    with pytest.raises(
+        ValueError, match="--prefill-hold-ms requires --prefill-attempt-interval"
+    ):
+        prepare_server_args(["--model", "x", *_DP, "--prefill-hold-ms", "1000"])
+
+
+def test_prefill_hold_ms_requires_attention_dp():
+    with pytest.raises(
+        ValueError, match="--prefill-hold-ms holds the attention-DP group"
+    ):
+        prepare_server_args(["--model", "x", *_GATE, "--prefill-hold-ms", "1000"])
+
+
+@pytest.mark.parametrize(
+    "value", ["-1", "abc", "1000@0", "1000@x", "1000@", "nan", "inf", "@2", "1000@1.5"]
+)
+def test_prefill_hold_ms_refuses_a_malformed_value(value):
+    with pytest.raises(ValueError, match="takes MS\\[@FLOOR\\]"):
+        prepare_server_args(["--model", "x", *_DP, *_GATE, "--prefill-hold-ms", value])
+
+
+def test_prefill_hold_ms_is_refused_with_disaggregation():
+    # The gate it needs applies to a fused engine only.
+    with pytest.raises(ValueError, match="applies to a fused engine"):
+        ServerArgs(
+            model="x",
+            data_parallel_size=2,
+            attn_tp_size=1,
+            prefill_attempt_interval=16,
+            prefill_any_attempt_interval=16,
+            prefill_hold_ms="1000",
+            disaggregation_mode="prefill",
+        )
+
+
+def test_prefill_hold_ms_is_rejected_without_the_gate_after_changes():
+    args = ServerArgs(model="x", max_num_seqs=8)
+    args.prefill_hold_ms = "1000"
+    with pytest.raises(ValueError, match="--prefill-hold-ms requires"):
+        _ = args.prefill_hold_setting
+
+
 def test_prefill_single_round_is_rejected_without_the_gate_after_changes():
     args = ServerArgs(model="x", max_num_seqs=8)
     args.prefill_single_round = True
