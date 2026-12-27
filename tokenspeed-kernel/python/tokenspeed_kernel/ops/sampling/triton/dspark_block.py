@@ -41,10 +41,19 @@ logits' dtype, then its sum with the base logits.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.dspark_regions import (
+    DSPARK_GREEDY_ROW_LOOP_REGIONS,
+    ROW_LOOP,
+    dspark_greedy_key,
+    dspark_greedy_row_blocks,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.regions import platform_tag
 
 __all__ = [
     "dspark_block_candidate_tiles",
@@ -65,6 +74,11 @@ _BLOCK_V = 256
 _SUB_V = 128
 # Shard columns per program of the sampled walk's logits.
 _LOGITS_V = 64
+# Warps of a row-loop program (``_block_step_rows_kernel``): its two resident
+# 128 x RANK projection halves fit in registers at eight.
+_ROW_LOOP_WARPS = 8
+# DSPARK_GREEDY_ROW_LOOP_REGIONS' forcing switch, read once at import.
+_ROW_LOOP_FORCED = DSPARK_GREEDY_ROW_LOOP_REGIONS.forced()
 
 
 def dspark_block_candidate_tiles(local_vocab: int) -> int:
@@ -196,6 +210,139 @@ def _block_step_kernel(
 
 
 @triton.jit
+def _block_step_rows_kernel(
+    base_ptr,
+    base_row_stride,
+    anchor_ptr,
+    anchor_stride,
+    candidates_ptr,
+    candidates_rank_stride,
+    previous_out_ptr,
+    out_row_stride,
+    embedding_ptr,
+    projection_ptr,
+    partials_ptr,
+    rows,
+    num_valid,
+    vocab_start,
+    vocab_size,
+    row_blocks,
+    RANK: tl.constexpr,
+    RANK_PAD: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    SUB_V: tl.constexpr,
+    TP: tl.constexpr,
+    TP_PAD: tl.constexpr,
+    N_TILES: tl.constexpr,
+    N_TILES_PAD: tl.constexpr,
+    RESOLVE_PREVIOUS: tl.constexpr,
+):
+    """``_block_step_kernel`` over ``row_blocks`` consecutive ROWS-row blocks.
+
+    The program reads both SUB_V halves of its BLOCK_V projection tile once and
+    keeps them for every row block, where ``_block_step_kernel`` reads them
+    again for each block's program. Each block runs that kernel's body
+    unchanged: the previous token (resolved from the gathered candidates, or
+    the anchor at step 0), the same ROWS x SUB_V bias dots, keys and maximum,
+    so it writes the same candidates.
+    """
+    tl.static_assert(BLOCK_V == 2 * SUB_V)
+    tile = tl.program_id(0)
+    rank_offsets = tl.arange(0, RANK_PAD)
+    rank_mask = rank_offsets < RANK
+    vocab_lo = tile * BLOCK_V + tl.arange(0, SUB_V)
+    vocab_hi = vocab_lo + SUB_V
+    mask_lo = vocab_lo < num_valid
+    mask_hi = vocab_hi < num_valid
+    weight_lo = tl.load(
+        projection_ptr + vocab_lo.to(tl.int64)[:, None] * RANK + rank_offsets[None, :],
+        mask=mask_lo[:, None] & rank_mask[None, :],
+        other=0.0,
+    )
+    weight_hi = tl.load(
+        projection_ptr + vocab_hi.to(tl.int64)[:, None] * RANK + rank_offsets[None, :],
+        mask=mask_hi[:, None] & rank_mask[None, :],
+        other=0.0,
+    )
+    token_lo = _LOW32 - (vocab_start + vocab_lo).to(tl.int64)
+    token_hi = _LOW32 - (vocab_start + vocab_hi).to(tl.int64)
+    first_row = tl.program_id(1) * row_blocks * ROWS
+    for block in range(row_blocks):
+        row_offsets = first_row + block * ROWS + tl.arange(0, ROWS)
+        row_mask = row_offsets < rows
+        if RESOLVE_PREVIOUS:
+            previous = _resolve_rows(
+                candidates_ptr,
+                candidates_rank_stride,
+                row_offsets,
+                row_mask,
+                TP,
+                TP_PAD,
+                N_TILES,
+                N_TILES_PAD,
+            )
+            if tile == 0:
+                tl.store(
+                    previous_out_ptr + row_offsets * out_row_stride,
+                    previous,
+                    mask=row_mask,
+                )
+        else:
+            previous = tl.load(
+                anchor_ptr + row_offsets * anchor_stride, mask=row_mask, other=0
+            ).to(tl.int32)
+        # Graph padding rows carry arbitrary anchors; keep their gathers in bounds.
+        previous = tl.minimum(tl.maximum(previous, 0), vocab_size - 1)
+        bigram = tl.load(
+            embedding_ptr
+            + previous.to(tl.int64)[:, None] * RANK
+            + rank_offsets[None, :],
+            mask=row_mask[:, None] & rank_mask[None, :],
+            other=0.0,
+        )
+        bias = tl.dot(bigram, tl.trans(weight_lo))
+        base = tl.load(
+            base_ptr + row_offsets[:, None] * base_row_stride + vocab_lo[None, :],
+            mask=row_mask[:, None] & mask_lo[None, :],
+            other=float("-inf"),
+        )
+        key = (_orderable_key(base + bias).to(tl.int64) << 32) | token_lo[None, :]
+        key = tl.where(mask_lo[None, :], key, _INT64_MIN)
+        best = tl.maximum(tl.full((ROWS,), _INT64_MIN, tl.int64), tl.max(key, axis=1))
+        bias = tl.dot(bigram, tl.trans(weight_hi))
+        base = tl.load(
+            base_ptr + row_offsets[:, None] * base_row_stride + vocab_hi[None, :],
+            mask=row_mask[:, None] & mask_hi[None, :],
+            other=float("-inf"),
+        )
+        key = (_orderable_key(base + bias).to(tl.int64) << 32) | token_hi[None, :]
+        key = tl.where(mask_hi[None, :], key, _INT64_MIN)
+        best = tl.maximum(best, tl.max(key, axis=1))
+        tl.store(partials_ptr + row_offsets * N_TILES + tile, best, mask=row_mask)
+
+
+@functools.cache
+def _platform() -> str:
+    return platform_tag()
+
+
+def _region_row_blocks(rows: int, tp: int, device_type: str) -> int | None:
+    """Row blocks a program of the row loop covers where
+    DSPARK_GREEDY_ROW_LOOP_REGIONS runs it at ``rows`` launched rows, else
+    None (``main``'s ``_block_step_kernel``). With no row and the switch
+    unset (or 0) the platform is not even asked."""
+    if device_type == "npu" or _ROW_LOOP_FORCED is False:
+        return None
+    if not DSPARK_GREEDY_ROW_LOOP_REGIONS.rows and not _ROW_LOOP_FORCED:
+        return None
+    key = dspark_greedy_key(_platform(), tp, rows)
+    if DSPARK_GREEDY_ROW_LOOP_REGIONS.resolve(key, _ROW_LOOP_FORCED) != ROW_LOOP:
+        return None
+    return dspark_greedy_row_blocks(rows)
+
+
+@triton.jit
 def _block_resolve_kernel(
     candidates_ptr,
     candidates_rank_stride,
@@ -265,6 +412,9 @@ def dspark_block_greedy_step(
     num_valid: int,
     partials: torch.Tensor,
     output: torch.Tensor,
+    *,
+    row_blocks: int | None = None,
+    row_loop_warps: int = _ROW_LOOP_WARPS,
 ) -> None:
     """Score this rank's vocabulary shard for one block step.
 
@@ -287,6 +437,11 @@ def dspark_block_greedy_step(
             candidates.
         output: ``[rows, block]`` int32 block tokens; column ``step - 1``
             receives the previous step's winner when ``step > 0``.
+        row_blocks: 16-row blocks one program of the row loop
+            (``_block_step_rows_kernel``) covers, reading its projection tile
+            once for them; None lets DSPARK_GREEDY_ROW_LOOP_REGIONS decide
+            (``main``'s one-block programs outside its rows). Not on NPU.
+        row_loop_warps: Warps of a row-loop program.
 
     Returns:
         None. ``partials`` and, for ``step > 0``, one ``output`` column are
@@ -344,6 +499,45 @@ def dspark_block_greedy_step(
         return
 
     previous_out = output[:, step - 1] if step > 0 else output[:, 0]
+    if row_blocks is None:
+        row_blocks = _region_row_blocks(rows, tp, base_logits.device.type)
+    if row_blocks is not None:
+        if row_blocks < 1 or base_logits.device.type == "npu":
+            raise ValueError(
+                f"row_blocks {row_blocks} must be positive, and the row loop "
+                "does not run on NPU"
+            )
+        grid = (n_tiles, triton.cdiv(rows, _ROWS * row_blocks))
+        _block_step_rows_kernel[grid](
+            base_logits[:, step],
+            base_logits.stride(0),
+            anchor_ids,
+            anchor_ids.stride(0),
+            candidates,
+            candidates.stride(0),
+            previous_out,
+            output.stride(0),
+            embedding,
+            projection,
+            partials,
+            rows,
+            num_valid,
+            vocab_start,
+            embedding.shape[0],
+            row_blocks,
+            RANK=rank,
+            RANK_PAD=max(16, triton.next_power_of_2(rank)),
+            ROWS=_ROWS,
+            BLOCK_V=_BLOCK_V,
+            SUB_V=_SUB_V,
+            TP=tp,
+            TP_PAD=triton.next_power_of_2(tp),
+            N_TILES=n_tiles,
+            N_TILES_PAD=triton.next_power_of_2(n_tiles),
+            RESOLVE_PREVIOUS=step > 0,
+            num_warps=row_loop_warps,
+        )
+        return
     grid = (n_tiles, triton.cdiv(rows, _ROWS))
     _block_step_kernel[grid](
         base_logits[:, step],
