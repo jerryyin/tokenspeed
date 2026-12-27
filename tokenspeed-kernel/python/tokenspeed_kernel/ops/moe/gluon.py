@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.moe import (
     _bf16_routes_moe_apply,
     _bf16_routes_moe_warmup,
     packed_projection_weight_view,
+    petit_output_rows,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_scale
 from tokenspeed_kernel.ops.tuning import is_warming_up
@@ -3823,6 +3824,10 @@ class _Workspace:
     inputs: Any
     # Whether every kernel variant this rank can launch has been compiled.
     variants_compiled: bool = False
+    # Zero-initialised output rows of the captured decode calls that take
+    # them (petit_output_rows; None unless TOKENSPEED_PETIT_PERSISTENT_OUTPUT
+    # or its region table selects them for this workspace).
+    output_rows: torch.Tensor | None = None
 
 
 _workspace_cache: dict[tuple[int, _Profile], _Workspace] = {}
@@ -3866,11 +3871,44 @@ def _build_workspace(
     # (1, 1) fill would run only on replay and eager launches would read
     # uninitialized counts.
     gluon_petit_live_requests(torch.device("cuda", key[0]))
-    _workspace_cache[key] = _Workspace(config=config, heap=heap, inputs=inputs)
+    output_rows = None
+    if petit_output_rows.workspace_takes_rows(world_size, _profile_geometry(profile)):
+        output_rows = petit_output_rows.allocate_rows(
+            profile.model_dim, torch.device("cuda", key[0])
+        )
+    _workspace_cache[key] = _Workspace(
+        config=config, heap=heap, inputs=inputs, output_rows=output_rows
+    )
 
 
 def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
     return _workspace_cache[_workspace_key(device, profile)]
+
+
+def _profile_geometry(profile: _Profile) -> tuple[int, int, int, int]:
+    """(slots, top-k, hidden, padded intermediate): Petit's region-table shape."""
+    return (profile.num_experts, profile.top_k, profile.model_dim, profile.inter_dim)
+
+
+def _persistent_output_rows(
+    workspace: _Workspace, profile: _Profile, x: torch.Tensor, num_tokens: int
+) -> torch.Tensor | None:
+    """A finalized call's output rows from the workspace's persistent buffer,
+    or None for a freshly allocated output whose filler rows the zeroing
+    launch clears (petit_output_rows, TOKENSPEED_PETIT_PERSISTENT_OUTPUT)."""
+    # A workspace built without the buffer (switch off, outside the table,
+    # or a stand-in without the field) keeps the fresh output.
+    rows = getattr(workspace, "output_rows", None)
+    if rows is None or x.dtype != rows.dtype or x.device != rows.device:
+        return None
+    key = petit_output_rows.region_key(
+        workspace.config.world_size, num_tokens, _profile_geometry(profile)
+    )
+    if not petit_output_rows.selected(
+        key, captured=torch.cuda.is_current_stream_capturing(), finalized=True
+    ):
+        return None
+    return rows[:num_tokens]
 
 
 def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
@@ -4163,6 +4201,8 @@ def gluon_petit_mxfp4_megamoe_apply(
     inputs = _slice_inputs(workspace.inputs, num_tokens)
     output = None
     if do_finalize:
+        output = _persistent_output_rows(workspace, profile, x, num_tokens)
+    if do_finalize and output is None:
         output = x.new_empty((num_tokens, profile.model_dim))
         # Before the launches: a trace then books the zeroing to the routed
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
