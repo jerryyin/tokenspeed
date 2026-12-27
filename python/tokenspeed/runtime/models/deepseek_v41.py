@@ -89,9 +89,15 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
 from tokenspeed_kernel.ops.attention.dsv41.regions import (
     WO_A_MXFP8,
     WO_A_MXFP8_GROUPS,
+    WO_A_MXFP8_PROMPT,
+    WO_A_MXFP8_PROMPT_LARGE,
+    WO_A_MXFP8_PROMPT_REGIONS,
     WO_A_MXFP8_REGIONS,
     wo_a_mxfp8_key,
     wo_a_mxfp8_may_run,
+    wo_a_mxfp8_prompt_key,
+    wo_a_mxfp8_prompt_large_may_run,
+    wo_a_mxfp8_prompt_may_run,
 )
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.gemm import (
@@ -101,9 +107,13 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection_quantize_fp8,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
+    grouped_mxfp8_projection_bf16,
     grouped_mxfp8_projection_quantize_fp8,
+    grouped_mxfp8_prompt_projection_quantize_fp8,
     has_grouped_fp8_projection,
     has_grouped_mxfp8_projection,
+    has_grouped_mxfp8_projection_bf16,
+    has_grouped_mxfp8_prompt_projection,
     mm,
     plan_fp8_projection,
     plan_grouped_fp8_output_projection,
@@ -140,7 +150,7 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.regions import platform_tag
+from tokenspeed_kernel.regions import MAIN, platform_tag
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
 from torch import nn
 
@@ -1853,10 +1863,17 @@ class DeepseekV41Attention(nn.Module):
         # checkpoint) and its UE8M0 scales, for the grouped MXFP8 kernel; set
         # by prepare_output_projections when a kernel serves it and, at
         # attention TP 1's eight groups, when WO_A_MXFP8_REGIONS can run it
-        # (its switch, TOKENSPEED_DSV41_WO_A_MXFP8, read once here).
+        # (its switch, TOKENSPEED_DSV41_WO_A_MXFP8, read once here) or, at
+        # prompt rows, WO_A_MXFP8_PROMPT_REGIONS (its own switch,
+        # TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT, read once here too).
         self.register_buffer("wo_a_decode_weight", None, persistent=False)
         self.register_buffer("wo_a_decode_scales", None, persistent=False)
         self._wo_a_mxfp8_forced = WO_A_MXFP8_REGIONS.forced()
+        self._wo_a_mxfp8_prompt_forced = WO_A_MXFP8_PROMPT_REGIONS.forced()
+        # The canonical (not preshuffled) E4M3 codes of the same wo_a, for the
+        # large-tile GEMM at prompt rows: made only where a
+        # WO_A_MXFP8_PROMPT_REGIONS row names WO_A_MXFP8_PROMPT_LARGE.
+        self.register_buffer("wo_a_prompt_weight", None, persistent=False)
         # Decided by the first prepare_output_projections once wo_a runs in
         # FP8: True when wo_b reads wo_a's FP8 output through an FP8 kernel,
         # with wo_b_scales derived from its loaded scales; False keeps wo_b's
@@ -2018,6 +2035,8 @@ class DeepseekV41Attention(nn.Module):
                 and self._wo_a_mxfp8_may_run()
             ):
                 self._prepare_wo_a_decode_weight()
+                if self._wo_a_mxfp8_prompt_large_may_run():
+                    self._prepare_wo_a_prompt_weight()
             return
         prepared = prepare_grouped_fp8_projection(
             self.wo_a.weight, self.wo_a_scale_inv, self.n_local_groups
@@ -2084,15 +2103,89 @@ class DeepseekV41Attention(nn.Module):
         """Whether some decode row count may take the MXFP8 wo_a (so the layer
         keeps its E4M3 copy): always at group counts other than
         WO_A_MXFP8_GROUPS (main's choice), else where WO_A_MXFP8_REGIONS has
-        a row for this layer or its switch forces it."""
+        a row for this layer or its switch forces it, or some prompt row
+        count may (``_wo_a_mxfp8_prompt_may_run``)."""
         if self.n_local_groups != WO_A_MXFP8_GROUPS:
             return True
+        platform = platform_tag(current_platform())
+        kvp_size = self.mapping.attn.kvp_size
         return wo_a_mxfp8_may_run(
+            platform, kvp_size, self.n_local_heads, self._wo_a_mxfp8_forced
+        ) or wo_a_mxfp8_prompt_may_run(
+            platform, kvp_size, self.n_local_heads, self._wo_a_mxfp8_prompt_forced
+        )
+
+    def _wo_a_mxfp8_prompt_may_run(self) -> bool:
+        """Whether some prefill or mixed call may take the MXFP8 wo_a: at
+        WO_A_MXFP8_GROUPS only (no other group count has a prompt-row
+        kernel), where WO_A_MXFP8_PROMPT_REGIONS has a row for this layer or
+        its switch forces it."""
+        if self.n_local_groups != WO_A_MXFP8_GROUPS:
+            return False
+        return wo_a_mxfp8_prompt_may_run(
             platform_tag(current_platform()),
             self.mapping.attn.kvp_size,
             self.n_local_heads,
-            self._wo_a_mxfp8_forced,
+            self._wo_a_mxfp8_prompt_forced,
         )
+
+    def _wo_a_mxfp8_prompt_large_may_run(self) -> bool:
+        """Whether a WO_A_MXFP8_PROMPT_REGIONS row names the large tile for
+        this layer (eight groups only): it then keeps the canonical copy."""
+        if self.n_local_groups != WO_A_MXFP8_GROUPS:
+            return False
+        return wo_a_mxfp8_prompt_large_may_run(
+            platform_tag(current_platform()),
+            self.mapping.attn.kvp_size,
+            self.n_local_heads,
+            self._wo_a_mxfp8_prompt_forced,
+        )
+
+    def _wo_a_mxfp8_prompt_impl(self, rows: int) -> str:
+        """What a prefill or mixed attention call of ``rows`` rows runs by
+        WO_A_MXFP8_PROMPT_REGIONS: MAIN, WO_A_MXFP8_PROMPT or
+        WO_A_MXFP8_PROMPT_LARGE (eight groups only; MAIN elsewhere)."""
+        if self.n_local_groups != WO_A_MXFP8_GROUPS:
+            return MAIN
+        key = wo_a_mxfp8_prompt_key(
+            platform_tag(current_platform()),
+            self.mapping.attn.kvp_size,
+            self.n_local_heads,
+            rows,
+        )
+        return WO_A_MXFP8_PROMPT_REGIONS.resolve(key, self._wo_a_mxfp8_prompt_forced)
+
+    def _wo_a_mxfp8_prompt_served(self, rows: int) -> str | None:
+        """The prompt-row MXFP8 wo_a a call of ``rows`` rows takes (its
+        implementation), or None for main's BF16 path: the table's choice
+        where its GEMM serves the rows and holds its weight copy."""
+        impl = self._wo_a_mxfp8_prompt_impl(rows)
+        shape = (self.n_local_groups, self.o_lora_rank, self.wo_a.weight.shape[1])
+        if impl == WO_A_MXFP8_PROMPT and has_grouped_mxfp8_prompt_projection(
+            rows, *shape
+        ):
+            return impl
+        if (
+            impl == WO_A_MXFP8_PROMPT_LARGE
+            and self.wo_a_prompt_weight is not None
+            and has_grouped_mxfp8_projection_bf16(rows, *shape)
+        ):
+            return impl
+        return None
+
+    def _prepare_wo_a_prompt_weight(self) -> None:
+        prepared = prepare_grouped_mxfp8_projection(
+            self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
+            preshuffle=False,
+        )
+        if prepared is None:
+            if self.wo_a_prompt_weight is not None:
+                raise ValueError("V4.1 wo_a prompt weight is no longer exact FP8")
+            return
+        if self.wo_a_prompt_weight is None:
+            self.wo_a_prompt_weight = prepared[0]
+        else:
+            self.wo_a_prompt_weight.copy_(prepared[0])
 
     def _wo_a_mxfp8_rows(self, rows: int) -> bool:
         """Whether a decode call of ``rows`` launched rows takes the MXFP8 wo_a
@@ -2850,20 +2943,42 @@ class DeepseekV41Attention(nn.Module):
             (rows, self.wo_b.output_size), like, self.mapping.attn.head_tp_group
         )
 
-    def _project_output_mxfp8(self, codes, scales, reduce_output):
+    def _project_output_mxfp8(self, codes, scales, reduce_output, prompt=None):
         """Project MXFP8 attention rows through the FP8 copy of wo_a and wo_b.
 
         ``codes`` is E4M3 [T, heads, 512] and ``scales`` its UE8M0 [T, heads
-        * 16]; only the first local heads project.
+        * 16]; only the first local heads project. ``prompt``: a prefill or
+        mixed call's implementation (``_wo_a_mxfp8_prompt_served``):
+        WO_A_MXFP8_PROMPT the quantizing grouped GEMM at any row count,
+        WO_A_MXFP8_PROMPT_LARGE the large tile on the canonical copy (BF16
+        out) and wo_b's group-32 quantize, as the served BF16 path runs it.
         """
         rows = codes.shape[0]
         target = self._output_target(rows, self.wo_a.weight)
-        codes, scales = grouped_mxfp8_projection_quantize_fp8(
-            codes[:, : self.n_local_heads].reshape(rows, self.n_local_groups, -1),
-            scales[:, : self.n_local_heads * self.head_dim // 32],
-            self.wo_a_decode_weight,
-            self.wo_a_decode_scales,
-        )
+        x = codes[:, : self.n_local_heads].reshape(rows, self.n_local_groups, -1)
+        x_scales = scales[:, : self.n_local_heads * self.head_dim // 32]
+        if prompt == WO_A_MXFP8_PROMPT_LARGE:
+            projected = grouped_mxfp8_projection_bf16(
+                x, x_scales, self.wo_a_prompt_weight, self.wo_a_decode_scales
+            )
+            codes, scales = quantize_fp8(
+                projected,
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="ue8m0",
+                enable_pdl=False,
+                override=None,
+                solution=None,
+            )
+        else:
+            project = (
+                grouped_mxfp8_prompt_projection_quantize_fp8
+                if prompt == WO_A_MXFP8_PROMPT
+                else grouped_mxfp8_projection_quantize_fp8
+            )
+            codes, scales = project(
+                x, x_scales, self.wo_a_decode_weight, self.wo_a_decode_scales
+            )
         out, _ = self.wo_b(codes, scale=scales, out=target)
         if self.mapping.attn.head_tp_size > 1 and reduce_output:
             out = all_reduce(
@@ -3578,6 +3693,28 @@ class DeepseekV41Attention(nn.Module):
                 self.wo_a.weight.shape[1],
             )
         )
+        # Prompt rows (WO_A_MXFP8_PROMPT_REGIONS): a prefill or mixed call
+        # whose attention rotates its query and output (the FP8 prefill
+        # kernel's epilogue writes wo_a's input); the backend keeps BF16
+        # where its kernels cannot (prefill_mxfp8_served, a mixed round's
+        # split decode rows), decided before any launch.
+        mxfp8_prompt = (
+            self._wo_a_mxfp8_prompt_served(q.shape[0])
+            if (
+                not mxfp8_out
+                and self.wo_a_decode_weight is not None
+                and mode.is_extend_or_mixed()
+                and not fused_output
+                and handoff_codes is None
+                and out_rope_cache is not None
+                and defer_query_rope
+                and query_gather is None
+                and backend.supports_mxfp8_output
+                and isinstance(self.wo_b.quant_method, _ReferenceFp8LinearMethod)
+                and self.wo_b.quant_method.prepared_weight_scales is None
+            )
+            else None
+        )
         fp8_out = None
         if handoff_codes is not None:
             assert fused_decode and handoff_scales is not None
@@ -3621,7 +3758,7 @@ class DeepseekV41Attention(nn.Module):
                 if defer_query_rope
                 else {}
             ),
-            **({"mxfp8_out": True} if mxfp8_out else {}),
+            **({"mxfp8_out": True} if mxfp8_out or mxfp8_prompt is not None else {}),
         )
         if fp8_out is not None:
             return None
@@ -3631,6 +3768,10 @@ class DeepseekV41Attention(nn.Module):
             # CDNA returns per-head codes. H16 already packs the projection groups.
             if mxfp8_out and isinstance(out, tuple):
                 return self._project_output_mxfp8(*out, reduce_output)
+            if mxfp8_prompt is not None and isinstance(out, tuple):
+                return self._project_output_mxfp8(
+                    *out, reduce_output, prompt=mxfp8_prompt
+                )
             return self._project_output(
                 out,
                 positions,

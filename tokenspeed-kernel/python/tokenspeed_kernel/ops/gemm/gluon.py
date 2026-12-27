@@ -235,6 +235,9 @@ if platform.is_amd:
         launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950 as _grouped_mxfp8_quant_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950 as _grouped_mxfp8_prompt_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
@@ -244,10 +247,19 @@ if platform.is_amd:
         supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950 as _supports_grouped_mxfp8_quant,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        supports_gluon_grouped_mm_mxfp8_prompt_quant_gfx950 as _supports_grouped_mxfp8_prompt,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         supports_gluon_mm_mxfp8_decode_swiglu_gfx950 as _supports_mxfp8_swiglu,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        launch_gluon_grouped_mm_mxfp8_large_gfx950 as _grouped_mxfp8_large_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         launch_gluon_mm_mxfp8_gfx950 as _mm_mxfp8_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        supports_gluon_grouped_mm_mxfp8_large_gfx950 as _supports_grouped_mxfp8_large,
     )
 
     # The AMD GEMMs' cached split-K partials follow the zeroed-state region.
@@ -892,6 +904,121 @@ if platform.is_amd:
             device=x.device,
         )
         return _grouped_mxfp8_quant_impl(x, x_scales, weight, weight_scales, counters)
+
+    def _supports_grouped_mxfp8_prompt_problem(m: int, batch: int, n: int, k: int):
+        return _supports_grouped_mxfp8_prompt(m, batch, n, k)
+
+    @register_kernel(
+        "gemm",
+        "grouped_mxfp8_prompt_projection_fp8",
+        name="gluon_grouped_mxfp8_prompt_projection_fp8_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float8_e4m3fn),
+                    weight=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # V4.1 wo_a at attention TP 1 (eight groups) at prompt rows; the
+            # model runs it only inside WO_A_MXFP8_PROMPT_REGIONS.
+            "batch": frozenset({8}),
+            "n": frozenset({1024}),
+            "k": frozenset({4096}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _supports_grouped_mxfp8_prompt_problem, "m", "batch", "n", "k"
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_grouped_mxfp8_prompt_projection_fp8_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``gluon_grouped_mxfp8_projection_fp8_gfx950`` at any row count:
+        the decode tiles to 1,024 rows, the prompt tile above it (one split
+        there, so no split-K counter is read).
+
+        Args:
+            x: E4M3 ``[M, G, K]`` activation codes.
+            x_scales: uint8 UE8M0 ``[M, G * K / 32]`` scales.
+            weight: Preshuffled E4M3 ``[G * N, K]`` weight.
+            weight_scales: uint8 UE8M0 ``[G * N, K / 32]`` scales.
+
+        Returns:
+            E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
+        """
+        m, g, k = x.shape
+        n = weight.shape[0] // g
+        counters = zeroed_state(
+            max(1, _grouped_mxfp8_quant_counters(min(m, 1024), g, n, k)),
+            dtype=torch.int32,
+            device=x.device,
+        )
+        return _grouped_mxfp8_prompt_impl(x, x_scales, weight, weight_scales, counters)
+
+    def _supports_grouped_mxfp8_large_problem(m: int, batch: int, n: int, k: int):
+        return _supports_grouped_mxfp8_large(m, batch, n, k)
+
+    @register_kernel(
+        "gemm",
+        "grouped_mxfp8_projection_bf16",
+        name="gluon_grouped_mxfp8_projection_bf16_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float8_e4m3fn),
+                    weight=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # V4.1 wo_a at attention TP 1 (eight groups) at prompt rows, on a
+            # canonical E4M3 weight; the model runs it only where a
+            # WO_A_MXFP8_PROMPT_REGIONS row names the large tile.
+            "batch": frozenset({8}),
+            "n": frozenset({1024}),
+            "k": frozenset({4096}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _supports_grouped_mxfp8_large_problem, "m", "batch", "n", "k"
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_grouped_mxfp8_projection_bf16_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+    ) -> torch.Tensor:
+        """The 256 x 256 large-tile MXFP8 GEMM over every group in one launch
+        (each N tile at its group's activation offset), BF16 out.
+
+        Args:
+            x: E4M3 ``[M, G, K]`` activation codes.
+            x_scales: uint8 UE8M0 ``[M, G * K / 32]`` scales.
+            weight: Canonical (not preshuffled) E4M3 ``[G * N, K]`` weight.
+            weight_scales: uint8 UE8M0 ``[G * N, K / 32]`` scales.
+
+        Returns:
+            BF16 ``[M, G * N]``.
+        """
+        return _grouped_mxfp8_large_impl(x, x_scales, weight, weight_scales)
 
     @register_kernel(
         "gemm",

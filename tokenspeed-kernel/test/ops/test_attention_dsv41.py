@@ -115,6 +115,10 @@ def test_public_argument_defaults():
                 ("selection_table", "active_only"),
                 ("selected_attention_fp8", "out"),
                 ("selected_attention_qo_rope", "out"),
+                # The MXFP8 wo_a's optional destinations (a mixed round's rows
+                # of one pair): the ops allocate their codes and scales without.
+                ("selected_attention_rope_mxfp8", "out"),
+                ("selected_prefill_attention_rope_mxfp8", "out"),
                 ("prefill_workspace_rows", "rope_io"),
                 ("swa_rope_scatter", "prefill_counts"),
                 ("swa_rope_scatter", "out_rows"),

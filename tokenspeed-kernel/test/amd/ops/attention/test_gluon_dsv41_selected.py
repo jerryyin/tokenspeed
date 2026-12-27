@@ -1627,3 +1627,47 @@ def test_selected_e4m3_mxfp8_graph_replays_new_queries():
         torch.cuda.synchronize()
         assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
         assert torch.equal(scales, want_scales), live
+
+
+@pytest.mark.parametrize("tokens", [129, 432, 705])
+def test_selected_e4m3_mxfp8_writes_the_callers_rows(tokens):
+    """GPU only: dsv41.selected_attention_rope_mxfp8 with ``out`` (a mixed
+    round's decode rows of its whole destination, the MXFP8 wo_a at prompt
+    rows) writes exactly those rows, the same codes and bytes as the call
+    that allocates them, and leaves the rows around them untouched; at split
+    rows it returns None having written nothing."""
+    _gfx950_device()
+    device = torch.device("cuda:0")
+    segments = _e4m3_segments(_decode_inputs(tokens, device, 173))
+    q, sink = _padded_query(tokens, 64, 64, device, 179)
+    forward, inverse = _query_rope_tables(196608, device)
+    positions = _query_rope_positions(tokens, None, device, 181)
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+    args = (
+        swa, swa_slots, swa_lens, glob, global_slots, global_lens, sink, 512**-0.5,
+        None, positions, inverse, forward,
+    )  # fmt: skip
+    want_codes, want_scales = dsv41.selected_attention_rope_mxfp8(q, *args)
+    codes = torch.full((tokens + 9, 64, 512), 0x7F, dtype=torch.uint8, device=device)
+    scales = torch.full((tokens + 9, 1024), 0xAB, dtype=torch.uint8, device=device)
+    rows = slice(9, 9 + tokens)
+    destination = (codes[rows].view(torch.float8_e4m3fn), scales[rows])
+    result = dsv41.selected_attention_rope_mxfp8(q, *args, out=destination)
+    torch.cuda.synchronize()
+    assert result[0] is destination[0] and result[1] is destination[1]
+    assert torch.equal(codes[rows], want_codes.view(torch.uint8))
+    assert torch.equal(scales[rows], want_scales)
+    assert (codes[:9] == 0x7F).all() and (scales[:9] == 0xAB).all()
+    split = slice(0, 100)
+    before = codes.clone()
+    assert (
+        dsv41.selected_attention_rope_mxfp8(
+            q[split], swa, swa_slots[split], swa_lens[split], glob,
+            global_slots[split], global_lens[split], sink, 512**-0.5, None,
+            positions[split], inverse, forward,
+            out=(codes[:100].view(torch.float8_e4m3fn), scales[:100]),
+        )  # fmt: skip
+        is None
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(codes, before)

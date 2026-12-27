@@ -162,9 +162,9 @@ def _maker():
 def test_dep8_served_files_are_what_the_maker_writes() -> None:
     maker = _maker()
     assert maker.main(["--check"]) == 0
-    # 8 areas x 2 sides x (suite, case file), 3 edge suites with theirs and
-    # N4b's prefill-indexer suite with its.
-    assert len(maker.outputs()) == 32 + 6 + 2
+    # 8 areas x 2 sides x (suite, case file), 3 edge suites with theirs,
+    # N4b's prefill-indexer suite with its and D1r's wo-a-prompt suite with its.
+    assert len(maker.outputs()) == 32 + 6 + 2 + 2
 
 
 def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
@@ -750,3 +750,82 @@ def test_n4b_indexer_cases_take_the_routes_paths() -> None:
             assert path == "prefill32", name
         else:
             assert path == "two-level", name
+
+
+def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The D1r suite (the MXFP8 wo_a at prompt rows): at each of D1R_M the
+    served pair (BF16 grouped bmm + wo_b's input quantize) beside the
+    quantizing grouped MXFP8 GEMM and the large tile; the prompt tile sweep
+    at MIX_M (every tile whole in N and K); each prefill window and layer
+    kind's served FP8 op (both RoPEs, validated) paired by seed with its
+    group-32 epilogue (no reference). Every registration resolves and every
+    case passes its generator's checks."""
+    from tokenspeed_kernel.benchmark import harness
+    from tokenspeed_kernel.benchmark.generators import dsv41, gemm, quantization
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    if _final_build_tree():
+        pytest.skip("the D1r suite names this branch's registrations")
+    maker = _maker()
+    suite = load_suite(_AMD / "gfx950-dsv41-dep8-d1r-wo-a-prompt.json")
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-d1r-wo-a-prompt"
+    rows = maker.D1R_M
+    windows = len(maker.PREFILL_WINDOWS) * len(maker.RATIOS)
+    assert len(suite.cases) == 4 * len(rows) + len(maker.D1R_PROMPT_TILES) + 2 * windows
+    by_name = {case.id.split("/", 1)[1]: case for case in suite.cases}
+    for m in rows:
+        for name in (
+            f"wo_a-g8-m{m}-n1024-k4096-eager",
+            f"wo_b_input-m{m}-k8192-eager",
+            f"wo_a-prompt-g8-m{m}-n1024-k4096-eager",
+            f"wo_a-large-g8-m{m}-n1024-k4096-eager",
+        ):
+            assert by_name[name].request.parameters["M"] == m, name
+            assert by_name[name].request.timing_mode == "eager", name
+    tiles = set()
+    for case in suite.cases:
+        config = case.request.parameters.get("decode_config")
+        if config is not None:
+            assert case.request.parameters["M"] == maker.MIX_M
+            assert 1024 % config[1] == 0 and 4096 % config[2] == 0
+            tiles.add(tuple(config))
+    assert tiles == set(maker.D1R_PROMPT_TILES)
+    pairs = 0
+    for name, case in by_name.items():
+        if not name.endswith("-op-mxfp8"):
+            continue
+        twin = by_name[name.removesuffix("-mxfp8")]
+        assert case.request.seed == twin.request.seed
+        mxfp8, bf16 = case.request.parameters, twin.request.parameters
+        assert mxfp8["out_group32"] is True and "out_group32" not in bf16
+        assert "validation" not in mxfp8 and bf16["validation"] == {"runs": 1}
+        assert {k: v for k, v in mxfp8.items() if k != "out_group32"} == {
+            k: v for k, v in bf16.items() if k != "validation"
+        }
+        assert mxfp8["qo_rope"] == "op" and mxfp8["kv_dtype"] == "fp8"
+        pairs += 1
+    assert pairs == windows
+    _load_builtin_generators()
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    for case in suite.cases:
+        if case.request.registration is not None:
+            assert registry.get_by_name(case.request.registration), case.id
+
+    def selected(*_args, **_kwargs):
+        raise _Selected
+
+    for module in (dsv41, gemm, quantization):
+        monkeypatch.setattr(module, "load_builtin_kernels", lambda: None, raising=False)
+    monkeypatch.setattr(dsv41, "_select", selected)
+    monkeypatch.setattr(gemm, "_select_registration", selected)
+    monkeypatch.setattr(quantization, "select_kernel", selected)
+    harness._load_builtin_generators()
+    for case in suite.cases:
+        request = case.request
+        generator = harness._BENCHMARK_GENERATORS[(request.family, request.mode)]
+        with pytest.raises((_Selected, RuntimeError)) as caught:
+            generator(request, None)
+        assert not isinstance(caught.value, BenchmarkCaseError), (case.id, caught)

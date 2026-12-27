@@ -160,6 +160,9 @@ def _layer(groups, heads, forced):
         n_local_heads=heads,
         mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)),
         _wo_a_mxfp8_forced=forced,
+        # The prompt rows' table (WO_A_MXFP8_PROMPT_REGIONS) has no rows and
+        # its switch is unset: the decode rows' table alone decides here.
+        _wo_a_mxfp8_prompt_forced=None,
     )
 
 

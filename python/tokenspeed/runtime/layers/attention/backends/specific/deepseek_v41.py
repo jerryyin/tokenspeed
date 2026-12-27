@@ -3980,6 +3980,105 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # group-32 MXFP8 codes and scales.
         return True
 
+    def prefill_mxfp8_served(
+        self,
+        q,
+        *,
+        query_rope_cache,
+        out_rope_cache,
+        key_rows=None,
+        fused_decode_groups=None,
+        fp8_out=None,
+    ) -> bool:
+        """Whether a prefill call (or a mixed call's prompt rows) of ``q``
+        writes the MXFP8 wo_a input in the FP8 prefill kernel's epilogue
+        (``forward_v41(mxfp8_out=True)``): the E4M3 prefill workspace, both
+        RoPE tables (the kernel rotates the query and the output back), no
+        query shard, operator query group (head exchange), KV parallelism or
+        fused output, and a kernel for the device and heads. Decided before
+        any launch, so a call either writes MXFP8 in every batch's epilogue
+        or keeps main's BF16 output; nothing quantizes after the attention.
+        """
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        return (
+            self._prefill_kv_fp8 is not None
+            and query_rope_cache is not None
+            and out_rope_cache is not None
+            and key_rows is None
+            and fused_decode_groups is None
+            and fp8_out is None
+            and self.kvp_size == 1
+            and len(self.spec.attention_query_group) <= 1
+            and dsv41.serves_prefill_attention_rope_mxfp8(q)
+        )
+
+    def _forward_mixed_mxfp8(
+        self, q, swa_kv, extend_window, extend_tokens, **common
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """A canonical mixed call with ``mxfp8_out``, its prompt rows served
+        (``prefill_mxfp8_served``): one codes and scales pair for all rows.
+
+        The decode rows run first, through the decode attention's MXFP8
+        epilogue into their rows of the pair; where they run split the
+        epilogue declines (nothing quantized), and the call keeps main's BF16
+        output: those rows' BF16 attention, then the prompt rows' into their
+        rows. Otherwise the prompt rows' FP8 prefill epilogue fills the rest.
+        """
+        n = q.shape[0]
+        prompt, decode = slice(0, extend_tokens), slice(extend_tokens, n)
+        codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
+        scales = torch.empty((n, q.shape[1] * 16), dtype=torch.uint8, device=q.device)
+        query_rope_cache = common.pop("query_rope_cache")
+        index_q, index_weights = common.pop("index_q"), common.pop("index_weights")
+
+        def child(mode, rows, **extra):
+            window = extend_window if mode.is_extend() else self.query_metadata(mode)
+            return self.forward_v41(
+                q[rows],
+                swa_kv[rows],
+                positions=window.positions,
+                request_indices=window.request_indices,
+                forward_mode=mode,
+                index_q=index_q[rows] if index_q is not None else None,
+                index_weights=(
+                    index_weights[rows] if index_weights is not None else None
+                ),
+                fused_decode_groups=None,
+                key_rows=None,
+                fp8_out=None,
+                **common,
+                **(
+                    {}
+                    if query_rope_cache is None
+                    else {"query_rope_cache": query_rope_cache}
+                ),
+                **extra,
+            )
+
+        decoded = None
+        if extend_tokens < n:
+            decoded = child(
+                ForwardMode.DECODE,
+                decode,
+                mxfp8_out=True,
+                mxfp8_dest=(codes[decode], scales[decode]),
+            )
+        if decoded is None or isinstance(decoded, tuple):
+            child(
+                ForwardMode.EXTEND,
+                prompt,
+                mxfp8_out=True,
+                mxfp8_dest=(codes[prompt], scales[prompt]),
+            )
+            return codes, scales
+        out = torch.empty_like(q)
+        out[decode] = decoded
+        result = child(ForwardMode.EXTEND, prompt, bf16_out=out[prompt])
+        if result.data_ptr() != out[prompt].data_ptr():
+            out[prompt] = result
+        return out
+
     @property
     def supports_canonical_fused_decode(self) -> bool:
         return (
@@ -4076,6 +4175,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         query_rope_cache: torch.Tensor | None = None,
         mxfp8_out: bool = False,
         bf16_out: torch.Tensor | None = None,
+        mxfp8_dest: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
@@ -4127,6 +4227,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         handle both. Over E4M3 cache rows (FP8 attention) the gfx950
         eight-wave kernel writes them where a row runs in one split; other
         launches return the BF16 output (never a separate quantize).
+
+        Prefill and mixed calls take mxfp8_out too (the MXFP8 wo_a at prompt
+        rows, WO_A_MXFP8_PROMPT_REGIONS): where ``prefill_mxfp8_served``
+        holds (an E4M3 prefill workspace, both RoPE tables, no query shard,
+        operator query group or fused output) the FP8 prefill kernel's
+        epilogue writes the prompt rows' codes and scales. A mixed call runs
+        its decode rows first, through the decode epilogue: where they run
+        split it declines, nothing has been quantized, and the whole call
+        returns the BF16 output. mxfp8_dest (the mixed parent's own row
+        slices) is the codes and scales destination of such a child.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -4251,6 +4361,36 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             canonical = extend_window is not None
             boundary = meta.num_extends
             extend_tokens = extend_window.positions.numel() if canonical else 0
+            if (
+                mxfp8_out
+                and canonical
+                and fp8_out is None
+                and self.prefill_mxfp8_served(
+                    q,
+                    query_rope_cache=query_rope_cache,
+                    out_rope_cache=out_rope_cache,
+                    key_rows=key_rows,
+                    fused_decode_groups=fused_decode_groups,
+                )
+            ):
+                return self._forward_mixed_mxfp8(
+                    q,
+                    swa_kv,
+                    extend_window,
+                    extend_tokens,
+                    layer_id=layer_id,
+                    index_q=index_q,
+                    index_weights=index_weights,
+                    attn_sink=attn_sink,
+                    softmax_scale=softmax_scale,
+                    index_process_group=index_process_group,
+                    swa_rope_cache=swa_rope_cache,
+                    swa_norm_weight=swa_norm_weight,
+                    swa_norm_eps=swa_norm_eps,
+                    out_rope_cache=out_rope_cache,
+                    swa_prefix_snapshot=swa_prefix_snapshot,
+                    query_rope_cache=query_rope_cache,
+                )
             # The two windows cover every parent row, including holes that the
             # prefill child fills with zeros.
             if fp8_out is not None:
@@ -4522,7 +4662,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 # The MXFP8 epilogue's kernel returns None where it cannot
                 # serve the call (over E4M3 rows: split rows, nothing run).
                 if mxfp8_out:
-                    quantized = dsv41.selected_attention_rope_mxfp8(*args)
+                    quantized = dsv41.selected_attention_rope_mxfp8(
+                        *args,
+                        # A mixed round's decode rows of its destination.
+                        **({} if mxfp8_dest is None else {"out": mxfp8_dest}),
+                    )
                     if quantized is not None:
                         return quantized
                 return dsv41.selected_attention_rope(*args)
@@ -4655,7 +4799,35 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and isinstance(layout.batches[0].query_rows, slice)
             and layout.batches[0].query_rows == slice(0, q.shape[0])
         )
-        if fp8_out is not None:
+        # The MXFP8 wo_a's input at prompt rows: every batch's FP8 prefill
+        # epilogue writes its rows' group-32 codes and scales (decided before
+        # any launch; no quantize follows the attention).
+        mxfp8 = (
+            mxfp8_out
+            and forward_mode.is_extend()
+            and self.prefill_mxfp8_served(
+                q,
+                query_rope_cache=query_rope_cache,
+                out_rope_cache=out_rope_cache,
+                key_rows=key_rows,
+                fused_decode_groups=fused_decode_groups,
+                fp8_out=fp8_out,
+            )
+        )
+        if mxfp8:
+            out = mxfp8_dest
+            if out is None:
+                out = (
+                    torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device),
+                    torch.empty(
+                        (n, q.shape[1] * 16), dtype=torch.uint8, device=q.device
+                    ),
+                )
+            if not whole:
+                # Rows no batch writes read as zeros, as main's zeroed output.
+                out[0].zero_()
+                out[1].fill_(dsv41.GROUP32_ZERO_BYTE)
+        elif fp8_out is not None:
             out = fp8_out
             if not canonical and not whole:
                 out[0].zero_()
@@ -4813,6 +4985,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 out[rows]
                 if out is not None
                 and fused_decode_groups is None
+                and not mxfp8
                 and isinstance(rows, slice)
                 else None
             )
@@ -4890,6 +5063,28 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     dsv41.rope_inplace(result, positions[rows], out_rope_cache, None)
                 if output is not None:
                     output.copy_(result)
+            elif mxfp8:
+                # The batch's rows of the destination (a scattered row set
+                # writes its own pair, copied into place below).
+                result = dsv41.selected_prefill_attention_rope_mxfp8(
+                    batch_q,
+                    attn_sink,
+                    softmax_scale,
+                    workspace[:, None, :],
+                    indices.contiguous(),
+                    positions[rows],
+                    query_rope_cache,
+                    out_rope_cache,
+                    (out[0][rows], out[1][rows]) if isinstance(rows, slice) else None,
+                )
+                if result is None:
+                    raise RuntimeError(
+                        "the MXFP8 prefill epilogue declined a call "
+                        "prefill_mxfp8_served admitted"
+                    )
+                if not isinstance(rows, slice):
+                    out[0][rows] = result[0]
+                    out[1][rows] = result[1]
             elif query_rope_cache is not None or out_rope_cache is not None:
                 # Each batch rotates its own rows, inside the kernel where
                 # one serves the shape.
@@ -4925,7 +5120,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     indices.contiguous(),
                     lse=None,
                 )
-            if out is None:
+            if mxfp8:
+                # The epilogue wrote this batch's rows of the destination.
+                pass
+            elif out is None:
                 out = result
             elif fused_decode_groups is not None:
                 dsv41.scatter_attention_output_fp8(out, rows, result)

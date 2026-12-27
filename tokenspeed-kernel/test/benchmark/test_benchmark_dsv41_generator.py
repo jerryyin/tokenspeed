@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -444,8 +445,11 @@ def test_dsv41_dense_prefill_qo_rope_is_checked() -> None:
         dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
-@pytest.mark.parametrize("qo_rope", [None, "op"])
+@pytest.mark.parametrize("qo_rope", [None, "op_mixed"])
 def test_dsv41_dense_prefill_out_group32_needs_the_fused_rope(qo_rope) -> None:
+    """out_group32 needs both RoPEs in the call: the final build's fused
+    qo_rope or main's served op with both tables ("op", the MXFP8 wo_a at
+    prompt rows); not the Mix pass's output-only op nor no RoPE."""
     request = _request(
         "dsv41_dense_prefill",
         {
@@ -938,3 +942,49 @@ def test_dsv41_selected_attention_mxfp8_out_selects_mains_mxfp8_op(monkeypatch):
     assert selected == ["dsv41_selected_attention_rope_mxfp8"]
     tolerance = dsv41_generator.VALIDATION_TOLERANCES["selected_attention_mxfp8"]
     assert tolerance == {"atol": 0.004, "rtol": 0.075}
+
+
+def test_dsv41_dense_prefill_out_group32_with_the_served_op_selects_its_mxfp8_form(
+    monkeypatch,
+) -> None:
+    """out_group32 with qo_rope "op": the case times main's served prefill op
+    in its MXFP8 form (dsv41_selected_prefill_attention_rope_mxfp8, the FP8
+    kernel's group-32 epilogue: the MXFP8 wo_a's input at prompt rows),
+    beside its BF16 twin (the same case without out_group32, the served op);
+    it has no correctness reference (the GPU tests check it bit for bit)."""
+    selected = []
+
+    class Stop(Exception):
+        pass
+
+    def select(request, platform, op, *args, **kwargs):
+        selected.append(op)
+        if len(selected) == 2:
+            raise Stop
+        return SimpleNamespace(name=op), None
+
+    monkeypatch.setattr(dsv41_generator, "_select", select)
+    parameters = {
+        "requests": "24832:8192",
+        "compress_ratio": 2,
+        "kv_dtype": "fp8",
+        "qo_rope": "op",
+    }
+    for group32, op in (
+        (True, "dsv41_selected_prefill_attention_rope_mxfp8"),
+        (False, "dsv41_selected_prefill_attention_rope"),
+    ):
+        selected.clear()
+        request = _request(
+            "dsv41_dense_prefill",
+            {**parameters, **({"out_group32": True} if group32 else {})},
+        )
+        with pytest.raises(Stop):
+            dsv41_generator.prepare_dsv41_dense_prefill(request, None)
+        assert selected == ["dsv41_dense_prefill", op]
+    request = _request(
+        "dsv41_dense_prefill",
+        {**parameters, "out_group32": True, "validation": {"runs": 1}},
+    )
+    with pytest.raises(BenchmarkCaseError, match="no correctness reference"):
+        dsv41_generator.prepare_dsv41_dense_prefill(request, None)

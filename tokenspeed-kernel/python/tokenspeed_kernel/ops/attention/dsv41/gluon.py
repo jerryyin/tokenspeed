@@ -279,12 +279,15 @@ if current_platform().is_amd:
         positions,
         cos_sin_cache,
         query_cos_sin,
+        out=None,
     ):
         # The kernel quantizes the rotated output in its epilogue: main's
         # kernel over the V4.1 rows, the eight-wave kernel over E4M3 rows
         # (512-byte rows) where a row runs in one split. Other E4M3 launches
         # have no epilogue: None (nothing has run), so the caller keeps the
         # BF16 output rather than quantizing it in a launch of its own.
+        # ``out``: the caller's codes and scales (a mixed round's decode rows
+        # of its whole destination), which the launcher checks.
         if (
             swa_cache.ndim == 3
             and swa_cache.shape[2] == 512
@@ -296,12 +299,15 @@ if current_platform().is_amd:
             )
         ):
             return None
-        codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
-        scales = torch.empty(
-            (q.shape[0], q.shape[1] * q.shape[2] // 32),
-            dtype=torch.uint8,
-            device=q.device,
-        )
+        if out is not None:
+            codes, scales = out
+        else:
+            codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
+            scales = torch.empty(
+                (q.shape[0], q.shape[1] * q.shape[2] // 32),
+                dtype=torch.uint8,
+                device=q.device,
+            )
         _dsv41_selected_gfx950(
             q,
             swa_cache,
@@ -482,6 +488,74 @@ if current_platform().is_amd:
             positions.contiguous(),
             query_cos_sin,
             out_cos_sin,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsv41_selected_prefill_attention_rope_mxfp8",
+        name="gluon_dsv41_selected_prefill_attention_rope_mxfp8_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_selected_prefill_attention_rope_mxfp8_gfx950(
+        q: torch.Tensor,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+        prefill_kv: torch.Tensor,
+        prefill_indices: torch.Tensor,
+        positions: torch.Tensor,
+        query_cos_sin: torch.Tensor,
+        out_cos_sin: torch.Tensor,
+        out: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The E4M3 workspace's FP8 prefill kernel with both RoPEs and its
+        group-32 epilogue (``out_group32``): the attention writes the MXFP8
+        wo_a's input at prompt rows, with no quantize launch after it. None,
+        nothing run, over a BF16 workspace or without both RoPE tables (the
+        caller keeps its BF16 path)."""
+        if (
+            prefill_kv.dtype != torch.float8_e4m3fn
+            or query_cos_sin is None
+            or out_cos_sin is None
+            or q.dtype != torch.bfloat16
+            or q.ndim != 3
+            or q.shape[-1] != 512
+            or q.shape[1] % 64
+        ):
+            return None
+        if out is None:
+            out = (
+                torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device),
+                torch.empty(
+                    (q.shape[0], q.shape[1] * 16), dtype=torch.uint8, device=q.device
+                ),
+            )
+        # The kernel rotates the output back by the query table's inverse,
+        # which out_cos_sin must be (as for selected_prefill_attention_rope).
+        return _dsv41_dense_prefill_fp8_gfx950(
+            q,
+            prefill_kv,
+            prefill_indices.contiguous(),
+            torch.full(
+                (q.shape[0],),
+                prefill_indices.shape[-1],
+                dtype=torch.int32,
+                device=q.device,
+            ),
+            attn_sink[: q.shape[1]].contiguous(),
+            softmax_scale,
+            None,
+            positions=positions,
+            cos_sin=query_cos_sin,
+            rotate_query=True,
+            rotate_output=True,
+            out_group32=out,
         )
 
     @register_kernel(

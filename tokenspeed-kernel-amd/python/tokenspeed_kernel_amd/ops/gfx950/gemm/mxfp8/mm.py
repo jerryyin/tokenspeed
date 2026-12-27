@@ -570,6 +570,14 @@ def gluon_mm_mxfp8_gfx950(
     # False: the 256x256 tile stores through the [WARPS_M, WARPS_N] layout
     # (QUADRANT_STORE, below).
     QUADRANT_STORE_ALLOWED: gl.constexpr = True,
+    # Grouped GEMM (DeepSeek V4.1's wo_a at prompt rows): N is groups of
+    # GROUP_N columns and the columns of group g read A and its scales
+    # g * stride_ag / stride_asg elements past the bases; 0 is the plain GEMM
+    # (the DEP8 C=1024 campaign's 4fa7d334 hunk). Every N tile lies in one
+    # group (the launcher checks GROUP_N % BLOCK_N == 0 and N % GROUP_N == 0).
+    GROUP_N: gl.constexpr = 0,
+    stride_ag=0,
+    stride_asg=0,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
@@ -870,6 +878,11 @@ def gluon_mm_mxfp8_gfx950(
         n_start = gl.minimum(pid_n * BLOCK_N, N - BLOCK_N)
     m_rem = M - m_start
     n_rem = N - n_start
+    if GROUP_N > 0:
+        gl.static_assert(GROUP_N % BLOCK_N == 0 and not FP32_SCALES)
+        group = n_start // GROUP_N
+        a_ptr += group * stride_ag
+        a_scales_ptr += group * stride_asg
     # Each split walks a contiguous run of K-tile pairs.
     k_pairs = gl.cdiv(K, 2 * BLOCK_K)
     pair_lo = split * k_pairs // SPLITS
@@ -3193,6 +3206,9 @@ def _launch_pipeline_fp32_or_native(
     channel_scales: bool,
     shuffled_b_scales: bool,
     launch_options: dict[str, bool] = _MAIN_LARGE_TILE_OPTIONS,
+    group_n: int = 0,
+    stride_ag: int = 0,
+    stride_asg: int = 0,
 ):
     # Four-wave launches: FP32-scale 64x64 tiles and UE8M0 tiles with a 64 side.
     warps_m, warps_n = (2, 2) if waves == 4 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -3246,6 +3262,12 @@ def _launch_pipeline_fp32_or_native(
         CHANNEL_SCALES=channel_scales,
         SHUFFLED_B_SCALES=shuffled_b_scales,
         **launch_options,
+        # Passed only for a grouped launch, so the plain GEMM's binaries stay.
+        **(
+            {"GROUP_N": group_n, "stride_ag": stride_ag, "stride_asg": stride_asg}
+            if group_n
+            else {}
+        ),
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -3604,8 +3626,136 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     )
 
 
+def supports_gluon_grouped_mm_mxfp8_large_gfx950(
+    m: int, groups: int, n: int, k: int
+) -> bool:
+    """Whether ``launch_gluon_grouped_mm_mxfp8_large_gfx950`` covers ``m``
+    rows of ``groups`` x ``[n, k]`` weights: whole 256-column tiles in a
+    group, K in whole K-tile pairs, 32-bit buffer offsets."""
+    return (
+        m >= 1
+        and groups >= 1
+        and n % MXFP8_BLOCK_N == 0
+        and k % MXFP8_K_UNROLL == 0
+        and m * groups * k < 2**31
+        and groups * n * k < 2**31
+    )
+
+
+def launch_gluon_grouped_mm_mxfp8_large_gfx950(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Grouped E4M3 GEMM ``out[m, g, :] = x[m, g, :] @ W[g]^T`` on the 256 x
+    256 eight-wave tile, BF16 output: DeepSeek V4.1's wo_a at prompt rows on
+    a canonical (not preshuffled) E4M3 weight. One launch covers every group:
+    the stacked weight ``[G * N, K]`` is one ``G * N``-column GEMM whose N
+    tiles read A and its scales at their group's offset (``GROUP_N``).
+
+    Args:
+        x: E4M3 ``[M, G, K]`` codes, unit inner stride, 16-byte-aligned token
+            and group strides (the attention's group-32 output viewed by
+            group).
+        x_scales: uint8 UE8M0 ``[M, G * K / 32]`` with unit inner stride and
+            dword-aligned rows.
+        weight: Contiguous canonical E4M3 ``[G * N, K]``.
+        weight_scales: Contiguous uint8 UE8M0 ``[G * N, K / 32]``.
+        out: Optional contiguous BF16 ``[M, G * N]``.
+
+    Returns:
+        BF16 ``[M, G * N]`` (``out`` when given).
+    """
+    if x.ndim != 3 or x.dtype != torch.float8_e4m3fn:
+        raise ValueError("grouped MXFP8 GEMM takes E4M3 x [M, G, K]")
+    m, groups, k = x.shape
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or weight.shape[1] != k
+        or weight.shape[0] % groups
+    ):
+        raise ValueError("grouped MXFP8 weight must be contiguous E4M3 [G * N, K]")
+    n = weight.shape[0] // groups
+    if not supports_gluon_grouped_mm_mxfp8_large_gfx950(m, groups, n, k):
+        raise ValueError(
+            f"grouped large-tile GEMM does not cover {m} x {groups} x [{n}, {k}]"
+        )
+    if x.stride(2) != 1 or x.stride(0) % 16 or x.stride(1) % 16 or x.data_ptr() % 16:
+        raise ValueError(
+            "grouped MXFP8 x needs a unit inner stride and 16-byte-aligned "
+            "token and group strides"
+        )
+    if (
+        x_scales.dtype != torch.uint8
+        or tuple(x_scales.shape) != (m, groups * k // MXFP8_SCALE_GROUP)
+        or x_scales.stride(1) != 1
+    ):
+        raise ValueError("grouped MXFP8 x_scales must be uint8 [M, G * K / 32]")
+    if (
+        weight_scales.dtype != torch.uint8
+        or tuple(weight_scales.shape) != (groups * n, k // MXFP8_SCALE_GROUP)
+        or not weight_scales.is_contiguous()
+    ):
+        raise ValueError(
+            "grouped MXFP8 weight_scales must be contiguous uint8 [G * N, K / 32]"
+        )
+    if out is None:
+        out = torch.empty((m, groups * n), dtype=torch.bfloat16, device=x.device)
+    elif (
+        out.dtype != torch.bfloat16
+        or out.numel() != m * groups * n
+        or not out.is_contiguous()
+    ):
+        raise ValueError("grouped MXFP8 out must be contiguous BF16 [M, G * N]")
+    a = x[:, 0, :]
+    a_scales = x_scales.view(m, groups, k // MXFP8_SCALE_GROUP)[:, 0, :]
+    c = out.view(m, groups * n)
+    block_m, block_n = MXFP8_BLOCK_M, MXFP8_BLOCK_N
+    async_scales = (
+        all(
+            scale.stride(1) == 1
+            and scale.stride(0) % 4 == 0
+            and scale.data_ptr() % 4 == 0
+            for scale in (a_scales, weight_scales)
+        )
+        and (k // MXFP8_SCALE_GROUP) % 4 == 0
+    )
+    _launch_pipeline_fp32_or_native(
+        a,
+        weight,
+        a_scales,
+        weight_scales,
+        c,
+        m,
+        groups * n,
+        k,
+        block_m,
+        block_n,
+        triton.cdiv(m, block_m) * triton.cdiv(groups * n, block_n),
+        1,
+        MXFP8_SCALES_ASYNC if async_scales else MXFP8_SCALES_DIRECT,
+        True,
+        False,
+        MXFP8_NUM_WARPS,
+        MXFP8_WAVES_PER_EU,
+        channel_scales=False,
+        shuffled_b_scales=False,
+        launch_options=_large_tile_launch_options(m, groups * n, k),
+        group_n=n,
+        stride_ag=x.stride(1),
+        stride_asg=k // MXFP8_SCALE_GROUP,
+    )
+    return out
+
+
 __all__ = [
     "FP8_CHANNEL_MIN_M",
+    "launch_gluon_grouped_mm_mxfp8_large_gfx950",
+    "supports_gluon_grouped_mm_mxfp8_large_gfx950",
     "shuffle_mxfp8_weight_scales",
     "supports_shuffled_mxfp8_weight_scales",
     "is_fp32_blockscale_decode_problem",

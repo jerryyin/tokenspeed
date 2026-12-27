@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "suite_id": "amd-gfx950-dsv41-dep8-d1r-wo-a-prompt",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024 wo-a-prompt: the MXFP8 wo_a at prompt rows (candidate D1r, r2-d1r; WO_A_MXFP8_PROMPT_REGIONS, its switch TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT) against the served BF16 pair, eager: the quantizing grouped MXFP8 GEMM (its prompt tile and the tile sweep) and the large tile with wo_b's quantize beside main's BF16 grouped bmm and wo_b's input quantize, and the FP8 prefill op's group-32 epilogue beside its BF16 rows at the prompt-carrying rank's windows. Written by dep8_served_cases.py.",
+  "environment": {
+    "vendor": "amd",
+    "arch": "9.5"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "cases": [],
+  "case_files": [
+    "gfx950/dsv41_flash/dep8_d1r_wo_a_prompt.json"
+  ]
+}

@@ -41,6 +41,12 @@ before storing it, each with ``rope_inplace``'s arithmetic
 (``rope_tail_rotate``). The position loads with the row's length and the
 table row right after q's loads, so both overlap loads the program makes
 anyway; the epilogue reloads the row (an L2 hit) before the last wait.
+
+With ``out_group32`` (opt-in: the MXFP8 wo_a's input at prompt rows,
+``WO_A_MXFP8_PROMPT_REGIONS``) the epilogue stores those BF16 rows as
+group-32 E4M3 codes and UE8M0 bytes (``group32_store.store_group32_e4m3``), bit for
+bit what ``quantize_fp8`` (token groups of 32, UE8M0) writes for them, in
+place of the BF16 store: no separate quantize launch follows the attention.
 """
 
 from __future__ import annotations
@@ -50,6 +56,10 @@ import math
 import torch
 from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.group32_store import (
+    group32_output,
+    store_group32_e4m3,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
     rope_tail_cos_sin,
     rope_tail_rotate,
@@ -339,14 +349,17 @@ def _fp8_prefill_launch_metadata(grid, kernel, args):
     tokens = args["num_queries"]
     heads = args["BLOCK_H"] * args["HEAD_BLOCKS"]
     width = args["width"]
+    # BF16 out, or (OUT_GROUP32) its E4M3 codes and one byte a 32-dim group.
+    out_bytes = tokens * heads * (512 + 16 if args.get("OUT_GROUP32") else 512 * 2)
     return {
         "name": kernel.name,
         # QK^T and PV over every selected slot, both as FP8 dots.
         "flops8": 4 * tokens * heads * width * 512,
         # Each program gathers its token's selected E4M3 rows (and indices)
-        # once for its 64 heads, and reads BF16 q and writes BF16 out once.
+        # once for its 64 heads, and reads BF16 q and writes out once.
         "bytes": tokens * args["HEAD_BLOCKS"] * width * (512 + 4)
-        + 2 * tokens * heads * 512 * 2,
+        + tokens * heads * 512 * 2
+        + out_bytes,
     }
 
 
@@ -358,7 +371,7 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     q_ptr,  # [C, H, 512] bf16
     kv_ptr,  # [rows, 512] e4m3 codes (uint8 view)
     zero_row,  # 512 zero bytes, read only under KV_INT64 (holes)
-    out_ptr,  # [C, H, 512] bf16
+    out_ptr,  # [C, H, 512] bf16 (OUT_GROUP32: e4m3 codes)
     idx_ptr,  # [C, width] int32 workspace rows, -1 holes
     lens_ptr,  # [C] int32 active widths
     sink_ptr,  # [H] f32
@@ -382,6 +395,11 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     NUM_XCDS: gl.constexpr,
     Q_ROPE: gl.constexpr = 0,
     O_ROPE: gl.constexpr = 0,
+    # OUT_GROUP32: out_ptr takes E4M3 codes and out_scales_ptr [C, H * 16]
+    # (OS_STRIDE0 a row) one UE8M0 byte a 32-dim group of the BF16 output.
+    out_scales_ptr=None,
+    OS_STRIDE0: gl.constexpr = 0,
+    OUT_GROUP32: gl.constexpr = False,
 ):
     cfg = _Config(BLOCK_H, gl.num_warps(), LAZY_LOG2, KV_INT64)
     BLOCK_M: gl.constexpr = cfg.BLOCK_M
@@ -465,14 +483,34 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     if O_ROPE > 0:
         # In the PV layout, whose threads hold column pairs.
         o = rope_tail_rotate(o, o_cos, o_sin, 0, O_ROPE, INVERSE=True)
-    o = gl.convert_layout(o, cfg.WIDE_L)
-    ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.WIDE_L))
-    co = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.WIDE_L))
-    gl.amd.cdna4.buffer_store(
-        o,
-        out_ptr + row.to(gl.int64) * out_stride0 + h0 * out_stride1,
-        ho[:, None] * out_stride1 + co[None, :],
-    )
+    if OUT_GROUP32:
+        # Sixteen dims a lane, two lanes a 32-dim group: half the cross-lane
+        # steps of the group maximum of the BF16 store's eight dims a lane
+        # (r3-woa-fuse's 60722029: 2,700.74 against 2,755.35 us a layer at
+        # 32,768 rows, the BF16 store 2,687.59).
+        group32_l: gl.constexpr = gl.BlockedLayout(
+            [1, 16], [2, 32], [cfg.NUM_WARPS, 1], [1, 0]
+        )
+        store_group32_e4m3(
+            gl.convert_layout(o, group32_l),
+            out_ptr + row.to(gl.int64) * out_stride0,
+            out_scales_ptr + row.to(gl.int64) * OS_STRIDE0,
+            h0,
+            h0 + BLOCK_M,
+            out_stride1,
+            BLOCK_M,
+            D,
+            0,
+        )
+    else:
+        o = gl.convert_layout(o, cfg.WIDE_L)
+        ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.WIDE_L))
+        co = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.WIDE_L))
+        gl.amd.cdna4.buffer_store(
+            o,
+            out_ptr + row.to(gl.int64) * out_stride0 + h0 * out_stride1,
+            ho[:, None] * out_stride1 + co[None, :],
+        )
 
 
 def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
@@ -487,7 +525,8 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
     cos_sin: torch.Tensor | None = None,
     rotate_query: bool = False,
     rotate_output: bool = False,
-) -> torch.Tensor:
+    out_group32: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Selected prefill attention of BF16 q over an E4M3 dense workspace.
 
     Args:
@@ -508,10 +547,16 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
         rotate_output: Return the output as ``rope_inplace(out, positions,
             inverse)`` would leave it, ``inverse`` being ``cos_sin`` with its
             sines negated.
+        out_group32: Optional contiguous E4M3 codes ``[tokens, heads * 512]``
+            (or ``[tokens, heads, 512]``) and uint8 UE8M0 bytes ``[tokens,
+            heads * 16]``, with ``out`` None: the epilogue stores the output
+            there as ``quantize_fp8`` (token groups of 32, UE8M0) of the BF16
+            rows would, bit for bit, in place of the BF16 store (a row slice
+            of a larger destination gets exactly its rows).
 
     Returns:
         The BF16 ``[tokens, heads, 512]`` attention output (``out`` when
-        given).
+        given), or ``out_group32``.
     """
     if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[-1] != 512:
         raise ValueError(
@@ -538,13 +583,21 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
     kv_rows = kv.reshape(-1, 512)
     if not kv_rows.is_contiguous():
         raise ValueError("kv rows must be contiguous")
-    output = torch.empty_like(q) if out is None else out
+    out_scales = None
+    if out_group32 is not None:
+        if out is not None:
+            raise ValueError("out and out_group32 are exclusive")
+        output, out_scales = group32_output(out_group32, tokens, heads)
+        if output.device != q.device:
+            raise ValueError("out_group32 must be on q's device")
+    else:
+        output = torch.empty_like(q) if out is None else out
     if out is not None and (
         out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous BF16 tensor shaped like q")
     if tokens == 0:
-        return output
+        return output if out_group32 is None else out_group32
     sink = attn_sink.reshape(-1)[:heads].to(torch.float32).contiguous()
     rope = rotate_query or rotate_output
     if rope and (cos_sin is None or positions is None):
@@ -604,9 +657,20 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
         NUM_XCDS=xcds,
         Q_ROPE=rope_dim if rotate_query else 0,
         O_ROPE=rope_dim if rotate_output else 0,
+        # Passed only with a group-32 destination, so the BF16 launch keeps
+        # its compiled kernel.
+        **(
+            {
+                "out_scales_ptr": out_scales,
+                "OS_STRIDE0": out_scales.stride(0),
+                "OUT_GROUP32": True,
+            }
+            if out_scales is not None
+            else {}
+        ),
         num_warps=4,
         waves_per_eu=2,
         llvm_fn_attrs="amdgpu-agpr-alloc=0",
         enable_fp_fusion=True,
     )
-    return output
+    return output if out_group32 is None else out_group32

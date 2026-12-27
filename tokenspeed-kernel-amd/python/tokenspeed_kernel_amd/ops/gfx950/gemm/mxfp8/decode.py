@@ -2431,10 +2431,73 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
     return codes, scales
 
 
+# Prompt rows (above MAX_M) of the grouped quantizing GEMM: DeepSeek V4.1's
+# wo_a at attention TP 1 (eight 1024 x 4096 groups) where the prefill
+# attention writes its MXFP8 input (WO_A_MXFP8_PROMPT_REGIONS). The same
+# kernel on the same preshuffled weight (the E4M3 copy the decode rows read;
+# vLLM's AITER batched_gemm_a8w8_mxscale_bpreshuffle also reads a preshuffled
+# weight above 1,024 rows) with its group-32 epilogue, so wo_b's input needs
+# no quantize launch either. One tile for every prompt row count: the 1,024
+# bucket's (amd_kernels' 769-1,024 window), M a runtime argument, one binary.
+# Not yet timed at prompt rows; the screen's tile sweep (the generator's
+# decode_config) replaces it where a candidate is faster.
+_GROUPED_QUANT_PROMPT_CONFIGS: dict[tuple[int, int, int], _Config] = {
+    (8, 1024, 4096): (128, 256, 128, 1, 4, 3, 1, 8),
+}
+
+
+def _choose_grouped_quant_prompt_config(
+    M: int, G: int, N: int, K: int
+) -> _Config | None:
+    """The grouped quantizing GEMM's config at any row count: the decode
+    table's up to ``MAX_M`` rows, above it ``_GROUPED_QUANT_PROMPT_CONFIGS``'
+    while the launcher's 32-bit activation offsets hold."""
+    if M <= MAX_M:
+        return _choose_grouped_quant_config(M, G, N, K)
+    if (M - 1) * G * K + K >= 2**31:
+        return None
+    return _GROUPED_QUANT_PROMPT_CONFIGS.get((G, N, K))
+
+
+def supports_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
+    m: int, g: int, n: int, k: int
+) -> bool:
+    """Whether ``launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950`` covers
+    ``[m, g, k] x [g, n, k]`` (any row count of a shape with prompt tiles)."""
+    return _choose_grouped_quant_prompt_config(m, g, n, k) is not None
+
+
+def launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
+    A: torch.Tensor,
+    A_scales: torch.Tensor,
+    B_preshuffled: torch.Tensor,
+    B_scales: torch.Tensor,
+    counters: torch.Tensor,
+    config: _Config | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950`` at prompt rows:
+    the same arguments and outputs, with the prompt tile above ``MAX_M`` rows
+    (``_choose_grouped_quant_prompt_config``) and the decode table's at or
+    below it. ``config`` overrides the choice (sweeps)."""
+    if config is None:
+        M, G, K = A.shape
+        N = B_preshuffled.shape[0] // max(1, G)
+        config = _choose_grouped_quant_prompt_config(M, G, N, K)
+        if config is None:
+            raise ValueError(
+                f"grouped MXFP8 GEMM has no prompt config for M={M} G={G} N={N} K={K}"
+            )
+    return launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+        A, A_scales, B_preshuffled, B_scales, counters, config
+    )
+
+
 __all__ = [
     "gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950",
     "launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
+    "launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950",
     "supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
+    "supports_gluon_grouped_mm_mxfp8_prompt_quant_gfx950",
     "preshuffle_mxfp8_decode_weight",
     "supports_preshuffled_mxfp8_decode_gfx950",
     "gluon_mm_mxfp8_decode_num_counters_gfx950",

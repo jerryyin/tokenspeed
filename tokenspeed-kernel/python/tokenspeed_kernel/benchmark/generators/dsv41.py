@@ -1144,9 +1144,12 @@ def _prefill_requests_case(
         request.parameters,
         "selected_attention_fp8" if kv_dtype == "fp8" else "selected_attention",
     )
-    if not isinstance(out_group32, bool) or (out_group32 and qo_rope != "fused"):
+    if not isinstance(out_group32, bool) or (
+        out_group32 and qo_rope not in ("fused", "op")
+    ):
         raise _invalid(
-            "DSV4.1 out_group32 must be a boolean, true only with qo_rope 'fused'"
+            "DSV4.1 out_group32 must be a boolean, true only with qo_rope "
+            "'fused' or 'op'"
         )
     width = config.swa_window + (config.index_topk if ratio else 0)
     spec, _ = _select(
@@ -1177,11 +1180,17 @@ def _prefill_requests_case(
     elif qo_rope in ("op", "op_mixed"):
         # The op main's prefill calls each batch: a registered kernel that
         # rotates in its prologue and epilogue where one serves the shape,
-        # else rope_inplace, selected_attention, rope_inplace.
+        # else rope_inplace, selected_attention, rope_inplace. With
+        # out_group32 its MXFP8 form (the MXFP8 wo_a at prompt rows,
+        # WO_A_MXFP8_PROMPT_REGIONS): the FP8 kernel's group-32 epilogue.
         spec, _ = _select(
             request,
             platform,
-            "dsv41_selected_prefill_attention_rope",
+            (
+                "dsv41_selected_prefill_attention_rope_mxfp8"
+                if out_group32
+                else "dsv41_selected_prefill_attention_rope"
+            ),
             {"x": torch.bfloat16},
             {},
         )
@@ -1249,6 +1258,24 @@ def _prefill_requests_case(
                     tokens, kv, indices, positions,
                     query_cos_sin if qo_rope == "op" else None, out_cos_sin,
                 )  # fmt: skip
+
+            if out_group32:
+                # The MXFP8 wo_a's input in place of the BF16 rows, into one
+                # destination (the backend's).
+                group32 = (
+                    torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device),
+                    torch.empty(
+                        (tokens, q.shape[1] * _HEAD_DIM // 32),
+                        dtype=torch.uint8,
+                        device=q.device,
+                    ),
+                )
+
+                def attend() -> object:
+                    return dsv41.selected_prefill_attention_rope_mxfp8(
+                        q, attn_sink, config.softmax_scale, kv, indices,
+                        positions, query_cos_sin, out_cos_sin, group32,
+                    )  # fmt: skip
 
         elif out_group32:
             # The FP8 wo_a's input (the DEP8 final build's eight-group wo_a,

@@ -2139,11 +2139,27 @@ def prepare_grouped_mxfp8_projection_fp8(
     dequantized codes against the FP32 projection of the dequantized
     operands and the scales against that projection's own group-32 UE8M0
     quantization (test_gluon_mxfp8_decode_gfx950.py's grouped reference).
+
+    The same generator times the MXFP8 wo_a at prompt rows
+    (WO_A_MXFP8_PROMPT_REGIONS) by the request's mode:
+    ``grouped_mxfp8_prompt_projection_fp8`` calls
+    ``grouped_mxfp8_prompt_projection_quantize_fp8`` (the quantizing decode
+    kernel at any row count; ``decode_config`` then forces the prompt tile,
+    ``decode._GROUPED_QUANT_PROMPT_CONFIGS``, above 1,024 rows), and
+    ``grouped_mxfp8_projection_bf16`` calls the large tile on the canonical
+    weight (``prepare_grouped_mxfp8_projection(..., preshuffle=False)``) and
+    then wo_b's group-32 quantize of its BF16 output, as the model runs it
+    (the timed call returns the same codes and scales).
     """
 
     _reject_unknown_parameters(
         request, {"groups", "M", "N", "K", "validation", "decode_config"}
     )
+    path = {
+        "grouped_mxfp8_projection_fp8": "decode",
+        "grouped_mxfp8_prompt_projection_fp8": "prompt",
+        "grouped_mxfp8_projection_bf16": "large_tile",
+    }.get(request.mode, "decode")
     groups = _positive_int(request.parameters.get("groups"), "groups")
     M = _positive_int(request.parameters.get("M"), "M")
     N = _positive_int(request.parameters.get("N"), "N")
@@ -2159,7 +2175,12 @@ def prepare_grouped_mxfp8_projection_fp8(
         forced = _parse_int_list(
             request.parameters["decode_config"], "decode_config", 8
         )
-        if M > 1024:
+        if path == "large_tile":
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "decode_config does not apply to the large tile",
+            )
+        if M > 1024 and path != "prompt":
             raise BenchmarkCaseError(
                 BenchmarkStatus.INVALID_CASE,
                 "decode_config covers at most 1,024 rows",
@@ -2207,7 +2228,9 @@ def prepare_grouped_mxfp8_projection_fp8(
         block_scales = torch.exp2(blocks.float()).repeat_interleave(32, 0)
         block_scales = block_scales[: groups * N].repeat_interleave(32, 1)
         weight = (values.to(_MXFP8_DTYPE).float() * block_scales).bfloat16()
-        prepared = gemm_ops.prepare_grouped_mxfp8_projection(weight.view(groups, N, K))
+        prepared = gemm_ops.prepare_grouped_mxfp8_projection(
+            weight.view(groups, N, K), preshuffle=path != "large_tile"
+        )
         if prepared is None:
             raise BenchmarkCaseError(
                 BenchmarkStatus.NOT_APPLICABLE,
@@ -2217,12 +2240,26 @@ def prepare_grouped_mxfp8_projection_fp8(
 
     x, x_scales, _, (weight, weight_scales) = operands(request.seed)
 
+    def project(x, x_scales, weight, weight_scales):
+        if path == "large_tile":
+            # The large tile's BF16 output, then wo_b's group-32 input.
+            return quantize(
+                gemm_ops.grouped_mxfp8_projection_bf16(
+                    x, x_scales, weight, weight_scales
+                )
+            )
+        if path == "prompt":
+            return gemm_ops.grouped_mxfp8_prompt_projection_quantize_fp8(
+                x, x_scales, weight, weight_scales
+            )
+        return gemm_ops.grouped_mxfp8_projection_quantize_fp8(
+            x, x_scales, weight, weight_scales
+        )
+
     def invoke() -> object:
         # The launch reads its tile when called (eagerly and at capture).
         with _grouped_quant_config_alias(groups, N, K, M, forced):
-            return gemm_ops.grouped_mxfp8_projection_quantize_fp8(
-                x, x_scales, weight, weight_scales
-            )
+            return project(x, x_scales, weight, weight_scales)
 
     validation = None
     if validation_config is not None:
@@ -2234,9 +2271,7 @@ def prepare_grouped_mxfp8_projection_fp8(
 
             def candidate() -> tuple[torch.Tensor, torch.Tensor]:
                 with _grouped_quant_config_alias(groups, N, K, M, forced):
-                    codes, scales = gemm_ops.grouped_mxfp8_projection_quantize_fp8(
-                        run_x, run_scales, *prepared
-                    )
+                    codes, scales = project(run_x, run_scales, *prepared)
                 group = torch.exp2(scales.float() - 127).repeat_interleave(32, 1)
                 return codes.float() * group, scales.float()
 
@@ -2275,7 +2310,10 @@ def prepare_grouped_mxfp8_projection_fp8(
             **shape,
             "dtype": "float8_e4m3fn",
             "x_layout": "MGK",
-            "weight_layout": "GNK (preshuffled)",
+            "weight_layout": (
+                "GNK (canonical)" if path == "large_tile" else "GNK (preshuffled)"
+            ),
+            **({"path": path} if path != "decode" else {}),
             "out": "E4M3 [M, groups * N] + UE8M0 [M, groups * N / 32]",
             **({"decode_config": list(forced)} if forced is not None else {}),
             **(
@@ -2301,8 +2339,13 @@ def _grouped_quant_config_alias(
         return
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
 
-    table = decode._GROUPED_QUANT_DECODE_CONFIGS
     key = (groups, N, K)
+    if M > decode.MAX_M:
+        # Prompt rows: the one prompt tile of the shape.
+        with _table_entries([(decode._GROUPED_QUANT_PROMPT_CONFIGS, key, forced)]):
+            yield
+        return
+    table = decode._GROUPED_QUANT_DECODE_CONFIGS
     bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
     with _table_entries([(table, key, {**table.get(key, {}), bucket: forced})]):
         yield

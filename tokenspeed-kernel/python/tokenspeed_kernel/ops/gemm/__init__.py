@@ -104,8 +104,12 @@ __all__ = [
     "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
+    "grouped_mxfp8_projection_bf16",
     "grouped_mxfp8_projection_quantize_fp8",
+    "grouped_mxfp8_prompt_projection_quantize_fp8",
     "has_grouped_mxfp8_projection",
+    "has_grouped_mxfp8_projection_bf16",
+    "has_grouped_mxfp8_prompt_projection",
     "prepare_grouped_mxfp8_projection",
     "warmup_grouped_mxfp8_projection",
     "mm_mxfp8_swiglu_quantize_fp8",
@@ -1853,6 +1857,123 @@ def grouped_mxfp8_projection_quantize_fp8(
     return kernel(x, x_scales, weight, weight_scales)
 
 
+def _grouped_mxfp8_prompt_projection_kernel(
+    rows: int, groups: int, output_dim: int, input_dim: int
+) -> SelectedKernel:
+    return select_kernel(
+        "gemm",
+        "grouped_mxfp8_prompt_projection_fp8",
+        dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype)),
+        traits={"m": rows, "batch": groups, "n": output_dim, "k": input_dim},
+    )
+
+
+def has_grouped_mxfp8_prompt_projection(
+    rows: int, groups: int, output_dim: int, input_dim: int
+) -> bool:
+    """Whether ``grouped_mxfp8_prompt_projection_quantize_fp8`` serves this
+    geometry (prompt rows included; ``has_grouped_mxfp8_projection`` answers
+    for decode rows, whose kernels and warmup this leaves unchanged).
+
+    Args:
+        rows: Token rows of the call.
+        groups: Number of groups.
+        output_dim: Output channels per group.
+        input_dim: Input channels per group.
+    """
+    try:
+        _grouped_mxfp8_prompt_projection_kernel(rows, groups, output_dim, input_dim)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def grouped_mxfp8_prompt_projection_quantize_fp8(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``grouped_mxfp8_projection_quantize_fp8`` at prompt rows: the same
+    operands (the weight from ``prepare_grouped_mxfp8_projection``) and
+    outputs, at any row count ``has_grouped_mxfp8_prompt_projection`` admits.
+
+    Args:
+        x: E4M3 ``[tokens, groups, input_dim]`` codes with unit inner stride.
+        x_scales: uint8 UE8M0 ``[tokens, groups * input_dim / 32]`` scales.
+        weight: E4M3 ``[groups * output_dim, input_dim]`` weight from
+            ``prepare_grouped_mxfp8_projection``.
+        weight_scales: uint8 UE8M0 ``[groups * output_dim, input_dim / 32]``.
+
+    Returns:
+        E4M3 codes ``[tokens, groups * output_dim]`` and uint8 UE8M0 scales
+        ``[tokens, groups * output_dim / 32]`` of the BF16-rounded projection.
+    """
+    groups = x.shape[1]
+    kernel = _grouped_mxfp8_prompt_projection_kernel(
+        x.shape[0], groups, weight.shape[0] // groups, weight.shape[1]
+    )
+    return kernel(x, x_scales, weight, weight_scales)
+
+
+def _grouped_mxfp8_projection_bf16_kernel(
+    rows: int, groups: int, output_dim: int, input_dim: int
+) -> SelectedKernel:
+    return select_kernel(
+        "gemm",
+        "grouped_mxfp8_projection_bf16",
+        dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype)),
+        traits={"m": rows, "batch": groups, "n": output_dim, "k": input_dim},
+    )
+
+
+def has_grouped_mxfp8_projection_bf16(
+    rows: int, groups: int, output_dim: int, input_dim: int
+) -> bool:
+    """Whether ``grouped_mxfp8_projection_bf16`` serves this geometry.
+
+    Args:
+        rows: Token rows of the call.
+        groups: Number of groups.
+        output_dim: Output channels per group.
+        input_dim: Input channels per group.
+    """
+    try:
+        _grouped_mxfp8_projection_bf16_kernel(rows, groups, output_dim, input_dim)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def grouped_mxfp8_projection_bf16(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+) -> torch.Tensor:
+    """A grouped MXFP8 projection on a canonical E4M3 weight, BF16 out.
+
+    The large-tile counterpart of ``grouped_mxfp8_projection_quantize_fp8``
+    (whose weight is preshuffled and whose epilogue quantizes);
+    ``has_grouped_mxfp8_projection_bf16`` tells whether a kernel serves it.
+
+    Args:
+        x: E4M3 ``[tokens, groups, input_dim]`` codes with unit inner stride.
+        x_scales: uint8 UE8M0 ``[tokens, groups * input_dim / 32]`` scales.
+        weight: Canonical E4M3 ``[groups * output_dim, input_dim]`` weight
+            (``prepare_grouped_mxfp8_projection(..., preshuffle=False)``).
+        weight_scales: uint8 UE8M0 ``[groups * output_dim, input_dim / 32]``.
+
+    Returns:
+        BF16 ``[tokens, groups * output_dim]``.
+    """
+    groups = x.shape[1]
+    kernel = _grouped_mxfp8_projection_bf16_kernel(
+        x.shape[0], groups, weight.shape[0] // groups, weight.shape[1]
+    )
+    return kernel(x, x_scales, weight, weight_scales)
+
+
 def warmup_grouped_mxfp8_projection(
     weight: torch.Tensor, weight_scales: torch.Tensor, groups: int, max_tokens: int
 ) -> None:
@@ -1888,7 +2009,7 @@ def warmup_grouped_mxfp8_projection(
 
 
 def prepare_grouped_mxfp8_projection(
-    weight: torch.Tensor,
+    weight: torch.Tensor, preshuffle: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Prepare ``grouped_mxfp8_projection_quantize_fp8``'s weight from BF16 values.
 
@@ -1899,6 +2020,8 @@ def prepare_grouped_mxfp8_projection(
 
     Args:
         weight: BF16 ``[groups, output_dim, input_dim]`` weight; left unchanged.
+        preshuffle: False returns the canonical (row-major) codes, the
+            weight ``grouped_mxfp8_projection_bf16``'s large tile reads.
 
     Returns:
         The kernel's E4M3 ``[groups * output_dim, input_dim]`` weight and its
@@ -1924,8 +2047,9 @@ def prepare_grouped_mxfp8_projection(
     codes = (values / scale).to(torch.float8_e4m3fn)
     if not torch.equal(codes.float() * scale, values):
         return None
+    codes = codes.flatten(-2)
     return (
-        preshuffle_mxfp8_decode_weight(codes.flatten(-2)),
+        preshuffle_mxfp8_decode_weight(codes) if preshuffle else codes.contiguous(),
         biased.to(torch.uint8),
     )
 

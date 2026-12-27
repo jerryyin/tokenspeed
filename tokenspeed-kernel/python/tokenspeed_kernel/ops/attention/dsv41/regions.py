@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """Where DeepSeek V4.1's FP8 attention and its MXFP8 wo_a run by default
-(two region tables).
+(the region tables below).
 
 FP8 attention is E4M3 KV rows at unit scale (``v41_e4m3``: the SWA and
 global rows as 512 E4M3 codes, vLLM's per-tensor FP8 rows), the gfx950
@@ -58,6 +58,26 @@ kernels serve the rows (the attention falls back to its BF16 output, and
 wo_a to main's BF16 path, at rows its epilogue cannot write: split rows);
 ``0``, main everywhere (no E4M3 copy of wo_a is made then, nor where no row
 of the table can run).
+
+``WO_A_MXFP8_PROMPT_REGIONS`` is the same pair at prompt rows (pure prefill
+and mixed rounds, where the query's RoPE is deferred into the attention): the
+FP8 prefill attention over the E4M3 workspace writes wo_a's group-32 MXFP8
+input in its epilogue, a mixed round's decode rows through the eight-wave
+kernel's epilogue. Two GEMMs can then take it, a row naming which: the
+grouped MXFP8 decode kernel with its MXFP8 epilogue at the call's rows on the
+same E4M3 copy of wo_a (``WO_A_MXFP8_PROMPT``: its preshuffled weight, as
+vLLM's AITER ``batched_gemm_a8w8_mxscale_bpreshuffle`` reads its weight above
+1,024 rows, and no quantize for wo_b), or the 256 x 256 large tile with the
+group offset (``WO_A_MXFP8_PROMPT_LARGE``: a canonical E4M3 copy of wo_a, 32
+MiB a layer more, made only where a row names it; BF16 out, then wo_b's own
+quantize as the served path runs it). Its forcing switch ``TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT`` is
+read once where a layer is built: unset, the table decides; ``1``, wherever
+the kernels serve the call with ``WO_A_MXFP8_PROMPT`` outside the rows (a
+mixed round whose decode rows run split keeps main's BF16 path, decided
+before any launch); ``0``, main at prompt rows.
+It is its own switch, not ``TOKENSPEED_DSV41_WO_A_MXFP8``'s, so the decode
+rows' served region and the prompt rows' change are forced apart for tests
+and A/B (an hour judging this one keeps the decode rows as served).
 """
 
 from __future__ import annotations
@@ -76,12 +96,19 @@ __all__ = [
     "MIXED_QUERY_ROPE_SWITCH",
     "WO_A_MXFP8",
     "WO_A_MXFP8_GROUPS",
+    "WO_A_MXFP8_PROMPT",
+    "WO_A_MXFP8_PROMPT_LARGE",
+    "WO_A_MXFP8_PROMPT_REGIONS",
+    "WO_A_MXFP8_PROMPT_SWITCH",
     "WO_A_MXFP8_REGIONS",
     "WO_A_MXFP8_SWITCH",
     "fp8_attention_key",
     "mixed_query_rope_key",
     "wo_a_mxfp8_key",
     "wo_a_mxfp8_may_run",
+    "wo_a_mxfp8_prompt_key",
+    "wo_a_mxfp8_prompt_large_may_run",
+    "wo_a_mxfp8_prompt_may_run",
 ]
 
 # The implementation the rows name: E4M3 KV rows, FP8 decode and prefill.
@@ -267,4 +294,76 @@ def mixed_query_rope_key(
         layout=f"kvp{kvp_size}",
         heads=heads,
         rows=rows,
+    )
+
+
+# woa's phase 2 (candidate D1r of dsv41-mi355-dep8-catch-up-vllm, request
+# r2-d1r): the MXFP8 wo_a at prompt rows. At 32,768 rows TokenSpeed's served
+# wo_a (BF16 grouped bmm + wo_b's input quantize) took 1,771.83 us a layer
+# against vLLM's 1,033.57 (r2-kwin, P2-woa: 29.57 ms a prompt-carrying round
+# over 40 layers). The attention's epilogue writes wo_a's input, so no
+# quantize launch follows the attention at any row (the reason the rebuild's
+# FP8 wo_a port lost, removed as at decode rows).
+WO_A_MXFP8_PROMPT = "mxfp8_wo_a_prompt"
+# The same attention epilogue feeding the large-tile grouped GEMM on a
+# canonical E4M3 copy of wo_a (BF16 out, then wo_b's quantize): the design of
+# r2-woa's phase 2 as written, timed beside WO_A_MXFP8_PROMPT by the screen.
+WO_A_MXFP8_PROMPT_LARGE = "mxfp8_wo_a_prompt_large_tile"
+WO_A_MXFP8_PROMPT_SWITCH = "TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT"
+
+# The rows (the attention call's: a pure prefill's prompt rows, or a mixed
+# round's prompt and decode rows) a single-GPU window times the pair (the
+# prefill attention with the group-32 epilogue + the grouped MXFP8 GEMM)
+# faster than the served pair (the attention's BF16 rows + BF16 bmm + wo_b's
+# quantize); none until that screen, so main runs everywhere by default.
+WO_A_MXFP8_PROMPT_REGIONS = RegionTable(
+    name="dsv41-wo-a-mxfp8-prompt",
+    switch=WO_A_MXFP8_PROMPT_SWITCH,
+    rows=(),
+    forced_impl=WO_A_MXFP8_PROMPT,
+)
+
+
+def wo_a_mxfp8_prompt_key(
+    platform: str, kvp_size: int, heads: int, rows: int
+) -> RegionKey:
+    """``WO_A_MXFP8_PROMPT_REGIONS``' key for one prefill or mixed attention
+    call: the platform tag, the KV-parallel size, the query heads one rank
+    attends and the rows the call launches (prompt and decode rows of a
+    mixed round)."""
+    return RegionKey(
+        platform=platform, model=MODEL, layout=f"kvp{kvp_size}", heads=heads, rows=rows
+    )
+
+
+def wo_a_mxfp8_prompt_may_run(
+    platform: str, kvp_size: int, heads: int, forced: bool | None
+) -> bool:
+    """Whether ``WO_A_MXFP8_PROMPT_REGIONS`` can run the MXFP8 wo_a at some
+    prompt row count of a layer with this key under ``forced`` (its switch as
+    read once): the layer then keeps the E4M3 copy of its wo_a."""
+    if forced is not None:
+        return forced
+    key = wo_a_mxfp8_prompt_key(platform, kvp_size, heads, 0)
+    return any(
+        row.impl in (WO_A_MXFP8_PROMPT, WO_A_MXFP8_PROMPT_LARGE)
+        and row.covers(replace(key, rows=row.rows.lo))
+        for row in WO_A_MXFP8_PROMPT_REGIONS.rows
+    )
+
+
+def wo_a_mxfp8_prompt_large_may_run(
+    platform: str, kvp_size: int, heads: int, forced: bool | None
+) -> bool:
+    """Whether a ``WO_A_MXFP8_PROMPT_REGIONS`` row of this layer's key names
+    the large tile (``WO_A_MXFP8_PROMPT_LARGE``) under ``forced``: the layer
+    then also keeps the canonical E4M3 copy of its wo_a. The switch's ``1``
+    forces ``WO_A_MXFP8_PROMPT`` outside the rows, so only a row makes it."""
+    if forced is False:
+        return False
+    key = wo_a_mxfp8_prompt_key(platform, kvp_size, heads, 0)
+    return any(
+        row.impl == WO_A_MXFP8_PROMPT_LARGE
+        and row.covers(replace(key, rows=row.rows.lo))
+        for row in WO_A_MXFP8_PROMPT_REGIONS.rows
     )

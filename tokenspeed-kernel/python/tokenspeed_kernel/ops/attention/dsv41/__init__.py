@@ -73,8 +73,13 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
 
 VERIFY_LAYOUT_MAX_TOKENS = 4096
+# The UE8M0 byte quantize_fp8 (token groups of 32) writes for an all-zero
+# group: max(0, 1e-4) / 448 rounded up to a power of two, 2 ** -22. Rows a
+# group-32 attention destination leaves empty hold zero codes and this byte.
+GROUP32_ZERO_BYTE = 105
 
 __all__ = [
+    "GROUP32_ZERO_BYTE",
     "VERIFY_LAYOUT_MAX_TOKENS",
     "IndexKeyInput",
     "IndexQueryInput",
@@ -116,6 +121,8 @@ __all__ = [
     "selected_attention_qo_rope",
     "selected_attention_rope_mxfp8",
     "selected_prefill_attention_rope",
+    "selected_prefill_attention_rope_mxfp8",
+    "serves_prefill_attention_rope_mxfp8",
     "new_attention_schedule",
     "index_score",
     "index_topk",
@@ -1079,16 +1086,21 @@ def selected_attention_rope_mxfp8(
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     query_cos_sin: torch.Tensor | None,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``selected_attention_rope`` with group-32 MXFP8 output.
 
-    Arguments follow ``selected_attention_rope``.
+    Arguments follow ``selected_attention_rope``; ``out`` is an optional
+    destination: contiguous E4M3 codes ``[T, H, 512]`` and uint8 scales
+    ``[T, H * 16]`` (a row slice of a larger pair, e.g. a mixed round's
+    decode rows), written instead of new tensors.
 
     Returns:
         E4M3 codes ``[T, H, 512]`` and uint8 UE8M0 scales ``[T, H * 16]`` of
         the BF16 output, as ``quantize_fp8(granularity="token_group",
-        group_size=32, scale_encoding="ue8m0")`` rounds them, or None when no
-        kernel serves the call (nothing has run then).
+        group_size=32, scale_encoding="ue8m0")`` rounds them (``out`` when
+        given), or None when no kernel serves the call (nothing has run then).
     """
     try:
         kernel = select_kernel(
@@ -1117,6 +1129,9 @@ def selected_attention_rope_mxfp8(
         positions,
         cos_sin_cache,
         query_cos_sin,
+        # Only destination callers pass it: a kernel registered before the
+        # destination keeps its arguments.
+        **({} if out is None else {"out": out}),
     )
 
 
@@ -1318,6 +1333,97 @@ def selected_prefill_attention_rope(
     if out_cos_sin is not None:
         rope_inplace(result, positions, out_cos_sin, None)
     return result
+
+
+def _prefill_attention_rope_mxfp8_kernel(q: torch.Tensor):
+    return select_kernel(
+        "attention",
+        "dsv41_selected_prefill_attention_rope_mxfp8",
+        dense_format_signature(("x",), (q.dtype,)),
+        features=None,
+        platform=None,
+        traits={},
+        solution=None,
+        override=None,
+    )
+
+
+def serves_prefill_attention_rope_mxfp8(q: torch.Tensor) -> bool:
+    """Whether ``selected_prefill_attention_rope_mxfp8`` serves a query like
+    ``q`` (BF16 ``[T, H, 512]``) over an E4M3 prefill workspace with both
+    RoPE tables: a kernel is registered for the device and takes its heads.
+    A caller that must not fall back to a separate quantize decides with it
+    before any launch."""
+    if (
+        q.ndim != 3
+        or q.dtype != torch.bfloat16
+        or q.shape[-1] != 512
+        or q.shape[1] < 64
+        or q.shape[1] % 64
+        or not q.is_cuda
+    ):
+        return False
+    try:
+        _prefill_attention_rope_mxfp8_kernel(q)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def selected_prefill_attention_rope_mxfp8(
+    q: torch.Tensor,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    prefill_kv: torch.Tensor,
+    prefill_indices: torch.Tensor,
+    positions: torch.Tensor,
+    query_cos_sin: torch.Tensor,
+    out_cos_sin: torch.Tensor,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``selected_prefill_attention_rope`` with both RoPEs and group-32 MXFP8
+    output: the output projection's MXFP8 wo_a input at prompt rows.
+
+    Args:
+        q: BF16 ``[T, H, 512]`` query, its RoPE tail not yet rotated (left
+            unchanged), H a multiple of 64.
+        attn_sink: Attention sink logits, at least one per query head.
+        softmax_scale: Attention softmax scale factor.
+        prefill_kv: E4M3 ``[rows, 1, 512]`` workspace at unit scale
+            (``supports_e4m3_prefill_workspace``).
+        prefill_indices: Int32 ``[T, selected_width]`` rows into prefill_kv.
+        positions: Integer ``[T]`` token positions into the tables; -1 pads.
+        query_cos_sin: FP32 ``[positions, 64]`` table that rotates q's tail.
+        out_cos_sin: Its inverse (the same cosines, the negated sines), which
+            rotates the output's tail back.
+        out: Optional destination: contiguous E4M3 codes ``[T, H, 512]`` and
+            uint8 scales ``[T, H * 16]`` (a row slice of a larger pair gets
+            exactly its rows).
+
+    Returns:
+        E4M3 codes ``[T, H, 512]`` and uint8 UE8M0 scales ``[T, H * 16]`` of
+        the BF16 output ``selected_prefill_attention_rope`` returns for the
+        same call, as ``quantize_fp8(granularity="token_group",
+        group_size=32, scale_encoding="ue8m0")`` rounds it (``out`` when
+        given), or None when no kernel serves the call (nothing has run then:
+        ``serves_prefill_attention_rope_mxfp8`` tells beforehand). No kernel
+        quantizes a BF16 output after the attention.
+    """
+    try:
+        kernel = _prefill_attention_rope_mxfp8_kernel(q)
+    except NoKernelFoundError:
+        return None
+    return kernel(
+        q,
+        attn_sink,
+        softmax_scale,
+        prefill_kv,
+        prefill_indices,
+        positions,
+        query_cos_sin,
+        out_cos_sin,
+        out,
+    )
 
 
 def index_score(

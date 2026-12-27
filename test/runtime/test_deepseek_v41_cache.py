@@ -8605,3 +8605,345 @@ def test_served_pool_token_capacity_by_cache_format(
     assert layout.lcm_block_bytes == parent_bytes
     assert pool_bytes // parent_bytes == parents
     assert recipe.token_capacity(layout, parents) == capacity
+
+
+# The MXFP8 wo_a at prompt rows (WO_A_MXFP8_PROMPT_REGIONS): forward_v41's
+# prefill and mixed calls with mxfp8_out.
+
+
+def _mixed_mxfp8_kwargs(backend, heads):
+    meta = backend.query_metadata(ForwardMode.MIXED)
+    return dict(
+        layer_id=0,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.MIXED,
+        index_q=None,
+        index_weights=None,
+        attn_sink=torch.zeros(heads),
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        out_rope_cache=torch.full((16, 64), 2.0),
+        key_rows=None,
+        query_rope_cache=torch.ones(16, 64),
+        mxfp8_out=True,
+    )
+
+
+@pytest.mark.parametrize("decode_served", [True, False])
+def test_mixed_mxfp8_output_runs_the_decode_rows_first(monkeypatch, decode_served):
+    """A canonical mixed call with mxfp8_out whose prompt rows the FP8
+    prefill epilogue serves: one codes and scales pair of all rows; the
+    decode rows run first, into their rows of it, through the decode
+    epilogue. Served, the prompt rows' epilogue fills the rest and the pair
+    returns. Declined (split decode rows: nothing quantized), the call is
+    main's BF16 one: the decode rows' BF16 output, then the prompt rows' BF16
+    attention in place, and no child is asked for MXFP8 again."""
+    backend = _mixed_query_rope_backend(monkeypatch, "1")
+    monkeypatch.setattr(backend, "prefill_mxfp8_served", lambda q, **k: True)
+    heads = backend.spec.num_attention_heads
+    children = []
+    forward = backend.forward_v41
+    decoded = torch.full((1, heads, 512), 3.0, dtype=torch.bfloat16)
+
+    def spy(q, swa, **kwargs):
+        mode = kwargs["forward_mode"]
+        if mode.is_mixed():
+            return forward(q, swa, **kwargs)
+        children.append((mode, q.shape[0], kwargs))
+        dest = kwargs.get("mxfp8_dest")
+        if mode.is_decode():
+            return dest if decode_served else decoded
+        if dest is not None:
+            return dest
+        return kwargs["bf16_out"].fill_(1.0)
+
+    monkeypatch.setattr(backend, "forward_v41", spy)
+    kwargs = _mixed_mxfp8_kwargs(backend, heads)
+    q = torch.randn(4, heads, 512, dtype=torch.bfloat16)
+    swa = torch.randn(4, 512, dtype=torch.bfloat16)
+    out = backend.forward_v41(q, swa, **kwargs)
+    assert [(c[0], c[1]) for c in children] == [
+        (ForwardMode.DECODE, 1),
+        (ForwardMode.EXTEND, 3),
+    ]
+    for _, _, child in children:
+        assert child["query_rope_cache"] is kwargs["query_rope_cache"]
+        assert child["out_rope_cache"] is kwargs["out_rope_cache"]
+        assert child["fused_decode_groups"] is None and child["fp8_out"] is None
+    decode_kwargs, extend_kwargs = children[0][2], children[1][2]
+    assert decode_kwargs["mxfp8_out"] is True
+    if decode_served:
+        codes, scales = out
+        assert codes.shape == (4, heads, 512) and codes.dtype == torch.float8_e4m3fn
+        assert scales.shape == (4, heads * 16) and scales.dtype == torch.uint8
+        for dest, rows in (
+            (decode_kwargs["mxfp8_dest"], slice(3, 4)),
+            (extend_kwargs["mxfp8_dest"], slice(0, 3)),
+        ):
+            assert dest[0].data_ptr() == codes[rows].data_ptr()
+            assert dest[1].data_ptr() == scales[rows].data_ptr()
+            assert dest[0].shape == codes[rows].shape
+        assert extend_kwargs["mxfp8_out"] is True
+        assert "bf16_out" not in extend_kwargs
+    else:
+        assert out.dtype == torch.bfloat16 and out.shape == q.shape
+        assert torch.equal(out[3:], decoded)
+        assert (out[:3] == 1.0).all()
+        assert "mxfp8_out" not in extend_kwargs and "mxfp8_dest" not in extend_kwargs
+        assert extend_kwargs["bf16_out"].data_ptr() == out.data_ptr()
+
+
+@pytest.mark.parametrize("served", [False, True])
+def test_mixed_without_mxfp8_keeps_mains_children(monkeypatch, served):
+    """Without mxfp8_out, or where the prompt rows' epilogue cannot serve
+    (prefill_mxfp8_served False), a mixed call runs main's children in
+    main's order (prompt rows first, into the BF16 output in place) and asks
+    no child for MXFP8."""
+    backend = _mixed_query_rope_backend(monkeypatch, "1")
+    monkeypatch.setattr(backend, "prefill_mxfp8_served", lambda q, **k: served)
+    heads = backend.spec.num_attention_heads
+    children = []
+    forward = backend.forward_v41
+
+    def spy(q, swa, **kwargs):
+        if kwargs["forward_mode"].is_mixed():
+            return forward(q, swa, **kwargs)
+        children.append(kwargs)
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(backend, "forward_v41", spy)
+    kwargs = _mixed_mxfp8_kwargs(backend, heads)
+    if served:
+        del kwargs["mxfp8_out"]
+    q = torch.randn(4, heads, 512, dtype=torch.bfloat16)
+    out = backend.forward_v41(q, torch.randn(4, 512, dtype=torch.bfloat16), **kwargs)
+    assert out.dtype == torch.bfloat16 and out.shape == q.shape
+    assert [c["forward_mode"] for c in children] == [
+        ForwardMode.EXTEND,
+        ForwardMode.DECODE,
+    ]
+    assert all("mxfp8_out" not in c and "mxfp8_dest" not in c for c in children)
+
+
+def test_prefill_mxfp8_served_needs_every_condition(monkeypatch):
+    """prefill_mxfp8_served: the E4M3 prefill workspace, both RoPE tables, no
+    query shard, fused output or FP8 destination, KV parallelism 1, no
+    operator query group, and a kernel for q (dsv41's predicate); any one
+    missing keeps main's BF16 path."""
+    backend = _backend("cpu", 2)
+    asked = []
+    monkeypatch.setattr(
+        dsv41,
+        "serves_prefill_attention_rope_mxfp8",
+        lambda q: asked.append(q.shape) or True,
+    )
+    q = torch.zeros(4, 64, 512, dtype=torch.bfloat16)
+    tables = dict(
+        query_rope_cache=torch.ones(16, 64), out_rope_cache=torch.ones(16, 64)
+    )
+    backend._prefill_kv_fp8 = None
+    assert not backend.prefill_mxfp8_served(q, **tables)
+    backend._prefill_kv_fp8 = torch.zeros(8, 512, dtype=torch.float8_e4m3fn)
+    assert backend.prefill_mxfp8_served(q, **tables)
+    assert asked == [q.shape]
+    for change in (
+        {"query_rope_cache": None},
+        {"out_rope_cache": None},
+        {"key_rows": object()},
+        {"fused_decode_groups": 8},
+        {"fp8_out": (q, q)},
+    ):
+        assert not backend.prefill_mxfp8_served(q, **{**tables, **change})
+    monkeypatch.setattr(
+        backend, "spec", replace(backend.spec, attention_query_group=(0, 1))
+    )
+    assert not backend.prefill_mxfp8_served(q, **tables)
+    monkeypatch.setattr(dsv41, "serves_prefill_attention_rope_mxfp8", lambda q: False)
+    monkeypatch.setattr(
+        backend, "spec", replace(backend.spec, attention_query_group=(0,))
+    )
+    assert not backend.prefill_mxfp8_served(q, **tables)
+
+
+def _prefill_mxfp8_backend(monkeypatch=None):
+    """A 64-head gfx950 backend over E4M3 rows with the E4M3 prefill
+    workspace (the FP8 prefill kernel's), as the served DEP8 rank."""
+    recipe = _recipe("cuda")
+    spec = replace(
+        recipe.attn_config.component(DeepseekV41Config),
+        num_attention_heads=64,
+        cache_format="v41_e4m3",
+    )
+    recipe.attn_config = replace(recipe.attn_config, components=(spec,))
+    backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
+    backend.set_cache_pool(_pool(recipe, "cuda"))
+    backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
+    assert backend._prefill_kv_fp8 is not None
+    return backend
+
+
+def _separate_group32(out):
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    codes, scales = quantize_fp8(
+        out.reshape(out.shape[0], -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    return codes.view(torch.uint8), scales.view(torch.uint8)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the E4M3 prefill workspace's kernel is gfx950 only",
+)
+@pytest.mark.parametrize("layer", [0, 20])
+def test_gpu_prefill_mxfp8_output_is_quantize_fp8_of_bf16_output(layer):
+    """A prefill call handed q before its RoPE with both tables and
+    mxfp8_out returns the FP8 prefill epilogue's codes and scales: bit for
+    bit quantize_fp8 (token groups of 32, UE8M0) of the BF16 output the same
+    call returns without it, with the same cache bytes after it."""
+    backend = _prefill_mxfp8_backend()
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [150, 3], [0, 0], [0, 0], _final([150, 3], [0, 0]))
+    torch.manual_seed(13)
+    n = meta.positions.numel()
+    owner = backend.spec.kv_owners[layer]
+    if owner >= 0:
+        backend.write_global(
+            owner,
+            torch.randn(n, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(n, 128, device="cuda", dtype=torch.bfloat16),
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+    q = torch.randn(n, 64, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16)
+    iq = torch.randn(n, 2, 128, device="cuda", dtype=torch.bfloat16)
+    iw = torch.rand(n, 2, device="cuda", dtype=torch.bfloat16)
+    sink = torch.linspace(-2, 2, 64, device="cuda", dtype=torch.float32)
+    inverse = _inverse_rope_table(256, "cuda")
+    forward = torch.cat((inverse[:, :32], -inverse[:, 32:]), dim=1)
+
+    def attend(**extra):
+        return backend.forward_v41(
+            q.clone(),
+            swa,
+            layer_id=layer,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=ForwardMode.EXTEND,
+            index_q=iq if owner >= 0 else None,
+            index_weights=iw if owner >= 0 else None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=None,
+            key_rows=None,
+            query_rope_cache=forward,
+            out_rope_cache=inverse,
+            **extra,
+        )
+
+    before = backend.cache_pool.arena.buffer.clone()
+    bf16 = attend()
+    bf16_cache = backend.cache_pool.arena.buffer.clone()
+    backend.cache_pool.arena.buffer.copy_(before)
+    codes, scales = attend(mxfp8_out=True)
+    want_codes, want_scales = _separate_group32(bf16)
+    assert torch.equal(codes.view(torch.uint8).reshape(n, -1), want_codes)
+    assert torch.equal(scales, want_scales)
+    torch.testing.assert_close(
+        backend.cache_pool.arena.buffer, bf16_cache, rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the E4M3 prefill workspace's kernel is gfx950 only",
+)
+def test_gpu_mixed_mxfp8_with_split_decode_rows_is_mains_bf16(monkeypatch):
+    """A mixed call (N4a's deferred query RoPE) with mxfp8_out whose one
+    decode row runs split: the decode epilogue declines, nothing is
+    quantized, and the call returns main's BF16 output, bit for bit the
+    call without mxfp8_out, with the same cache bytes."""
+    from tokenspeed_kernel.ops.attention.dsv41.regions import MIXED_QUERY_ROPE_SWITCH
+
+    monkeypatch.setenv(MIXED_QUERY_ROPE_SWITCH, "1")
+    backend = _prefill_mxfp8_backend()
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [2, 129], [0, 0], [0, 0], [5, 200])
+    sink = torch.zeros(64, device="cuda", dtype=torch.float32)
+    inverse = _inverse_rope_table(256, "cuda")
+    forward = torch.cat((inverse[:, :32], -inverse[:, 32:]), dim=1)
+
+    def attend(q, swa, meta, mode, **extra):
+        return backend.forward_v41(
+            q.clone(),
+            swa,
+            layer_id=0,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=mode,
+            index_q=None,
+            index_weights=None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=None,
+            key_rows=None,
+            query_rope_cache=forward,
+            out_rope_cache=inverse,
+            **extra,
+        )
+
+    torch.manual_seed(17)
+    attend(
+        torch.randn(131, 64, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(131, 512, device="cuda", dtype=torch.bfloat16),
+        meta,
+        ForwardMode.EXTEND,
+    )
+    q = torch.randn(4, 64, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
+    backend.init_forward_metadata(
+        2,
+        1,
+        torch.tensor([0, 1], device="cuda"),
+        torch.tensor([5, 130], dtype=torch.int32, device="cuda"),
+        ForwardMode.MIXED,
+        block_tables=tables,
+        extend_seq_lens=torch.tensor([3], dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+        extend_prefix_lens=torch.tensor([2], dtype=torch.int32, device="cuda"),
+        extend_prefix_lens_cpu=torch.tensor([2], dtype=torch.int32),
+        extend_replay_lens_cpu=torch.tensor([0], dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.tensor([5], dtype=torch.int32),
+        extend_with_prefix=True,
+        query_shard=None,
+    )
+    mixed_meta = backend.query_metadata(ForwardMode.MIXED)
+    before = backend.cache_pool.arena.buffer.clone()
+    bf16 = attend(q, swa, mixed_meta, ForwardMode.MIXED)
+    bf16_cache = backend.cache_pool.arena.buffer.clone()
+    backend.cache_pool.arena.buffer.copy_(before)
+    out = attend(q, swa, mixed_meta, ForwardMode.MIXED, mxfp8_out=True)
+    assert isinstance(out, torch.Tensor)
+    torch.testing.assert_close(out, bf16, rtol=0, atol=0)
+    torch.testing.assert_close(
+        backend.cache_pool.arena.buffer, bf16_cache, rtol=0, atol=0
+    )

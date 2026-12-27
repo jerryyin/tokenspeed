@@ -402,6 +402,14 @@ def _load_builtin_generators() -> None:
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "grouped_mxfp8_projection_fp8"), prepare_grouped_mxfp8_projection_fp8
     )
+    # The MXFP8 wo_a at prompt rows: the same generator, by the request's mode.
+    _BENCHMARK_GENERATORS.setdefault(
+        ("gemm", "grouped_mxfp8_prompt_projection_fp8"),
+        prepare_grouped_mxfp8_projection_fp8,
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("gemm", "grouped_mxfp8_projection_bf16"), prepare_grouped_mxfp8_projection_fp8
+    )
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "dsv4_linear_fp32"), prepare_dsv4_linear_fp32
     )

@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import tokenspeed_kernel.benchmark.generators.gemm as gemm_generator
 import torch
@@ -1775,6 +1777,87 @@ def test_grouped_mxfp8_projection_selection_matches_operation_api(monkeypatch):
             _grouped_mxfp8_request(), None
         )
     assert captured["operation"] == captured["generator"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "updates", "match"),
+    [
+        (
+            "grouped_mxfp8_projection_bf16",
+            {"M": 32768, "decode_config": [128, 256, 128, 1, 4, 3, 1, 8]},
+            "large tile",
+        ),
+        ("grouped_mxfp8_prompt_projection_fp8", {"extra": 1}, "Unknown"),
+        ("grouped_mxfp8_projection_bf16", {"K": 4100}, "whole 32-wide"),
+    ],
+)
+def test_grouped_mxfp8_prompt_modes_reject_invalid_parameters(mode, updates, match):
+    request = replace(_grouped_mxfp8_request(**updates), mode=mode)
+    with pytest.raises(BenchmarkCaseError, match=match):
+        gemm_generator.prepare_grouped_mxfp8_projection_fp8(request, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "rows", "api"),
+    [
+        (
+            "grouped_mxfp8_prompt_projection_fp8",
+            32768,
+            "has_grouped_mxfp8_prompt_projection",
+        ),
+        ("grouped_mxfp8_projection_bf16", 32768, "has_grouped_mxfp8_projection_bf16"),
+    ],
+)
+def test_grouped_mxfp8_prompt_modes_select_as_their_operations(
+    monkeypatch, mode, rows, api
+):
+    """The MXFP8 wo_a at prompt rows: each mode selects with its operation's
+    mode and traits (a forced prompt tile is admitted above 1,024 rows)."""
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    captured = {}
+
+    def capture_operation(_family, mode, signature, *, traits, **_kwargs):
+        captured["operation"] = (mode, signature, traits)
+        raise RuntimeError("selection captured")
+
+    def capture_generator(request, _platform, signature, traits, _shape):
+        captured["generator"] = (request.mode, signature, traits)
+        raise RuntimeError("selection captured")
+
+    monkeypatch.setattr(gemm_ops, "select_kernel", capture_operation)
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(gemm_generator, "_select_registration", capture_generator)
+    with pytest.raises(RuntimeError, match="selection captured"):
+        getattr(gemm_ops, api)(rows, 8, 1024, 4096)
+    forced = (
+        {"decode_config": [128, 256, 128, 1, 4, 3, 1, 8]} if "prompt" in mode else {}
+    )
+    request = replace(_grouped_mxfp8_request(M=rows, **forced), mode=mode)
+    with pytest.raises(RuntimeError, match="selection captured"):
+        gemm_generator.prepare_grouped_mxfp8_projection_fp8(request, None)
+    assert captured["operation"] == captured["generator"]
+    assert captured["generator"][0] == mode
+
+
+def test_grouped_quant_config_alias_forces_the_prompt_tile_and_restores() -> None:
+    """decode_config above 1,024 rows replaces the shape's one prompt tile
+    (decode._GROUPED_QUANT_PROMPT_CONFIGS) while the block runs; the decode
+    buckets are untouched and the served tile comes back after it."""
+    pytest.importorskip("tokenspeed_kernel_amd")
+    if not current_platform().is_cdna4:
+        pytest.skip("the gfx950 grouped MXFP8 decode table")
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode
+
+    prompt = dict(decode._GROUPED_QUANT_PROMPT_CONFIGS)
+    buckets = {k: dict(v) for k, v in decode._GROUPED_QUANT_DECODE_CONFIGS.items()}
+    forced = (128, 128, 128, 1, 4, 4, 1, 8)
+    with gemm_generator._grouped_quant_config_alias(8, 1024, 4096, 32768, forced):
+        assert decode._choose_grouped_quant_prompt_config(32768, 8, 1024, 4096) == (
+            forced
+        )
+        assert decode._GROUPED_QUANT_DECODE_CONFIGS == buckets
+    assert decode._GROUPED_QUANT_PROMPT_CONFIGS == prompt
 
 
 def test_grouped_quant_config_alias_forces_one_bucket_and_restores() -> None:

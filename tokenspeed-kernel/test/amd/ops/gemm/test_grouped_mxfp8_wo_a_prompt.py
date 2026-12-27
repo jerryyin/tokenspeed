@@ -1,0 +1,311 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""DeepSeek V4.1's eight-group wo_a at prompt rows (WO_A_MXFP8_PROMPT_REGIONS)
+on gfx950: the grouped MXFP8 decode kernel's quantizing launch at any row
+count (``grouped_mxfp8_prompt_projection_fp8``: the decode table to 1,024
+rows, the prompt tile above, on the preshuffled E4M3 copy) and the large-tile
+grouped GEMM on a canonical copy (``grouped_mxfp8_projection_bf16``).
+
+CPU: selection (the decode registration keeps its 1-1,024 rows, so its
+warmup is unchanged) and the kernels compiled for gfx950 without a device.
+GPU: each GEMM against the per-group dequantized FP32 reference at prompt
+rows, and the two against each other.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from tokenspeed_kernel.ops.gemm import (
+    has_grouped_mxfp8_projection,
+    has_grouped_mxfp8_projection_bf16,
+    has_grouped_mxfp8_prompt_projection,
+)
+from tokenspeed_kernel.registry import KernelRegistry
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("the gfx950 grouped MXFP8 registrations", allow_module_level=True)
+
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
+
+WO_A = (1024, 4096)
+# Prompt rows: the decode bucket edge, a P3 chunk (8,192), H1's prompt rounds'
+# busiest rank (28,094-32,400 rows) and the 32,768-token chunk's cap.
+PROMPT_ROWS = (1025, 2048, 8192, 22408, 28094, 31083, 32400, 32768)
+PROMPT_TILE = (128, 256, 128, 1, 4, 3, 1, 8)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_selection():
+    # Selections are cached per call geometry.
+    KernelRegistry.get().clear_cache()
+    yield
+    KernelRegistry.get().clear_cache()
+
+
+@pytest.mark.parametrize("rows", (1, 129, 558, 1024) + PROMPT_ROWS + (65535,))
+def test_prompt_projection_serves_every_row_count(rows) -> None:
+    assert has_grouped_mxfp8_prompt_projection(rows, 8, *WO_A)
+    assert has_grouped_mxfp8_projection_bf16(rows, 8, *WO_A)
+
+
+def test_prompt_rows_stop_at_the_32_bit_offsets_and_eight_groups() -> None:
+    # The quantizing launch: (M - 1) x 8 x 4,096 + 4,096 activation bytes stay
+    # below 2 ** 31 to 65,536 rows; the large tile's M x 8 x 4,096 to 65,535.
+    assert has_grouped_mxfp8_prompt_projection(65536, 8, *WO_A)
+    assert not has_grouped_mxfp8_prompt_projection(65537, 8, *WO_A)
+    assert not has_grouped_mxfp8_projection_bf16(65536, 8, *WO_A)
+    for groups in (2, 4):
+        assert not has_grouped_mxfp8_prompt_projection(4096, groups, *WO_A)
+        assert not has_grouped_mxfp8_projection_bf16(4096, groups, *WO_A)
+    assert not has_grouped_mxfp8_prompt_projection(4096, 8, 1024, 2048)
+
+
+def test_the_decode_registration_keeps_its_rows() -> None:
+    """The decode rows' op (and so its startup warmup, which walks buckets
+    while it serves) still stops at 1,024 rows."""
+    assert has_grouped_mxfp8_projection(1024, 8, *WO_A)
+    for rows in PROMPT_ROWS:
+        assert not has_grouped_mxfp8_projection(rows, 8, *WO_A)
+    for m in range(1, 1100):
+        assert (decode._choose_grouped_quant_config(m, 8, *WO_A) is not None) == (
+            m <= 1024
+        )
+
+
+@pytest.mark.parametrize("rows", range(1, 1025, 7))
+def test_prompt_choice_is_the_decode_table_to_1024_rows(rows) -> None:
+    assert decode._choose_grouped_quant_prompt_config(
+        rows, 8, *WO_A
+    ) == decode._choose_grouped_quant_config(rows, 8, *WO_A)
+
+
+@pytest.mark.parametrize("rows", PROMPT_ROWS)
+def test_prompt_tile_above_1024_rows(rows) -> None:
+    assert decode._choose_grouped_quant_prompt_config(rows, 8, *WO_A) == PROMPT_TILE
+    # No tile for shapes without one (the two TP4 groups stop at 512 rows).
+    assert decode._choose_grouped_quant_prompt_config(rows, 2, *WO_A) is None
+
+
+class _Warmup:
+    """kernel[grid](...) compiles the launch with ``warmup`` (no device: the
+    platform stand-in's Triton driver) and records it."""
+
+    def __init__(self, kernel, launches):
+        self.kernel, self.launches = kernel, launches
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            compiled = self.kernel.warmup(*args, grid=grid, **kwargs)
+            self.launches.append((grid, kwargs, compiled))
+
+        return launch
+
+
+def _amdhsa(asm: str, field: str) -> int:
+    import re
+
+    match = re.search(rf"^\s*{re.escape(field)}\s+(\d+)", asm, re.MULTILINE)
+    assert match, field
+    return int(match.group(1))
+
+
+@pytest.mark.parametrize("rows", (1025, 32768))
+def test_prompt_tile_compiles(monkeypatch, rows) -> None:
+    """CPU (gfx950 stand-in): the quantizing grouped launch at prompt rows,
+    the prompt tile over the preshuffled weight, compiles without spills or
+    scratch, its codes and bytes leaving by buffer stores; one launch covers
+    every group (grid = M tiles x 32 N tiles of 256)."""
+    launches = []
+    monkeypatch.setattr(
+        decode,
+        "gluon_mm_mxfp8_decode_gfx950",
+        _Warmup(decode.gluon_mm_mxfp8_decode_gfx950, launches),
+    )
+    a = torch.zeros((rows, 8, 4096), dtype=torch.float8_e4m3fn)
+    a_scales = torch.zeros((rows, 8 * 128), dtype=torch.uint8)
+    b = torch.zeros((8 * 1024, 4096), dtype=torch.float8_e4m3fn)
+    b_scales = torch.zeros((8 * 1024, 128), dtype=torch.uint8)
+    decode.launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
+        a, a_scales, b, b_scales, torch.zeros(1, dtype=torch.int32)
+    )
+    ((grid, kwargs, compiled),) = launches
+    assert grid == (-(-rows // 128) * 32,)
+    assert kwargs["QUANT"] is True and kwargs["B_PRESHUFFLED"] is True
+    assert kwargs["GROUP_N"] == 1024 and kwargs["BLOCK_M"] == 128
+    asm = compiled.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert "scratch_" not in asm
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+
+
+@pytest.mark.parametrize("rows", (1025, 32768))
+def test_large_tile_grouped_gemm_compiles(monkeypatch, rows) -> None:
+    """CPU (gfx950 stand-in): the 256 x 256 large tile with the group offset
+    (GROUP_N 1,024) compiles at prompt rows over a canonical weight; the
+    plain GEMM's launch passes none of the group arguments."""
+    launches = []
+    monkeypatch.setattr(
+        mm,
+        "gluon_mm_mxfp8_gfx950",
+        _Warmup(mm.gluon_mm_mxfp8_gfx950, launches),
+    )
+    x = torch.zeros((rows, 8, 4096), dtype=torch.float8_e4m3fn)
+    x_scales = torch.zeros((rows, 8 * 128), dtype=torch.uint8)
+    b = torch.zeros((8 * 1024, 4096), dtype=torch.float8_e4m3fn)
+    b_scales = torch.zeros((8 * 1024, 128), dtype=torch.uint8)
+    out = mm.launch_gluon_grouped_mm_mxfp8_large_gfx950(x, x_scales, b, b_scales)
+    assert out.shape == (rows, 8192) and out.dtype == torch.bfloat16
+    ((grid, kwargs, compiled),) = launches
+    assert grid == (-(-rows // 256) * 32,)
+    assert kwargs["GROUP_N"] == 1024
+    assert kwargs["stride_ag"] == 4096 and kwargs["stride_asg"] == 128
+    asm = compiled.asm["amdgcn"]
+    assert compiled.metadata.shared <= 160 * 1024
+    assert "v_mfma_scale_f32_" in asm
+
+
+def test_large_tile_refuses_what_it_does_not_cover() -> None:
+    x = torch.zeros((64, 8, 4096), dtype=torch.float8_e4m3fn)
+    x_scales = torch.zeros((64, 8 * 128), dtype=torch.uint8)
+    b = torch.zeros((8 * 1024, 4096), dtype=torch.float8_e4m3fn)
+    b_scales = torch.zeros((8 * 1024, 128), dtype=torch.uint8)
+    launch = mm.launch_gluon_grouped_mm_mxfp8_large_gfx950
+    with pytest.raises(ValueError, match="E4M3 x"):
+        launch(x.view(torch.uint8), x_scales, b, b_scales)
+    with pytest.raises(ValueError, match="does not cover"):
+        launch(
+            torch.zeros((64, 8, 4096 + 128), dtype=torch.float8_e4m3fn),
+            torch.zeros((64, 8 * 132), dtype=torch.uint8),
+            torch.zeros((8 * 1024, 4096 + 128), dtype=torch.float8_e4m3fn),
+            torch.zeros((8 * 1024, 132), dtype=torch.uint8),
+        )
+    with pytest.raises(ValueError, match="x_scales"):
+        launch(x, x_scales[:, :512], b, b_scales)
+    with pytest.raises(ValueError, match="weight_scales"):
+        launch(x, x_scales, b, b_scales.t())
+    with pytest.raises(ValueError, match="out"):
+        launch(x, x_scales, b, b_scales, torch.empty((64, 8192), dtype=torch.float32))
+
+
+# GPU: against the per-group dequantized FP32 reference.
+
+needs_device = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="gfx950 grouped MXFP8 GEMMs on the device"
+)
+
+
+def _operands(m: int):
+    n, k = WO_A
+    a = (torch.randn((m, 8, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    b = (torch.randn((8 * n, k), device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(
+        120, 130, (m, 8 * k // 32), device="cuda", dtype=torch.uint8
+    )
+    b_scales = torch.randint(
+        118, 128, (8 * n, k // 32), device="cuda", dtype=torch.uint8
+    )
+    return a, b, a_scales, b_scales
+
+
+def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
+    """FP32 x @ W^T per group from the dequantized codes, [M, 8 * N]."""
+    m, groups, k = a.shape
+    n = b.shape[0] // groups
+    a32 = a.float() * torch.exp2(a_scales.float() - 127).view(
+        m, groups, k // 32
+    ).repeat_interleave(32, dim=2)
+    b32 = b.float() * torch.exp2(b_scales.float() - 127).repeat_interleave(32, dim=1)
+    return torch.cat(
+        [a32[:, g] @ b32[g * n : (g + 1) * n].t() for g in range(groups)], dim=1
+    )
+
+
+def _check_codes(codes, scales, reference) -> None:
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    _, want_scales = quantize_fp8(
+        reference.bfloat16(),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    # FP32 accumulation order may move a BF16 output across an E4M3 rounding
+    # boundary or a group amax across a power of two.
+    assert (scales.int() - want_scales.view(torch.uint8).int()).abs().max() <= 1
+    group_scale = torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
+    torch.testing.assert_close(
+        codes.float() * group_scale,
+        reference,
+        atol=float(group_scale.max()) * 2**-8,
+        rtol=2**-3,
+    )
+
+
+@needs_device
+@pytest.mark.parametrize("m", (1025, 2048, 8192, 22408, 32768))
+def test_prompt_projection_matches_dequantized_reference(m: int) -> None:
+    from tokenspeed_kernel.ops.gemm import grouped_mxfp8_prompt_projection_quantize_fp8
+
+    torch.manual_seed(m)
+    a, b, a_scales, b_scales = _operands(m)
+    codes, scales = grouped_mxfp8_prompt_projection_quantize_fp8(
+        a, a_scales, decode.preshuffle_mxfp8_decode_weight(b), b_scales
+    )
+    _check_codes(codes, scales, _reference(a, b, a_scales, b_scales))
+
+
+@needs_device
+@pytest.mark.parametrize("m", (1025, 8192, 32768))
+def test_large_tile_matches_dequantized_reference(m: int) -> None:
+    from tokenspeed_kernel.ops.gemm import grouped_mxfp8_projection_bf16
+
+    torch.manual_seed(m + 1)
+    a, b, a_scales, b_scales = _operands(m)
+    out = grouped_mxfp8_projection_bf16(a, a_scales, b, b_scales)
+    torch.testing.assert_close(
+        out.float(), _reference(a, b, a_scales, b_scales), atol=1e-3, rtol=2**-8
+    )
+
+
+@needs_device
+def test_attention_codes_view_feeds_both_gemms() -> None:
+    """The model hands the attention's codes [T, 64, 512] viewed as [T, 8,
+    4096] and its bytes [T, 1024]: both GEMMs read those views directly."""
+    from tokenspeed_kernel.ops.gemm import (
+        grouped_mxfp8_projection_bf16,
+        grouped_mxfp8_prompt_projection_quantize_fp8,
+    )
+
+    torch.manual_seed(5)
+    m = 4100
+    a, b, a_scales, b_scales = _operands(m)
+    heads = a.view(m, 64, 512)
+    x = heads[:, :64].reshape(m, 8, -1)
+    codes, scales = grouped_mxfp8_prompt_projection_quantize_fp8(
+        x, a_scales[:, :1024], decode.preshuffle_mxfp8_decode_weight(b), b_scales
+    )
+    reference = _reference(a, b, a_scales, b_scales)
+    _check_codes(codes, scales, reference)
+    out = grouped_mxfp8_projection_bf16(x, a_scales[:, :1024], b, b_scales)
+    torch.testing.assert_close(out.float(), reference, atol=1e-3, rtol=2**-8)

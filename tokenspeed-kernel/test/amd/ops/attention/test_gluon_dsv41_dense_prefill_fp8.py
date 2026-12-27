@@ -640,3 +640,325 @@ def test_served_prefill_op_takes_the_fp8_kernel_over_an_e4m3_workspace(
         is None
     )
     assert len(calls) == 1
+
+
+# The MXFP8 wo_a's input at prompt rows (WO_A_MXFP8_PROMPT_REGIONS): the FP8
+# prefill kernel's group-32 epilogue (out_group32) in place of its BF16 store.
+
+
+def _separate_quantize(out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """quantize_fp8 (token groups of 32, UE8M0) of BF16 [T, H, 512] rows: the
+    served path's quantize the epilogue replaces, as codes bytes and bytes."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    codes, scales = quantize_fp8(
+        out.reshape(out.shape[0], -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    return codes.view(torch.uint8).view(out.shape), scales
+
+
+def _poisoned_pair(
+    tokens: int, heads: int, device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A destination every byte of which the call must write."""
+    codes = torch.full((tokens, heads, 512), 0x7F, dtype=torch.uint8, device=device)
+    scales = torch.full((tokens, heads * 16), 0xAB, dtype=torch.uint8, device=device)
+    return codes.view(torch.float8_e4m3fn), scales
+
+
+def _prefill_case(requests: str, ratio: int, heads: int, device, seed: int):
+    g = torch.Generator(device=device).manual_seed(seed)
+    pairs = [tuple(int(x) for x in r.split(":")) for r in requests.split(",")]
+    layout = prefill_batch_layout(pairs, 128, 512, ratio, device)
+    indices, positions = layout["indices"], layout["positions"]
+    tokens = indices.shape[0]
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=g
+    )
+    kv8 = _fp8_rows((layout["workspace_rows"], 512), g, device)
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=g)
+    forward, inverse = _rope_tables(int(positions.max()) + 1, device)
+    return q, kv8, indices, positions, sink, forward, inverse
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "requests, ratio, heads",
+    [
+        ("0:70", 2, 64),
+        ("4000:64,100:37", 2, 64),
+        ("7872:128,0:300", 1, 64),
+        ("200:96,9000:160", 0, 64),
+        ("200:96,9000:160", 2, 128),
+        ("100000:2048", 2, 64),  # the s2k chunk
+        ("60000:4096,140000:4096", 1, 64),  # the s8k step
+        ("24832:8192", 2, 64),  # a P1 chunk (8,192 rows after 24,832 cached)
+        ("238080:8192", 1, 64),  # a P1 chunk after the longest P1 history
+        ("20000:8192,0:14000,90000:300", 2, 64),
+    ],
+)
+def test_fp8_prefill_group32_output_is_the_separate_quantize(
+    requests: str, ratio: int, heads: int
+) -> None:
+    """GPU only: the served op's MXFP8 form (both RoPEs, the group-32
+    epilogue) writes, into a poisoned destination, exactly quantize_fp8
+    (token groups of 32, UE8M0) of the BF16 output the served op
+    (selected_prefill_attention_rope) returns for the same call: codes and
+    bytes bit for bit, every byte written, q left unrotated."""
+    device = torch.device("cuda:0")
+    q, kv8, indices, positions, sink, forward, inverse = _prefill_case(
+        requests, ratio, heads, device, 83
+    )
+    tokens = q.shape[0]
+    bf16 = dsv41.selected_prefill_attention_rope(
+        q.clone(), None, None, sink, 512**-0.5, None, tokens, kv8[:, None, :],
+        indices, positions, forward, inverse,
+    )  # fmt: skip
+    want_codes, want_scales = _separate_quantize(bf16)
+    destination = _poisoned_pair(tokens, heads, device)
+    query = q.clone()
+    result = dsv41.selected_prefill_attention_rope_mxfp8(
+        query, sink, 512**-0.5, kv8[:, None, :], indices, positions, forward,
+        inverse, destination,
+    )  # fmt: skip
+    assert result[0] is destination[0] and result[1] is destination[1]
+    assert torch.equal(destination[0].view(torch.uint8), want_codes)
+    assert torch.equal(destination[1], want_scales)
+    assert torch.equal(query, q)
+    # Allocated by the op when no destination is given: the same bytes.
+    codes, scales = dsv41.selected_prefill_attention_rope_mxfp8(
+        q.clone(), sink, 512**-0.5, kv8[:, None, :], indices, positions, forward,
+        inverse,
+    )  # fmt: skip
+    assert torch.equal(codes.view(torch.uint8), want_codes)
+    assert torch.equal(scales, want_scales)
+
+
+@needs_gfx950
+def test_fp8_prefill_group32_output_writes_the_callers_rows() -> None:
+    """GPU only: a row slice of a larger destination (a batch of the
+    backend's, or a mixed round's prompt rows) gets exactly its rows; the
+    rows around it stay untouched."""
+    device = torch.device("cuda:0")
+    q, kv8, indices, positions, sink, forward, inverse = _prefill_case(
+        "300:200", 2, 64, device, 89
+    )
+    tokens = q.shape[0]
+    codes, scales = _poisoned_pair(tokens + 7, 64, device)
+    rows = slice(3, 3 + tokens)
+    dsv41.selected_prefill_attention_rope_mxfp8(
+        q.clone(), sink, 512**-0.5, kv8[:, None, :], indices, positions, forward,
+        inverse, (codes[rows], scales[rows]),
+    )  # fmt: skip
+    want_codes, want_scales = _separate_quantize(
+        dsv41.selected_prefill_attention_rope(
+            q.clone(), None, None, sink, 512**-0.5, None, tokens, kv8[:, None, :],
+            indices, positions, forward, inverse,
+        )
+    )  # fmt: skip
+    assert torch.equal(codes[rows].view(torch.uint8), want_codes)
+    assert torch.equal(scales[rows], want_scales)
+    for part in (slice(0, 3), slice(3 + tokens, tokens + 7)):
+        assert (codes[part].view(torch.uint8) == 0x7F).all()
+        assert (scales[part] == 0xAB).all()
+
+
+def test_prefill_group32_zero_byte_is_the_quantizers() -> None:
+    """The byte of an all-zero group (rows a destination's attention leaves
+    empty): max(0, 1e-4) / 448 rounded up to a power of two."""
+    byte = dsv41.GROUP32_ZERO_BYTE
+    assert 2.0 ** (byte - 127) >= 1.0e-4 / 448 > 2.0 ** (byte - 128)
+    assert byte == 105
+
+
+def test_prefill_mxfp8_op_hands_the_fp8_launcher_its_destination(monkeypatch) -> None:
+    """CPU: the gfx950 MXFP8 prefill op hands an E4M3 workspace with both
+    tables to the FP8 launcher with out_group32 (the destination, or one it
+    allocates), both rotations and full lengths; over a BF16 workspace,
+    without a table or at heads that are not 64-blocks it returns None
+    having launched nothing (the caller keeps main's BF16 path)."""
+    if not is_cdna4():
+        pytest.skip("gfx950 FP8 prefill")
+    from tokenspeed_kernel.ops.attention.dsv41 import gluon
+
+    calls = []
+    monkeypatch.setattr(
+        gluon,
+        "_dsv41_dense_prefill_fp8_gfx950",
+        lambda *a, **k: calls.append((a, k)) or k["out_group32"],
+    )
+    op = gluon.gluon_dsv41_selected_prefill_attention_rope_mxfp8_gfx950
+    q = torch.zeros((4, 64, 512), dtype=torch.bfloat16)
+    kv8 = torch.zeros((16, 1, 512), dtype=torch.float8_e4m3fn)
+    indices = torch.zeros((4, 640), dtype=torch.int32)
+    positions = torch.zeros((4,), dtype=torch.int64)
+    forward = torch.zeros((8, 64), dtype=torch.float32)
+    inverse = torch.ones((8, 64), dtype=torch.float32)
+    sink = torch.zeros((64,), dtype=torch.float32)
+    destination = (
+        torch.empty((4, 64, 512), dtype=torch.float8_e4m3fn),
+        torch.empty((4, 1024), dtype=torch.uint8),
+    )
+    result = op(q, sink, 1.0, kv8, indices, positions, forward, inverse, destination)
+    ((args, kwargs),) = calls
+    assert result is destination
+    assert args[0] is q and args[1] is kv8 and args[6] is None
+    assert torch.equal(args[3], torch.full((4,), 640, dtype=torch.int32))
+    assert kwargs["out_group32"] is destination
+    assert kwargs["cos_sin"] is forward and kwargs["positions"] is positions
+    assert kwargs["rotate_query"] is True and kwargs["rotate_output"] is True
+    calls.clear()
+    codes, scales = op(q, sink, 1.0, kv8, indices, positions, forward, inverse, None)
+    assert codes.shape == (4, 64, 512) and codes.dtype == torch.float8_e4m3fn
+    assert scales.shape == (4, 1024) and scales.dtype == torch.uint8
+    calls.clear()
+    bf16_kv = kv8.to(torch.bfloat16)
+    for call in (
+        (q, sink, 1.0, bf16_kv, indices, positions, forward, inverse, None),
+        (q, sink, 1.0, kv8, indices, positions, None, inverse, None),
+        (q, sink, 1.0, kv8, indices, positions, forward, None, None),
+        (q[:, :48], sink, 1.0, kv8, indices, positions, forward, inverse, None),
+    ):
+        assert op(*call) is None
+    assert calls == []
+
+
+def test_fp8_prefill_launcher_checks_the_group32_destination() -> None:
+    """CPU: out_group32 excludes out and must be contiguous E4M3 codes of
+    q's rows and heads with uint8 [T, H * 16] bytes (checked before any
+    launch)."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    launch = dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950
+    q = torch.zeros((4, 64, 512), dtype=torch.bfloat16)
+    kv8 = torch.zeros((16, 512), dtype=torch.float8_e4m3fn)
+    indices = torch.zeros((4, 640), dtype=torch.int32)
+    lens = torch.full((4,), 640, dtype=torch.int32)
+    sink = torch.zeros((64,), dtype=torch.float32)
+    good = (
+        torch.empty((4, 64 * 512), dtype=torch.float8_e4m3fn),
+        torch.empty((4, 1024), dtype=torch.uint8),
+    )
+    with pytest.raises(ValueError, match="exclusive"):
+        launch(q, kv8, indices, lens, sink, 1.0, torch.empty_like(q), out_group32=good)
+    for bad in (
+        (good[0].view(torch.uint8), good[1]),
+        (good[0][:3], good[1]),
+        (good[0], good[1][:, :512]),
+        (good[0], good[1].float()),
+        (good[0].view(4, 64, 512).transpose(0, 1), good[1]),
+    ):
+        with pytest.raises(ValueError, match="group-32"):
+            launch(q, kv8, indices, lens, sink, 1.0, out_group32=bad)
+    # No rows: the destination returns as it is, nothing launched.
+    empty = (
+        torch.empty((0, 64, 512), dtype=torch.float8_e4m3fn),
+        torch.empty((0, 1024), dtype=torch.uint8),
+    )
+    assert (
+        launch(q[:0], kv8, indices[:0], lens[:0], sink, 1.0, out_group32=empty) is empty
+    )
+
+
+def _amdhsa(asm: str, field: str) -> int:
+    import re
+
+    match = re.search(rf"^\s*{re.escape(field)}\s+(\d+)", asm, re.MULTILINE)
+    assert match, field
+    return int(match.group(1))
+
+
+class _Warmup:
+    """kernel[grid](...) compiles the launch with ``warmup`` (no device: the
+    platform stand-in's Triton driver) and records it."""
+
+    def __init__(self, kernel, launches):
+        self.kernel, self.launches = kernel, launches
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            compiled = self.kernel.warmup(*args, grid=grid, **kwargs)
+            self.launches.append((kwargs, compiled))
+
+        return launch
+
+
+def _compile_fp8_prefill(monkeypatch, rows: int, out_group32: bool):
+    """The FP8 prefill kernel as its launcher launches it with both RoPEs
+    (and the group-32 destination), compiled for gfx950 without a device:
+    host tensors, the launch replaced by ``warmup``. Returns the launch's
+    keyword arguments and the compiled kernel."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    kernel = dense_prefill_fp8.gluon_dsv41_dense_prefill_fp8_gfx950
+    if isinstance(kernel, _Warmup):
+        # A second compile in one test finds the first one's stand-in.
+        kernel = kernel.kernel
+    launches = []
+    monkeypatch.setattr(
+        dense_prefill_fp8,
+        "gluon_dsv41_dense_prefill_fp8_gfx950",
+        _Warmup(kernel, launches),
+    )
+    monkeypatch.setattr(
+        dense_prefill_fp8._scratch,
+        "device_constant",
+        lambda key, device, factory: factory(),
+    )
+    q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16)
+    destination = (
+        {
+            "out_group32": (
+                torch.zeros((rows, 64 * 512), dtype=torch.float8_e4m3fn),
+                torch.zeros((rows, 1024), dtype=torch.uint8),
+            )
+        }
+        if out_group32
+        else {"out": torch.empty_like(q)}
+    )
+    dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950(
+        q,
+        torch.zeros((4096, 512), dtype=torch.float8_e4m3fn),
+        torch.zeros((rows, 640), dtype=torch.int32),
+        torch.full((rows,), 640, dtype=torch.int32),
+        torch.zeros((64,), dtype=torch.float32),
+        512**-0.5,
+        positions=torch.zeros((rows,), dtype=torch.int64),
+        cos_sin=torch.zeros((4096, 64), dtype=torch.float32),
+        rotate_query=True,
+        rotate_output=True,
+        **destination,
+    )
+    ((kwargs, compiled),) = launches
+    return kwargs, compiled
+
+
+@pytest.mark.parametrize("rows", [8192, 32768])
+def test_fp8_prefill_group32_epilogue_compiles_beside_the_bf16_store(
+    monkeypatch, rows
+) -> None:
+    """CPU (gfx950 stand-in): the group-32 epilogue compiles with the BF16
+    store's resources (registers, LDS, occupancy: two waves a SIMD, as the
+    served kernel), scaled FP8 MFMAs only, the codes and bytes leaving by
+    buffer stores and no BF16 output row stored; without out_group32 the
+    launch passes none of its arguments (main's binary)."""
+    if not is_cdna4():
+        pytest.skip("gfx950 FP8 prefill")
+    plain_kwargs, plain = _compile_fp8_prefill(monkeypatch, rows, False)
+    assert not {"OUT_GROUP32", "out_scales_ptr", "OS_STRIDE0"} & set(plain_kwargs)
+    kwargs, compiled = _compile_fp8_prefill(monkeypatch, rows, True)
+    assert kwargs["OUT_GROUP32"] is True and kwargs["OS_STRIDE0"] == 1024
+    asm, base = compiled.asm["amdgcn"], plain.asm["amdgcn"]
+    for field in (".amdhsa_next_free_vgpr", ".amdhsa_accum_offset"):
+        assert _amdhsa(asm, field) == _amdhsa(base, field)
+    assert compiled.metadata.shared == plain.metadata.shared <= 160 * 1024
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in asm
+    assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
+    assert "buffer_store_byte" in asm or "buffer_store_b8" in asm
+    assert "buffer_store_byte" not in base and "buffer_store_b8" not in base

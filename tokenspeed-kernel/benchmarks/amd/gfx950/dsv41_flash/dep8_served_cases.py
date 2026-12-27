@@ -944,6 +944,114 @@ def prefill_indexer_n4b() -> Cases:
 
 
 N4B_AREAS = {"prefill-indexer": prefill_indexer_n4b}
+
+# The MXFP8 wo_a at prompt rows (candidate D1r, r2-d1r; WO_A_MXFP8_PROMPT_REGIONS,
+# TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT): the rows its GEMMs are timed at (a P3
+# chunk and WO_A_MIX_M), and the candidate prompt tiles of the quantizing
+# grouped GEMM swept at MIX_M beside its served prompt tile
+# (decode._GROUPED_QUANT_PROMPT_CONFIGS): every tile that compiles for gfx950
+# without a spill (compile_check.py, r2-d1r).
+D1R_M = (8192,) + WO_A_MIX_M
+D1R_PROMPT_TILES = (
+    (128, 128, 128, 1, 4, 4, 1, 8),
+    (128, 128, 128, 2, 2, 4, 1, 8),
+    (64, 256, 256, 1, 4, 3, 1, 8),
+    (128, 256, 128, 2, 2, 3, 1, 8),
+    (256, 128, 128, 2, 2, 3, 1, 8),
+    (128, 128, 256, 2, 2, 3, 1, 8),
+    (64, 128, 256, 1, 4, 3, 1, 8),
+    (128, 256, 256, 1, 4, 2, 1, 8),
+)
+
+
+def wo_a_prompt_d1r() -> Cases:
+    """The MXFP8 wo_a at prompt rows against the served BF16 pair, eager (the
+    prompt-carrying rounds run eagerly):
+
+    - at each of ``D1R_M``: the served pair (main's BF16 grouped bmm,
+      ``wo_a-g8-m{M}``, and wo_b's input quantize, ``wo_b_input-m{M}``), the
+      quantizing grouped MXFP8 GEMM on the preshuffled copy
+      (``wo_a-prompt-g8-m{M}``, its epilogue writes wo_b's input) and the
+      large tile on the canonical copy then wo_b's quantize
+      (``wo_a-large-g8-m{M}``);
+    - at ``MIX_M``: ``D1R_PROMPT_TILES`` forced on the quantizing GEMM
+      (``-t<tile>``);
+    - at each ``PREFILL_WINDOWS`` window and layer kind: the served FP8
+      prefill op with both RoPEs (``{window}-{kind}-op``, BF16 rows) and its
+      group-32 epilogue (``-op-mxfp8``, the MXFP8 wo_a's input: their
+      difference is the epilogue's cost), on one seed a pair. The MXFP8 form
+      has no correctness reference here (its GPU tests check it bit for bit
+      against quantize_fp8 of the BF16 rows)."""
+    cases = Cases("dsv41_flash.dep8d1r", 11500)
+    for m in D1R_M:
+        cases.add(
+            "gemm", "grouped_bf16_projection",
+            f"wo_a-g8-m{m}-n1024-k4096-eager",
+            {"groups": 8, "M": m, "N": 1024, "K": 4096,
+             "x_token_stride": 32768, "dtype": "bfloat16",
+             "form": "registered", "quantize_output": False,
+             "validation": VALIDATE},
+            None, "eager",
+        )  # fmt: skip
+        cases.add(
+            "quantization", "fp8_with_scale", f"wo_b_input-m{m}-k8192-eager",
+            {"M": m, "K": 8192, "granularity": "token_group", "group_size": 32,
+             "scale_encoding": "ue8m0", "dtype": "bfloat16",
+             "validation": VALIDATE},
+            None, "eager",
+        )  # fmt: skip
+        for mode, name in (
+            ("grouped_mxfp8_prompt_projection_fp8", "prompt"),
+            ("grouped_mxfp8_projection_bf16", "large"),
+        ):
+            cases.add(
+                "gemm", mode, f"wo_a-{name}-g8-m{m}-n1024-k4096-eager",
+                {"groups": 8, "M": m, "N": 1024, "K": 4096,
+                 "validation": VALIDATE},
+                None, "eager",
+            )  # fmt: skip
+    for tile in D1R_PROMPT_TILES:
+        bm, bn, bk, wm, wn, buffers = tile[:6]
+        cases.add(
+            "gemm", "grouped_mxfp8_prompt_projection_fp8",
+            f"wo_a-prompt-g8-m{MIX_M}-n1024-k4096-t{bm}x{bn}x{bk}-w{wm}x{wn}"
+            f"-b{buffers}-eager",
+            {"groups": 8, "M": MIX_M, "N": 1024, "K": 4096,
+             # One value: a list in a case's parameters is a sweep axis.
+             "decode_config": [list(tile)], "validation": VALIDATE},
+            None, "eager",
+        )  # fmt: skip
+    for window, requests in PREFILL_WINDOWS.items():
+        for ratio in RATIOS:
+            label = f"{window}-{ratio_name(ratio)}-op"
+            seed = cases.seed + len(cases.cases)
+            shape = {**DSV41_COMMON, "requests": requests, "compress_ratio": ratio,
+                     "kv_dtype": "fp8", "selection": "shared", "qo_rope": "op"}  # fmt: skip
+            cases.add(
+                "attention", "dsv41_dense_prefill", label,
+                {**shape, "validation": VALIDATE},
+                "gluon_dsv41_selected_prefill_attention_rope_gfx950", "eager", seed,
+            )  # fmt: skip
+            cases.add(
+                "attention", "dsv41_dense_prefill", f"{label}-mxfp8",
+                {**shape, "out_group32": True},
+                "gluon_dsv41_selected_prefill_attention_rope_mxfp8_gfx950", "eager",
+                seed,
+            )  # fmt: skip
+    return cases
+
+
+D1R_AREAS = {"wo-a-prompt": wo_a_prompt_d1r}
+D1R_DESCRIPTION = (
+    "DeepSeek V4.1 Flash DEP8 C=1024 {area}: the MXFP8 wo_a at prompt rows "
+    "(candidate D1r, r2-d1r; WO_A_MXFP8_PROMPT_REGIONS, its switch "
+    "TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT) against the served BF16 pair, eager: "
+    "the quantizing grouped MXFP8 GEMM (its prompt tile and the tile sweep) "
+    "and the large tile with wo_b's quantize beside main's BF16 grouped bmm "
+    "and wo_b's input quantize, and the FP8 prefill op's group-32 epilogue "
+    "beside its BF16 rows at the prompt-carrying rank's windows. Written by "
+    "dep8_served_cases.py."
+)
 N4B_DESCRIPTION = (
     "DeepSeek V4.1 Flash DEP8 C=1024 {area} at the windows the starting "
     "build's served prompt-carrying rounds score on main's qtile path outside "
@@ -1070,6 +1178,12 @@ def outputs() -> dict[str, str]:
         files[f"{CASE_DIR}/{name}.json"] = make().text()
         files[f"gfx950-dsv41-dep8-n4b-{area}.json"] = suite_text(
             area, "n4b", N4B_DESCRIPTION.format(area=area), (name,)
+        )
+    for area, make in D1R_AREAS.items():
+        name = f"dep8_d1r_{area.replace('-', '_')}"
+        files[f"{CASE_DIR}/{name}.json"] = make().text()
+        files[f"gfx950-dsv41-dep8-d1r-{area}.json"] = suite_text(
+            area, "d1r", D1R_DESCRIPTION.format(area=area), (name,)
         )
     return files
 
