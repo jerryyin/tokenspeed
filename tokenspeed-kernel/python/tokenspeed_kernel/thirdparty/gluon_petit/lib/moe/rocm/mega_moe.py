@@ -281,10 +281,12 @@ kPromptLogicalWidthForced = PETIT_PROMPT_LOGICAL_WIDTH_REGIONS.forced()
 # was 10 % shorter (N1: -0.1 to +1.2 %).
 # By default it runs only in PETIT_PROMPT_STAGE2_REGIONS' rows
 # (_PROMPT_STAGE2_ROWS: gfx950, EP8, a Petit geometry and the rows a rank the
-# EP8 screen timed faster). The table holds no row until that screen, so it
-# is off by default; the rows proposed (r2-pmoe) are the target's two
-# geometries (384 slots, and the 416-slot replicated placement) at
-# 1,025-32,768 rows a rank. Its forcing switch, TOKENSPEED_PETIT_PROMPT_STAGE2
+# EP8 screen timed faster). r2-pmoe proposed the target's two geometries
+# (384 slots, and the 416-slot replicated placement) at 1,025-32,768 rows a
+# rank; r2-scr2's EP8 screen timed it faster only under the 416-slot plan
+# with the shared expert forked, as served, at 16,384-32,768 rows a rank
+# (4,096: overlap; the trivial 384-slot routing: overlap at every row), so
+# the table holds that one row. Its forcing switch, TOKENSPEED_PETIT_PROMPT_STAGE2
 # (read once at import): unset, the table; "1", every call of at least one row
 # the decode modes do not cover; "0", none.
 _PROMPT_STAGE2_EVIDENCE = (
@@ -295,8 +297,19 @@ _PROMPT_STAGE2_EVIDENCE = (
     "rows on their stores' completion, and 3 of its 5 CTAs a CU fit; outputs "
     "bit-identical (test_distributed_petit_prompt_stage2_bit_exact)"
 )
-# (geometry, rows a rank) of each row: none yet (off by default).
-_PROMPT_STAGE2_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+_PROMPT_STAGE2_SCREEN = (
+    "; r2-scr2's EP8 screen (petit_layer.py --stages, eager, layer 9's "
+    "recorded load, plan-2d-r32 with the per-route hash, --shared-expert "
+    "fork, 3 repetitions, TokenSpeed b40607fb): the call (max over ranks) "
+    "batched/main 0.96 [0.95, 0.97] at 16,384 rows a rank, 0.98 [0.97, 1.00] "
+    "at 26,934, 0.99 [0.97, 0.99] at 32,768 (all lower), 1.00 [0.98, 1.02] at "
+    "4,096; stage two 0.88, 0.97, 0.97"
+)
+# (geometry, rows a rank) of each row: the 416-slot placement's rows the
+# EP8 screen timed faster.
+_PROMPT_STAGE2_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = (
+    ((416, 6, 5120, 2560), Span(16384, 32768)),
+)
 PETIT_PROMPT_STAGE2_REGIONS = RegionTable(
     name="petit_prompt_stage2",
     switch="TOKENSPEED_PETIT_PROMPT_STAGE2",
@@ -308,7 +321,7 @@ PETIT_PROMPT_STAGE2_REGIONS = RegionTable(
             layout="ep8",
             rows=rows,
             shape=geometry,
-            evidence=_PROMPT_STAGE2_EVIDENCE,
+            evidence=_PROMPT_STAGE2_EVIDENCE + _PROMPT_STAGE2_SCREEN,
         )
         for geometry, rows in _PROMPT_STAGE2_ROWS
     ),
