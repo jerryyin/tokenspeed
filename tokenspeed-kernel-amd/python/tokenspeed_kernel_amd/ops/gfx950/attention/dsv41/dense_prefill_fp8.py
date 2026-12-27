@@ -47,6 +47,17 @@ With ``out_group32`` (opt-in: the MXFP8 wo_a's input at prompt rows,
 group-32 E4M3 codes and UE8M0 bytes (``group32_store.store_group32_e4m3``), bit for
 bit what ``quantize_fp8`` (token groups of 32, UE8M0) writes for them, in
 place of the BF16 store: no separate quantize launch follows the attention.
+
+With ``OVERLAP`` (``prefill_fp8_route.PREFILL_FP8_OVERLAP_REGIONS``, off by
+default) the prologue and epilogue take vLLM's order around the same tile
+loop: tile 0's row ids load first and its gather is issued behind q's loads,
+before q is quantized, so q's latency and its quantization overlap the
+gather chain; q loads in the QK operand layout itself (no LDS move, no
+barrier); each head's scale is applied as one reciprocal and a multiply with
+one FMA correction, the correctly rounded quotient, so the E4M3 codes are
+the division's; and the output's inverse RoPE turns after the move into the
+store layout, its table loaded there. The output is the served kernel's, bit
+for bit.
 """
 
 from __future__ import annotations
@@ -59,6 +70,9 @@ from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.group32_store import (
     group32_output,
     store_group32_e4m3,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.prefill_fp8_route import (
+    prefill_fp8_overlap,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
     rope_tail_cos_sin,
@@ -344,6 +358,67 @@ def _q_fp8(cfg, q_ptr, q_stride1: gl.constexpr, cs_row, Q_ROPE: gl.constexpr):
     return q_dot, gl.convert_layout(s, cfg.ROW_L)
 
 
+@gluon.jit
+def _load_q_operands(cfg, q_ptr, q_stride1: gl.constexpr):
+    """q's four 128-dim BF16 chunks straight in the QK MFMA's operand layout
+    (no LDS move), issued and not waited for."""
+    q_op: gl.constexpr = gl.DotOperandLayout(0, cfg.QK_MFMA, 16)
+    BM: gl.constexpr = cfg.BLOCK_M
+    return (
+        _load_q(q_ptr, q_stride1, 0, 128, BM, q_op),
+        _load_q(q_ptr, q_stride1, 128, 128, BM, q_op),
+        _load_q(q_ptr, q_stride1, 256, 128, BM, q_op),
+        _load_q(q_ptr, q_stride1, 384, 128, BM, q_op),
+    )
+
+
+@gluon.jit
+def _quotient_e4m3(q, s, r):
+    """E4M3 of q / s from r = 1 / s (both correctly rounded): x = q r, then
+    one FMA correction, x + (q - s x) r, which is the correctly rounded
+    quotient (Markstein), so the codes are the division's. Plain FP32 ops,
+    which LLVM may pack (no MFMA is in flight in the prologue); an FMA is
+    exact whether packed or not."""
+    x = q * r
+    return gl.fma(gl.fma(-s, x, q), r, x).to(gl.float8e4nv)
+
+
+@gluon.jit
+def _abs_max_bits(x):
+    """The row maxima of |x| for BF16 x [rows, C], as their BF16 bits in
+    int32: a finite or infinite BF16 magnitude orders as its bits do."""
+    return gl.max((x.to(gl.int16, bitcast=True) & 0x7FFF).to(gl.int32), axis=1)
+
+
+@gluon.jit
+def _q_fp8_operands(cfg, qc, q_cos, q_sin, Q_ROPE: gl.constexpr):
+    """``_q_fp8``'s operands and scales from ``_load_q_operands``' chunks:
+    the same RoPE, per-head amax and scale, in the operand layout; the
+    quotient as one reciprocal a head and ``_quotient_e4m3``. The amax is
+    taken over the BF16 bits (exact for q without NaN) and each chunk widens
+    to FP32 only for its own quotient, so at most one chunk's FP32 copy is
+    live."""
+    q3 = qc[3]
+    if Q_ROPE > 0:
+        q3 = rope_tail_rotate(q3, q_cos, q_sin, 384, Q_ROPE)
+    bits = gl.maximum(
+        gl.maximum(_abs_max_bits(qc[0]), _abs_max_bits(qc[1])),
+        gl.maximum(_abs_max_bits(qc[2]), _abs_max_bits(q3)),
+    )
+    amax = (bits << 16).to(gl.float32, bitcast=True)
+    s = gl.maximum(amax, 1e-30) / E4M3_MAX
+    r = 1.0 / s
+    s2 = gl.broadcast(s[:, None], qc[0])[0]
+    r2 = gl.broadcast(r[:, None], qc[0])[0]
+    q_dot = (
+        _quotient_e4m3(qc[0].to(gl.float32), s2, r2),
+        _quotient_e4m3(qc[1].to(gl.float32), s2, r2),
+        _quotient_e4m3(qc[2].to(gl.float32), s2, r2),
+        _quotient_e4m3(q3.to(gl.float32), s2, r2),
+    )
+    return q_dot, gl.convert_layout(s, cfg.ROW_L)
+
+
 def _fp8_prefill_launch_metadata(grid, kernel, args):
     """Report FP8 prefill capacity without reading device-resident lengths."""
     tokens = args["num_queries"]
@@ -400,6 +475,8 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     out_scales_ptr=None,
     OS_STRIDE0: gl.constexpr = 0,
     OUT_GROUP32: gl.constexpr = False,
+    # The overlapped prologue and late output RoPE (prefill_fp8_route).
+    OVERLAP: gl.constexpr = False,
 ):
     cfg = _Config(BLOCK_H, gl.num_warps(), LAZY_LOG2, KV_INT64)
     BLOCK_M: gl.constexpr = cfg.BLOCK_M
@@ -423,24 +500,47 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     # past the workspace.
     row_bound = gl.minimum(num_rows, 2**31 - 1).to(gl.uint32)
 
-    # q is quantized before the ring is live
-    q, q_s = _q_fp8(cfg, q_row, q_stride1, cs_row, Q_ROPE)
-    c = q_s * (sm_scale * LOG2E)
+    if OVERLAP:
+        kv0 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
+        kv1 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
+        cols = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.GATHER_L))
+        p_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, BN], cfg.P_SH)
+        alpha_smem = gl.allocate_shared_memory(
+            gl.float32, [BLOCK_M], gl.SwizzledSharedLayout(1, 1, 1, [0])
+        )
+        # Tile 0's row ids first, so the gather waits on them alone; q's
+        # loads (and its RoPE table row) follow, and q is quantized while
+        # the gather is in flight (vLLM's order, with its E4M3 q).
+        r = _load_row_ids(idx_base, 0, n, cfg.KEY_L)
+        qc = _load_q_operands(cfg, q_row, q_stride1)
+        q_cos = 1.0
+        q_sin = 0.0
+        if Q_ROPE > 0:
+            q_cos, q_sin = rope_tail_cos_sin(
+                cs_row, True, BLOCK_M, 128, qc[3].type.layout, 384, Q_ROPE
+            )
+        _gather_tile(cfg, kv0, kv_ptr, zero_row, r, cols, row_bound)
+        r = _load_row_ids(idx_base, BN, n, cfg.KEY_L)
+        q, q_s = _q_fp8_operands(cfg, qc, q_cos, q_sin, Q_ROPE)
+        c = q_s * (sm_scale * LOG2E)
+    else:
+        # q is quantized before the ring is live
+        q, q_s = _q_fp8(cfg, q_row, q_stride1, cs_row, Q_ROPE)
+        c = q_s * (sm_scale * LOG2E)
 
-    kv0 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
-    kv1 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
-    cols = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.GATHER_L))
-    p_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, BN], cfg.P_SH)
-    alpha_smem = gl.allocate_shared_memory(
-        gl.float32, [BLOCK_M], gl.SwizzledSharedLayout(1, 1, 1, [0])
-    )
+        kv0 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
+        kv1 = gl.allocate_shared_memory(gl.uint8, [BN, D], cfg.K_SH)
+        cols = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.GATHER_L))
+        p_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, BN], cfg.P_SH)
+        alpha_smem = gl.allocate_shared_memory(
+            gl.float32, [BLOCK_M], gl.SwizzledSharedLayout(1, 1, 1, [0])
+        )
+        r = _load_row_ids(idx_base, 0, n, cfg.KEY_L)
+        _gather_tile(cfg, kv0, kv_ptr, zero_row, r, cols, row_bound)
+        r = _load_row_ids(idx_base, BN, n, cfg.KEY_L)
     m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, cfg.ROW_L)
     l_i = gl.zeros([BLOCK_M], gl.float32, cfg.ROW_L)
     acc = gl.zeros([BLOCK_M, D], gl.float32, cfg.PV_MFMA)
-
-    r = _load_row_ids(idx_base, 0, n, cfg.KEY_L)
-    _gather_tile(cfg, kv0, kv_ptr, zero_row, r, cols, row_bound)
-    r = _load_row_ids(idx_base, BN, n, cfg.KEY_L)
     # Unrolled over the two slots. An odd tile count runs one fully masked
     # tile.
     for it in range(gl.cdiv(gl.cdiv(n, BN), 2)):
@@ -462,7 +562,7 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
         )  # fmt: skip
     o_cos = 0.0
     o_sin = 0.0
-    if O_ROPE > 0:
+    if O_ROPE > 0 and not OVERLAP:
         # Issued before the last wait: the row was loaded at the start (L2).
         o_cos, o_sin = rope_tail_cos_sin(
             cs_row, True, BLOCK_M, D, cfg.PV_MFMA, 0, O_ROPE
@@ -480,19 +580,46 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
     )
     x = acc * gl.convert_layout(rs, gl.SliceLayout(1, acc.type.layout))[:, None]
     o = x.to(gl.bfloat16)
-    if O_ROPE > 0:
+    if O_ROPE > 0 and not OVERLAP:
         # In the PV layout, whose threads hold column pairs.
         o = rope_tail_rotate(o, o_cos, o_sin, 0, O_ROPE, INVERSE=True)
-    if OUT_GROUP32:
-        # Sixteen dims a lane, two lanes a 32-dim group: half the cross-lane
-        # steps of the group maximum of the BF16 store's eight dims a lane
-        # (r3-woa-fuse's 60722029: 2,700.74 against 2,755.35 us a layer at
-        # 32,768 rows, the BF16 store 2,687.59).
-        group32_l: gl.constexpr = gl.BlockedLayout(
-            [1, 16], [2, 32], [cfg.NUM_WARPS, 1], [1, 0]
+    # Sixteen dims a lane, two lanes a 32-dim group: half the cross-lane
+    # steps of the group maximum of the BF16 store's eight dims a lane
+    # (r3-woa-fuse's 60722029: 2,700.74 against 2,755.35 us a layer at
+    # 32,768 rows, the BF16 store 2,687.59).
+    group32_l: gl.constexpr = gl.BlockedLayout(
+        [1, 16], [2, 32], [cfg.NUM_WARPS, 1], [1, 0]
+    )
+    if OVERLAP:
+        # The move into a store layout first, then the inverse RoPE there
+        # (aiter's _epilogue_store order), its table loaded here (an L2
+        # hit) instead of the PV layout's held across the last wait. The
+        # store layouts span 64 dims, so each 64-dim block of a row is a
+        # register block of its own: the RoPE tail is the last block, known
+        # at compile time, and only its registers turn (the others keep
+        # cosine 1 and sine 0, folded away). The same products, sums and
+        # rounding: the served bits.
+        # two lanes a 32-dim group, as group32_l
+        g32_l: gl.constexpr = gl.BlockedLayout(
+            [1, 16], [16, 4], [cfg.NUM_WARPS, 1], [1, 0]
         )
+        # 16 B a lane, as WIDE_L
+        wide_l: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [8, 8], [cfg.NUM_WARPS, 1], [1, 0]
+        )
+        store_l: gl.constexpr = g32_l if OUT_GROUP32 else wide_l
+        o = gl.convert_layout(o, store_l)
+        if O_ROPE > 0:
+            o_cos, o_sin = rope_tail_cos_sin(
+                cs_row, True, BLOCK_M, D, store_l, 0, O_ROPE
+            )
+            o = rope_tail_rotate(o, o_cos, o_sin, 0, O_ROPE, INVERSE=True)
+    else:
+        g32_l: gl.constexpr = group32_l
+        wide_l: gl.constexpr = cfg.WIDE_L
+    if OUT_GROUP32:
         store_group32_e4m3(
-            gl.convert_layout(o, group32_l),
+            gl.convert_layout(o, g32_l),
             out_ptr + row.to(gl.int64) * out_stride0,
             out_scales_ptr + row.to(gl.int64) * OS_STRIDE0,
             h0,
@@ -503,9 +630,9 @@ def gluon_dsv41_dense_prefill_fp8_gfx950(
             0,
         )
     else:
-        o = gl.convert_layout(o, cfg.WIDE_L)
-        ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.WIDE_L))
-        co = gl.arange(0, D, layout=gl.SliceLayout(0, cfg.WIDE_L))
+        o = gl.convert_layout(o, wide_l)
+        ho = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, wide_l))
+        co = gl.arange(0, D, layout=gl.SliceLayout(0, wide_l))
         gl.amd.cdna4.buffer_store(
             o,
             out_ptr + row.to(gl.int64) * out_stride0 + h0 * out_stride1,
@@ -526,6 +653,7 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
     rotate_query: bool = False,
     rotate_output: bool = False,
     out_group32: tuple[torch.Tensor, torch.Tensor] | None = None,
+    overlap: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Selected prefill attention of BF16 q over an E4M3 dense workspace.
 
@@ -553,6 +681,10 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
             there as ``quantize_fp8`` (token groups of 32, UE8M0) of the BF16
             rows would, bit for bit, in place of the BF16 store (a row slice
             of a larger destination gets exactly its rows).
+        overlap: The overlapped prologue (True) or the served one (False);
+            None (the default) asks ``prefill_fp8_route.prefill_fp8_overlap``
+            (its region table under its forcing switch). Either way the
+            same output bits.
 
     Returns:
         The BF16 ``[tokens, heads, 512]`` attention output (``out`` when
@@ -615,6 +747,8 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
     ):
         raise ValueError("positions must be int32/int64 [tokens]")
     rope_dim = cos_sin.shape[1] if rope else 0
+    if overlap is None:
+        overlap = prefill_fp8_overlap(heads, tokens, indices.shape[1])
     block_h = 64
     head_blocks = heads // block_h
     xcds = 8
@@ -668,6 +802,8 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
             if out_scales is not None
             else {}
         ),
+        # Passed only when on, so the served launch keeps its compiled kernel.
+        **({"OVERLAP": True} if overlap else {}),
         num_warps=4,
         waves_per_eu=2,
         llvm_fn_attrs="amdgpu-agpr-alloc=0",

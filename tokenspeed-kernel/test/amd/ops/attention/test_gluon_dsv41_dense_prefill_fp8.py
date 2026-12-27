@@ -933,6 +933,8 @@ def _compile_fp8_prefill(monkeypatch, rows: int, out_group32: bool):
         cos_sin=torch.zeros((4096, 64), dtype=torch.float32),
         rotate_query=True,
         rotate_output=True,
+        # the served prologue, whatever TOKENSPEED_DSV41_PREFILL_FP8_OVERLAP
+        overlap=False,
         **destination,
     )
     ((kwargs, compiled),) = launches
@@ -962,3 +964,518 @@ def test_fp8_prefill_group32_epilogue_compiles_beside_the_bf16_store(
     assert "v_mfma_scale_f32_32x32x64_f8f6f4" in asm
     assert "buffer_store_byte" in asm or "buffer_store_b8" in asm
     assert "buffer_store_byte" not in base and "buffer_store_b8" not in base
+
+
+# The overlapped prologue (candidate P1 of dsv41-mi355-dep8-catch-up-vllm,
+# request r3-p1; prefill_fp8_route.PREFILL_FP8_OVERLAP_REGIONS, its switch
+# TOKENSPEED_DSV41_PREFILL_FP8_OVERLAP): tile 0's gather issued before q is
+# quantized, q in the operand layout, the scale's reciprocal with one FMA
+# correction, the output's RoPE in the store layout. The output is the served
+# kernel's bit for bit.
+
+
+def _rn32(hi: torch.Tensor, lo: torch.Tensor) -> torch.Tensor:
+    """FP32 round-to-nearest-even of the exact FP64 sum hi + lo, hi being
+    that sum rounded to FP64 (TwoSum): ``hi.float()`` except where hi lies
+    exactly halfway between two FP32 values and lo breaks the tie."""
+    h32 = hi.float()
+    back = h32.double()
+    d = hi - back
+    up = torch.nextafter(h32, torch.full_like(h32, float("inf")))
+    down = torch.nextafter(h32, torch.full_like(h32, float("-inf")))
+    above = (d > 0) & (d == (up.double() - back) / 2) & (lo > 0)
+    below = (d < 0) & (-d == (back - down.double()) / 2) & (lo < 0)
+    return torch.where(above, up, torch.where(below, down, h32))
+
+
+def _fma32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """FP32 fma(a, b, c) (one rounding) on the CPU: the FP64 product of two
+    FP32 values is exact, the FP64 sum is completed by TwoSum."""
+    p = a.double() * b.double()
+    cd = c.double()
+    hi = p + cd
+    bv = hi - p
+    lo = (p - (hi - bv)) + (cd - bv)
+    return _rn32(hi, lo)
+
+
+def test_fma32_emulation_is_exact() -> None:
+    """CPU: ``_fma32`` against exact rational arithmetic, round to nearest
+    even, on random FP32 triples and on sums placed on FP32 midpoints."""
+    from fractions import Fraction
+
+    g = torch.Generator().manual_seed(5)
+    a = torch.randn(4000, generator=g)
+    b = torch.randn(4000, generator=g) * 2.0 ** torch.randint(
+        -20, 20, (4000,), generator=g
+    )
+    c = -(a.double() * b.double()).float() * (
+        1 + torch.randn(4000, generator=g) * 2**-20
+    )
+    # c chosen so a * b + c cancels: the residual magnitudes the correction sees
+    got = _fma32(a, b, c)
+    for i in range(a.numel()):
+        exact = Fraction(a[i].item()) * Fraction(b[i].item()) + Fraction(c[i].item())
+        lo = torch.tensor(float(exact), dtype=torch.float64).float()
+        # the two FP32 neighbours around the exact value and its nearest-even
+        cands = {
+            lo.item(),
+            torch.nextafter(lo, torch.tensor(float("inf"))).item(),
+            torch.nextafter(lo, torch.tensor(float("-inf"))).item(),
+        }
+        best = min(
+            cands,
+            key=lambda v: (
+                abs(Fraction(v) - exact),
+                torch.tensor(v).view(torch.int32).item() & 1,
+            ),
+        )
+        assert got[i].item() == best, (i, got[i].item(), best)
+
+
+def _codes(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.float8_e4m3fn).view(torch.uint8)
+
+
+def _overlap_quotient(q, s, r):
+    """The overlapped prologue's q / s on the CPU, FP32 denormals kept as the
+    kernel keeps them (``.amdhsa_float_denorm_mode_32 3``, checked by the
+    compile test): x = q r, then x + (q - s x) r, each FMA rounded once.
+    Returns that and the plain product x."""
+    x = q * r
+    return _fma32(_fma32(-s, x, q), r, x), x
+
+
+def test_overlap_q_quotient_is_the_division() -> None:
+    """CPU, exhaustive: the overlapped prologue's q / s (x = q * r with r =
+    1 / s, then fma(fma(-s, x, q), r, x)) gives the E4M3 codes the served
+    prologue's IEEE division gives, so the scores are the same.
+
+    Every head's scale is s = max(amax, 1e-30) / 448 of a BF16 amax and every
+    q a BF16 value with |q| <= amax. Without underflow, scaling amax and q by
+    a power of two scales s, r, the residual and the quotient exactly, so
+    amax's 128 mantissas in [1, 2), q's 128 mantissas at each exponent from
+    amax's down 33 octaves (a quotient below E4M3's smallest code, 2**-9,
+    after 18) and both signs cover every amax down to 2**-80: there the
+    quotient is the division's in FP32, bit for bit. Below (amax 2**-100 to
+    2**-81, and the rows clamped to 1e-30 over every smaller BF16 q) the
+    residual of a tiny q can be subnormal (kept, as the kernel's FP32
+    denormal mode keeps it): there the E4M3 codes are compared. The plain
+    product q * r alone moves
+    some codes (counted), so the correction is needed."""
+    mantissas = 1 + torch.arange(128, dtype=torch.float32) / 128
+    cases = codes_moved_by_plain_product = 0
+    for exponent in [0] + list(range(-100, -80)):
+        amax = mantissas[:, None].expand(128, 128) * 2.0**exponent
+        s = torch.clamp(amax, min=1e-30) / E4M3_MAX
+        r = 1.0 / s
+        for octave in range(34):
+            q = mantissas[None, :].expand(128, 128) * 2.0 ** (exponent - octave)
+            inside = q <= amax
+            for sign in (1.0, -1.0):
+                qq, ss, rr = sign * q[inside], s[inside], r[inside]
+                want = qq / ss
+                got, plain = _overlap_quotient(qq, ss, rr)
+                if exponent == 0:
+                    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+                    codes_moved_by_plain_product += int(
+                        (_codes(plain) != _codes(want)).sum()
+                    )
+                    cases += qq.numel()
+                assert torch.equal(_codes(got), _codes(want)), (exponent, octave)
+    assert cases == 1_097_856
+    assert codes_moved_by_plain_product > 0
+    # Rows of amax under 1e-30 (s pinned at 1e-30 / 448): every BF16 q below.
+    bits = torch.arange(1, 0x7F80, dtype=torch.int32).to(torch.int16)
+    tiny = bits.view(torch.bfloat16).float()
+    tiny = tiny[tiny < 1e-30]
+    s_tiny = torch.full_like(tiny, 1e-30) / E4M3_MAX
+    r_tiny = 1.0 / s_tiny
+    for qq in (tiny, -tiny):
+        got, _ = _overlap_quotient(qq, s_tiny, r_tiny)
+        assert torch.equal(_codes(got), _codes(qq / s_tiny))
+
+
+def test_prefill_fp8_overlap_table_is_empty_and_keyed_by_layer_kind() -> None:
+    """CPU: the overlapped prologue's region table has no row, so with the
+    switch unset the served prologue runs at every key (the prompt-carrying
+    rounds' P1-P3 calls among them); ``1`` forces it everywhere, ``0`` keeps
+    main's; the key's layout is ``kvp1/swa`` for window-only rows (128 keys
+    or fewer) and ``kvp1/csa`` above; the module read the switch once, at
+    import, as ``read_force_switch`` reads the environment."""
+    import os
+
+    from tokenspeed_kernel.regions import MAIN, read_force_switch
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import prefill_fp8_route
+
+    route = prefill_fp8_route
+    table = route.PREFILL_FP8_OVERLAP_REGIONS
+    assert table.rows == ()
+    assert table.switch == "TOKENSPEED_DSV41_PREFILL_FP8_OVERLAP"
+    assert table.forced_impl == route.PREFILL_FP8_OVERLAP
+    assert route._FORCED is read_force_switch(table.switch, os.environ)
+    assert route.prefill_fp8_overlap_key(64, 32400, 128).layout == "kvp1/swa"
+    assert route.prefill_fp8_overlap_key(64, 32400, 640).layout == "kvp1/csa"
+    assert route.prefill_fp8_overlap_key(64, 32400, 133).layout == "kvp1/csa"
+    for heads in (64, 128):
+        for rows in (1, 1024, 8192, 32400, 32768, 32769):
+            for width in (128, 640):
+                key = route.prefill_fp8_overlap_key(heads, rows, width)
+                assert table.lookup(key) == MAIN
+                assert route.prefill_fp8_overlap(heads, rows, width, None) is False
+                assert route.prefill_fp8_overlap(heads, rows, width, True) is True
+                assert route.prefill_fp8_overlap(heads, rows, width, False) is False
+                assert route.prefill_fp8_overlap(heads, rows, width) is (
+                    route._FORCED is True
+                )
+
+
+# The 64-bit gather's workspace: past 2 GiB of E4M3 rows (KV_INT64), as the
+# served workspace of a 1,048,558-token context is.
+_INT64_KV_ROWS = (1 << 22) + 4096
+
+
+def _compile_fp8_prefill_overlap(
+    monkeypatch,
+    overlap,
+    rope: str,
+    out_group32: bool,
+    rows: int = 32400,
+    kv_rows: int = 4096,
+):
+    """The FP8 prefill launch with ``overlap`` (True, False or None: the
+    route), ``rope`` "both", "query", "output" or "none", BF16 or group-32
+    out, over ``kv_rows`` E4M3 rows (empty: never touched), compiled for
+    gfx950 without a device; returns the launch's keyword arguments and the
+    kernel."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    kernel = dense_prefill_fp8.gluon_dsv41_dense_prefill_fp8_gfx950
+    if isinstance(kernel, _Warmup):
+        kernel = kernel.kernel
+    launches = []
+    monkeypatch.setattr(
+        dense_prefill_fp8,
+        "gluon_dsv41_dense_prefill_fp8_gfx950",
+        _Warmup(kernel, launches),
+    )
+    monkeypatch.setattr(
+        dense_prefill_fp8._scratch,
+        "device_constant",
+        lambda key, device, factory: factory(),
+    )
+    q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16)
+    destination = (
+        {
+            "out_group32": (
+                torch.zeros((rows, 64 * 512), dtype=torch.float8_e4m3fn),
+                torch.zeros((rows, 1024), dtype=torch.uint8),
+            )
+        }
+        if out_group32
+        else {"out": torch.empty_like(q)}
+    )
+    tables = {
+        "positions": torch.zeros((rows,), dtype=torch.int64),
+        "cos_sin": torch.zeros((4096, 64), dtype=torch.float32),
+    }
+    rope = {
+        "both": {**tables, "rotate_query": True, "rotate_output": True},
+        "query": {**tables, "rotate_query": True},
+        "output": {**tables, "rotate_output": True},
+        "none": {},
+    }[rope]
+    dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950(
+        q,
+        torch.empty((kv_rows, 512), dtype=torch.float8_e4m3fn),
+        torch.zeros((rows, 640), dtype=torch.int32),
+        torch.full((rows,), 640, dtype=torch.int32),
+        torch.zeros((64,), dtype=torch.float32),
+        512**-0.5,
+        overlap=overlap,
+        **rope,
+        **destination,
+    )
+    ((kwargs, compiled),) = launches
+    return kwargs, compiled
+
+
+def _listing_lines(asm: str) -> list[str]:
+    return [
+        line.strip()
+        for line in asm.splitlines()
+        if line.strip() and not line.strip().startswith((";", "."))
+    ]
+
+
+@pytest.mark.parametrize(
+    "rope, out_group32, kv_rows",
+    [
+        ("both", False, 4096),
+        ("both", True, 4096),
+        ("query", False, 4096),
+        ("output", False, 4096),
+        ("none", False, 4096),
+        ("none", True, 4096),
+        ("both", False, _INT64_KV_ROWS),
+        ("both", True, _INT64_KV_ROWS),
+    ],
+    ids=[
+        "both-bf16",
+        "both-group32",
+        "query-bf16",
+        "output-bf16",
+        "none-bf16",
+        "none-group32",
+        "both-bf16-int64",
+        "both-group32-int64",
+    ],
+)
+def test_fp8_prefill_overlap_compiles_without_spills(
+    monkeypatch, rope: str, out_group32: bool, kv_rows: int
+) -> None:
+    """CPU (gfx950 stand-in): the overlapped prologue compiles in every
+    combination the served kernel takes (N4a's query RoPE and the output's
+    inverse RoPE, alone or together, D1r's group-32 store, the 32- and 64-bit
+    gathers) with no VGPR spill or scratch, the
+    served kernel's LDS and two waves a SIMD, the same tile loop's MFMAs,
+    fewer instructions than the served kernel, two IEEE divisions a lane for
+    q (its head's scale and reciprocal) instead of 132 (an element's and
+    four heads' scales), no LDS access
+    or barrier before tile 0's gather, and q quantized after that gather is
+    issued. ``overlap=False`` launches the served kernel (no OVERLAP
+    argument), as ``None`` does with the table empty and the switch unset."""
+    if not is_cdna4():
+        pytest.skip("gfx950 FP8 prefill")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import prefill_fp8_route
+
+    served_kwargs, served = _compile_fp8_prefill_overlap(
+        monkeypatch, False, rope, out_group32, kv_rows=kv_rows
+    )
+    assert "OVERLAP" not in served_kwargs
+    assert served_kwargs["KV_INT64"] is (kv_rows > 4096)
+    monkeypatch.setattr(prefill_fp8_route, "_FORCED", None)
+    routed_kwargs, _ = _compile_fp8_prefill_overlap(
+        monkeypatch, None, rope, out_group32, kv_rows=kv_rows
+    )
+    assert "OVERLAP" not in routed_kwargs
+    kwargs, compiled = _compile_fp8_prefill_overlap(
+        monkeypatch, True, rope, out_group32, kv_rows=kv_rows
+    )
+    assert kwargs["OVERLAP"] is True
+    asm, base = compiled.asm["amdgcn"], served.asm["amdgcn"]
+    assert _amdhsa(asm, ".amdhsa_private_segment_fixed_size") == 0
+    assert _amdhsa(asm, ".vgpr_spill_count:") == 0
+    # FP32 denormals kept (test_overlap_q_quotient_is_the_division's model)
+    assert _amdhsa(asm, ".amdhsa_float_denorm_mode_32") == 3
+    assert compiled.metadata.shared == served.metadata.shared <= 80 * 1024
+    assert _amdhsa(asm, ".amdhsa_next_free_vgpr") <= 256
+    lines, base_lines = _listing_lines(asm), _listing_lines(base)
+    for mfma in (
+        "v_mfma_scale_f32_16x16x128_f8f6f4",
+        "v_mfma_scale_f32_32x32x64_f8f6f4",
+    ):
+        assert sum(x.startswith(mfma) for x in lines) == sum(
+            x.startswith(mfma) for x in base_lines
+        )
+    assert len(lines) < len(base_lines)
+    # q's 128 elements a lane and its 4 heads a lane divided (served)
+    # against 1 head's scale and reciprocal a lane (overlapped)
+    divisions = sum(x.startswith("v_div_fixup_f32") for x in lines)
+    assert sum(x.startswith("v_div_fixup_f32") for x in base_lines) - divisions == 130
+    # tile 0's gather: a buffer (32-bit) or global (64-bit) load into LDS
+    gather = next(
+        i
+        for i, x in enumerate(lines)
+        if x.endswith(" lds") or x.startswith("global_load_lds_")
+    )
+    assert not any(x.startswith(("ds_", "s_barrier")) for x in lines[:gather])
+    first_code = next(
+        i for i, x in enumerate(lines) if x.startswith("v_cvt_scalef32_pk_fp8")
+    )
+    assert gather < first_code
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "requests, ratio, heads",
+    [
+        ("0:70", 2, 64),
+        ("4000:64,100:37", 2, 64),
+        ("7872:128,0:300", 1, 64),
+        ("200:96,9000:160", 0, 64),
+        ("200:96,9000:160", 2, 128),
+        ("24832:8192", 0, 64),  # a P1 chunk, window only (swa)
+        ("24832:8192", 2, 64),  # a P1 chunk after 24,832 cached (csa2)
+        ("238080:7824", 1, 64),  # P1's chunk after its longest history (csa1)
+        ("20000:8192,0:14000,90000:300", 2, 64),
+    ],
+)
+def test_fp8_prefill_overlap_is_the_served_kernel_bit_for_bit(
+    requests: str, ratio: int, heads: int
+) -> None:
+    """GPU only: the overlapped prologue against the served one on the same
+    call, in every combination the launcher takes (no RoPE, the query RoPE
+    alone, both RoPEs, both with the group-32 store), the backend's workspace
+    order and holes: outputs (codes and bytes) equal bit for bit, q left
+    unrotated."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    launch = dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950
+    device = torch.device("cuda:0")
+    q, kv8, indices, positions, sink, forward, inverse = _prefill_case(
+        requests, ratio, heads, device, 101
+    )
+    tokens, width = indices.shape
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    rope = {"positions": positions, "cos_sin": forward}
+    for extra in (
+        {},
+        {**rope, "rotate_query": True},
+        {**rope, "rotate_query": True, "rotate_output": True},
+        {**rope, "rotate_output": True},
+    ):
+        query = q.clone()
+        served = launch(
+            query, kv8, indices, lens, sink, 512**-0.5, overlap=False, **extra
+        )
+        overlapped = launch(
+            query, kv8, indices, lens, sink, 512**-0.5, overlap=True, **extra
+        )
+        assert torch.equal(served, overlapped), sorted(extra)
+        assert torch.equal(query, q)
+    served = launch(
+        q, kv8, indices, lens, sink, 512**-0.5, overlap=False,
+        out_group32=_poisoned_pair(tokens, heads, device),
+        **rope, rotate_query=True, rotate_output=True,
+    )  # fmt: skip
+    overlapped = launch(
+        q, kv8, indices, lens, sink, 512**-0.5, overlap=True,
+        out_group32=_poisoned_pair(tokens, heads, device),
+        **rope, rotate_query=True, rotate_output=True,
+    )  # fmt: skip
+    assert torch.equal(served[0].view(torch.uint8), overlapped[0].view(torch.uint8))
+    assert torch.equal(served[1], overlapped[1])
+
+
+@needs_gfx950
+@pytest.mark.parametrize("heads", [64, 128])
+@pytest.mark.parametrize("width", [128, 133, 640])
+def test_fp8_prefill_overlap_holes_and_keyless_rows(heads: int, width: int) -> None:
+    """GPU only: holes, rows past the workspace, short and empty lengths and a
+    -inf sink on padded heads: the overlapped prologue's output is the served
+    one's bit for bit, and within the FP8 bound of the reference."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    launch = dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(103)
+    tokens, kv_rows = 9, width + 96
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=g
+    )
+    kv8 = _fp8_rows((kv_rows, 512), g, device)
+    indices = torch.randint(
+        -2, kv_rows + 8, (tokens, width), dtype=torch.int32, device=device, generator=g
+    )
+    indices[1] = -1
+    lens = torch.tensor(
+        [width, width, 0, width // 2, 3, width, 64, 65, width - 1],
+        dtype=torch.int32,
+        device=device,
+    )
+    sink = torch.linspace(-4, 4, heads, dtype=torch.float32, device=device)
+    if heads > 64:
+        sink[64:] = float("-inf")
+    served = launch(q, kv8, indices, lens, sink, 512**-0.5, overlap=False)
+    overlapped = launch(q, kv8, indices, lens, sink, 512**-0.5, overlap=True)
+    assert torch.equal(served, overlapped)
+    assert not overlapped.isnan().any()
+    assert torch.count_nonzero(overlapped[1:3]).item() == 0
+    keyed = torch.tensor([0, 3, 4, 5, 6, 7, 8], device=device)
+    _check(
+        overlapped[keyed], q[keyed], kv8, indices[keyed], lens[keyed], sink,
+        512**-0.5,
+    )  # fmt: skip
+
+
+@needs_gfx950
+@pytest.mark.parametrize("heads, width, tokens", [(64, 640, 64), (128, 133, 33)])
+def test_fp8_prefill_overlap_reads_kv_past_2gib(
+    kv8_past_2gib: torch.Tensor, heads: int, width: int, tokens: int
+) -> None:
+    """GPU only: the 64-bit gather (a workspace past 2 GiB) under the
+    overlapped prologue: the served kernel's bits."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8
+
+    launch = dense_prefill_fp8.launch_gluon_dsv41_dense_prefill_fp8_gfx950
+    kv8 = kv8_past_2gib
+    rows, device = kv8.shape[0], kv8.device
+    g = torch.Generator(device=device).manual_seed(107)
+    indices = torch.randint(
+        0, rows, (tokens, width), dtype=torch.int32, device=device, generator=g
+    )
+    indices[:, 1::9] = -1
+    indices[:, 4::9] = rows
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    lens[1::2] = width - 21
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=g
+    )
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=g)
+    served = launch(q, kv8, indices, lens, sink, 512**-0.5, overlap=False)
+    overlapped = launch(q, kv8, indices, lens, sink, 512**-0.5, overlap=True)
+    assert torch.equal(served, overlapped)
+
+
+@needs_gfx950
+def test_fp8_prefill_overlap_switch_reaches_the_served_ops(monkeypatch) -> None:
+    """GPU only: with the route forced on (the switch's ``1`` as read at
+    import), the served ops (main's selected_prefill_attention_rope, the
+    fused selected_attention_qo_rope, D1r's MXFP8 op) launch the overlapped
+    prologue and return the bits they return forced off."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        dense_prefill_fp8,
+        prefill_fp8_route,
+    )
+
+    device = torch.device("cuda:0")
+    q, kv8, indices, positions, sink, forward, inverse = _prefill_case(
+        "24832:2048,0:300", 1, 64, device, 109
+    )
+    tokens = q.shape[0]
+    seen = []
+    real = dense_prefill_fp8.prefill_fp8_overlap
+
+    def recorded(*args, **kwargs):
+        seen.append(real(*args, **kwargs))
+        return seen[-1]
+
+    monkeypatch.setattr(dense_prefill_fp8, "prefill_fp8_overlap", recorded)
+
+    def calls():
+        return (
+            dsv41.selected_prefill_attention_rope(
+                q.clone(), None, None, sink, 512**-0.5, None, tokens,
+                kv8[:, None, :], indices, positions, forward, inverse,
+            ),
+            dsv41.selected_attention_qo_rope(
+                q.clone(), None, None, None, None, None, None, sink, 512**-0.5,
+                None, kv8[:, None, :], indices, positions, forward, inverse,
+            ),
+            dsv41.selected_prefill_attention_rope_mxfp8(
+                q.clone(), sink, 512**-0.5, kv8[:, None, :], indices, positions,
+                forward, inverse,
+            ),
+        )  # fmt: skip
+
+    results = {}
+    for forced in (False, True):
+        monkeypatch.setattr(prefill_fp8_route, "_FORCED", forced)
+        seen.clear()
+        results[forced] = calls()
+        assert seen == [forced] * 3
+    off, on = results[False], results[True]
+    assert torch.equal(off[0], on[0]) and torch.equal(off[1], on[1])
+    assert torch.equal(off[2][0].view(torch.uint8), on[2][0].view(torch.uint8))
+    assert torch.equal(off[2][1], on[2][1])
