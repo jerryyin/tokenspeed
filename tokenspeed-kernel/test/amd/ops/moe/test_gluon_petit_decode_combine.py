@@ -64,6 +64,7 @@ def _petit_switches_off(monkeypatch):
         "kPromptStage2Forced",
         "kPromptRouteI8Forced",
         "kDecodeCombineForced",
+        "kDecodeReturnsForced",
     ):
         monkeypatch.setattr(module, name, False)
 

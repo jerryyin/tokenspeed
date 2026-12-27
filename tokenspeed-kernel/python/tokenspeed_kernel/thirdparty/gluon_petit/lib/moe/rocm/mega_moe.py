@@ -303,6 +303,78 @@ def _decode_combine_forced(decode_modes_forced, environ=os.environ):
 kDecodeCombineForced = _decode_combine_forced(kDecodeModesForced)
 
 
+# Petit's decode returns (N2s; route_output._DecodeReturnsWriteBack): the
+# fused stage two of a call the decode modes run returns its weighted rows as
+# vLLM's fused EP kernel's GEMM2 epilogue does (amd-kernels
+# ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``, ``kernel.py``
+# ``_gemm2_tile``): each ticket loads its rows' destinations (route index,
+# source rank) before its K loop, lane k of a wave for the wave's row k, and
+# returns each row as one 16-byte store a lane, the rows' stores back to back.
+# main's epilogue loads each row's destination after the K loop and waits for
+# it with s_waitcnt vmcnt(0), which on gfx950 also waits for the previous
+# row's four 4-byte stores to their peer: four serial round trips a wave a
+# 32-row block (eight in the four-wave tile), and four times the stores ahead
+# of the next ticket's loads in the vector-memory counter. The same values go
+# to the same bytes, so outputs are bit-identical; with the decode combine
+# (PETIT_DECODE_COMBINE_REGIONS) the stores are its write-through ones.
+# By default it runs only in PETIT_DECODE_RETURNS_REGIONS' rows
+# (_DECODE_RETURNS_ROWS: gfx950, EP8, a Petit geometry and the rows a rank
+# the EP8 screen timed faster). The table holds no row until that screen, so
+# it is off by default; PETIT_DECODE_RETURNS_PROPOSED is the region proposed
+# (r3-n2s): the decode modes' rows. Its forcing switch,
+# TOKENSPEED_PETIT_DECODE_RETURNS (read once at import): unset, the table;
+# "1", every call the decode modes' fused stage two runs in a round that keeps
+# main's BF16 returns (refused with the decode modes forced off); "0", none.
+_DECODE_RETURNS_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-n2s (proposed; screened with "
+    "petit_layer.py --stages at EP8, the shared expert forked, before an "
+    "hour): r2-n2's MegaMoEStage12 net of its peer wait 308.1 us a layer "
+    "against 277.75 us for vLLM's whole fused launch at 78.5 decode rows a "
+    "rank; the dsv41-mi355-dep8-top3 r6-petit hop trace's W2 tickets 17-20 us "
+    "with 16-byte write-through returns against 23-38 us with main's; outputs "
+    "bit-identical (test_distributed_petit_decode_returns_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_DECODE_RETURNS_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_DECODE_RETURNS_REGIONS = RegionTable(
+    name="petit_decode_returns",
+    switch="TOKENSPEED_PETIT_DECODE_RETURNS",
+    rows=tuple(
+        RegionRow(
+            impl="decode_returns",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_DECODE_RETURNS_EVIDENCE,
+        )
+        for geometry, rows in _DECODE_RETURNS_ROWS
+    ),
+    forced_impl="decode_returns",
+)
+# The rows a screen would admit into _DECODE_RETURNS_ROWS: the decode modes'.
+PETIT_DECODE_RETURNS_PROPOSED = tuple(
+    (row.shape, row.rows) for row in PETIT_DECODE_REGIONS.rows
+)
+
+
+def _decode_returns_forced(decode_modes_forced, environ=os.environ):
+    """``PETIT_DECODE_RETURNS_REGIONS``' forcing switch, read from
+    ``environ``; forcing it on with the decode modes forced off (whose fused
+    stage two it runs in) is refused."""
+    forced = PETIT_DECODE_RETURNS_REGIONS.forced(environ)
+    if forced and decode_modes_forced is False:
+        raise ValueError(
+            f"{PETIT_DECODE_RETURNS_REGIONS.switch}=1 needs Petit's decode "
+            f"modes, which {PETIT_DECODE_REGIONS.switch}=0 turns off"
+        )
+    return forced
+
+
+kDecodeReturnsForced = _decode_returns_forced(kDecodeModesForced)
+
+
 # The logical intermediate width at prompt rows: a call the decode modes do
 # not cover (more than 1,024 rows a rank: an eager prompt-carrying forward, up
 # to the 32,768-token chunk) computes only the weights' logical intermediate
@@ -751,7 +823,11 @@ class MegaMoESolutionAdapter:
         route_i8=False,
         route_i8_capable=False,
         decode_combine=False,
+        decode_returns=False,
     ):
+        # decode_returns (Petit's decode returns, with fuse_stage2): the fused
+        # stage two loads its rows' destinations ahead and returns them as
+        # 16-byte stores (MegaMoETwoStage2*ReturnsEpilogue).
         # decode_combine (Petit's decode combine, with fuse_stage2 and
         # reduce_routes): the stage-1 launch runs the combine too
         # (MegaMoEStage12Combine); the combine kernel returned is not launched.
@@ -787,6 +863,9 @@ class MegaMoESolutionAdapter:
         if decode_combine:
             assert fuse_stage2 and reduce_routes
             stage1_kw["kDecodeCombine"] = kDecodeCombineReducers
+        if decode_returns:
+            assert fuse_stage2 and not route_i8_capable
+            stage1_kw["kDecodeReturns"] = True
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
@@ -905,6 +984,22 @@ class MegaMoESolutionAdapter:
             return False
         key = self.RegionKey(num_tokens)
         return PETIT_DECODE_COMBINE_REGIONS.resolve(key, kDecodeCombineForced) != MAIN
+
+    def DecodeReturns(self, num_tokens, round_rows=None):
+        """Whether a call of ``num_tokens`` rows a rank returns its fused
+        stage two's rows with Petit's decode returns (destinations loaded
+        before the K loop, 16-byte stores back to back): where the decode
+        modes fuse stage two, ``PETIT_DECODE_RETURNS_REGIONS`` or its forcing
+        switch selects it, and the call's round does not build its stage twos
+        to return 8-bit rows (``RoundRouteI8(round_rows)``; ``round_rows``
+        None: the call's own rows), whose epilogue is its own. A finalized
+        call and a call that defers its routes alike."""
+        if round_rows is None:
+            round_rows = num_tokens
+        if not self.FusedStage2(num_tokens) or self.RoundRouteI8(round_rows):
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_DECODE_RETURNS_REGIONS.resolve(key, kDecodeReturnsForced) != MAIN
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
@@ -1098,6 +1193,10 @@ class MegaMoESolutionAdapter:
         )
         if decode_combine:
             stage2_kw["decode_combine"] = True
+        # Only a call Petit's decode returns cover names decode_returns, so
+        # off keeps the old Kernels cache entries and kernels.
+        if fuse_stage2 and self.DecodeReturns(p.num_tokens, round_rows):
+            stage2_kw["decode_returns"] = True
         if fuse_stage2:
             stage2_kw["fuse_stage2"] = True
             # Only a call the switch covers names share_w2, so off keeps the
@@ -1368,6 +1467,19 @@ def MegaMoEDecodeCombine(solution_id, num_tokens, round_rows=None):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.DecodeCombine(
+        int(num_tokens), None if round_rows is None else int(round_rows)
+    )
+
+
+def MegaMoEDecodeReturns(solution_id, num_tokens, round_rows=None):
+    """Whether a call of ``num_tokens`` rows a rank, in a round whose busiest
+    rank carries ``round_rows`` rows (None: the call's own), returns its fused
+    stage two's rows with Petit's decode returns
+    (``MegaMoESolutionAdapter.DecodeReturns``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.DecodeReturns(
         int(num_tokens), None if round_rows is None else int(round_rows)
     )
 

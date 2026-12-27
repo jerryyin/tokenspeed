@@ -10,11 +10,12 @@ from lib.gemm.rocm.intrinsics import (
     amdgcn_pk_add_f32,
     amdgcn_readfirstlane,
     lds_load,
+    lds_load_vector,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.ops.op_stages import TwoStageStage2Epilogue
 from lib.tal.device import DeviceTemplate, device_method
-from lib.tal.tensor_ops import load_words, store_vector4
+from lib.tal.tensor_ops import load_words, store_vector4, store_words
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
@@ -218,6 +219,118 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
                 BufferResource.StoreU32(
                     output_row, col * 2, 0, value, self.kRouteStoreAux
                 )
+
+
+class _DecodeReturnsWriteBack:
+    """The route returns of Petit's decode stage two (PETIT_DECODE_RETURNS_REGIONS;
+    the fused stage two of a call the decode modes run), as vLLM's fused EP
+    kernel's GEMM2 epilogue returns them (amd-kernels
+    ``fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8``, ``kernel.py``
+    ``_gemm2_tile``: the rows' destinations read before the K loop, then one
+    16-byte store a lane and row, no memory wait between them).
+
+    The base WriteBack loads a row's metadata (route index, source rank) with
+    a system-coherent load after the K loop and stores the row as 4-byte
+    stores, row after row; on gfx950 stores count in the vector-memory
+    counter, so each later row's metadata wait (``s_waitcnt vmcnt(0)``) also
+    waits until the previous row's stores to its source rank, mostly a peer's
+    memory, have completed: four (eight-wave tile) or eight (four-wave tile)
+    serial round trips a wave a block, and four (two) times as many stores in
+    the counter ahead of the next ticket's loads. Here:
+
+    - LoadRowMetadata, called before the ticket's K loop, has lane ``k`` of
+      each wave load the metadata of the wave's row ``k`` in one load (2
+      VGPRs a block held through the K loop);
+    - WriteBackLoaded reads each row's words from its lane (``readlane``) and
+      stores the row as one 16-byte store a lane (``kTileCols // 8`` lanes:
+      64 for the eight-wave 512-column tile, 32 for the four-wave one), the
+      LDS-staged words ``4 i`` to ``4 i + 3`` of the row at lane ``i``, with
+      the epilogue's own cache policy ``kRouteStoreAux`` (main's
+      non-temporal stores, or the decode combine's system-scope write-through
+      ones on its copy); the rows' stores follow one another with no memory
+      wait between them.
+
+    Each row stores the same values to the same bytes of the same route row
+    as the base WriteBack, so every output is bit-identical."""
+
+    def _InitDecodeReturns(self):
+        self._key = (self._key, "decode_returns")
+        self.kReturnLanes = self.kTileCols // 8
+        assert self.kReturnLanes in (32, 64)
+        assert self.kTileRows // self.kNumWarps <= 64
+
+    @device_method
+    def LoadRowMetadata(self, context, wid, wtid):
+        """Lane ``k`` (``k`` below the wave's rows) of wave ``w`` loads the
+        (route index, source rank) words of row ``w + k * kNumWarps``, the
+        row the base WriteBack loads in its ``k``-th row group; a lane past
+        the block's rows loads nothing (its words read as 0)."""
+        kRowGroups: l.constexpr = self.kTileRows // self.kNumWarps
+        token_metadata = self.Workspace.TokenMetadata(
+            context.workspace, context.workspace.rank_id_
+        )
+        lane_row = wid + (wtid % kRowGroups) * self.kNumWarps
+        return load_words(
+            token_metadata,
+            lane_row * 8,
+            context.pool_base * 8,
+            2,
+            self.kPayloadLoadAux,
+            (wtid < kRowGroups) & (lane_row < context.work_m),
+        )
+
+    @device_method
+    def WriteBackLoaded(self, context, shm, tile_col, wid, wtid, metadata):
+        output = shm.to(l.pointer_type(l.uint32))
+        row_bytes: l.constexpr = self.Config.kHiddenSize * 2
+        kRowGroups: l.constexpr = self.kTileRows // self.kNumWarps
+        kLanes: l.constexpr = self.kReturnLanes
+        lane = l.minimum(wtid, kLanes - 1)
+        for row_group in l.static_range(kRowGroups):
+            row = wid + row_group * self.kNumWarps
+            valid = row < context.work_m
+            src_rank = _readlane(metadata[1], row_group)
+            token_topk_idx = _readlane(metadata[0], row_group)
+            output_row = self.Workspace.RouteOutputRows(
+                context.workspace, src_rank, token_topk_idx, 1
+            )
+            output_row = BufferResource.WithRange(
+                output_row, l.where(valid, row_bytes, 0)
+            )
+            words = lds_load_vector(
+                output + row * (self.kTileCols // 2) + lane * 4, "v4i32"
+            )
+            store_words(
+                output_row,
+                tile_col * 2 + lane * 16,
+                0,
+                words,
+                4,
+                self.kRouteStoreAux,
+                wtid < kLanes,
+            )
+
+
+class MegaMoETwoStage2ReturnsEpilogue(
+    _DecodeReturnsWriteBack, MegaMoETwoStage2Epilogue
+):
+    """The four-wave fused stage two's epilogue with Petit's decode returns
+    (_DecodeReturnsWriteBack): 32 lanes store a 256-column row."""
+
+    def __init__(self, TileSchedule):
+        super().__init__(TileSchedule)
+        self._InitDecodeReturns()
+
+
+class MegaMoETwoStage2WideReturnsEpilogue(
+    _DecodeReturnsWriteBack, MegaMoETwoStage2WideEpilogue
+):
+    """The eight-wave fused stage two's epilogue with Petit's decode returns
+    (_DecodeReturnsWriteBack): 64 lanes store a 512-column row."""
+
+    def __init__(self, TileSchedule):
+        super().__init__(TileSchedule)
+        self._InitDecodeReturns()
 
 
 # Petit's 8-bit route returns (PETIT_PROMPT_ROUTE_I8_REGIONS): a receiving

@@ -473,6 +473,14 @@ class MegaMoeConfig:
                 and ops.mega_moe_decode_combine(solution_id, num_tokens)
             ):
                 tile += "/fc"
+            # Petit's decode returns (its table): the fused launch's own
+            # stage-1 kernel, whose stage two loads its rows' destinations
+            # ahead and returns them as 16-byte stores (never in a round whose
+            # stage twos return 8-bit rows).
+            if not round_capable and ops.mega_moe_decode_returns(
+                solution_id, num_tokens
+            ):
+                tile += "/dr"
         # The decode modes' pipelined dispatch: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"

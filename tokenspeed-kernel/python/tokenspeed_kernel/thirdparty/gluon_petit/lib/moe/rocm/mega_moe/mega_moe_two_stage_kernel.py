@@ -36,8 +36,10 @@ from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2BatchedEpilogue,
     MegaMoETwoStage2Epilogue,
+    MegaMoETwoStage2ReturnsEpilogue,
     MegaMoETwoStage2RouteI8Epilogue,
     MegaMoETwoStage2WideEpilogue,
+    MegaMoETwoStage2WideReturnsEpilogue,
     MegaMoETwoStage2WideRouteI8Epilogue,
     SourceRouteReducer,
 )
@@ -89,6 +91,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kRouteI8=False,
         kRouteI8Capable=False,
         kDecodeCombine=0,
+        kDecodeReturns=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -128,6 +131,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # none. Its stage two returns its rows with write-through stores.
         assert kFuseStage2 or not kDecodeCombine
         assert not (kDecodeCombine and kRouteI8Capable)
+        # kDecodeReturns (opt-in, with kFuseStage2; Petit's decode returns,
+        # PETIT_DECODE_RETURNS_REGIONS): the fused stage two loads its rows'
+        # destinations before its K loop and returns each row as 16-byte
+        # stores with no memory wait between rows
+        # (route_output._DecodeReturnsWriteBack). Not in a round whose stage
+        # twos return 8-bit rows (kRouteI8Capable keeps its own epilogue).
+        assert kFuseStage2 or not kDecodeReturns
+        assert not (kDecodeReturns and kRouteI8Capable)
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -139,6 +150,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("route_i8",) if kRouteI8 else ())
             + (("route_i8_capable",) if kRouteI8Capable else ())
             + (("decode_combine", kDecodeCombine) if kDecodeCombine else ())
+            + (("decode_returns",) if kDecodeReturns else ())
         )
         self.Config = Config
         for field in (
@@ -221,6 +233,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 MegaMoETwoStage2WideRouteI8Epilogue(self.Stage2Tiles)
                 if kRouteI8Capable
                 else MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+            )
+        self.kDecodeReturns = kDecodeReturns
+        if kDecodeReturns:
+            # Petit's decode returns: the fused stage two's epilogue (eight-
+            # or four-wave) with its rows' destinations loaded ahead and
+            # 16-byte route stores; the decode combine's copy below keeps it
+            # with write-through stores.
+            self.Stage2Epilogue = (
+                MegaMoETwoStage2WideReturnsEpilogue(self.Stage2Tiles)
+                if self.kStage2Wide
+                else MegaMoETwoStage2ReturnsEpilogue(self.Stage2Tiles)
             )
         self.kDecodeCombine = kDecodeCombine
         if kDecodeCombine:
@@ -558,6 +581,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         tile_col = work.tile * self.Config.kGroupN
         context = Context(workspace, pool_base, work.work_m)
         route_weights = self.Stage2Epilogue.LoadRouteWeights(context, wtid)
+        if self.kDecodeReturns:
+            # The rows' destinations, loaded before the K loop.
+            metadata = self.Stage2Epilogue.LoadRowMetadata(context, wid, wtid)
         bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
         prefetched = self.Stage2Input.LoadTile(
             workspace.local_,
@@ -595,7 +621,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         accum = self.Stage2Epilogue.Apply(accum, bias, route_weights)
         self.Stage2Epilogue.WriteShm(shm, accum, wid, wtid)
         l.barrier()
-        self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
+        if self.kDecodeReturns:
+            self.Stage2Epilogue.WriteBackLoaded(
+                context, shm, tile_col, wid, wtid, metadata
+            )
+        else:
+            self.Stage2Epilogue.WriteBack(context, shm, tile_col, wid, wtid)
 
     @device_method
     def RunStage2FusedPair(
@@ -657,6 +688,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         context1 = Context(workspace, pool_base + kBlockRows, work.work_m - kBlockRows)
         route_weights0 = self.Stage2Epilogue.LoadRouteWeights(context0, wtid)
         route_weights1 = self.Stage2Epilogue.LoadRouteWeights(context1, wtid)
+        if self.kDecodeReturns:
+            # Both blocks' rows' destinations, loaded before the K loop.
+            metadata0 = self.Stage2Epilogue.LoadRowMetadata(context0, wid, wtid)
+            metadata1 = self.Stage2Epilogue.LoadRowMetadata(context1, wid, wtid)
         bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
         stage_shm = shm + half * kBlockShmWords
         shm1 = shm + kBlockShmWords
@@ -715,12 +750,22 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         accum0 = self.Stage2Epilogue.Apply(accum0, bias, route_weights0)
         self.Stage2Epilogue.WriteShm(shm, accum0, wid, wtid)
         l.barrier()
-        self.Stage2Epilogue.WriteBack(context0, shm, tile_col, wid, wtid)
+        if self.kDecodeReturns:
+            self.Stage2Epilogue.WriteBackLoaded(
+                context0, shm, tile_col, wid, wtid, metadata0
+            )
+        else:
+            self.Stage2Epilogue.WriteBack(context0, shm, tile_col, wid, wtid)
         l.barrier()
         accum1 = self.Stage2Epilogue.Apply(accum1, bias, route_weights1)
         self.Stage2Epilogue.WriteShm(shm, accum1, wid, wtid)
         l.barrier()
-        self.Stage2Epilogue.WriteBack(context1, shm, tile_col, wid, wtid)
+        if self.kDecodeReturns:
+            self.Stage2Epilogue.WriteBackLoaded(
+                context1, shm, tile_col, wid, wtid, metadata1
+            )
+        else:
+            self.Stage2Epilogue.WriteBack(context1, shm, tile_col, wid, wtid)
 
     @device_method
     def RunStage2FusedTicket(
