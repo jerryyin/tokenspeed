@@ -328,7 +328,7 @@ def test_capacity_holds_a_32k_token_prefill_step(profile, ep_size) -> None:
     assert _largest_max_tokens_per_rank(profile, ep_size) >= 32768
 
 
-def test_replicated_dsv41_geometry_is_registered_at_ep8_only() -> None:
+def test_replicated_dsv41_geometry_is_registered_at_ep8_only(monkeypatch) -> None:
     """DeepSeek V4.1 Flash's 384 experts with 32 redundant slots: 416 slots,
     52 a rank, registered at EP8 beside the 384-expert geometry.
 
@@ -337,7 +337,10 @@ def test_replicated_dsv41_geometry_is_registered_at_ep8_only() -> None:
     count above 384 it can name. Nothing else of the geometry changes: the
     same top-k, widths and activation, so a rank's launches take the same
     producer geometries, tiles and variants as at 384 slots, and its
-    workspace still holds a 32,768-token prefill step.
+    workspace still holds a 32,768-token prefill step. A region table keyed by
+    the geometry may hold rows for one of the two only
+    (PETIT_PROMPT_STAGE2_REGIONS' 416-slot row): its own tests check its
+    rows, so it is forced off for the comparison here.
     """
     profile = _DSV41_FLASH_R32_PROFILE
     assert (profile.num_experts, profile.top_k) == (416, 6)
@@ -371,6 +374,8 @@ def test_replicated_dsv41_geometry_is_registered_at_ep8_only() -> None:
         mega_moe._MegaMoESolution(replicated._solution_id_for_tokens(n)) is not None
         for n in (1, 466, 582)
     )
+    launch = importlib.import_module(mega_moe.MegaMoESolutionAdapter.__module__)
+    monkeypatch.setattr(launch, "kPromptStage2Forced", False)
     # The same launch choices at every count a served rank sends.
     for reduce in (True, False):
         assert replicated.variant_token_counts(
