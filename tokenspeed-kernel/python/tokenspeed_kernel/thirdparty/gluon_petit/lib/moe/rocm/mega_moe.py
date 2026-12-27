@@ -24,6 +24,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoETwoStageCommComputeKernel,
     raw_lds_attrs,
 )
+from lib.moe.rocm.mega_moe.prompt_combine import MegaMoEPromptCombineKernel
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEComputeInterConfig,
@@ -520,6 +521,63 @@ PETIT_PROMPT_ROUTE_I8_REGIONS = RegionTable(
 kPromptRouteI8Forced = PETIT_PROMPT_ROUTE_I8_REGIONS.forced()
 
 
+# The prompt rows' combine (P6f's first step, MegaMoEPromptCombineKernel): a
+# call the decode modes do not cover (more than 1,024 rows a rank: an eager
+# prompt-carrying forward) runs its combine
+# - on every CU (kPromptCombineCtasPerCu CTAs a CU of the solution's
+#   kNumSMs: 256 CTAs of 8 waves on gfx950) instead of main's 128 CTAs on
+#   half of them;
+# - with each wave loading every route of kPromptCombineUnroll 64-vector lane
+#   steps of its token before it sums or stores any of them
+#   (SourceRouteReducerUnrolled), instead of one step's loads at a time.
+# The handshake (grid sync, epoch signal to every peer, wait for every
+# peer's) is main's, so ranks running either combine in one call agree; the
+# tokens, the route order, the FP32 sum and its BF16 rounding (and P6r's
+# 8-bit rows, dequantized exactly) are main's, so every output equals main's
+# bit for bit (test_distributed_petit_prompt_combine_bit_exact). r2-pmoe's
+# reading of r2-trace: at h2's 200-240k summed prompt tokens the setter rank
+# spends 0.795 ms a layer in MegaMoECombine (31.81 ms a prompt-carrying
+# round), reading 1.94 GB at 2.44 TB/s (30.5 % of HBM) on 128 CTAs; at
+# 26,934 rows a rank each of its 1,024 waves runs about 263 dependent lane
+# steps of 2-3 us. Stage one and stage two (P6s2's, P6r's) are untouched.
+# By default it runs only in PETIT_PROMPT_COMBINE_REGIONS' rows
+# (_PROMPT_COMBINE_ROWS: gfx950, EP8, a Petit geometry and the rows a rank the
+# EP8 screen timed faster). The table holds no row until then, so it is off by
+# default and no kernel changes; the rows proposed (r3-p6f) are the target's
+# two geometries (384 slots, and the 416-slot replicated placement) at
+# 1,025-32,768 rows a rank. Its forcing switch, TOKENSPEED_PETIT_PROMPT_COMBINE
+# (read once at import): unset, the table; "1", every call of at least one row
+# the decode modes do not cover, of a multi-rank solution; "0", none.
+_PROMPT_COMBINE_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-p6f (predicted -16.0 ms a "
+    "prompt-carrying round [-7.9, -22.1] on BF16 returns, -16.5 on P6r's; "
+    "screened with "
+    "petit_layer.py at EP8 before an hour): r2-pmoe's reading of r2-trace's "
+    "setter rank, whose MegaMoECombine takes 0.795 ms a layer at 30.5 % of HBM "
+    "on 128 CTAs; outputs bit-identical "
+    "(test_distributed_petit_prompt_combine_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_PROMPT_COMBINE_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_COMBINE_REGIONS = RegionTable(
+    name="petit_prompt_combine",
+    switch="TOKENSPEED_PETIT_PROMPT_COMBINE",
+    rows=tuple(
+        RegionRow(
+            impl="wide_combine",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_COMBINE_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_COMBINE_ROWS
+    ),
+    forced_impl="wide_combine",
+)
+kPromptCombineForced = PETIT_PROMPT_COMBINE_REGIONS.forced()
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -949,6 +1007,25 @@ class MegaMoESolutionAdapter:
             return False
         return round_rows < 0 or round_rows >= fewest
 
+    @cache
+    def PromptCombineKernel(self, reduce_routes, route_i8=False):
+        """The prompt rows' combine kernel (MegaMoEPromptCombineKernel) for a
+        call whose Kernels(...) combine it replaces: the same reduce_routes
+        and 8-bit route rows (route_i8) as that combine."""
+        return MegaMoEPromptCombineKernel(
+            self.Config, reduce_routes, **({"kRouteI8": True} if route_i8 else {})
+        )
+
+    def PromptCombine(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank that the decode modes
+        do not cover runs the prompt rows' combine (every CU, unrolled route
+        reads): where ``PETIT_PROMPT_COMBINE_REGIONS`` or its forcing switch
+        selects it, for a multi-rank solution, never for an empty call."""
+        if num_tokens <= 0 or self.FusedStage2(num_tokens) or self.Config.kNumRanks < 2:
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_PROMPT_COMBINE_REGIONS.resolve(key, kPromptCombineForced) != MAIN
+
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them): a
@@ -1043,6 +1120,12 @@ class MegaMoESolutionAdapter:
             p.reduce_routes,
             **stage2_kw,
         )
+        # The prompt rows' combine replaces only the combine kernel (its own
+        # cache entry), so off keeps main's Kernels entries and kernels.
+        if self.PromptCombine(p.num_tokens):
+            combine = self.PromptCombineKernel(
+                p.reduce_routes, route_i8=stage2_kw.get("route_i8", False)
+            )
         from lib.streams import native_stream
 
         def Launch(kernel, grid):
@@ -1203,6 +1286,15 @@ def MegaMoEPromptStage2(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.PromptStage2(int(num_tokens))
+
+
+def MegaMoEPromptCombine(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows runs the prompt rows'
+    combine (``MegaMoESolutionAdapter.PromptCombine``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PromptCombine(int(num_tokens))
 
 
 def MegaMoEPromptRouteI8(solution_id, num_tokens):

@@ -944,6 +944,382 @@ def test_petit_prompt_stage2_variants_are_compiled(monkeypatch) -> None:
         assert counts == main_counts
 
 
+@pytest.fixture(autouse=True)
+def _petit_prompt_combine_off(monkeypatch):
+    # The prompt rows' combine is off in every enumeration of main's path; a
+    # test that needs its table or switch sets it.
+    monkeypatch.setattr(_launch_module(), "kPromptCombineForced", False)
+
+
+def _prompt_combine_region(module, ranks, experts, top_k, n) -> bool:
+    # Whether PETIT_PROMPT_COMBINE_REGIONS' rows cover an EP``ranks`` call of
+    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
+    # 2560): the table's data, read independently of the adapter's RegionKey
+    # and resolve.
+    table = module.PETIT_PROMPT_COMBINE_REGIONS
+    return any(
+        row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and n in row.rows
+        for row in table.rows
+    )
+
+
+def test_petit_prompt_combine_regions_rows_and_probes() -> None:
+    # PETIT_PROMPT_COMBINE_REGIONS: gfx950, EP8, the target's two Petit
+    # geometries at most (not the DSpark draft's), rows a rank above the
+    # decode modes' (1,025-32,768 proposed by r3-p6f; none until the EP8
+    # screen times them faster: off by default); every row cites its
+    # evidence, and the boundary probes reach one past each edge and another
+    # platform. The switch's "1" forces it with or without rows.
+    module = _launch_module()
+    table = module.PETIT_PROMPT_COMBINE_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_COMBINE"
+    assert table.forced_impl == "wide_combine"
+    assert table.implementations == (("wide_combine",) if table.rows else ())
+    assert {row.shape for row in table.rows} <= {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+    }
+    assert all(
+        row.evidence
+        and row.layout == "ep8"
+        and row.platform == "gfx950"
+        and row.rows.lo >= 1025
+        and row.rows.hi is not None
+        and row.rows.hi <= 32768
+        for row in table.rows
+    )
+    decode = module.PETIT_DECODE_REGIONS
+    assert all(
+        not a.overlaps(b) for a in table.rows for b in decode.rows
+    ), "the prompt rows' table starts above the decode modes' rows"
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
+    expected = {}
+    for row in table.rows:
+        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
+        expected[("gfx950", shape, lo)] = {"wide_combine"}
+        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
+        expected[("gfx950", shape, hi)] = {"wide_combine"}
+        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
+        expected[("not-gfx950", shape, lo)] = {module.MAIN}
+    assert probes == expected
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_combine_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_COMBINE_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("4", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_COMBINE"):
+            table.forced({table.switch: bad})
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("decode", (None, False))
+@pytest.mark.parametrize("forced", (None, True, False))
+@pytest.mark.parametrize("stage2", (None, True))
+def test_petit_prompt_combine_follows_the_region(
+    monkeypatch, ranks, experts, top_k, decode, forced, stage2
+) -> None:
+    # With the switches unset, a call above the decode modes' 1,024 rows runs
+    # the prompt rows' combine exactly where this table holds its rows (none
+    # until the EP8 screen); "1" runs it on every call of at least one row the
+    # decode modes leave (their fused launch keeps main's combine), "0" on
+    # none. Stage one, stage two (P6s2's where its table or switch selects
+    # it), the dispatch and the logical width are untouched; only the combine
+    # is its own (/pc).
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kPromptCombineForced", forced)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    for n in (0, 1, 466, 1024, *_PROMPT_ROWS):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        decoding = (
+            ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
+        )
+        in_region = _prompt_combine_region(module, ranks, experts, top_k, n)
+        prompt = (
+            not decoding and n > 0 and (in_region if forced is None else bool(forced))
+        )
+        stage2_on = (
+            not decoding
+            and n > 0
+            and (
+                _prompt_stage2_region(module, ranks, experts, top_k, n)
+                if stage2 is None
+                else stage2
+            )
+        )
+        assert adapter.DecodeModes(n) is decoding, n
+        assert adapter.PromptCombine(n) is prompt, n
+        assert module.MegaMoEPromptCombine(solution, n) is prompt, n
+        assert ops.mega_moe_prompt_combine(solution, n) is prompt, n
+        assert adapter.PromptStage2(n) is stage2_on, n
+        assert module.MegaMoEStage2Tile(solution, n) == ("fused" if decoding else "m32")
+        assert adapter.ComputeInterDim(n, 2304) == (2304 if decoding else 0), n
+        tile = module.MegaMoEStage1Tile(solution, n)
+        suffix = "/f12/pd/li" if decoding else ""
+        assert config.variant_key(n, reduce_routes=True)[1] == (
+            tile + suffix + ("/ps2" if stage2_on else "") + ("/pc" if prompt else "")
+        ), n
+
+
+def test_petit_prompt_combine_keeps_main_at_every_main_probe(monkeypatch) -> None:
+    # The off-region check from the table: every boundary probe whose verdict
+    # is main runs main's combine with the switches unset (an adapter keyed
+    # at the probe), and every probe inside runs the prompt rows' combine.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptCombineForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    table = module.PETIT_PROMPT_COMBINE_REGIONS
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        decoding = adapter.DecodeModes(key.rows)
+        assert adapter.PromptCombine(key.rows) is (
+            impl != module.MAIN and not decoding
+        ), key
+
+
+def test_prompt_combine_kernel_replaces_the_combine_only() -> None:
+    # The prompt rows' combine is main's combine (same handshake, workspace,
+    # block size, reduce and 8-bit choices) on every CU (256 CTAs against
+    # 128) with the unrolled reducer of 5 lane steps; its own cache entries,
+    # one per (reduce_routes, route_i8), beside Kernels' unchanged ones.
+    module = _launch_module()
+    from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import MegaMoECombineKernel
+    from lib.moe.rocm.mega_moe.prompt_combine import (
+        MegaMoEPromptCombineKernel,
+        SourceRouteReducerUnrolled,
+        kPromptCombineCtasPerCu,
+        kPromptCombineUnroll,
+    )
+    from lib.moe.rocm.ops.mega_moe.route_output import SourceRouteReducer
+
+    assert (kPromptCombineCtasPerCu, kPromptCombineUnroll) == (1, 5)
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+        C = adapter.Config
+        for reduce in (True, False):
+            for route_i8 in (False, True):
+                kw = {"route_i8": True, "route_i8_capable": True} if route_i8 else {}
+                _, _, main = adapter.Kernels(True, True, True, reduce, **kw)
+                pc = adapter.PromptCombineKernel(reduce, route_i8=route_i8)
+                assert pc is adapter.PromptCombineKernel(reduce, route_i8=route_i8)
+                assert type(main) is MegaMoECombineKernel
+                assert type(main.Reducer) is SourceRouteReducer
+                assert isinstance(pc, MegaMoECombineKernel)
+                assert type(pc) is MegaMoEPromptCombineKernel
+                assert type(pc.Reducer) is SourceRouteReducerUnrolled
+                assert pc.cache_key != main.cache_key
+                assert pc.Reducer.cache_key != main.Reducer.cache_key
+                assert main.kNumSMs == 128 == C.kNumSMs // 2
+                assert pc.kNumSMs == pc.Reducer.kNumSMs == C.kNumSMs == 256
+                assert main.Reducer.kNumSMs == 128
+                assert (pc.kNumWarps, pc.kThreads) == (main.kNumWarps, main.kThreads)
+                assert pc.Reducer.kThreads == main.Reducer.kThreads == 512
+                assert (
+                    pc.kOutputHandoffGridSyncIndex == main.kOutputHandoffGridSyncIndex
+                )
+                assert pc.Reducer.kUnroll == 5
+                assert pc.Reducer.kReduceRoutes is main.Reducer.kReduceRoutes is reduce
+                assert pc.Reducer.kRouteI8 is main.Reducer.kRouteI8 is route_i8
+                assert pc.Workspace.cache_key == main.Workspace.cache_key
+                for field in ("kTopK", "kHiddenSize", "kVecCols", "kNumRanks"):
+                    assert getattr(pc.Reducer, field) == getattr(main.Reducer, field)
+
+
+def _combine_reads(num_tokens, grid_blocks, unroll, vec_cols=640, threads=512):
+    # The (token, first vector, vectors) runs a combine's waves read, from
+    # the index arithmetic of SourceRouteReducer.Run (unroll 1, multi-rank)
+    # and SourceRouteReducerUnrolled.Run, written out on the host: every
+    # wave task, every lane step of it (64 lanes), clipped as the kernels
+    # clip them.
+    warps = threads // 64
+    total_waves = grid_blocks * warps
+    waves_per_token = (total_waves + num_tokens - 1) // num_tokens
+    vecs_per_wave = (vec_cols + waves_per_token - 1) // waves_per_token
+    total_tasks = num_tokens * waves_per_token
+    runs = []
+    for sm_id in range(grid_blocks):
+        for wid in range(warps):
+            base = sm_id * warps
+            for task_base in range(base, total_tasks, total_waves):
+                task = task_base + sm_id * warps + wid - base
+                if task >= total_tasks:
+                    continue
+                token, wave_in_token = divmod(task, waves_per_token)
+                for vec_base in range(0, vecs_per_wave, 64 * unroll):
+                    for step in range(unroll):
+                        lo = vec_base + step * 64
+                        hi = min(
+                            lo + 64,
+                            vecs_per_wave,
+                            vec_cols - wave_in_token * vecs_per_wave,
+                        )
+                        if hi > lo:
+                            first = wave_in_token * vecs_per_wave + lo
+                            runs.append((token, first, hi - lo))
+    return runs
+
+
+@pytest.mark.parametrize("num_tokens", (1, 2, 7, 1025, 2047, 2048, 2049, 4096, 9001))
+def test_prompt_combine_reads_every_vector_once(num_tokens) -> None:
+    # Both combines read each token's 640 vectors (5,120 BF16 columns) exactly
+    # once, every one by one wave's lane, at main's 128 CTAs and unroll 1 and
+    # at the prompt rows' 256 CTAs and unroll 5 (and the two other pairings):
+    # the unrolled reducer covers main's (token, column) set, so with main's
+    # per-value arithmetic every output word is main's.
+    for grid, unroll in ((128, 1), (256, 5), (256, 2), (128, 5)):
+        seen = {}
+        for token, first, count in _combine_reads(num_tokens, grid, unroll):
+            seen.setdefault(token, []).append((first, count))
+        assert sorted(seen) == list(range(num_tokens)), (grid, unroll)
+        for token, runs in seen.items():
+            runs.sort()
+            cursor = 0
+            for first, count in runs:
+                assert first == cursor, (grid, unroll, token, runs)
+                cursor += count
+            assert cursor == 640, (grid, unroll, token)
+
+
+@pytest.mark.parametrize("num_tokens", (0, 466, 1024, 1025, 4096, 32768))
+@pytest.mark.parametrize("forced", (None, True, False))
+@pytest.mark.parametrize("route_i8", (False, True))
+@pytest.mark.parametrize("stage2", (False, True))
+@pytest.mark.parametrize("reduce", (True, False))
+def test_prompt_combine_launch_grid(
+    monkeypatch, num_tokens, forced, route_i8, stage2, reduce
+) -> None:
+    # Invoke launches the prompt rows' combine on every CU (256 CTAs) only on
+    # a call the table or switch covers, reading 8-bit rows where P6r's table
+    # or switch selects them; main's combine keeps its 128 CTAs and its own
+    # kernel object; stage one and stage two (main's or P6s2's) are launched
+    # as without it, and the decode modes' fused launch keeps main's combine.
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    module = _launch_module()
+    from lib.moe.rocm.mega_moe.prompt_combine import MegaMoEPromptCombineKernel
+
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptCombineForced", forced)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", route_i8)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, args, kwargs))
+
+            return launch
+
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=reduce,
+    )
+    assert adapter.Invoke(params, compile_only=False) == 0
+    decoding = 0 < num_tokens <= 1024
+    prompt = num_tokens > 1024 and (
+        _prompt_combine_region(module, 8, 384, 6, num_tokens)
+        if forced is None
+        else bool(forced)
+    )
+    assert adapter.PromptCombine(num_tokens) is prompt
+    names = [n for n, _, _, _ in launches]
+    kernels = {n: args[-1] for n, _, args, _ in launches}
+    combine = kernels["MegaMoECombine"]
+    _, combine_grid, _, combine_kwargs = launches[-1]
+    eight_bit = num_tokens > 1024 and route_i8
+    assert combine.Reducer.kRouteI8 is eight_bit
+    assert combine.Reducer.kReduceRoutes is reduce
+    assert combine_kwargs["num_warps"] == 8
+    assert "llvm_fn_attrs" not in combine_kwargs
+    if prompt:
+        assert type(combine) is MegaMoEPromptCombineKernel
+        assert combine is adapter.PromptCombineKernel(reduce, route_i8=eight_bit)
+        assert combine_grid == (C.kNumSMs,) == (256,)
+    else:
+        assert type(combine) is not MegaMoEPromptCombineKernel
+        assert combine_grid == (128,)
+    if decoding:
+        assert names == ["MegaMoEStage12", "MegaMoECombine"]
+        return
+    assert names == ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"]
+    assert launches[0][1] == (C.kNumSMs,)
+    prompt_stage2 = stage2 and num_tokens > 0
+    assert kernels["MegaMoEStage2"].kPromptStage2 is prompt_stage2
+    assert launches[1][1] == ((4 if prompt_stage2 else 5) * C.kNumSMs,)
+
+
+def test_petit_prompt_combine_variants_are_compiled(monkeypatch) -> None:
+    # Startup compiles every variant a rank can launch (variant_token_counts):
+    # with the table, the prompt rows' combines (/pc) are among them where
+    # the table holds the row (main's elsewhere), each prompt row's key is
+    # one of them, and the decode modes' keys and the counts are unchanged.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptCombineForced", False)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    for forced in (None, True):
+        monkeypatch.setattr(module, "kPromptCombineForced", forced)
+        counts = config.variant_token_counts(reduce_routes=True)
+        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+        for n, key in main_keys.items():
+            assert config.variant_key(n, reduce_routes=True) == key
+        for n in _PROMPT_ROWS:
+            key = config.variant_key(n, reduce_routes=True)
+            on = forced or _prompt_combine_region(module, 8, 384, 6, n)
+            assert key in keys and key[1].endswith("/pc") is bool(on), n
+            assert "/f12" not in key[1], n
+        assert counts == main_counts
+
+
 def test_petit_share_w2_regions_rows_and_probes() -> None:
     # PETIT_SHARE_W2_REGIONS: the decode modes' rows, each citing PR 6's
     # evidence; its probes' verdicts are the decode modes'.

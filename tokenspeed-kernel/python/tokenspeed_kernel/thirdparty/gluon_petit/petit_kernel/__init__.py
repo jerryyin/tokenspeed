@@ -496,6 +496,10 @@ class MegaMoeConfig:
         # epilogue (in the fused launch, the stage-1 kernel) of its own.
         if round_capable:
             tile += "/c8"
+        # The prompt rows' combine (its table): a combine kernel of its own,
+        # on every CU with unrolled route reads.
+        if ops.mega_moe_prompt_combine(solution_id, num_tokens):
+            tile += "/pc"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
