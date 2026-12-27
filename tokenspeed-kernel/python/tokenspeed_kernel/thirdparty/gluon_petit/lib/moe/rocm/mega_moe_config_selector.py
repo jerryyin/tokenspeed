@@ -229,6 +229,56 @@ class MegaMoEStage1M64W8Config(DeviceTemplate):
         )(self.Stage1Tiles)
 
 
+class MegaMoEStage1M128W8Config(DeviceTemplate):
+    """The prompt rows' 128-row stage-1 tile (PETIT_PROMPT_STAGE1_M128_REGIONS).
+
+    A ticket is 128 rows (four 32-row pool blocks of one expert) by one
+    128-column W13 tile, where MegaMoEStage1M64W8Config's is 64 rows by 256
+    columns: its eight waves are two 64-row halves (wid // 4) by four
+    32-column slices (wid % 4), so each wave runs exactly the 64-row tile's
+    wave tile (64 rows by 32 columns of gate and of up, the same MFMAs, K
+    order, activation and accumulator registers) and the ticket's staging
+    and quantization LDS keep the 64-row tile's sizes (128 x 128 FP32 words
+    as 64 x 256). Each W13 byte a ticket loads serves 128 rows instead of
+    64: the requested W13 bytes halve, the input rows' are read twice as
+    often (20 column tiles instead of 10). kStage1MGroup: the tickets are
+    claimed by XCD and column tile in groups of that many 128-row blocks
+    (MegaMoETwoStageScheduler.GetStage1GroupedWork), so the blocks sharing
+    one W13 tile run on one XCD, whose L2 then fetches the tile once.
+    Every output value is the 64-row tile's (same per-wave arithmetic; the
+    MXFP4 groups of 32 columns lie inside a 128-column tile). Bias-free
+    solutions only (DeepSeek V4.1 Flash).
+    """
+
+    def __init__(self, Base):
+        self.__dict__.update(Base.__dict__)
+        self._key = Base.cache_key
+        assert Base.kSolution.bias_dtype == FusedMoEDataType.kNone
+        self.kGroupM, self.kStage1GroupN, self.kTokenBatch = 128, 128, 16
+        # kStage1WarpsM counts the tile's 32-row scale groups (as the 64-row
+        # tile's 2); the waves are kStage1WaveRowGroups halves of
+        # kStage1WarpsN waves.
+        self.kNumWarps, self.kStage1WarpsM, self.kStage1WarpsN, self.kThreads = (
+            8,
+            4,
+            4,
+            512,
+        )
+        self.kStage1WaveM64 = True
+        self.kStage1WaveRowGroups = 2
+        self.kStage1MGroup = 16
+        self.kW13TileShape = MxFp4TileShape.kM128N128W8
+        self.Input, self.Weight = MxFp4InputPacked(self), MxFp4Weights(self)
+        self.W13Weights, self.W13 = self.Weight.W13Weights, self.Weight.W13
+        self.Bias = NoopBiasLayout(8, 128)
+        self.Stage1Tiles = W13TileSchedule(NativeMxFp4TileOps(self, self.W13))
+        self.Stage1Op = (
+            OnestageFusedMoEStage1DoubleBufferOp
+            if Base.kSolution.stage1_buffering == FusedMoEStage1Buffering.kDoubleBuffer
+            else OnestageFusedMoEStage1SingleBufferOp
+        )(self.Stage1Tiles)
+
+
 class MegaMoEStreamWeightsConfig(DeviceTemplate):
     """A tile config whose weight tiles stream non-temporally (opt-in,
     decode: PR 6's weight policy).

@@ -57,3 +57,24 @@ def StoreStage1AccumulatorLdsM64(
             row = m16 * 16 + row_lane
             col = wid * 32 + n16 * 16 + col_quadrant * 4
             _store_vector4(shm + row * kGroupN + col, h[n16 * 4 + m16])
+
+
+@g.jit
+def StoreStage1AccumulatorLdsM128(
+    shm, h, wid, wtid, kGroupN: l.constexpr, kNumWarps: l.constexpr
+):
+    """The 128-row stage-1 tile's accumulators (MegaMoEStage1M128W8Config):
+    wave ``wid`` holds rows ``64 * (wid // 4)`` on of its half and the 32
+    columns ``32 * (wid % 4)`` on, in StoreStage1AccumulatorLdsM64's
+    fragment order."""
+    l.static_assert(kNumWarps == 8, "two 64-row halves of four waves")
+    l.static_assert(kGroupN == 32 * (kNumWarps // 2), "each wave owns one N32 slice")
+    row_lane = wtid % 16
+    col_quadrant = wtid // 16
+    row_half = wid // (kNumWarps // 2)
+    wave_n = wid % (kNumWarps // 2)
+    for n16 in l.static_range(2):
+        for m16 in l.static_range(4):
+            row = row_half * 64 + m16 * 16 + row_lane
+            col = wave_n * 32 + n16 * 16 + col_quadrant * 4
+            _store_vector4(shm + row * kGroupN + col, h[n16 * 4 + m16])

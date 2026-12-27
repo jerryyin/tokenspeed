@@ -495,6 +495,11 @@ class MegaMoeConfig:
         # own, with batched route-output stores and a resident grid.
         if ops.mega_moe_prompt_stage2(solution_id, num_tokens):
             tile += "/ps2"
+        # The prompt rows' 128-row stage-1 tile (its table): a stage-1
+        # kernel and a stage-2 kernel (waiting for its 128-column tiles) of
+        # their own.
+        if ops.mega_moe_prompt_stage1_m128(solution_id, num_tokens):
+            tile += "/m128"
         # 8-bit route returns (their table): a stage-1 kernel that flags its
         # rows and a combine of 8-bit rows of their own (only in a capable
         # round: a call they select makes its round capable).

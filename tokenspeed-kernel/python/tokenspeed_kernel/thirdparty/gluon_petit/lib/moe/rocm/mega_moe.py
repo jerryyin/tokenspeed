@@ -6,6 +6,7 @@ from functools import cache
 
 import torch
 from lib.moe.rocm.fused_moe import (
+    FusedMoEDataType,
     FusedMoESolutionId,
     IsGfx950,
     MegaMoEProducerGeometry,
@@ -31,6 +32,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEConfigSelector,
     MegaMoEStage1M64W4Config,
     MegaMoEStage1M64W8Config,
+    MegaMoEStage1M128W8Config,
     kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
     kMegaMoETwoStageMxFp4KimiSituSolutionId,
     kMegaMoETwoStageMxFp4SiluSolutionId,
@@ -665,6 +667,67 @@ PETIT_PROMPT_COMBINE_REGIONS = RegionTable(
 )
 kPromptCombineForced = PETIT_PROMPT_COMBINE_REGIONS.forced()
 
+
+# The prompt rows' 128-row stage-1 tiles (P6f-3's stage-one half;
+# MegaMoEStage1M128W8Config): a call the decode modes do not cover (more
+# than 1,024 rows a rank: an eager prompt-carrying forward) whose stage one
+# runs the eight-wave tile, of a bias-free geometry, runs its stage-1 launch
+# - on tickets of 128 rows (four 32-row pool blocks of one expert) by one
+#   128-column W13 tile instead of 64 rows by 256 columns: the eight waves
+#   are two 64-row halves by four 32-column slices, each wave running the
+#   64-row tile's wave tile (the same MFMAs in the same K order, the same
+#   activation and quantization of each 32-column group), so every stored
+#   activation and scale equals main's bit for bit; each W13 byte a ticket
+#   loads serves 128 rows instead of 64 (r2-pmoe's 35.7 GB of W13 requested
+#   a layer at the setter halves; the input rows are read 20 times instead
+#   of 10, +4.4 GB), at the 64-row tile's LDS (65,552 bytes);
+# - with its tickets claimed by XCD and column tile (the reference's
+#   g1_xcd_n and m_group, mega_moe_large_m.py's _claim_xcd_n): in groups of
+#   16 blocks, XCD y takes column tiles y and y + 8 of all 16 blocks, then
+#   the last 4 tiles of its own 2 blocks, so the blocks sharing one W13 tile
+#   run on one XCD and its L2 fetches the tile once;
+# - with its stage-2 launch waiting for a block's 20 column tiles (18 at the
+#   logical width) instead of 10 (kPromptStage1M128).
+# The dispatch, stage two's tickets and arithmetic, and the combine are
+# main's. By default it runs only in PETIT_PROMPT_STAGE1_M128_REGIONS' rows
+# (_PROMPT_STAGE1_M128_ROWS: gfx950, EP8, a Petit geometry and the rows a
+# rank an EP8 screen times faster). The table holds no row until then, so
+# it is off by default and no kernel changes; the rows proposed (r3-p6f3)
+# are the target's two geometries (384 slots, and the 416-slot replicated
+# placement) at 4,096-32,768 rows a rank. Its forcing switch,
+# TOKENSPEED_PETIT_PROMPT_STAGE1_M128 (read once at import): unset, the
+# table; "1", every call the decode modes leave that runs the eight-wave
+# stage-1 tile, of a bias-free geometry; "0", none.
+_PROMPT_STAGE1_M128_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-p6f3 (predicted, to be screened with "
+    "petit_layer.py at EP8 before an hour): r2-pmoe's reading of r2-trace's "
+    "setter rank, whose stage one requests 35.7 GB of W13 a layer (64-row "
+    "tiles) at 12.4 TB/s and 29.3 % of the MXFP4 peak, 1.32 ms a layer above "
+    "its floor; outputs bit-identical "
+    "(test_distributed_petit_prompt_stage1_m128_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none until the EP8 screen times them.
+_PROMPT_STAGE1_M128_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_STAGE1_M128_REGIONS = RegionTable(
+    name="petit_prompt_stage1_m128",
+    switch="TOKENSPEED_PETIT_PROMPT_STAGE1_M128",
+    rows=tuple(
+        RegionRow(
+            impl="m128_tiles",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_STAGE1_M128_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_STAGE1_M128_ROWS
+    ),
+    forced_impl="m128_tiles",
+)
+kPromptStage1M128Forced = PETIT_PROMPT_STAGE1_M128_REGIONS.forced()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -824,6 +887,7 @@ class MegaMoESolutionAdapter:
         route_i8_capable=False,
         decode_combine=False,
         decode_returns=False,
+        prompt_stage1_m128=False,
     ):
         # decode_returns (Petit's decode returns, with fuse_stage2): the fused
         # stage two loads its rows' destinations ahead and returns them as
@@ -831,6 +895,10 @@ class MegaMoESolutionAdapter:
         # decode_combine (Petit's decode combine, with fuse_stage2 and
         # reduce_routes): the stage-1 launch runs the combine too
         # (MegaMoEStage12Combine); the combine kernel returned is not launched.
+        # prompt_stage1_m128 (the prompt rows' 128-row stage-1 tile, with w8
+        # and without fuse_stage2): stage one runs
+        # MegaMoEStage1M128W8Config's tickets, stage two waits for its
+        # 128-column tiles.
         # route_i8 (8-bit route returns, without fuse_stage2): stage one flags
         # its pool rows and the combine reads 8-bit rows. route_i8_capable
         # (every launch of a process whose table can select 8-bit returns):
@@ -851,6 +919,9 @@ class MegaMoESolutionAdapter:
             if w8
             else MegaMoEStage1M64W4Config(Config) if m64 else Config
         )
+        assert not prompt_stage1_m128 or (w8 and not fuse_stage2)
+        if prompt_stage1_m128:
+            SelectedStage1 = MegaMoEStage1M128W8Config(Config)
         stage1_kw = {"kInputBf16": True} if input_bf16 else {}
         if fuse_stage2:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
@@ -871,6 +942,8 @@ class MegaMoESolutionAdapter:
             stage1_kw["kPipelinedDispatch"] = True
         assert not (prompt_stage2 and fuse_stage2)
         stage2_kw = {"kPromptStage2": True} if prompt_stage2 else {}
+        if prompt_stage1_m128:
+            stage2_kw["kPromptStage1M128"] = True
         assert route_i8_capable or not route_i8
         assert not (route_i8 and fuse_stage2)
         if route_i8:
@@ -1028,6 +1101,33 @@ class MegaMoESolutionAdapter:
             return False
         key = self.RegionKey(num_tokens)
         return PETIT_PROMPT_STAGE2_REGIONS.resolve(key, kPromptStage2Forced) != MAIN
+
+    def PromptStage1M128Supported(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank can run the 128-row
+        stage-1 tile: a call the decode modes leave (stage two in its own
+        launch) whose stage one runs the eight-wave tile, of a bias-free
+        geometry whose stage-1 column tiles are whole 128-column tiles."""
+        C = self.Config
+        return (
+            num_tokens > 0
+            and not self.FusedStage2(num_tokens)
+            and self.Stage1Tile(num_tokens)[1]
+            and C.kSolution.bias_dtype == FusedMoEDataType.kNone
+            and C.kInterDim % 128 == 0
+        )
+
+    def PromptStage1M128(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank runs the prompt rows'
+        128-row stage-1 tile (with its claims by XCD and column tile): where
+        ``PETIT_PROMPT_STAGE1_M128_REGIONS`` or its forcing switch selects
+        it, for a call that can (``PromptStage1M128Supported``)."""
+        if not self.PromptStage1M128Supported(num_tokens):
+            return False
+        key = self.RegionKey(num_tokens)
+        return (
+            PETIT_PROMPT_STAGE1_M128_REGIONS.resolve(key, kPromptStage1M128Forced)
+            != MAIN
+        )
 
     def RouteI8Supported(self):
         """Whether this geometry can return 8-bit rows: its returned columns
@@ -1210,6 +1310,10 @@ class MegaMoESolutionAdapter:
             # Only a call the switch covers names prompt_stage2, so off keeps
             # the old Kernels cache entries and kernels.
             stage2_kw["prompt_stage2"] = True
+        # Only a call the table or switch covers names prompt_stage1_m128,
+        # so off keeps the old Kernels cache entries and kernels.
+        if not fuse_stage2 and self.PromptStage1M128(p.num_tokens):
+            stage2_kw["prompt_stage1_m128"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         # Only a round in which some rank's call may be selected names
@@ -1409,6 +1513,15 @@ def MegaMoEPromptCombine(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.PromptCombine(int(num_tokens))
+
+
+def MegaMoEPromptStage1M128(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows runs the prompt rows'
+    128-row stage-1 tile (``MegaMoESolutionAdapter.PromptStage1M128``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PromptStage1M128(int(num_tokens))
 
 
 def MegaMoEPromptRouteI8(solution_id, num_tokens):

@@ -47,6 +47,7 @@ from lib.moe.rocm.memory_ops import _load_vector4, _store_vector4
 from lib.moe.rocm.ops.stage1_accumulator_lds import (
     StoreStage1AccumulatorLds2D,
     StoreStage1AccumulatorLdsM64,
+    StoreStage1AccumulatorLdsM128,
 )
 from lib.moe.rocm.quantization import AiterMxFp4Quantization, QuantizeMxFp4
 from lib.tal.device import DeviceTemplate, device_method
@@ -67,11 +68,17 @@ class MxFp4ActivationQuantizer(DeviceTemplate):
             self.kRowsPerTile * self.kTileCols // (Config.kNumWarps * 64) // 4
         )
         self.kWaveM64 = getattr(Config, "kStage1WaveM64", False)
+        # Two 64-row halves of waves: the 128-row stage-1 tile.
+        self.kWaveM128 = getattr(Config, "kStage1WaveRowGroups", 1) == 2
         self.kQuantizeShmWords = self.kRowsPerTile * self.kTileCols
 
     @device_method
     def StoreAccumulator(self, shm, h, wid, wtid):
-        if self.kWaveM64:
+        if self.kWaveM128:
+            StoreStage1AccumulatorLdsM128(
+                shm, h, wid, wtid, self.kTileCols, self.Config.kNumWarps
+            )
+        elif self.kWaveM64:
             StoreStage1AccumulatorLdsM64(
                 shm, h, wid, wtid, self.kTileCols, self.Config.kNumWarps
             )

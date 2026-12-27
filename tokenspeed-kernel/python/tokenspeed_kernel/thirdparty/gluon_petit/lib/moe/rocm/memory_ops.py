@@ -559,27 +559,35 @@ class MxFp4TileShape(IntEnum):
     kN128 = 1
     kM64N256 = 2
     kM64N256W8 = 3
+    # The prompt rows' 128-row stage-1 tile (PETIT_PROMPT_STAGE1_M128_REGIONS):
+    # eight waves as two 64-row halves (wid // 4) by four 32-column slices
+    # (wid % 4) of a 128-column W13 tile; each wave's tile and loads are
+    # kM64N256W8's.
+    kM128N128W8 = 4
 
 
 class MxFp4WeightLayoutSelector(DeviceTemplate):
     def __init__(self, kLayout, kNumWarps):
         self._key = (int(kLayout), kNumWarps)
         self.kLayout = int(kLayout)
-        self.kTileM = 64 if kLayout >= 2 else 32
-        self.kWaveTileM = 64 if kLayout == 3 else 32
-        self.kGroupN = 128 if kLayout == 1 else 256
+        self.kTileM = 128 if kLayout == 4 else 64 if kLayout >= 2 else 32
+        self.kWaveTileM = 64 if kLayout in (3, 4) else 32
+        self.kGroupN = 128 if kLayout in (1, 4) else 256
         self.kTileK = 256
-        self.kLoadGlobal = (4, 2, 8, 2)[kLayout]
-        self.kWaveTileN = (64, 32, 128, 32)[kLayout]
-        self.kWarpsN = 2
+        self.kLoadGlobal = (4, 2, 8, 2, 2)[kLayout]
+        self.kWaveTileN = (64, 32, 128, 32, 32)[kLayout]
+        self.kWarpsN = 4 if kLayout == 4 else 2
         if kLayout == 2:
             assert kNumWarps == 4
-        if kLayout == 3:
+        if kLayout in (3, 4):
             assert kNumWarps == 8
 
     @host_device
     def ValueOffsetBytes(self, wid, fragment, stride_n):
         if self.kLayout == 2:
+            wave_n = wid % self.kWarpsN
+            return (wave_n * self.kWaveTileN + fragment * 16) * stride_n // 2
+        if self.kLayout == 4:
             wave_n = wid % self.kWarpsN
             return (wave_n * self.kWaveTileN + fragment * 16) * stride_n // 2
         return (wid * self.kWaveTileN + fragment * 16) * stride_n // 2
@@ -594,6 +602,8 @@ class MxFp4WeightLayoutSelector(DeviceTemplate):
             return 4 * (wid % self.kWarpsN) + n32_pair
         if self.kLayout == 3:
             return wid
+        if self.kLayout == 4:
+            return wid % self.kWarpsN
         return 2 * wid + n32_pair
 
 

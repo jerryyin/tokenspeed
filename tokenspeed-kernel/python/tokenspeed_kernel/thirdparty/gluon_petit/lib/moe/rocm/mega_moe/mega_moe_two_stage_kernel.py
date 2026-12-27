@@ -92,6 +92,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kRouteI8Capable=False,
         kDecodeCombine=0,
         kDecodeReturns=False,
+        kPromptStage1M128=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -139,6 +140,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # twos return 8-bit rows (kRouteI8Capable keeps its own epilogue).
         assert kFuseStage2 or not kDecodeReturns
         assert not (kDecodeReturns and kRouteI8Capable)
+        # kPromptStage1M128 (opt-in, the separate stage-2 launch of a call
+        # whose stage one runs MegaMoEStage1M128W8Config's 128-column tiles;
+        # PETIT_PROMPT_STAGE1_M128_REGIONS): a block's arrival mask holds a
+        # bit a 128-column stage-1 tile, so stage two waits for all of them
+        # (20 at 2,560 columns, 18 at 2,304) instead of 10 / 9.
+        assert not (kPromptStage1M128 and kFuseStage2)
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -151,6 +158,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("route_i8_capable",) if kRouteI8Capable else ())
             + (("decode_combine", kDecodeCombine) if kDecodeCombine else ())
             + (("decode_returns",) if kDecodeReturns else ())
+            + (("prompt_stage1_m128",) if kPromptStage1M128 else ())
         )
         self.Config = Config
         for field in (
@@ -213,6 +221,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kComputeInterDim = getattr(Config, "kComputeInterDim", self.kInterDim)
         self.kK256Tiles = kComputeInterDim // self.kGroupDim
         self.kStage1TileCount = kComputeInterDim // Config.kStage1GroupN
+        self.kPromptStage1M128 = kPromptStage1M128
+        if kPromptStage1M128:
+            self.kStage1TileCount = kComputeInterDim // 128
+        # MegaMoEStage1M128W8Config's stage one (its kStage1MGroup): tickets
+        # claimed by XCD and column tile (GetStage1GroupedWork), and the
+        # activation stores' route slices one row a 32 lanes of the CTA.
+        self.kStage1Grouped = getattr(Config, "kStage1MGroup", 0) > 0
+        self.kQuantRouteStride = Config.kThreads // 32 if self.kStage1Grouped else 8
         self.kStage2GridBlocks, self.kWorkShards = (
             self.kNumSMs * (kPromptStage2CtasPerCu if kPromptStage2 else 5),
             8,
@@ -420,9 +436,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         route_in_slice, col_lane = tid // 32, tid % 32
         # Skip slices containing no routed rows, as the original per-thread
         # predicate did. Keep the existing lane ownership and store masks.
-        for route_slice in tl.range((work.work_m + 7) // 8, loop_unroll_factor=1):
+        kRouteStride: l.constexpr = self.kQuantRouteStride
+        for route_slice in tl.range(
+            (work.work_m + kRouteStride - 1) // kRouteStride, loop_unroll_factor=1
+        ):
             prevent_loop_unroll()
-            route = route_slice * 8 + route_in_slice
+            route = route_slice * kRouteStride + route_in_slice
             for col_segment in l.static_range(self.Config.kStage1GroupN // 128):
                 quant_col = col_segment * 32 + col_lane
                 quantized = self.ActivationQuantizer.Quantize(
@@ -912,7 +931,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         valid = l.full((), True, l.int1)
         while valid:
             logical_id = self.NextDynamicWork(workspace, shm, sm_id, tid, 0)
-            valid, work = self.Scheduler.GetStage1Work(scheduler, wtid, logical_id)
+            if self.kStage1Grouped:
+                valid, work = self.Scheduler.GetStage1GroupedWork(
+                    scheduler, wtid, logical_id, self.kWorkShards
+                )
+            else:
+                valid, work = self.Scheduler.GetStage1Work(scheduler, wtid, logical_id)
             if valid:
                 phase = amdgcn_readfirstlane(work.phase)
                 valid = phase == 0

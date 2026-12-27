@@ -11,6 +11,7 @@ from lib.moe.rocm.mega_moe import (
 )
 from lib.moe.rocm.mega_moe import MegaMoEPromptCombine as mega_moe_prompt_combine
 from lib.moe.rocm.mega_moe import MegaMoEPromptRouteI8 as mega_moe_prompt_route_i8
+from lib.moe.rocm.mega_moe import MegaMoEPromptStage1M128 as mega_moe_prompt_stage1_m128
 from lib.moe.rocm.mega_moe import MegaMoEPromptStage2 as mega_moe_prompt_stage2
 from lib.moe.rocm.mega_moe import MegaMoERoundRouteI8 as mega_moe_round_route_i8
 from lib.moe.rocm.mega_moe import MegaMoERouteI8Capable as mega_moe_route_i8_capable

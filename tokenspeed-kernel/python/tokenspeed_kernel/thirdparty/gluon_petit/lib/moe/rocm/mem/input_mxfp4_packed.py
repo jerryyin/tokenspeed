@@ -39,6 +39,11 @@ class MxFp4InputPacked(DeviceTemplate):
         self.kAsyncVecsPerWarp = self.kTokenBatch * self.kRowVecsPerTile
         self.kLoadIterations = (self.kAsyncVecsPerWarp + 63) // 64
         self.kWaveM64 = getattr(Config, "kStage1WaveM64", False)
+        # The 128-row stage-1 tile (MegaMoEStage1M128W8Config): its eight
+        # waves are two 64-row halves (wid // kWavesPerRowGroup) of four
+        # waves each; every other tile has one row group.
+        self.kWaveRowGroups = getattr(Config, "kStage1WaveRowGroups", 1)
+        self.kWavesPerRowGroup = self.kNumWarps // self.kWaveRowGroups
         self.kMRepeats = 4 if self.kWaveM64 else 2
         self.kActivationFragments, self.kScaleBlockSize = (
             self.kMRepeats * self.kK128Tiles,
@@ -73,6 +78,9 @@ class MxFp4InputPacked(DeviceTemplate):
         ) and self.kTokenBatch in (8, 16)
         assert self.kGroupDim == 256 and self.kLoadIterations in (1, 2)
         assert self.kWaveM64 or self.kWarpsM * self.kWarpsN == self.kNumWarps
+        assert self.kWaveRowGroups == 1 or (
+            self.kWaveM64 and self.kGroupM == 64 * self.kWaveRowGroups
+        )
         assert (
             self.kGroupM == 32 * self.kWarpsM
             and Config.kComputeHiddenSize % self.kGroupDim == 0
@@ -152,8 +160,12 @@ class MxFp4InputPacked(DeviceTemplate):
     def FetchToRegs(self, state, shm_x, wtid):
         wid = amdgcn_thread_id(wtid) // 64
         row, vector = wtid & 15, wtid // 16
-        wave_m = 0 if self.kWaveM64 else wid // self.kWarpsN
-        row_base = (wave_m * 32 + row) * self.kRowVecsPerTile
+        if self.kWaveRowGroups > 1:
+            # Each 64-row half's waves read their own half's rows.
+            row_base = (wid // self.kWavesPerRowGroup * 64 + row) * self.kRowVecsPerTile
+        else:
+            wave_m = 0 if self.kWaveM64 else wid // self.kWarpsN
+            row_base = (wave_m * 32 + row) * self.kRowVecsPerTile
         regs = ()
         for m16 in l.static_range(self.kMRepeats):
             row16 = shm_x + (row_base + m16 * 16 * self.kRowVecsPerTile) * 4
@@ -174,6 +186,11 @@ class MxFp4InputPacked(DeviceTemplate):
         if wave_m is None:
             wid = amdgcn_thread_id(wtid) // 64
             wave_m = wid // self.kWarpsN
+        elif self.kWaveRowGroups > 1:
+            # wave_m is the 32-row group within the wave's 64 rows: offset it
+            # by the wave's half.
+            wid = amdgcn_thread_id(wtid) // 64
+            wave_m = wid // self.kWavesPerRowGroup * 2 + wave_m
         return lds_load(
             shm_scale
             + (state.scale_tile_ // self.kScaleStages * self.kWarpsM + wave_m) * 64

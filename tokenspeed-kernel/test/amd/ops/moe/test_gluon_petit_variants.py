@@ -2343,3 +2343,539 @@ def test_route_i8_reference_combine_tolerance(seed) -> None:
     )
     assert i8_rms / rms < 1e-2, float(i8_rms / rms)
     assert bf16_rms / rms < 3e-3, float(bf16_rms / rms)
+
+
+# --- The prompt rows' 128-row stage-1 tile (P6f-3's stage-one half,
+# PETIT_PROMPT_STAGE1_M128_REGIONS) ------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _petit_stage1_m128_off(monkeypatch):
+    # Every other test runs main's stage one whatever the environment sets;
+    # the tests below set the switch they need.
+    monkeypatch.setattr(_launch_module(), "kPromptStage1M128Forced", False)
+
+
+def _prompt_stage1_m128_region(module, ranks, experts, top_k, n) -> bool:
+    # Whether PETIT_PROMPT_STAGE1_M128_REGIONS' rows cover an EP``ranks``
+    # call of ``n`` rows a rank at this geometry (hidden 5120, padded
+    # intermediate 2560), read from the table's data.
+    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
+    return any(
+        row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and n in row.rows
+        for row in table.rows
+    )
+
+
+def test_petit_prompt_stage1_m128_regions_rows_and_probes() -> None:
+    # PETIT_PROMPT_STAGE1_M128_REGIONS: gfx950, EP8, the target's two
+    # geometries at most, rows a rank above the decode modes' and at most the
+    # served 32,768; every row cites its evidence; the boundary probes reach
+    # one past each edge and another platform. Empty until the EP8 screen
+    # times rows faster (off by default).
+    module = _launch_module()
+    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_STAGE1_M128"
+    assert table.forced_impl == "m128_tiles"
+    assert table.implementations == (("m128_tiles",) if table.rows else ())
+    assert {row.shape for row in table.rows} <= {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+    }
+    assert all(
+        row.evidence
+        and row.layout == "ep8"
+        and row.platform == "gfx950"
+        and row.rows.lo >= 1025
+        and row.rows.hi is not None
+        and row.rows.hi <= 32768
+        for row in table.rows
+    )
+    decode = module.PETIT_DECODE_REGIONS
+    assert all(not a.overlaps(b) for a in table.rows for b in decode.rows)
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
+    expected = {}
+    for row in table.rows:
+        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
+        expected[("gfx950", shape, lo)] = {"m128_tiles"}
+        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
+        expected[("gfx950", shape, hi)] = {"m128_tiles"}
+        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
+        expected[("not-gfx950", shape, lo)] = {module.MAIN}
+    assert probes == expected
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_stage1_m128_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("4", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_STAGE1_M128"):
+            table.forced({table.switch: bad})
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("decode", (None, False))
+@pytest.mark.parametrize("forced", (None, True, False))
+@pytest.mark.parametrize("stage2", (False, True))
+def test_petit_prompt_stage1_m128_follows_the_region(
+    monkeypatch, ranks, experts, top_k, decode, forced, stage2
+) -> None:
+    # With the switch unset a call runs the 128-row stage-1 tile exactly
+    # where the table holds its rows (none until the EP8 screen); "1" on
+    # every call the decode modes leave that runs the eight-wave tile; "0"
+    # on none. The decode modes, P6s2's stage two, the logical width and
+    # P6r's returns decide as without it; the variant key gains "/m128" and
+    # is otherwise the key with the switch off.
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kPromptStage2Forced", True if stage2 else None)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    for n in (0, 1, 466, 1024, *_PROMPT_ROWS):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        monkeypatch.setattr(module, "kPromptStage1M128Forced", False)
+        off_key = config.variant_key(n, reduce_routes=True)
+        off = (
+            adapter.DecodeModes(n),
+            adapter.PromptStage2(n),
+            adapter.PromptRouteI8(n),
+            adapter.ComputeInterDim(n, 2304),
+            module.MegaMoEStage1Tile(solution, n),
+        )
+        monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
+        decoding = (
+            ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
+        )
+        w8 = adapter.Stage1Tile(n)[1]
+        in_region = _prompt_stage1_m128_region(module, ranks, experts, top_k, n)
+        m128 = (
+            not decoding
+            and n > 0
+            and w8
+            and (in_region if forced is None else bool(forced))
+        )
+        assert adapter.DecodeModes(n) is decoding, n
+        assert adapter.PromptStage1M128(n) is m128, n
+        assert module.MegaMoEPromptStage1M128(solution, n) is m128, n
+        assert ops.mega_moe_prompt_stage1_m128(solution, n) is m128, n
+        assert (
+            adapter.DecodeModes(n),
+            adapter.PromptStage2(n),
+            adapter.PromptRouteI8(n),
+            adapter.ComputeInterDim(n, 2304),
+            module.MegaMoEStage1Tile(solution, n),
+        ) == off, n
+        key = config.variant_key(n, reduce_routes=True)
+        assert ("/m128" in key[1]) is m128, (n, key)
+        assert key[:1] + (key[1].replace("/m128", ""),) + key[2:] == off_key, n
+        if m128 and "/ps2" in key[1]:
+            assert key[1].index("/ps2") < key[1].index("/m128")
+
+
+def test_petit_prompt_stage1_m128_keeps_main_at_every_main_probe(
+    monkeypatch,
+) -> None:
+    # The off-region check from the table: every boundary probe whose
+    # verdict is main runs main's stage one with the switch unset, every
+    # probe inside the 128-row tile.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage1M128Forced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        assert adapter.PromptStage1M128(key.rows) is (
+            impl != module.MAIN and not adapter.DecodeModes(key.rows)
+        ), key
+
+
+@pytest.mark.parametrize("ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (4, 384, 6)))
+@pytest.mark.parametrize("compute_inter", (0, 2304))
+@pytest.mark.parametrize("prompt_stage2", (False, True))
+def test_prompt_stage1_m128_kernels(
+    ranks, experts, top_k, compute_inter, prompt_stage2
+) -> None:
+    # The 128-row tile changes the stage-1 kernel (its own config: 128 rows
+    # by 128 columns, eight waves as two 64-row halves of four, each wave the
+    # 64-row tile's wave tile; claims by XCD and column tile in groups of 16
+    # blocks) and only the stage-1 tile count of the stage-2 kernel (its
+    # arrival mask: 20 or 18 tiles instead of 10 or 9); stage two's tiles,
+    # staging, LDS and epilogue, and the combine, are main's. Its LDS is the
+    # 64-row tile's.
+    module = _launch_module()
+    from lib.moe.rocm.mega_moe_config_selector import (
+        MegaMoEStage1M64W8Config,
+        MegaMoEStage1M128W8Config,
+    )
+
+    config = _config(ranks, experts, top_k, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    kw = {"compute_inter": compute_inter} if compute_inter else {}
+    if prompt_stage2:
+        kw["prompt_stage2"] = True
+    b1, b2, bc = adapter.Kernels(True, True, True, True, **kw)
+    m1, m2, mc = adapter.Kernels(True, True, True, True, prompt_stage1_m128=True, **kw)
+    width = compute_inter or 2560
+    assert type(b1.Config) is MegaMoEStage1M64W8Config
+    assert type(m1.Config) is MegaMoEStage1M128W8Config
+    assert m1.cache_key != b1.cache_key and m2.cache_key != b2.cache_key
+    assert mc.cache_key == bc.cache_key
+    # Stage one: 128 x 128 tickets, 8 waves, the 64-row tile's wave tile.
+    C, B = m1.Config, b1.Config
+    assert (C.kGroupM, C.kStage1GroupN, C.kNumWarps, C.kThreads) == (128, 128, 8, 512)
+    assert (B.kGroupM, B.kStage1GroupN, B.kNumWarps, B.kThreads) == (64, 256, 8, 512)
+    assert C.Input.kGroupM == 128 and C.Input.kWaveRowGroups == 2
+    assert B.Input.kWaveRowGroups == 1
+    assert m1.kStage1TileCount == width // 128 and b1.kStage1TileCount == width // 256
+    assert m1.Scheduler.kLinear1Tiles == width // 128
+    assert m1.Scheduler.kStage1M == 128 and m1.Scheduler.kStage1MGroup == 16
+    assert b1.Scheduler.kStage1MGroup == 0 and not b1.kStage1Grouped
+    assert m1.kStage1Grouped and m1.kQuantRouteStride == 16
+    assert b1.kQuantRouteStride == 8
+    mt, bt = m1.Stage1Tiles.TileOps, b1.Stage1Tiles.TileOps
+    assert (mt.MatmulOp.kMRepeats, mt.MatmulOp.kNRepeats) == (
+        bt.MatmulOp.kMRepeats,
+        bt.MatmulOp.kNRepeats,
+    )
+    assert m1.Stage1Tiles.kAccumFragments == b1.Stage1Tiles.kAccumFragments == 8
+    assert m1.ActivationQuantizer.kInputFragments == 8
+    assert m1.ActivationQuantizer.kWaveM128 and not b1.ActivationQuantizer.kWaveM128
+    w, wb = C.W13, B.W13
+    assert (w.kGroupN, w.kTileM, w.kWaveTileM, w.kWaveTileN, w.kLoadGlobal) == (
+        128,
+        128,
+        64,
+        32,
+        2,
+    )
+    assert (wb.kGroupN, wb.kWaveTileM, wb.kWaveTileN, wb.kLoadGlobal) == (
+        256,
+        64,
+        32,
+        2,
+    )
+    # LDS: the quantizer's 128 x 128 words equal 64 x 256; the input staging
+    # (two stages of 128 rows) stays below them.
+    assert m1.ActivationQuantizer.kQuantizeShmWords == (
+        b1.ActivationQuantizer.kQuantizeShmWords
+    )
+    assert m1.Stage1Op.kShmWords < m1.ActivationQuantizer.kQuantizeShmWords
+    assert m1.kShmWords == b1.kShmWords
+    assert module.raw_lds_attrs(m1) == module.raw_lds_attrs(b1)
+    # Stage two: main's kernel but for the arrival mask's tile count.
+    assert m2.kPromptStage1M128 and not b2.kPromptStage1M128
+    assert m2.kStage1TileCount == width // 128 and b2.kStage1TileCount == width // 256
+    assert m2.Stage2Tiles is b2.Stage2Tiles
+    assert type(m2.Stage2Epilogue) is type(b2.Stage2Epilogue)
+    assert m2.kShmWords == b2.kShmWords and m2.kK256Tiles == b2.kK256Tiles
+    assert m2.kStage2GridBlocks == b2.kStage2GridBlocks
+    assert m2.kLaunchAttrs == b2.kLaunchAttrs
+    assert not m2.kStage1Grouped
+    # Only an eight-wave, separate stage two.
+    with pytest.raises(AssertionError):
+        adapter.Kernels(True, True, False, True, prompt_stage1_m128=True)
+    with pytest.raises(AssertionError):
+        adapter.Kernels(
+            True, True, True, True, fuse_stage2=True, prompt_stage1_m128=True
+        )
+
+
+def test_prompt_stage1_m128_waves_load_main_waves_weights() -> None:
+    # Each wave of a 128-column tile t reads, for every 16-column fragment,
+    # the W13 value bytes and the 32-column scale words main's 64-row tile's
+    # wave 4 (t % 2) + w % 4 of tile t // 2 reads (the tile base and the
+    # wave's offset, from the layouts' own host arithmetic), for both
+    # halves; the two halves read the same weights. So a 128-row ticket's
+    # each wave runs the 64-row tile's MFMAs on main's weights.
+    module = _launch_module()
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    m1, _, _ = adapter.Kernels(True, True, True, True, prompt_stage1_m128=True)
+    b1, _, _ = adapter.Kernels(True, True, True, True)
+    dim = adapter.Config.kDim
+    k256 = dim // 256
+
+    def value_bytes(layout, tile, wid, fragment):
+        return (
+            tile * layout.kGroupN * dim // 2
+            + layout.LayoutSelector.ValueOffsetBytes(wid, fragment, dim)
+        )
+
+    def scale_word(layout, tile, wid):
+        groups = layout.kGroupN // 64
+        return (dim // 128) * groups * 64 * tile + (
+            layout.LayoutSelector.N32Offset(wid, 0) * k256 * 64
+        )
+
+    mw, bw = m1.Config.W13, b1.Config.W13
+    for tile in range(2560 // 128):
+        for wid in range(8):
+            main_tile, main_wid = tile // 2, 4 * (tile % 2) + wid % 4
+            for fragment in range(mw.kLoadGlobal):
+                assert value_bytes(mw, tile, wid, fragment) == value_bytes(
+                    bw, main_tile, main_wid, fragment
+                ), (tile, wid, fragment)
+            assert scale_word(mw, tile, wid) == scale_word(bw, main_tile, main_wid)
+    # The W13 kernel arguments' per-tile scale stride (MxFp4W13.Initialize).
+    assert m1.Config.W13Weights.kScaleGroupsPerOutputTile == 2
+    assert b1.Config.W13Weights.kScaleGroupsPerOutputTile == 4
+
+
+def _grouped_claims(blocks, tiles, group, shards=8):
+    # The CPU model of MegaMoETwoStageScheduler.GetStage1GroupedWork's
+    # arithmetic: (block, tile) of claim ``claim`` of shard ``shard``, or None
+    # past the last.
+    slabs, rest = tiles // shards, tiles % shards
+    own = group // shards
+    slab_claims = slabs * group
+    group_claims = slab_claims + rest * own
+    full = blocks // group
+    grouped = full * group_claims
+
+    def claim_work(shard, claim):
+        if claim < grouped:
+            g, r = divmod(claim, group_claims)
+            if r < slab_claims:
+                return g * group + r % group, shard + shards * (r // group)
+            r -= slab_claims
+            return g * group + shard * own + r // max(rest, 1), slabs * shards + (
+                r % max(rest, 1)
+            )
+        tail = shard + shards * (claim - grouped)
+        block, tile = full * group + tail // tiles, tail % tiles
+        return (block, tile) if block < blocks else None
+
+    return claim_work
+
+
+@pytest.mark.parametrize("tiles", (20, 18, 10, 9, 8, 16, 24))
+@pytest.mark.parametrize("group", (8, 16, 32))
+def test_petit_prompt_stage1_m128_claims_cover_every_ticket_once(tiles, group) -> None:
+    # Every (block, column tile) of a call is claimed exactly once over the
+    # eight shards, each shard's claims end at its first empty one (a CTA
+    # stops at its first invalid ticket), the shards' counts differ by at
+    # most one, and inside the full groups a column tile below 8a runs only
+    # on shard tile % 8 (its W13 tile on one XCD).
+    claim_work = None
+    for blocks in (0, 1, 7, 8, 15, 16, 17, 31, 32, 47, 63, 64, 100, 211, 256, 1300):
+        claim_work = _grouped_claims(blocks, tiles, group)
+        seen = {}
+        counts = []
+        for shard in range(8):
+            claim = 0
+            while (work := claim_work(shard, claim)) is not None:
+                assert work not in seen, (blocks, shard, claim, work)
+                seen[work] = shard
+                claim += 1
+            for later in range(claim, claim + 3 * tiles * group):
+                assert claim_work(shard, later) is None
+            counts.append(claim)
+        assert set(seen) == {(b, t) for b in range(blocks) for t in range(tiles)}
+        assert max(counts) - min(counts) <= 1, (blocks, counts)
+        full = blocks // group * group
+        for (block, tile), shard in seen.items():
+            if block < full and tile < tiles // 8 * 8:
+                assert shard == tile % 8, (block, tile, shard)
+    # The model's constants are the device code's.
+    module = _launch_module()
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    for compute_inter, tiles in ((0, 20), (2304, 18)):
+        kw = {"compute_inter": compute_inter} if compute_inter else {}
+        m1, _, _ = adapter.Kernels(
+            True, True, True, True, prompt_stage1_m128=True, **kw
+        )
+        s = m1.Scheduler
+        assert s.kLinear1Tiles == tiles and s.kStage1MGroup == 16
+        assert (s.kGroupedSlabs, s.kGroupedRest, s.kGroupedOwnBlocks) == (
+            tiles // 8,
+            tiles % 8,
+            2,
+        )
+        assert s.kGroupedClaims == tiles // 8 * 16 + tiles % 8 * 2
+
+
+@pytest.mark.parametrize("num_tokens", (466, 1024, 1025, 4096, 32768))
+@pytest.mark.parametrize("forced", (None, True, False))
+def test_prompt_stage1_m128_launches(monkeypatch, num_tokens, forced) -> None:
+    # Invoke launches the 128-row stage-1 kernel and its stage-2 kernel only
+    # on a call the table or the switch covers, on main's grids and with
+    # main's attributes (the same LDS request); main's kernels elsewhere and
+    # beside the decode modes' fused launch.
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, args, kwargs))
+
+            return launch
+
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=True,
+    )
+    assert adapter.Invoke(params, compile_only=False) == 0
+    switched = list(launches)
+    launches.clear()
+    monkeypatch.setattr(module, "kPromptStage1M128Forced", False)
+    assert adapter.Invoke(params, compile_only=False) == 0
+    main = list(launches)
+    monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
+    decoding = num_tokens <= 1024
+    m128 = adapter.PromptStage1M128(num_tokens)
+    assert m128 is (
+        not decoding
+        and (
+            _prompt_stage1_m128_region(module, 8, 384, 6, num_tokens)
+            if forced is None
+            else bool(forced)
+        )
+    )
+    names = [n for n, _, _, _ in switched]
+    assert names == [n for n, _, _, _ in main]
+    if decoding:
+        assert names == ["MegaMoEStage12", "MegaMoECombine"]
+        assert switched[0][2][-1] is main[0][2][-1]
+        assert not switched[0][2][-1].kStage1Grouped
+        return
+    assert names == ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"]
+    stage1, stage2, combine = (launch[2][-1] for launch in switched)
+    main1, main2, main_combine = (launch[2][-1] for launch in main)
+    assert stage1.kStage1Grouped is m128 and stage2.kPromptStage1M128 is m128
+    assert not main1.kStage1Grouped and not main2.kPromptStage1M128
+    assert (stage1 is main1) is not m128 and (stage2 is main2) is not m128
+    assert combine.cache_key == main_combine.cache_key
+    if m128:
+        assert stage1.Config.kGroupM == 128 and main1.Config.kGroupM == 64
+        assert stage2.kStage1TileCount == 2 * main2.kStage1TileCount
+    for launch, main_launch in zip(switched, main):
+        # Main's grids, arguments but the kernel, and attributes.
+        assert launch[1] == main_launch[1]
+        assert launch[2][:-1] == main_launch[2][:-1]
+        assert launch[3] == main_launch[3]
+    assert switched[0][1] == (C.kNumSMs,)
+    assert switched[0][3]["llvm_fn_attrs"] == module.raw_lds_attrs(main1)
+
+
+def test_petit_prompt_stage1_m128_variants_are_compiled(monkeypatch) -> None:
+    # Startup compiles every variant a rank can launch: with the switch, the
+    # 128-row kernels (/m128) are among the keys at the prompt rows, the
+    # decode modes' keys and the counts are unchanged (the tile flips with
+    # the eight-wave tile, which the counts already split).
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    for forced in (None, True):
+        monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
+        counts = config.variant_token_counts(reduce_routes=True)
+        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+        for n, key in main_keys.items():
+            assert config.variant_key(n, reduce_routes=True) == key
+        for n in _PROMPT_ROWS:
+            key = config.variant_key(n, reduce_routes=True)
+            on = forced or _prompt_stage1_m128_region(module, 8, 384, 6, n)
+            assert key in keys and ("/m128" in key[1]) is bool(on), n
+        assert counts == main_counts
+
+
+def _proposed_stage1_m128_table(module):
+    # The rows r3-p6f3 proposes for a data-only commit once the EP8 screen
+    # times them lower: the target's two geometries at 4,096-32,768 rows a rank.
+    return module.RegionTable(
+        name="petit_prompt_stage1_m128",
+        switch="TOKENSPEED_PETIT_PROMPT_STAGE1_M128",
+        rows=tuple(
+            module.RegionRow(
+                impl="m128_tiles",
+                platform="gfx950",
+                model="*",
+                layout="ep8",
+                rows=module.Span(4096, 32768),
+                shape=shape,
+                evidence="proposed",
+            )
+            for shape in ((384, 6, 5120, 2560), (416, 6, 5120, 2560))
+        ),
+        forced_impl="m128_tiles",
+    )
+
+
+@pytest.mark.parametrize("experts", (384, 416))
+def test_petit_prompt_stage1_m128_proposed_rows(monkeypatch, experts) -> None:
+    # With the proposed rows in the table and the switch unset, an EP8 call of
+    # the target's geometries runs m128 exactly at 4,096-32,768 rows a rank;
+    # EP4 and the DSpark draft keep main's; startup's counts gain only the
+    # row edge's first count of each Triton integer class (4,096 and 4,097),
+    # each of whose keys carries /m128.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage1M128Forced", None)
+    config = _config(8, experts, 6, 32768, logical_inter_dim=2304)
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    monkeypatch.setattr(
+        module, "PETIT_PROMPT_STAGE1_M128_REGIONS", _proposed_stage1_m128_table(module)
+    )
+    for n in (1024, 1025, 4095, 4096, 4097, 26934, 32768):
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+        assert adapter.PromptStage1M128(n) is (n >= 4096), n
+        key = config.variant_key(n, reduce_routes=True)
+        assert ("/m128" in key[1]) is (n >= 4096), (n, key)
+    for ranks, other, top_k in ((4, 384, 6), (8, 128, 3)):
+        other_config = _config(ranks, other, top_k, 32768)
+        adapter = module._MegaMoESolution(other_config._solution_id_for_tokens(8192))
+        assert not adapter.PromptStage1M128(8192)
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(counts) - set(main_counts) == {4096, 4097}
+    assert set(main_counts) <= set(counts)
+    for n in (4096, 4097):
+        assert "/m128" in config.variant_key(n, reduce_routes=True)[1]

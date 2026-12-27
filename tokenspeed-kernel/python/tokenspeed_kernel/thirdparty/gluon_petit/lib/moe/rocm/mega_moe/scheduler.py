@@ -58,6 +58,21 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         )
         self.kLinear2Tiles = Config.kComputeHiddenSize // Config.kGroupN
         self.kStage1M = Config.kGroupM
+        # MegaMoEStage1M128W8Config's claims by XCD and column tile
+        # (GetStage1GroupedWork): 128-row blocks a group; 0 elsewhere.
+        self.kStage1MGroup = getattr(Config, "kStage1MGroup", 0)
+        if self.kStage1MGroup:
+            # Its constants for 8 claim shards (one an XCD): column tiles
+            # 8a + b, a group's G blocks, g = G / 8 a shard's own blocks.
+            assert self.kStage1MGroup % 8 == 0
+            self.kGroupedSlabs = self.kLinear1Tiles // 8
+            self.kGroupedRest = self.kLinear1Tiles % 8
+            self.kGroupedRestDiv = max(self.kGroupedRest, 1)
+            self.kGroupedOwnBlocks = self.kStage1MGroup // 8
+            self.kGroupedSlabClaims = self.kGroupedSlabs * self.kStage1MGroup
+            self.kGroupedClaims = (
+                self.kGroupedSlabClaims + self.kGroupedRest * self.kGroupedOwnBlocks
+            )
         # Each expert's receive count and first pool block are two words, so
         # the count is bounded by the pool the capacity sizes, not a bit field:
         # every token of every rank may route to one expert.
@@ -195,7 +210,9 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
 
     @device_method
     def GetStage1Work(self, state, wtid, logical_id):
-        l.static_assert(self.kStage1M == 32 or self.kStage1M == 64)
+        l.static_assert(
+            self.kStage1M == 32 or self.kStage1M == 64 or self.kStage1M == 128
+        )
         wtid = l.arange(
             0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
         ).to(l.uint32)
@@ -232,6 +249,107 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                         tile,
                     )
             return False, self.EmptyWork()
+        stage1_block_base = l.full((), 0, l.uint32)
+        physical_block_base = l.full((), 0, l.uint32)
+        expert = l.full((), 0, l.uint32)
+        found = l.full((), False, l.int1)
+        work = self.EmptyWork()
+        while expert < self.kNumExpertsPerRank and not found:
+            lane_tokens = state.expert_metadata_[0][0]
+            if self.kNumExpertsPerLane == 2:
+                lane_tokens = l.where(
+                    expert < 64,
+                    state.expert_metadata_[0][0],
+                    state.expert_metadata_[1][0],
+                )
+            tokens = first(group_gather(lane_tokens, expert % 64, 64))
+            stage1_blocks = (tokens + self.kStage1M - 1) // self.kStage1M
+            physical_blocks = (
+                tokens + self.kSortedTokenBlock - 1
+            ) // self.kSortedTokenBlock
+            if (
+                stage1_block_base <= target_stage1_block
+                and target_stage1_block < stage1_block_base + stage1_blocks
+            ):
+                block_in_expert = target_stage1_block - stage1_block_base
+                pool_block = physical_block_base + block_in_expert * (
+                    self.kStage1M // self.kSortedTokenBlock
+                )
+                found = l.full((), True, l.int1)
+                work = Work(
+                    l.full((), 0, l.uint32),
+                    expert.to(l.uint32),
+                    pool_block,
+                    pool_block * self.kSortedTokenBlock,
+                    l.minimum(self.kStage1M, tokens - block_in_expert * self.kStage1M),
+                    tile,
+                )
+            stage1_block_base += stage1_blocks
+            physical_block_base += physical_blocks
+            expert += 1
+        return found, work
+
+    @device_method
+    def GetStage1GroupedWork(self, state, wtid, logical_id, kShards: l.constexpr):
+        """Map a stage-1 ticket of the 128-row tile (MegaMoEStage1M128W8Config)
+        to Work, claimed by XCD and column tile; returns false after the last.
+
+        ``logical_id`` is NextDynamicWork's ``shard + k * kShards``: claim k
+        of shard (XCD) ``shard``, each shard's CTAs claiming from their own
+        head. With N column tiles a block, N = 8a + b, the blocks run in
+        groups of G = kStage1MGroup (g = G / 8 a shard): in each group, shard
+        y takes column tiles y, y + 8, ..., y + 8(a - 1) of all G blocks
+        (n-major, so the G blocks sharing one W13 tile run together on one
+        XCD and its L2 fetches the tile once), then the last b tiles of its
+        own g blocks (G y / 8 on); aG + bg claims a shard a group. The
+        blocks past the last full group run in main's order, ticket
+        ``shard + 8 u`` the u-th claim past a shard's grouped ones. Every
+        (block, tile) is one claim of one shard (the CPU model,
+        test_petit_prompt_stage1_m128_claims_cover_every_ticket_once), and
+        each ticket's Work is GetStage1Work's for its block and tile.
+        """
+        l.static_assert(kShards == 8 and self.kStage1MGroup % kShards == 0)
+        l.static_assert(self.kStage1M == 128)
+        wtid = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        kTiles: l.constexpr = self.kLinear1Tiles
+        kSlabs: l.constexpr = self.kGroupedSlabs
+        kRestDiv: l.constexpr = self.kGroupedRestDiv
+        kGroup: l.constexpr = self.kStage1MGroup
+        kOwnBlocks: l.constexpr = self.kGroupedOwnBlocks
+        kSlabClaims: l.constexpr = self.kGroupedSlabClaims
+        kGroupClaims: l.constexpr = self.kGroupedClaims
+        total_blocks = l.full((), 0, l.uint32)
+        for i in l.static_range(self.kNumExpertsPerLane):
+            lane_tokens = state.expert_metadata_[i][0]
+            lane_blocks = l.where(
+                i * 64 + wtid < self.kNumExpertsPerRank,
+                (lane_tokens + self.kStage1M - 1) // self.kStage1M,
+                0,
+            )
+            total_blocks += first(group_gather(wave_inclusive_sum(lane_blocks), 63, 64))
+        logical_id = logical_id.to(l.uint32)
+        shard = logical_id % kShards
+        claim = logical_id // kShards
+        full_groups = total_blocks // kGroup
+        grouped_claims = full_groups * kGroupClaims
+        if claim < grouped_claims:
+            group = claim // kGroupClaims
+            in_group = claim - group * kGroupClaims
+            if in_group < kSlabClaims:
+                target_stage1_block = group * kGroup + in_group % kGroup
+                tile = shard + kShards * (in_group // kGroup)
+            else:
+                rest = in_group - kSlabClaims
+                target_stage1_block = (
+                    group * kGroup + shard * kOwnBlocks + rest // kRestDiv
+                )
+                tile = kSlabs * kShards + rest % kRestDiv
+        else:
+            tail = shard + kShards * (claim - grouped_claims)
+            target_stage1_block = full_groups * kGroup + tail // kTiles
+            tile = tail % kTiles
         stage1_block_base = l.full((), 0, l.uint32)
         physical_block_base = l.full((), 0, l.uint32)
         expert = l.full((), 0, l.uint32)
