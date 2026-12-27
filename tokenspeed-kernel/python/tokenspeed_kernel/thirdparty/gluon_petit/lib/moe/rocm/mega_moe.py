@@ -260,6 +260,63 @@ PETIT_PROMPT_LOGICAL_WIDTH_REGIONS = RegionTable(
 kPromptLogicalWidthForced = PETIT_PROMPT_LOGICAL_WIDTH_REGIONS.forced()
 
 
+# The prompt rows' stage two (MegaMoETwoStageCommComputeKernel's
+# kPromptStage2): a call the decode modes do not cover (more than 1,024 rows a
+# rank: an eager prompt-carrying forward, up to the 32,768-token chunk) runs
+# its separate stage-2 launch
+# - with the route-output stores issued back to back
+#   (MegaMoETwoStage2BatchedEpilogue): main's epilogue waits, before each of
+#   a wave's eight rows, until the previous row's stores to its source rank
+#   (a peer's memory for 7 of 8 routes at EP8) have completed, because the
+#   row's metadata load and those stores share gfx950's vector-memory
+#   counter;
+# - at 4 waves an EU (128 VGPRs instead of 132) with 4 CTAs a CU, all
+#   resident, instead of main's 5 a CU of which 3 fit (Occupancy 3), whose
+#   statically strided tickets run in two rounds.
+# Stage one, the combine, the tickets and every stored value are main's, so
+# every output equals main's bit for bit. r2-pmoe's reading of r2-trace: at
+# h2's 200-240k summed prompt tokens the setter rank spends 146.48 ms a
+# prompt-carrying round in MegaMoEStage2 (3.66 ms a layer, 11 % of the MXFP4
+# peak), and r2-scr's screen found stage two's time unchanged when its K loop
+# was 10 % shorter (N1: -0.1 to +1.2 %).
+# By default it runs only in PETIT_PROMPT_STAGE2_REGIONS' rows
+# (_PROMPT_STAGE2_ROWS: gfx950, EP8, a Petit geometry and the rows a rank the
+# EP8 screen timed faster). The table holds no row until that screen, so it
+# is off by default; the rows proposed (r2-pmoe) are the target's two
+# geometries (384 slots, and the 416-slot replicated placement) at
+# 1,025-32,768 rows a rank. Its forcing switch, TOKENSPEED_PETIT_PROMPT_STAGE2
+# (read once at import): unset, the table; "1", every call of at least one row
+# the decode modes do not cover; "0", none.
+_PROMPT_STAGE2_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r2-pmoe (predicted, screened with "
+    "petit_layer.py at EP8 before an hour): r2-trace's prompt-carrying round "
+    "at h2's 200-240k summed prompt tokens spends 146.48 ms in MegaMoEStage2 "
+    "on the setter rank; its epilogue serializes a wave's eight route-output "
+    "rows on their stores' completion, and 3 of its 5 CTAs a CU fit; outputs "
+    "bit-identical (test_distributed_petit_prompt_stage2_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_PROMPT_STAGE2_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_STAGE2_REGIONS = RegionTable(
+    name="petit_prompt_stage2",
+    switch="TOKENSPEED_PETIT_PROMPT_STAGE2",
+    rows=tuple(
+        RegionRow(
+            impl="batched_returns",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_STAGE2_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_STAGE2_ROWS
+    ),
+    forced_impl="batched_returns",
+)
+kPromptStage2Forced = PETIT_PROMPT_STAGE2_REGIONS.forced()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -412,7 +469,10 @@ class MegaMoESolutionAdapter:
         compute_inter=0,
         share_w2=False,
         weight_policy=False,
+        prompt_stage2=False,
     ):
+        # prompt_stage2 (the prompt rows' stage two, without fuse_stage2):
+        # the stage-2 kernel's batched route-output stores and resident grid.
         # weight_policy (PR 6's weight policy, with fuse_stage2):
         # each ticket's weight loads cached or streamed by its expert's blocks.
         # share_w2 (PR 6's shared W2, with fuse_stage2 and w8):
@@ -439,9 +499,11 @@ class MegaMoESolutionAdapter:
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
+        assert not (prompt_stage2 and fuse_stage2)
+        stage2_kw = {"kPromptStage2": True} if prompt_stage2 else {}
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
-            MegaMoETwoStageCommComputeKernel(Config, external),
+            MegaMoETwoStageCommComputeKernel(Config, external, **stage2_kw),
             MegaMoECombineKernel(self.Config, reduce_routes),
         )
 
@@ -544,6 +606,16 @@ class MegaMoESolutionAdapter:
             != MAIN
         )
 
+    def PromptStage2(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank that the decode modes
+        do not cover runs the prompt rows' stage two (batched route-output
+        stores, resident grid): where ``PETIT_PROMPT_STAGE2_REGIONS`` or its
+        forcing switch selects it, never for an empty call."""
+        if num_tokens <= 0 or self.FusedStage2(num_tokens):
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_PROMPT_STAGE2_REGIONS.resolve(key, kPromptStage2Forced) != MAIN
+
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them): a
@@ -598,6 +670,10 @@ class MegaMoESolutionAdapter:
             # Only a call the switch covers names weight_policy.
             if self.WeightPolicy(p.num_tokens):
                 stage2_kw["weight_policy"] = True
+        elif self.PromptStage2(p.num_tokens):
+            # Only a call the switch covers names prompt_stage2, so off keeps
+            # the old Kernels cache entries and kernels.
+            stage2_kw["prompt_stage2"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
@@ -675,7 +751,9 @@ class MegaMoESolutionAdapter:
                     stage2,
                     num_warps=stage2.kNumWarps,
                     enable_fp_fusion=False,
-                    llvm_fn_attrs=raw_lds_attrs(stage2),
+                    # The prompt rows' stage two asks for its waves an EU
+                    # (stage2.kLaunchAttrs); main's adds nothing.
+                    llvm_fn_attrs=raw_lds_attrs(stage2) + stage2.kLaunchAttrs,
                     **Grid((stage2.kStage2GridBlocks,)),
                 )
             Launch(MegaMoECombine, (combine.kNumSMs,))(
@@ -736,6 +814,15 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoEPromptStage2(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows runs the prompt rows'
+    stage two (``MegaMoESolutionAdapter.PromptStage2``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PromptStage2(int(num_tokens))
 
 
 def MegaMoEDecodeModes(solution_id, num_tokens):

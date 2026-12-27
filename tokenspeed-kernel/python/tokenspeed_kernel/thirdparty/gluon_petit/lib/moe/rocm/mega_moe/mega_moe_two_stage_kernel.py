@@ -27,6 +27,7 @@ from lib.moe.rocm.mem.bias import NoopBiasLayout
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
+    MegaMoETwoStage2BatchedEpilogue,
     MegaMoETwoStage2Epilogue,
     MegaMoETwoStage2WideEpilogue,
     SourceRouteReducer,
@@ -45,6 +46,14 @@ from lib.tal.tensor_ops import (
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 from tokenspeed_kernel._triton import tl
+
+# The prompt rows' stage-2 launch (kPromptStage2): CTAs a CU holds at once.
+# MegaMoEStage2 takes 132 VGPRs (3 four-wave CTAs a CU) and 32,784 bytes of
+# LDS (4); the launch asks the compiler for 4 waves an EU (128 VGPRs, no
+# spill at the DeepSeek V4.1 Flash geometry) and launches exactly that many
+# CTAs, so every CTA's statically strided tickets run in one round.
+kPromptStage2CtasPerCu = 4
+kPromptStage2LaunchAttrs = (("amdgpu-waves-per-eu", "4,4"),)
 
 
 class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
@@ -67,6 +76,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kPipelinedDispatch=False,
         kShareW2=False,
         kWeightPolicy=False,
+        kPromptStage2=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -86,6 +96,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # block count: cached for an expert with several blocks of the
         # ticket's rows, non-temporal for a lone one (``Streamed``).
         assert kFuseStage2 or not kWeightPolicy
+        # kPromptStage2 (opt-in, the separate stage-2 launch of a prompt-row
+        # call; PETIT_PROMPT_STAGE2_REGIONS): the stage-2 epilogue issues its
+        # route-output stores back to back (MegaMoETwoStage2BatchedEpilogue)
+        # and the launch runs kPromptStage2CtasPerCu CTAs a CU at 4 waves an
+        # EU (kLaunchAttrs), all resident, instead of 5 a CU of which 3 fit.
+        assert not (kPromptStage2 and kFuseStage2)
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -93,6 +109,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
             + (("share_w2",) if kShareW2 else ())
             + (("weight_policy",) if kWeightPolicy else ())
+            + (("prompt_stage2",) if kPromptStage2 else ())
         )
         self.Config = Config
         for field in (
@@ -106,7 +123,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             "Stage2Tiles",
         ):
             setattr(self, field, getattr(Config, field))
-        self.Stage2Epilogue = MegaMoETwoStage2Epilogue(self.Stage2Tiles)
+        self.kPromptStage2 = kPromptStage2
+        self.Stage2Epilogue = (
+            MegaMoETwoStage2BatchedEpilogue(self.Stage2Tiles)
+            if kPromptStage2
+            else MegaMoETwoStage2Epilogue(self.Stage2Tiles)
+        )
+        # LLVM function attributes the stage-2 launch adds to its LDS's.
+        self.kLaunchAttrs = kPromptStage2LaunchAttrs if kPromptStage2 else ()
         self.ActivationQuantizer = MxFp4ActivationQuantizer(Config)
         self.Stage2Input = MxFp4Stage2Input(Config)
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
@@ -138,7 +162,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kComputeInterDim = getattr(Config, "kComputeInterDim", self.kInterDim)
         self.kK256Tiles = kComputeInterDim // self.kGroupDim
         self.kStage1TileCount = kComputeInterDim // Config.kStage1GroupN
-        self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
+        self.kStage2GridBlocks, self.kWorkShards = (
+            self.kNumSMs * (kPromptStage2CtasPerCu if kPromptStage2 else 5),
+            8,
+        )
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
         # Fused stage 2 in an eight-wave stage-1 launch: a ticket is one
         # 32-row block by two adjacent W2 tiles, one per four waves.

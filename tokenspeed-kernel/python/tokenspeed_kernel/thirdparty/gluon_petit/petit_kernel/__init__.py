@@ -471,6 +471,10 @@ class MegaMoeConfig:
             solution_id, num_tokens, self.logical_inter_dim
         ):
             tile += "/li"
+        # The prompt rows' stage two (its table): a stage-2 kernel of its
+        # own, with batched route-output stores and a resident grid.
+        if ops.mega_moe_prompt_stage2(solution_id, num_tokens):
+            tile += "/ps2"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

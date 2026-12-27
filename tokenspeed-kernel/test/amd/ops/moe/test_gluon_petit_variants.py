@@ -37,6 +37,7 @@ def _petit_switches_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
     monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
     monkeypatch.setattr(_launch_module(), "kPromptLogicalWidthForced", False)
+    monkeypatch.setattr(_launch_module(), "kPromptStage2Forced", False)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
@@ -657,6 +658,288 @@ def test_petit_prompt_logical_width_variants_are_compiled(monkeypatch) -> None:
             suffix = "/li" if _prompt_region(module, 8, 384, 6, n) else ""
             assert key[1] == tile + suffix, (n, key)
     assert counts == main_counts
+
+
+def _prompt_stage2_region(module, ranks, experts, top_k, n) -> bool:
+    # Whether PETIT_PROMPT_STAGE2_REGIONS' rows cover an EP``ranks`` call of
+    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
+    # 2560): the table's data, read independently of the adapter's RegionKey
+    # and resolve.
+    table = module.PETIT_PROMPT_STAGE2_REGIONS
+    return any(
+        row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and n in row.rows
+        for row in table.rows
+    )
+
+
+def test_petit_prompt_stage2_regions_rows_and_probes() -> None:
+    # PETIT_PROMPT_STAGE2_REGIONS: gfx950, EP8, the target's two Petit
+    # geometries at most (not the DSpark draft's), rows a rank above the
+    # decode modes' (1,025-32,768 proposed by r2-pmoe; none until the EP8
+    # screen times them faster: off by default); every row cites its
+    # evidence, and the boundary probes reach one past each edge and another
+    # platform. The switch's "1" forces it with or without rows.
+    module = _launch_module()
+    table = module.PETIT_PROMPT_STAGE2_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_STAGE2"
+    assert table.forced_impl == "batched_returns"
+    assert table.implementations == (("batched_returns",) if table.rows else ())
+    assert {row.shape for row in table.rows} <= {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+    }
+    assert all(
+        row.evidence
+        and row.layout == "ep8"
+        and row.platform == "gfx950"
+        and row.rows.lo >= 1025
+        and row.rows.hi is not None
+        and row.rows.hi <= 32768
+        for row in table.rows
+    )
+    decode = module.PETIT_DECODE_REGIONS
+    assert all(
+        not a.overlaps(b) for a in table.rows for b in decode.rows
+    ), "the prompt rows' table starts above the decode modes' rows"
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
+    expected = {}
+    for row in table.rows:
+        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
+        expected[("gfx950", shape, lo)] = {"batched_returns"}
+        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
+        expected[("gfx950", shape, hi)] = {"batched_returns"}
+        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
+        expected[("not-gfx950", shape, lo)] = {module.MAIN}
+    assert probes == expected
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_stage2_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_STAGE2_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("4", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_STAGE2"):
+            table.forced({table.switch: bad})
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("decode", (None, False))
+@pytest.mark.parametrize("forced", (None, True, False))
+def test_petit_prompt_stage2_follows_the_region(
+    monkeypatch, ranks, experts, top_k, decode, forced
+) -> None:
+    # With the switches unset, a call above the decode modes' 1,024 rows runs
+    # the prompt rows' stage two exactly where this table holds its rows
+    # (none until the EP8 screen); "1" runs it on every call of at least one
+    # row the decode modes leave (their fused stage two has no stage-2
+    # launch), "0" on none. Stage one, the dispatch and the logical width
+    # are untouched; only the stage-2 kernel is its own (/ps2).
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kPromptStage2Forced", forced)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    for n in (0, 1, 466, 1024, *_PROMPT_ROWS):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        decoding = (
+            ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
+        )
+        in_region = _prompt_stage2_region(module, ranks, experts, top_k, n)
+        prompt = (
+            not decoding and n > 0 and (in_region if forced is None else bool(forced))
+        )
+        assert adapter.DecodeModes(n) is decoding, n
+        assert adapter.PromptStage2(n) is prompt, n
+        assert module.MegaMoEPromptStage2(solution, n) is prompt, n
+        assert ops.mega_moe_prompt_stage2(solution, n) is prompt, n
+        assert module.MegaMoEStage2Tile(solution, n) == ("fused" if decoding else "m32")
+        assert adapter.PipelinedDispatch(n) is decoding
+        assert adapter.ComputeInterDim(n, 2304) == (2304 if decoding else 0), n
+        tile = module.MegaMoEStage1Tile(solution, n)
+        suffix = "/f12/pd/li" if decoding else ""
+        assert config.variant_key(n, reduce_routes=True)[1] == tile + suffix + (
+            "/ps2" if prompt else ""
+        ), n
+
+
+def test_petit_prompt_stage2_keeps_main_at_every_main_probe(monkeypatch) -> None:
+    # The off-region check from the table: every boundary probe whose verdict
+    # is main runs main's stage two with the switches unset (an adapter keyed
+    # at the probe), and every probe inside runs the prompt rows' stage two.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage2Forced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    table = module.PETIT_PROMPT_STAGE2_REGIONS
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        decoding = adapter.DecodeModes(key.rows)
+        assert adapter.PromptStage2(key.rows) is (
+            impl != module.MAIN and not decoding
+        ), key
+
+
+def test_prompt_stage2_kernels_replace_stage2_only() -> None:
+    # The prompt rows' stage two changes only the stage-2 kernel: stage one
+    # and the combine keep main's kernels, stage two keeps main's tiles, input
+    # staging and LDS size; its epilogue issues the stores back to back, and
+    # it launches 4 CTAs a CU at 4 waves an EU (main: 5 a CU, no attribute).
+    module = _launch_module()
+    from lib.moe.rocm.ops.mega_moe.route_output import (
+        MegaMoETwoStage2BatchedEpilogue,
+        MegaMoETwoStage2Epilogue,
+    )
+
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            for compute_inter in (0, 2304):
+                kw = {"compute_inter": compute_inter} if compute_inter else {}
+                b1, b2, bc = adapter.Kernels(True, m64, w8, True, **kw)
+                p1, p2, pc = adapter.Kernels(
+                    True, m64, w8, True, prompt_stage2=True, **kw
+                )
+                assert p1.cache_key == b1.cache_key and pc.cache_key == bc.cache_key
+                assert p2.cache_key != b2.cache_key
+                assert p2.kPromptStage2 and not b2.kPromptStage2
+                assert not b1.kPromptStage2 and not p1.kPromptStage2
+                assert type(b2.Stage2Epilogue) is MegaMoETwoStage2Epilogue
+                assert isinstance(p2.Stage2Epilogue, MegaMoETwoStage2BatchedEpilogue)
+                assert p2.Stage2Epilogue.cache_key != b2.Stage2Epilogue.cache_key
+                assert p2.Stage2Tiles is b2.Stage2Tiles
+                assert p2.kShmWords == b2.kShmWords
+                assert p2.kK256Tiles == b2.kK256Tiles
+                assert b2.kStage2GridBlocks == 5 * b2.kNumSMs
+                assert p2.kStage2GridBlocks == 4 * p2.kNumSMs == 1024
+                assert b2.kLaunchAttrs == () and b1.kLaunchAttrs == ()
+                assert p2.kLaunchAttrs == (("amdgpu-waves-per-eu", "4,4"),)
+        with pytest.raises(AssertionError):
+            adapter.Kernels(
+                True, True, True, True, fuse_stage2=True, prompt_stage2=True
+            )
+
+
+@pytest.mark.parametrize("num_tokens", (466, 1024, 1025, 4096))
+@pytest.mark.parametrize("forced", (None, True, False))
+def test_prompt_stage2_launch_grid_and_attributes(
+    monkeypatch, num_tokens, forced
+) -> None:
+    # Invoke launches the prompt rows' stage-2 kernel on its resident grid
+    # (4 CTAs a CU) with its waves-an-EU attribute beside the LDS request,
+    # only on a call the table or the switch covers; main's stage two keeps
+    # its 5 CTAs a CU and the LDS request alone; the decode modes' fused
+    # launch has no stage-2 launch.
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage2Forced", forced)
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, kwargs))
+
+            return launch
+
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=True,
+    )
+    assert adapter.Invoke(params, compile_only=False) == 0
+    decoding = num_tokens <= 1024
+    prompt = adapter.PromptStage2(num_tokens)
+    assert prompt is (
+        not decoding
+        and (
+            _prompt_stage2_region(module, 8, 384, 6, num_tokens)
+            if forced is None
+            else bool(forced)
+        )
+    )
+    names = [n for n, _, _ in launches]
+    if decoding:
+        assert names == ["MegaMoEStage12", "MegaMoECombine"]
+        return
+    assert names == ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"]
+    _, grid, kwargs = launches[1]
+    lds = tuple(a for a in kwargs["llvm_fn_attrs"] if a[0] == "amdgpu-lds-size")
+    assert len(lds) == 1
+    if prompt:
+        assert grid == (4 * C.kNumSMs,)
+        assert kwargs["llvm_fn_attrs"][1:] == (("amdgpu-waves-per-eu", "4,4"),)
+    else:
+        assert grid == (5 * C.kNumSMs,)
+        assert kwargs["llvm_fn_attrs"] == lds
+    # Stage one's launch is main's whatever the switch.
+    assert launches[0][1] == (C.kNumSMs,)
+
+
+def test_petit_prompt_stage2_variants_are_compiled(monkeypatch) -> None:
+    # Startup compiles every variant a rank can launch (variant_token_counts):
+    # with the table, the prompt rows' stage-2 kernels (/ps2) are among them
+    # where the table holds the row (main's elsewhere), each prompt row's key
+    # is one of them, and the decode modes' keys and the counts are unchanged.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptStage2Forced", False)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    for forced in (None, True):
+        monkeypatch.setattr(module, "kPromptStage2Forced", forced)
+        counts = config.variant_token_counts(reduce_routes=True)
+        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+        for n, key in main_keys.items():
+            assert config.variant_key(n, reduce_routes=True) == key
+        for n in _PROMPT_ROWS:
+            key = config.variant_key(n, reduce_routes=True)
+            on = forced or _prompt_stage2_region(module, 8, 384, 6, n)
+            assert key in keys and key[1].endswith("/ps2") is bool(on), n
+            assert "/f12" not in key[1], n
+        assert counts == main_counts
 
 
 def test_petit_share_w2_regions_rows_and_probes() -> None:
