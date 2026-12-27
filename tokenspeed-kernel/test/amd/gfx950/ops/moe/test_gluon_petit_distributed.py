@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.moe import gluon as petit
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
+from tokenspeed_kernel.ops.moe import petit_output_rows
 from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from utils import is_cdna4
@@ -1077,6 +1078,7 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
                 captured[do_finalize] = run(rows, do_finalize)
         for lives, do_finalize in itertools.product(replays, (True, False)):
             graph, out = graphs[do_finalize], captured[do_finalize]
+            persistent = do_finalize and _writes_persistent_rows(out, device)
             live = lives[rank]
             live_rows = live * per_request
             # The filler rows: one identical row and route set, as a replay's
@@ -1135,8 +1137,13 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
                     )
                 assert torch.isfinite(masked).all()
                 # The masked replay's filler rows are zero (no expert's
-                # output); at (1, 1) they are the experts' outputs.
-                assert torch.count_nonzero(masked[live_rows:]) == 0
+                # output); at (1, 1) they are the experts' outputs. A call
+                # that writes the workspace's persistent output rows
+                # (TOKENSPEED_PETIT_PERSISTENT_OUTPUT) launches no zeroing:
+                # its filler rows hold zeros or rows an earlier call left,
+                # finite (checked above; the next test checks their values).
+                if not persistent:
+                    assert torch.count_nonzero(masked[live_rows:]) == 0
                 if live_rows < rows:
                     assert torch.count_nonzero(routed[live_rows:]) > 0
                     if do_finalize:
@@ -1166,6 +1173,149 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
         del graphs, graph
         torch.cuda.synchronize()
         dist.barrier()
+    assert pair.tolist() == [1, 1]
+
+
+def _persistent_rows(device: torch.device) -> list[torch.Tensor]:
+    """The persistent output buffers of this device's Petit workspaces."""
+    return [
+        workspace.output_rows
+        for (index, _), workspace in petit._workspace_cache.items()
+        if index == device.index and workspace.output_rows is not None
+    ]
+
+
+def _writes_persistent_rows(out: torch.Tensor, device: torch.device) -> bool:
+    """Whether a captured call's output is a workspace's persistent rows."""
+    return any(out.data_ptr() == rows.data_ptr() for rows in _persistent_rows(device))
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(),
+    reason="requires torchrun with eight gfx950 GPUs",
+)
+def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
+    monkeypatch,
+):
+    """A captured call writing persistent output rows matches main's replay.
+
+    With TOKENSPEED_PETIT_PERSISTENT_OUTPUT forced on, a captured, finalized
+    EP8 call of DeepSeek V4.1 Flash's Petit writes into its workspace's
+    zero-initialised [1024, hidden] buffer and launches no zeroing kernel.
+    One 64-row call is captured with the switch off and one with it on, and
+    each is replayed under the (live, padded) request pairs (64, 64),
+    (40, 64), (16, 64), (64, 64), one row a request. Each replay's first
+    ``64 * live // padded`` rows equal the switch-off replay's bit for bit;
+    every filler row is finite and equals zero or that row of an earlier
+    replay of the switch-on graph (the rows only Combine writes).
+    """
+    profile = _PROFILES["dsv41_flash"]
+    ws = _WORLD_SIZE
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    pair = petit.gluon_petit_live_requests(device)
+    assert pair.tolist() == [1, 1]
+    rows, padded = 64, 64
+    pairs = ((64, padded), (40, padded), (16, padded), (64, padded))
+    x = torch.empty((rows, profile.hidden), device=device, dtype=torch.bfloat16)
+    ids, weights = _routing(rows, rank, profile, ws, device)
+    values = torch.arange(x.numel(), device=device).reshape(x.shape)
+    x.copy_((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+
+    def run():
+        return kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((rows, 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=rows * ws,
+            max_num_tokens_per_gpu=rows,
+            do_finalize=True,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            routing_staged=False,
+        )
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    replays = {}
+    for on in (False, True):
+        monkeypatch.setattr(petit_output_rows, "kPersistentOutputForced", on)
+        if on:
+            # A workspace built with the switch off has no buffer: give it
+            # the one its build would have allocated.
+            for (index, _), workspace in petit._workspace_cache.items():
+                if index == device.index and workspace.output_rows is None:
+                    workspace.output_rows = petit_output_rows.allocate_rows(
+                        profile.hidden, device
+                    )
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run()
+        assert _writes_persistent_rows(out, device) == on
+        outs = []
+        try:
+            for live, pad in pairs:
+                pair[0].fill_(live)
+                pair[1].fill_(pad)
+                graph.replay()
+                torch.cuda.synchronize()
+                outs.append(out.clone())
+        finally:
+            pair.fill_(1)
+        replays[on] = outs
+        del graph
+        torch.cuda.synchronize()
+        dist.barrier()
+
+    def check():
+        for i, ((live, pad), on, off) in enumerate(
+            zip(pairs, replays[True], replays[False])
+        ):
+            live_rows = rows * live // pad
+            torch.testing.assert_close(
+                on[:live_rows], off[:live_rows], atol=0, rtol=0, msg=f"replay {i}"
+            )
+            assert torch.isfinite(on).all(), f"replay {i}"
+            for row in range(live_rows, rows):
+                earlier = [torch.zeros_like(on[row])]
+                earlier += [prev[row] for prev in replays[True][:i]]
+                assert any(
+                    torch.equal(on[row], e) for e in earlier
+                ), f"replay {i} filler row {row}"
+            print(
+                f"[persistent-output] rank {rank} replay {i} live {live}/{pad} "
+                f"({live_rows}/{rows} rows) filler max|on| "
+                f"{on[live_rows:].float().abs().max().item() if live_rows < rows else 0.0}"
+            )
+
+    all_ranks(check)
+    dist.barrier()
     assert pair.tolist() == [1, 1]
 
 
