@@ -339,8 +339,9 @@ def test_replicated_dsv41_geometry_is_registered_at_ep8_only(monkeypatch) -> Non
     producer geometries, tiles and variants as at 384 slots, and its
     workspace still holds a 32,768-token prefill step. A region table keyed by
     the geometry may hold rows for one of the two only
-    (PETIT_PROMPT_STAGE2_REGIONS' 416-slot row): its own tests check its
-    rows, so it is forced off for the comparison here.
+    (PETIT_PROMPT_STAGE2_REGIONS' and PETIT_PROMPT_COMBINE_REGIONS' 416-slot
+    rows): their own tests check their rows, so they are forced off for the
+    comparison here.
     """
     profile = _DSV41_FLASH_R32_PROFILE
     assert (profile.num_experts, profile.top_k) == (416, 6)
@@ -376,6 +377,7 @@ def test_replicated_dsv41_geometry_is_registered_at_ep8_only(monkeypatch) -> Non
     )
     launch = importlib.import_module(mega_moe.MegaMoESolutionAdapter.__module__)
     monkeypatch.setattr(launch, "kPromptStage2Forced", False)
+    monkeypatch.setattr(launch, "kPromptCombineForced", False)
     # The same launch choices at every count a served rank sends.
     for reduce in (True, False):
         assert replicated.variant_token_counts(
