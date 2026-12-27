@@ -399,8 +399,23 @@ _PROMPT_ROUTE_I8_EVIDENCE = (
     "of XGMI egress; 8-bit returns within half a step of the BF16 values "
     "(test_distributed_petit_prompt_route_i8)"
 )
-# (geometry, rows a rank) of each row: none yet (off by default).
-_PROMPT_ROUTE_I8_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+_PROMPT_ROUTE_I8_SCREEN = (
+    "; r2-scr3's EP8 screen (petit_layer.py --stages, eager, layer 9's "
+    "recorded load, 3 repetitions, TokenSpeed 9b9b5fc4): the call (max over "
+    "ranks) r8/main 0.88 / 0.88 / 0.89 / 0.89 and ps2r8/ps2 0.86 / 0.88 / "
+    "0.87 / 0.88 at 4,096 / 16,384 / 26,934 / 32,768 rows a rank under "
+    "plan-2d-r32 with the shared expert forked (416 slots; no shared expert "
+    "0.84-0.88), 0.86-0.89 under the trivial 384-slot routing, all lower; "
+    "the capable decode stage two it timed (r8/main 1.01 / 1.02 / 1.00 at "
+    "64 / 466 / 1,024 rows) runs, with P6r-d, only in rounds whose busiest "
+    "rank reaches these rows"
+)
+# (geometry, rows a rank) of each row: the target's two geometries at the
+# rows a rank the EP8 screen timed (4,096-32,768), every timed count lower.
+_PROMPT_ROUTE_I8_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = (
+    ((384, 6, 5120, 2560), Span(4096, 32768)),
+    ((416, 6, 5120, 2560), Span(4096, 32768)),
+)
 PETIT_PROMPT_ROUTE_I8_REGIONS = RegionTable(
     name="petit_prompt_route_i8",
     switch="TOKENSPEED_PETIT_PROMPT_ROUTE_I8",
@@ -412,7 +427,7 @@ PETIT_PROMPT_ROUTE_I8_REGIONS = RegionTable(
             layout="ep8",
             rows=rows,
             shape=geometry,
-            evidence=_PROMPT_ROUTE_I8_EVIDENCE,
+            evidence=_PROMPT_ROUTE_I8_EVIDENCE + _PROMPT_ROUTE_I8_SCREEN,
         )
         for geometry, rows in _PROMPT_ROUTE_I8_ROWS
     ),
