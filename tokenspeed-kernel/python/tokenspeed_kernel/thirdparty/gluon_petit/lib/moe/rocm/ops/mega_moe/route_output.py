@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
+    _native_call,
     amdgcn_cvt_pk_bf16_f32,
     amdgcn_pk_add_f32,
     amdgcn_readfirstlane,
@@ -14,6 +15,15 @@ from lib.moe.rocm.ops.op_stages import TwoStageStage2Epilogue
 from lib.tal.device import DeviceTemplate, device_method
 from lib.tal.tensor_ops import load_words, store_vector4
 from tokenspeed_kernel._triton import gl as l
+from tokenspeed_kernel._triton import gluon as g
+
+
+@g.jit
+def _readlane(value, lane: l.constexpr):
+    """``value`` of the wave's lane ``lane``, wave-uniform (v_readlane_b32)."""
+    return _native_call(
+        "llvm.amdgcn.readlane", "i32", ("i32", "#i32"), (value, lane), True
+    )
 
 
 class Context(NamedTuple):
@@ -71,6 +81,67 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
             )
             src_rank = amdgcn_readfirstlane(metadata[1])
             token_topk_idx = amdgcn_readfirstlane(metadata[0])
+            output_row = self.Workspace.RouteOutputRows(
+                context.workspace, src_rank, token_topk_idx, 1
+            )
+            output_row = BufferResource.WithRange(
+                output_row, l.where(valid, row_bytes, 0)
+            )
+            for col_half in l.static_range(2):
+                pair_col = col_half * 64 + wtid
+                value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
+                col = tile_col + pair_col * 2
+                BufferResource.StoreU32(
+                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                )
+
+
+class MegaMoETwoStage2BatchedEpilogue(MegaMoETwoStage2Epilogue):
+    """The four-wave stage-2 epilogue with its route-output stores issued
+    back to back (the prompt rows' stage two, PETIT_PROMPT_STAGE2_REGIONS).
+
+    The base WriteBack loads a row's metadata (source rank and route index)
+    with a system-coherent load, reads it into scalars and stores the row,
+    row after row; on gfx950 the vector-memory counter also counts stores, so
+    each later row's metadata wait (``s_waitcnt vmcnt(0)``) also waits until
+    the previous row's stores to its source rank, mostly a peer's memory,
+    have completed: eight serial round trips a wave a ticket. Here lane k of
+    each wave loads the metadata of the wave's row k in one load before any
+    store, each row reads its words from that lane (``readlane``), and the
+    rows' stores follow one another with no memory wait between them. Each
+    row stores the same values to the same bytes as the base, so every output
+    is bit-identical.
+    """
+
+    def __init__(self, TileSchedule):
+        super().__init__(TileSchedule)
+        self._key = (TileSchedule.cache_key, "batched_returns")
+        assert self.kTileRows // self.kNumWarps <= 64
+
+    @device_method
+    def WriteBack(self, context, shm, tile_col, wid, wtid):
+        output = shm.to(l.pointer_type(l.uint32))
+        row_bytes: l.constexpr = self.Config.kHiddenSize * 2
+        kRowGroups: l.constexpr = self.kTileRows // self.kNumWarps
+        token_metadata = self.Workspace.TokenMetadata(
+            context.workspace, context.workspace.rank_id_
+        )
+        # Lane k (k < kRowGroups) of wave w loads row w + k * kNumWarps's
+        # metadata, the row the base loads in its k-th row group.
+        lane_row = wid + (wtid % kRowGroups) * self.kNumWarps
+        metadata = load_words(
+            token_metadata,
+            lane_row * 8,
+            context.pool_base * 8,
+            2,
+            self.kPayloadLoadAux,
+            (wtid < kRowGroups) & (lane_row < context.work_m),
+        )
+        for row_group in l.static_range(kRowGroups):
+            row = wid + row_group * self.kNumWarps
+            valid = row < context.work_m
+            src_rank = _readlane(metadata[1], row_group)
+            token_topk_idx = _readlane(metadata[0], row_group)
             output_row = self.Workspace.RouteOutputRows(
                 context.workspace, src_rank, token_topk_idx, 1
             )
