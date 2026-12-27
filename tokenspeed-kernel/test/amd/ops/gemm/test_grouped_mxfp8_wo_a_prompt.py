@@ -228,16 +228,76 @@ def _operands(m: int):
     return a, b, a_scales, b_scales
 
 
-def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
-    """FP32 x @ W^T per group from the dequantized codes, [M, 8 * N]."""
+def _dequantized(a, b, a_scales, b_scales, dtype=torch.float32):
+    """The codes times their E8M0 scales: [M, groups, K] and [groups * N, K].
+    Every value is exact in FP32 and BF16 (4 significant bits, exponents in
+    range), and every product of two in FP32 (8 significant bits)."""
     m, groups, k = a.shape
-    n = b.shape[0] // groups
-    a32 = a.float() * torch.exp2(a_scales.float() - 127).view(
+    a_deq = a.to(dtype) * torch.exp2(a_scales.to(dtype) - 127).view(
         m, groups, k // 32
     ).repeat_interleave(32, dim=2)
-    b32 = b.float() * torch.exp2(b_scales.float() - 127).repeat_interleave(32, dim=1)
+    b_deq = b.to(dtype) * torch.exp2(b_scales.to(dtype) - 127).repeat_interleave(
+        32, dim=1
+    )
+    return a_deq, b_deq
+
+
+def _grouped(a_deq, b_deq) -> torch.Tensor:
+    """x @ W^T per group, [M, groups * N], in the operands' dtype."""
+    groups = a_deq.shape[1]
+    n = b_deq.shape[0] // groups
     return torch.cat(
-        [a32[:, g] @ b32[g * n : (g + 1) * n].t() for g in range(groups)], dim=1
+        [a_deq[:, g] @ b_deq[g * n : (g + 1) * n].t() for g in range(groups)], dim=1
+    )
+
+
+def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
+    """FP32 x @ W^T per group from the dequantized codes, [M, 8 * N]."""
+    return _grouped(*_dequantized(a, b, a_scales, b_scales))
+
+
+# The error a correct BF16-output grouped GEMM shows against a reference sum
+# of the same exact FP32 products s = sum_k p_k (K = 4,096 a group):
+# - any order of the K - 1 FP32 additions (round to nearest, u = 2**-24; an
+#   MFMA's wider internal sums only lower it) gives |sum_hat - s| <=
+#   gamma * sum_k |p_k|, gamma = (K - 1) u / (1 - (K - 1) u) = 2.4414e-4
+#   (Higham, Accuracy and Stability, eq. 4.4), for the kernel's order and
+#   for the reference's alike;
+# - the kernel rounds its FP32 sum k to BF16 once: |bf16(k) - k| <= 2**-8 |k|
+#   (8 significant bits; the half-ulp just above a power of two).
+# Against an FP32 reference r (two orders): |bf16(k) - r| <= 2**-8 |k| +
+# 2 gamma S <= 2**-8 |r| + (1 + 2**-8) 2 gamma S, S = sum_k |p_k|. Against
+# an FP64 one, gamma + gamma_64 in place of 2 gamma. The old atol 1e-3 left
+# room for the accumulation term only where 2 gamma S < 1e-3, S < 2.05.
+_K = WO_A[1]
+_GAMMA = (_K - 1) * 2.0**-24 / (1 - (_K - 1) * 2.0**-24)
+_GAMMA64 = (_K - 1) * 2.0**-53 / (1 - (_K - 1) * 2.0**-53)
+_BF16_U = 2.0**-8
+
+
+def _abs_sums(a, b, a_scales, b_scales, dtype=torch.float32) -> torch.Tensor:
+    """S = sum_k |p_k| per output, rounded up past its own summation error
+    (all terms positive: at most gamma of it in FP32)."""
+    a_deq, b_deq = _dequantized(a, b, a_scales, b_scales, dtype)
+    sums = _grouped(a_deq.abs(), b_deq.abs())
+    gamma = _GAMMA if dtype == torch.float32 else _GAMMA64
+    return sums / (1 - gamma)
+
+
+def _bf16_bound(reference, abs_sums, accumulation) -> torch.Tensor:
+    """|bf16 output - reference| a correct kernel can show (above)."""
+    return _BF16_U * reference.abs() + (1 + _BF16_U) * accumulation * abs_sums
+
+
+def _check_bf16(out, a, b, a_scales, b_scales, reference) -> None:
+    """The large tile's BF16 output against the FP32 reference, each element
+    within _bf16_bound for two FP32 orders."""
+    bound = _bf16_bound(reference, _abs_sums(a, b, a_scales, b_scales), 2 * _GAMMA)
+    error = (out.float() - reference).abs()
+    over = error > bound
+    assert not over.any(), (
+        f"{int(over.sum())} of {error.numel()} elements over the bound; "
+        f"worst error / bound {float((error / bound).max()):.4f}"
     )
 
 
@@ -283,9 +343,7 @@ def test_large_tile_matches_dequantized_reference(m: int) -> None:
     torch.manual_seed(m + 1)
     a, b, a_scales, b_scales = _operands(m)
     out = grouped_mxfp8_projection_bf16(a, a_scales, b, b_scales)
-    torch.testing.assert_close(
-        out.float(), _reference(a, b, a_scales, b_scales), atol=1e-3, rtol=2**-8
-    )
+    _check_bf16(out, a, b, a_scales, b_scales, _reference(a, b, a_scales, b_scales))
 
 
 @needs_device
@@ -308,4 +366,84 @@ def test_attention_codes_view_feeds_both_gemms() -> None:
     reference = _reference(a, b, a_scales, b_scales)
     _check_codes(codes, scales, reference)
     out = grouped_mxfp8_projection_bf16(x, a_scales[:, :1024], b, b_scales)
-    torch.testing.assert_close(out.float(), reference, atol=1e-3, rtol=2**-8)
+    _check_bf16(out, a, b, a_scales, b_scales, reference)
+
+
+# r3-d1r's four red cases (seed, rows, the codes view): the large tile's
+# operands exactly as the two tests above draw them.
+_D1R_RED_CASES = ((1026, 1025, False), (8193, 8192, False), (32769, 32768, False))
+_D1R_RED_CASES += ((5, 4100, True),)
+
+
+@needs_device
+@pytest.mark.parametrize("seed,m,view", _D1R_RED_CASES)
+def test_large_tile_error_against_fp64_beside_the_bf16_path(seed, m, view) -> None:
+    """The large tile and the served BF16 path (grouped_bf16_projection of the
+    dequantized BF16 rows and weight, as main serves wo_a at prompt rows)
+    against an FP64 reference: every element of the large tile within the
+    bound for one FP32 order (_bf16_bound), and above the BF16 path's error
+    by no more than that bound. The elements outside the old atol 1e-3 /
+    rtol 2**-8 against the FP32 reference are printed, one ``D1R-FP64`` JSON
+    line each, with both errors and the bound."""
+    import json
+
+    from tokenspeed_kernel.ops.gemm import (
+        grouped_bf16_projection,
+        grouped_mxfp8_projection_bf16,
+    )
+
+    torch.manual_seed(seed)
+    a, b, a_scales, b_scales = _operands(m)
+    x = a.view(m, 64, 512)[:, :64].reshape(m, 8, -1) if view else a
+    large = grouped_mxfp8_projection_bf16(x, a_scales[:, :1024], b, b_scales).float()
+    a_deq, b_deq = _dequantized(a, b, a_scales, b_scales)
+    served = grouped_bf16_projection(
+        a_deq.bfloat16(), b_deq.bfloat16().view(8, WO_A[0], WO_A[1]), None, None
+    )
+    served = served.flatten(1).float()
+    reference32 = _grouped(a_deq, b_deq)
+    del a_deq, b_deq
+    reference64 = _grouped(*_dequantized(a, b, a_scales, b_scales, torch.float64))
+    abs_sums = _abs_sums(a, b, a_scales, b_scales, torch.float64)
+    bound = _bf16_bound(reference64, abs_sums, _GAMMA + _GAMMA64)
+    error_large = (large.double() - reference64).abs()
+    error_served = (served.double() - reference64).abs()
+    red = (large - reference32).abs() > 1e-3 + 2**-8 * reference32.abs()
+    for row, col in red.nonzero().tolist():
+        print(
+            "D1R-FP64 "
+            + json.dumps(
+                {
+                    "seed": seed,
+                    "m": m,
+                    "view": view,
+                    "index": [row, col],
+                    "reference64": float(reference64[row, col]),
+                    "reference32": float(reference32[row, col]),
+                    "large": float(large[row, col]),
+                    "served": float(served[row, col]),
+                    "error_large": float(error_large[row, col]),
+                    "error_served": float(error_served[row, col]),
+                    "abs_sum": float(abs_sums[row, col]),
+                    "bound": float(bound[row, col]),
+                }
+            )
+        )
+    summary = {
+        "seed": seed,
+        "m": m,
+        "view": view,
+        "red_elements": int(red.sum()),
+        "max_error_large": float(error_large.max()),
+        "max_error_served": float(error_served.max()),
+        "max_large_over_bound": float((error_large / bound).max()),
+        "max_served_over_bound": float((error_served / bound).max()),
+        "max_large_minus_served_over_bound": float(
+            ((error_large - error_served) / bound).max()
+        ),
+        "mean_error_large": float(error_large.mean()),
+        "mean_error_served": float(error_served.mean()),
+    }
+    print("D1R-FP64-SUMMARY " + json.dumps(summary))
+    assert not (error_large > bound).any(), summary
+    assert not (error_large - error_served > bound).any(), summary
