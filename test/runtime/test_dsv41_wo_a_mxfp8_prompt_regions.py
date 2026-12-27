@@ -84,30 +84,54 @@ def _with_rows(monkeypatch, *rows):
     return table
 
 
-def test_the_table_ships_with_no_rows_and_its_own_switch():
-    """Off by default: main at every prompt row until a screen times the
-    pair faster; its switch is not the decode rows' (so the served decode
+# The table's one row (r3-d1r's screen): the large tile where it timed lower.
+_SCREENED = (8192, 32768)
+
+
+def _in_screened(rows):
+    return _SCREENED[0] <= rows <= _SCREENED[1]
+
+
+def test_the_table_holds_the_screened_large_row_and_its_own_switch():
+    """The large tile at 8,192-32,768 call rows of 64 heads at KV parallelism
+    1 on gfx950 (the rows r3-d1r's screen timed lower, inside N4a's), main at
+    every other row; its switch is not the decode rows' (so the served decode
     region stays as it is while this one is forced for tests and A/B)."""
-    assert WO_A_MXFP8_PROMPT_REGIONS.rows == ()
+    (row,) = WO_A_MXFP8_PROMPT_REGIONS.rows
+    assert row.impl == WO_A_MXFP8_PROMPT_LARGE and row.platform == "gfx950"
+    assert row.layout == "kvp1" and row.heads == Span(64, 64)
+    assert row.rows == Span(*_SCREENED) and row.evidence
     assert WO_A_MXFP8_PROMPT_REGIONS.switch == WO_A_MXFP8_PROMPT_SWITCH
     assert WO_A_MXFP8_PROMPT_SWITCH == "TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT"
     assert WO_A_MXFP8_PROMPT_SWITCH != WO_A_MXFP8_SWITCH
     assert WO_A_MXFP8_PROMPT_REGIONS.forced_impl == WO_A_MXFP8_PROMPT
-    for rows in PROMPT_ROWS:
+    for rows in PROMPT_ROWS + (8191, 32769):
         key = wo_a_mxfp8_prompt_key("gfx950", 1, 64, rows)
+        want = WO_A_MXFP8_PROMPT_LARGE if _in_screened(rows) else MAIN
+        assert WO_A_MXFP8_PROMPT_REGIONS.lookup(key) == want, rows
+    for key in (
+        wo_a_mxfp8_prompt_key("gfx950", 1, 16, 20000),
+        wo_a_mxfp8_prompt_key("gfx950", 2, 64, 20000),
+        wo_a_mxfp8_prompt_key("sm90", 1, 64, 20000),
+    ):
         assert WO_A_MXFP8_PROMPT_REGIONS.lookup(key) == MAIN
     assert wo_a_mxfp8_prompt_key("gfx950", 1, 64, 32768).rows == 32768
 
 
-@pytest.mark.parametrize(
-    "value, expected",
-    [(None, MAIN), ("", MAIN), ("1", WO_A_MXFP8_PROMPT), ("0", MAIN)],
-)
-def test_forcing_switch_values(value, expected):
+@pytest.mark.parametrize("value", [None, "", "1", "0"])
+def test_forcing_switch_values(value):
+    """Unset: the row's large tile inside, main outside; "1": the quantizing
+    GEMM outside the row, the row's own choice inside; "0": main."""
     environ = {} if value is None else {WO_A_MXFP8_PROMPT_SWITCH: value}
     for rows in PROMPT_ROWS:
         key = wo_a_mxfp8_prompt_key("gfx950", 1, 64, rows)
-        assert WO_A_MXFP8_PROMPT_REGIONS.select(key, environ) == expected
+        if value == "0":
+            expected = MAIN
+        elif _in_screened(rows):
+            expected = WO_A_MXFP8_PROMPT_LARGE
+        else:
+            expected = WO_A_MXFP8_PROMPT if value == "1" else MAIN
+        assert WO_A_MXFP8_PROMPT_REGIONS.select(key, environ) == expected, rows
 
 
 @pytest.mark.parametrize("value", ["auto", "2", "on"])

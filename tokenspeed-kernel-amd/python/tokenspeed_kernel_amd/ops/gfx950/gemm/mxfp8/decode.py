@@ -2437,12 +2437,13 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
 # kernel on the same preshuffled weight (the E4M3 copy the decode rows read;
 # vLLM's AITER batched_gemm_a8w8_mxscale_bpreshuffle also reads a preshuffled
 # weight above 1,024 rows) with its group-32 epilogue, so wo_b's input needs
-# no quantize launch either. One tile for every prompt row count: the 1,024
-# bucket's (amd_kernels' 769-1,024 window), M a runtime argument, one binary.
-# Not yet timed at prompt rows; the screen's tile sweep (the generator's
-# decode_config) replaces it where a candidate is faster.
+# no quantize launch either. One tile for every prompt row count, M a runtime
+# argument, one binary: t128x256x256-w1x4-b2, the tile r3-d1r's sweep at
+# 32,768 rows (the generator's decode_config, 3 repetitions) timed lower than
+# the 1,024 bucket's t128x256x128-w1x4-b3 it replaces: 1,586.39 against
+# 1,728.51 us, 0.918 [0.893, 0.927]; every other compiling tile was higher.
 _GROUPED_QUANT_PROMPT_CONFIGS: dict[tuple[int, int, int], _Config] = {
-    (8, 1024, 4096): (128, 256, 128, 1, 4, 3, 1, 8),
+    (8, 1024, 4096): (128, 256, 256, 1, 4, 2, 1, 8),
 }
 
 

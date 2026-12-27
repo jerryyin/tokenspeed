@@ -51,7 +51,7 @@ WO_A = (1024, 4096)
 # Prompt rows: the decode bucket edge, a P3 chunk (8,192), H1's prompt rounds'
 # busiest rank (28,094-32,400 rows) and the 32,768-token chunk's cap.
 PROMPT_ROWS = (1025, 2048, 8192, 22408, 28094, 31083, 32400, 32768)
-PROMPT_TILE = (128, 256, 128, 1, 4, 3, 1, 8)
+PROMPT_TILE = (128, 256, 256, 1, 4, 2, 1, 8)
 
 
 @pytest.fixture(autouse=True)

@@ -315,11 +315,38 @@ WO_A_MXFP8_PROMPT_SWITCH = "TOKENSPEED_DSV41_WO_A_MXFP8_PROMPT"
 # round's prompt and decode rows) a single-GPU window times the pair (the
 # prefill attention with the group-32 epilogue + the grouped MXFP8 GEMM)
 # faster than the served pair (the attention's BF16 rows + BF16 bmm + wo_b's
-# quantize); none until that screen, so main runs everywhere by default.
+# quantize); main runs everywhere else by default.
 WO_A_MXFP8_PROMPT_REGIONS = RegionTable(
     name="dsv41-wo-a-mxfp8-prompt",
     switch=WO_A_MXFP8_PROMPT_SWITCH,
-    rows=(),
+    rows=(
+        RegionRow(
+            WO_A_MXFP8_PROMPT_LARGE,
+            "gfx950",
+            MODEL,
+            "kvp1",
+            heads=Span(64, 64),
+            rows=Span(8192, 32768),
+            evidence=(
+                "r3-d1r (dsv41-mi355-dep8-catch-up-vllm round 3) single-GPU "
+                "area d2-woa-prompt (inputs/r2-d1r/areas.json), 5 repetitions "
+                "round-robin, every window admissible: the large pair (the "
+                "large-tile grouped GEMM on the canonical E4M3 copy + wo_b's "
+                "quantize + the prefill epilogue's cost) against the served "
+                "pair (BF16 grouped bmm + wo_b's quantize), large / served of "
+                "the medians [conservative bounds], every timed row lower: "
+                "8,192 rows 0.843 [0.798, 0.864], 22,408 0.734 [0.708, "
+                "0.750], 31,083 0.723 [0.697, 0.735], 32,768 0.767 [0.748, "
+                "0.778]; 40 layers at 32,768 rows: -16.37 ms a "
+                "prompt-carrying round [-17.22, -15.76]. Rows 8,192-32,768 "
+                "(N4a's MIXED_QUERY_ROPE_REGIONS rows, the deferred query "
+                "RoPE the prompt rows' MXFP8 input needs); the large tile's "
+                "BF16 output within the derived accumulation and rounding "
+                "bound against FP32 and FP64 references and beside the "
+                "served BF16 path (r3-scr4, test_grouped_mxfp8_wo_a_prompt)"
+            ),
+        ),
+    ),
     forced_impl=WO_A_MXFP8_PROMPT,
 )
 
