@@ -557,8 +557,23 @@ _PROMPT_COMBINE_EVIDENCE = (
     "on 128 CTAs; outputs bit-identical "
     "(test_distributed_petit_prompt_combine_bit_exact)"
 )
-# (geometry, rows a rank) of each row: none yet (off by default).
-_PROMPT_COMBINE_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+_PROMPT_COMBINE_SCREEN = (
+    "; r3-scr4's EP8 screen (petit_layer.py --stages, eager, layer 9's "
+    "recorded load, 3 repetitions, TokenSpeed 1f8e784f, P6s2 on): the call "
+    "(max over ranks) pc/main 0.97 / 0.94 / 0.95 / 0.96 and pcr8/r8 0.99 / "
+    "0.94 / 0.96 / 0.96 at 4,096 / 16,384 / 26,934 / 32,768 rows a rank under "
+    "plan-2d-r32 with the shared expert forked (416 slots), all lower; "
+    "1,025-4,095 untimed, bridged to 1,025 so the startup counts stay "
+    "main's; the decode case pc/main 1.00 at 64 / 466 / 1,024 rows"
+)
+# (geometry, rows a rank) of each row: the served 416-slot geometry at the
+# rows its EP8 screen timed lower at every count (4,096-32,768), bridged to
+# the decode modes' end. The 384-slot geometry's trivial-fork case was lower
+# only at 16,384-32,768 (4,096: 0.98 [0.97, 1.00]), an edge that would add
+# startup variants (test_petit_prompt_combine_variants_are_compiled): no row.
+_PROMPT_COMBINE_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = (
+    ((416, 6, 5120, 2560), Span(1025, 32768)),
+)
 PETIT_PROMPT_COMBINE_REGIONS = RegionTable(
     name="petit_prompt_combine",
     switch="TOKENSPEED_PETIT_PROMPT_COMBINE",
@@ -570,7 +585,7 @@ PETIT_PROMPT_COMBINE_REGIONS = RegionTable(
             layout="ep8",
             rows=rows,
             shape=geometry,
-            evidence=_PROMPT_COMBINE_EVIDENCE,
+            evidence=_PROMPT_COMBINE_EVIDENCE + _PROMPT_COMBINE_SCREEN,
         )
         for geometry, rows in _PROMPT_COMBINE_ROWS
     ),
