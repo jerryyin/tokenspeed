@@ -442,6 +442,13 @@ class Envs:
     TOKENSPEED_LOGGING_CONFIG_PATH = EnvStr(None)
     TOKENSPEED_MODEL_REDIRECT_PATH = EnvStr(None)
     TOKENSPEED_MOE_PADDING = EnvBool(False)
+    # Online expert rebalancing (--enable-eplb): after the first
+    # STEADY_AFTER_REBALANCES rebalances only every N-th snapshot is planned
+    # and moved; the others are declined (no counter read, no move, no host
+    # wait), so the plan that is served counts every forward since the last
+    # one (``expert_location_updater.steady_stride_declines``). 0 or 1: off,
+    # every snapshot planned as the controller schedules it.
+    TOKENSPEED_EPLB_STEADY_STRIDE = EnvInt(0)
     TOKENSPEED_MOE_CONFIG_DIR = EnvStr(None)
     # "uniform" routes each token to a fixed random set of experts, so dummy
     # weights spread MoE traffic like a trained router does.

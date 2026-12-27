@@ -1505,23 +1505,35 @@ class DeviceHandle:
         Under ``--enable-eplb`` the runner's updater keeps the snapshot for
         the rebalance's cost lines (``ExpertLocationUpdater.note_snapshot``).
 
+        Under ``TOKENSPEED_EPLB_STEADY_STRIDE`` a declined rebalance's
+        snapshot is the live placement with no routes, read on the host alone
+        (``empty_load_snapshot``): no device read-back, no reset, no host wait.
+
         Returns:
             Per-slot counts, the current placement and per-expert counts at dispatch.
         """
+        executor = self._executor
+        runner = getattr(
+            executor, "draft_model_runner" if draft else "model_runner", None
+        )
+        updater = getattr(runner, "expert_location_updater", None)
+        if updater is not None and updater.declines_next_snapshot():
+            placement = (
+                executor.draft_model_runner.expert_placement
+                if draft
+                else _recording_expert_placement()
+            )
+            updater.note_declined(model="draft" if draft else "target")
+            return placement.empty_load_snapshot()
         self.settle()
         placement = (
             self._executor.draft_model_runner.expert_placement
             if draft
             else _recording_expert_placement()
         )
-        executor = self._executor
         with executor.device_module.stream(executor.execution_stream):
             with allow_host_sync("expert load snapshot"):
                 snapshot = placement.snapshot_load()
-        runner = getattr(
-            executor, "draft_model_runner" if draft else "model_runner", None
-        )
-        updater = getattr(runner, "expert_location_updater", None)
         if updater is not None:
             updater.note_snapshot(snapshot, model="draft" if draft else "target")
         return snapshot
@@ -1563,10 +1575,13 @@ class DeviceHandle:
             draft: Apply the chunk to the draft runner when true or the target
                 runner when false. Layer IDs are relative to that runner.
 
+        A declined rebalance's chunk (``TOKENSPEED_EPLB_STEADY_STRIDE``,
+        ``ExpertLocationUpdater.skips_chunk``) moves nothing and keeps the
+        live rows: it returns before any device work or host wait.
+
         Raises:
             RuntimeError: The server did not start with ``--enable-eplb``.
         """
-        self.settle()
         runner = (
             self._executor.draft_model_runner if draft else self._executor.model_runner
         )
@@ -1575,6 +1590,9 @@ class DeviceHandle:
             raise RuntimeError(
                 "expert placement updates need the server to start with --enable-eplb"
             )
+        if updater.skips_chunk(layer_ids, new_rows, moves_by_layer):
+            return
+        self.settle()
         executor = self._executor
         # The chunk's cost: host time from the call to the synchronize, and
         # on a CUDA device the stream's time between events around the apply

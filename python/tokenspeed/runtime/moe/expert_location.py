@@ -432,6 +432,35 @@ class ExpertLocationMetadata:
             logical_count=logical,
         )
 
+    def empty_load_snapshot(self) -> ExpertLoadSnapshot:
+        """A snapshot of no routes under the live placement, read from the
+        host only: no device read-back and no reset, so the counters keep
+        counting into the next snapshot.
+
+        A declined rebalance (``TOKENSPEED_EPLB_STEADY_STRIDE``) hands the
+        controller this load: its own rule keeps the live row of every layer
+        without traffic, so the rebalance commits no move.
+        """
+        if self.physical_load is None:
+            raise RuntimeError("expert load recording is not enabled")
+        layers, physical = self.physical_to_logical_map_cpu.shape
+        zeros = torch.zeros((layers, physical), dtype=torch.int64)
+        logical = torch.zeros((layers, self.num_logical_experts), dtype=torch.int64)
+        if self.load_by_step_kind is None:
+            return ExpertLoadSnapshot(
+                physical_count=zeros,
+                physical_to_logical_map=self.physical_to_logical_map_cpu.clone(),
+                logical_count=logical,
+            )
+        kinds = len(EXPERT_LOAD_STEP_KINDS)
+        return ExpertLoadSnapshot(
+            physical_count=zeros,
+            physical_to_logical_map=self.physical_to_logical_map_cpu.clone(),
+            logical_count=logical,
+            physical_count_by_step_kind=zeros.unsqueeze(0).repeat(kinds, 1, 1),
+            logical_count_by_step_kind=logical.unsqueeze(0).repeat(kinds, 1, 1),
+        )
+
     def _load_by_step_kind(
         self, physical: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:

@@ -54,6 +54,18 @@ one line of each chunk layer's busiest rank over the mean rank, observed in
 the snapshot and expected under the committed rows, per step kind when the
 counters keep them apart. The Python logger stamps whole seconds, so the
 lines carry their own UTC time to the microsecond.
+
+Steady stride (``TOKENSPEED_EPLB_STEADY_STRIDE`` = N >= 2, off by default):
+the first ``STEADY_AFTER_REBALANCES`` rebalances run as the controller
+schedules them (the placement converges from its seed while the load moves
+from the warm-up's to the steady one), then only every N-th is planned and
+moved. A declined rebalance's snapshot neither reads nor resets the counters
+(``ExpertLocationMetadata.empty_load_snapshot``): the controller keeps every
+row of a layer without traffic, commits no move, and each of its chunks
+returns at once, with no device work and no host wait
+(``skips_chunk``). The counters keep counting, so the next planned snapshot
+covers every forward since the last planned one. Every rank declines the same
+rebalances: the decision depends only on the rebalance's index.
 """
 
 from __future__ import annotations
@@ -78,15 +90,36 @@ from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
 )
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
+from tokenspeed.runtime.utils.env import envs
 
 __all__ = [
+    "STEADY_AFTER_REBALANCES",
     "ExpertLocationUpdater",
     "build_expert_location_updater",
     "busiest_over_mean",
     "expected_rank_load",
+    "steady_stride_declines",
 ]
 
 logger = logging.getLogger(__name__)
+
+# Rebalances that always run under a steady stride: at DEP8 C=1024 AgentX the
+# live placement converges from its trivial seed within about ten of them
+# (dsv41-mi355-dep8-catch-up-vllm r3-e1: H6's observed decode busiest/mean
+# 2.12, 1.06, 1.30, 1.08, 1.03, 1.03, 1.02, 1.02 at rebalances 1-8, 1.012 from
+# 11 on), and the warm-up's load is not the steady one.
+STEADY_AFTER_REBALANCES = 12
+
+
+def steady_stride_declines(index: int, stride: int) -> bool:
+    """Whether rebalance ``index`` (1-based, the controller's count) is
+    declined under a steady stride of ``stride``: never with ``stride`` <= 1
+    or within the first ``STEADY_AFTER_REBALANCES``; after them every
+    ``stride``-th is planned (``STEADY_AFTER_REBALANCES + stride``,
+    ``+ 2 stride``, ...) and the others are declined."""
+    if stride <= 1 or index <= STEADY_AFTER_REBALANCES:
+        return False
+    return (index - STEADY_AFTER_REBALANCES) % stride != 0
 
 
 def _utc_now() -> str:
@@ -186,6 +219,10 @@ class ExpertLocationUpdater:
         self._chunk_index = 0
         self._snapshot_load: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._snapshot_reduced = False
+        # TOKENSPEED_EPLB_STEADY_STRIDE, read once: every rank of the server
+        # sees the same environment, so every rank declines the same ones.
+        self.steady_stride = int(envs.TOKENSPEED_EPLB_STEADY_STRIDE.get() or 0)
+        self._declined = False
 
     def _reserve_staging(self) -> tuple[torch.Tensor, ...]:
         """One layer's worth of slot tensors; every layer must share their layout."""
@@ -234,6 +271,52 @@ class ExpertLocationUpdater:
         """Bytes of one slot over every slot tensor of a layer."""
         return self.staging_bytes // self._placement.num_local_physical_experts
 
+    def declines_next_snapshot(self) -> bool:
+        """Whether the next rebalance is declined under the steady stride
+        (``steady_stride_declines`` of its index); False when it is off."""
+        return steady_stride_declines(self.rebalance_index + 1, self.steady_stride)
+
+    def note_declined(self, *, model: str) -> None:
+        """Count a declined rebalance (its snapshot was
+        ``empty_load_snapshot``) and log it, so the cost lines' index stays
+        the controller's 'applied' count; its chunks then move nothing."""
+        self.rebalance_index += 1
+        self._chunk_index = 0
+        self._snapshot_load = {}
+        self._declined = True
+        logger.info(
+            f"Expert rebalance {self.rebalance_index} {model} declined (steady stride "
+            f"{self.steady_stride} after {STEADY_AFTER_REBALANCES}): counters kept, "
+            f"no move; at {_utc_now()}"
+        )
+
+    def skips_chunk(
+        self,
+        layer_ids: Sequence[int],
+        new_rows: torch.Tensor,
+        moves_by_layer: Mapping[int, SlotMoves],
+    ) -> bool:
+        """Whether a chunk is the no-op of a declined rebalance: then it moves
+        no slot and its rows are the live ones, so it needs no device work,
+        no table switch and no host wait. False outside a declined rebalance.
+
+        Raises:
+            RuntimeError: A declined rebalance's chunk moves a slot or changes
+                a row (the controller did not keep the live placement).
+        """
+        if not self._declined:
+            return False
+        live = self._placement.physical_to_logical_map_cpu[list(layer_ids)]
+        if any(not moves_by_layer[layer_id].is_empty for layer_id in layer_ids) or (
+            not torch.equal(live.to(torch.int64), new_rows.to(torch.int64))
+        ):
+            raise RuntimeError(
+                f"Expert rebalance {self.rebalance_index}: a declined rebalance's chunk "
+                f"{list(layer_ids)} moves slots or changes rows"
+            )
+        self._chunk_index += 1
+        return True
+
     def note_snapshot(self, snapshot: ExpertLoadSnapshot, *, model: str) -> None:
         """Start a rebalance's cost lines from the snapshot its plan comes from.
 
@@ -250,6 +333,7 @@ class ExpertLocationUpdater:
         """
         self.rebalance_index += 1
         self._chunk_index = 0
+        self._declined = False
         loads = {"total": (snapshot.physical_count, snapshot.logical_count)}
         if snapshot.logical_count_by_step_kind is not None:
             for kind, name in enumerate(EXPERT_LOAD_STEP_KINDS):

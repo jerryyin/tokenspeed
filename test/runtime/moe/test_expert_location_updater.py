@@ -655,3 +655,138 @@ def test_four_gloo_ranks_log_each_chunks_cost_and_the_groups_balance(tmp_path):
                 f"layer {layer}: observed total {observed[0]:.4f}; expected total "
                 f"{expected[0]:.4f}"
             )
+
+
+# ----------------------------------------------------------------------
+# Steady stride (TOKENSPEED_EPLB_STEADY_STRIDE): declined rebalances.
+# ----------------------------------------------------------------------
+
+
+def test_steady_stride_plans_the_first_rebalances_then_every_nth():
+    from tokenspeed.runtime.moe.expert_location_updater import (
+        STEADY_AFTER_REBALANCES,
+        steady_stride_declines,
+    )
+
+    after = STEADY_AFTER_REBALANCES
+    assert after == 12
+    for stride in (0, 1):
+        assert not any(steady_stride_declines(k, stride) for k in range(1, 100))
+    declined = [k for k in range(1, after + 13) if steady_stride_declines(k, 4)]
+    assert declined == [13, 14, 15, 17, 18, 19, 21, 22, 23]
+    assert [
+        k for k in range(after + 1, after + 9) if not steady_stride_declines(k, 2)
+    ] == [
+        14,
+        16,
+        18,
+        20,
+    ]
+
+
+def test_a_declined_rebalance_keeps_the_counters_and_its_chunks_move_nothing(
+    monkeypatch, caplog
+):
+    import logging
+
+    from tokenspeed.runtime.moe.expert_location_updater import STEADY_AFTER_REBALANCES
+
+    old_map = torch.tensor([[0, 1, 2, 3], [3, 2, 1, 0]])
+    placement = _placement(old_map, 0, (0, 0))
+    placement.physical_load.copy_(torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]]))
+    weights = _weights(placement)
+
+    def updater():
+        return ExpertLocationUpdater(
+            placement,
+            weights,
+            process_group=mock.Mock(name="pg"),
+            peer_ranks=(0, 1),
+            ep_rank=0,
+            all_to_all_ep=False,
+            num_groups=None,
+            num_nodes=1,
+        )
+
+    empty = _moves(old_map, old_map, placement)
+    # Off (unset): never declines, never skips.
+    monkeypatch.delenv("TOKENSPEED_EPLB_STEADY_STRIDE", raising=False)
+    off = updater()
+    off.rebalance_index = 40
+    assert off.steady_stride == 0 and not off.declines_next_snapshot()
+    assert not off.skips_chunk((0, 1), old_map, empty)
+    monkeypatch.setenv("TOKENSPEED_EPLB_STEADY_STRIDE", "4")
+    up = updater()
+    assert up.steady_stride == 4
+    up.rebalance_index = STEADY_AFTER_REBALANCES - 1
+    assert not up.declines_next_snapshot()  # the 12th is planned
+    up.rebalance_index = STEADY_AFTER_REBALANCES
+    assert up.declines_next_snapshot()
+    snapshot = placement.empty_load_snapshot()
+    with caplog.at_level(
+        logging.INFO, logger="tokenspeed.runtime.moe.expert_location_updater"
+    ):
+        up.note_declined(model="target")
+    assert up.rebalance_index == 13
+    assert (
+        caplog.records[-1]
+        .getMessage()
+        .startswith(
+            "Expert rebalance 13 target declined (steady stride 4 after 12): counters kept, "
+            "no move; at "
+        )
+    )
+    # The empty snapshot: the live rows, no routes; the counters are untouched.
+    assert torch.equal(snapshot.physical_to_logical_map, old_map.to(torch.int32)) or (
+        snapshot.physical_to_logical_map.tolist() == old_map.tolist()
+    )
+    assert not snapshot.physical_count.any() and not snapshot.logical_count.any()
+    assert tuple(snapshot.logical_count.shape) == (2, 4)
+    assert placement.physical_load.tolist() == [[1, 2, 3, 4], [5, 6, 7, 8]]
+    # Its chunks: no P2P, no copy, no switch.
+    with (
+        mock.patch.object(dist, "batch_isend_irecv", side_effect=AssertionError("P2P")),
+        mock.patch.object(
+            placement, "switch_layer", side_effect=AssertionError("switch")
+        ),
+    ):
+        assert up.skips_chunk((0,), old_map[:1], {0: empty[0]})
+        assert up.skips_chunk((1,), old_map[1:], {1: empty[1]})
+    # A move or a changed row inside a declined rebalance is refused.
+    moved = _moves(old_map, torch.tensor([[1, 0, 2, 3], [3, 2, 1, 0]]), placement)
+    with pytest.raises(RuntimeError, match="declined rebalance"):
+        up.skips_chunk((0,), torch.tensor([[1, 0, 2, 3]]), {0: moved[0]})
+    with pytest.raises(RuntimeError, match="declined rebalance"):
+        up.skips_chunk((1,), torch.tensor([[3, 2, 0, 1]]), {1: empty[1]})
+    # A planned rebalance ends the declined state: its chunks run as before.
+    up.rebalance_index = STEADY_AFTER_REBALANCES + 3
+    assert not up.declines_next_snapshot()  # the 16th
+    up.note_snapshot(placement.snapshot_load(), model="target")
+    assert up.rebalance_index == 16 and not up.skips_chunk(
+        (0,), old_map[:1], {0: empty[0]}
+    )
+    assert not placement.physical_load.any()
+
+
+def test_the_empty_snapshot_splits_no_routes_by_step_kind_when_the_counters_do():
+    from tokenspeed.runtime.moe.expert_load_rows import EXPERT_LOAD_STEP_KINDS
+
+    old_map = torch.tensor([[0, 1, 2, 0]])
+    placement = ExpertLocationMetadata.from_physical_to_logical_map(
+        old_map, 3, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+    )
+    placement.enable_load_recording(
+        Mapping(rank=0, world_size=2, moe_ep_size=2),
+        local_rows=False,
+        windowed=False,
+        by_step_kind=True,
+    )
+    snapshot = placement.empty_load_snapshot()
+    kinds = len(EXPERT_LOAD_STEP_KINDS)
+    assert tuple(snapshot.physical_count_by_step_kind.shape) == (kinds, 1, 4)
+    assert tuple(snapshot.logical_count_by_step_kind.shape) == (kinds, 1, 3)
+    assert not snapshot.logical_count_by_step_kind.any()
+    assert (
+        snapshot.logical_count_by_step_kind.sum(0).tolist()
+        == snapshot.logical_count.tolist()
+    )

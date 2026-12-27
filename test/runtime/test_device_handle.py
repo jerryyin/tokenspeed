@@ -1903,6 +1903,9 @@ def test_expert_load_snapshot_starts_the_rebalances_cost_lines():
         def __init__(self, name):
             self.name = name
 
+        def declines_next_snapshot(self):
+            return False
+
         def note_snapshot(self, snapshot, *, model):
             noted.append((self.name, model, snapshot.physical_count.tolist()))
 
@@ -1958,6 +1961,9 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
             return contextlib.nullcontext()
 
     class _Updater:
+        def skips_chunk(self, layer_ids, new_rows, moves_by_layer):
+            return False
+
         def apply(self, layer_ids, new_rows, moves_by_layer):
             trace.append(("apply", tuple(layer_ids), new_rows.tolist(), moves_by_layer))
 
@@ -1997,6 +2003,108 @@ def test_expert_placement_chunk_applies_then_synchronizes_the_execution_stream()
     )
     with pytest.raises(RuntimeError, match="--enable-eplb"):
         handle.apply_expert_placement((0,), rows, moves, draft=False)
+
+
+def test_a_declined_rebalance_reads_no_load_and_its_chunks_touch_nothing(monkeypatch):
+    """TOKENSPEED_EPLB_STEADY_STRIDE: past the first STEADY_AFTER_REBALANCES,
+    a declined rebalance's snapshot is the live placement with no routes, read
+    on the host (no settle, no stream, no counter read or reset), and its
+    chunks return before any settle, stream, apply, synchronize or cost line;
+    the next planned rebalance reads every route counted since. With the switch
+    unset the same rebalance index reads and resets the counters."""
+    import contextlib
+
+    from tokenspeed.runtime.moe import expert_location
+    from tokenspeed.runtime.moe.expert_location_updater import (
+        STEADY_AFTER_REBALANCES,
+        ExpertLocationUpdater,
+    )
+    from tokenspeed.runtime.moe.expert_rebalance import SlotMoves
+
+    trace: list = []
+
+    class _Stream:
+        def synchronize(self):
+            trace.append("synchronize")
+
+    class _DeviceModule:
+        @staticmethod
+        def stream(stream):
+            trace.append(("stream", stream))
+            return contextlib.nullcontext()
+
+    def build(stride):
+        monkeypatch.setenv("TOKENSPEED_EPLB_STEADY_STRIDE", str(stride))
+        placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+            torch.tensor([[0, 1, 2, 0]]), 3, ep_size=1, ep_rank=0, ep_rank_nodes=(0,)
+        )
+        placement.enable_load_recording(
+            Mapping(rank=0, world_size=1, moe_ep_size=1),
+            local_rows=False,
+            windowed=False,
+        )
+        placement.physical_load.copy_(torch.tensor([[3, 1, 2, 5]]))
+        updater = ExpertLocationUpdater(
+            placement,
+            {0: [torch.zeros(4, 2)]},
+            process_group=None,
+            peer_ranks=(0,),
+            ep_rank=0,
+            all_to_all_ep=False,
+            num_groups=None,
+            num_nodes=1,
+        )
+        updater.rebalance_index = STEADY_AFTER_REBALANCES  # the next is the 13th
+        handle = DeviceHandle(
+            SimpleNamespace(
+                device="cpu",
+                device_module=_DeviceModule(),
+                execution_stream=_Stream(),
+                complete_pending_drafting=lambda: trace.append("settle"),
+                model_runner=SimpleNamespace(expert_location_updater=updater),
+            ),
+            fence_l2_transfers_before_forward=False,
+        )
+        return placement, updater, handle
+
+    rows = torch.tensor([[0, 1, 2, 0]])
+    empty = {0: SlotMoves(recv=(), send=(), local_copy=(), free_rider=())}
+    placement, updater, handle = build(4)
+    expert_location.set_global_expert_location_metadata(placement)
+    try:
+        snapshot = handle.snapshot_expert_load(draft=False)
+        assert trace == [] and updater.rebalance_index == STEADY_AFTER_REBALANCES + 1
+        assert not snapshot.physical_count.any() and not snapshot.logical_count.any()
+        assert torch.equal(
+            snapshot.physical_to_logical_map, placement.physical_to_logical_map_cpu
+        )
+        assert placement.physical_load.tolist() == [[3, 1, 2, 5]]  # still counting
+        handle.apply_expert_placement((0,), rows, empty, draft=False)
+        assert trace == []
+        # Declined 13, 14, 15; the 16th is planned and reads every route since.
+        for _ in range(2):
+            handle.snapshot_expert_load(draft=False)
+        placement.physical_load.add_(torch.tensor([[1, 1, 1, 1]]))
+        snapshot = handle.snapshot_expert_load(draft=False)
+        assert updater.rebalance_index == STEADY_AFTER_REBALANCES + 4
+        assert snapshot.physical_count.tolist() == [[4, 2, 3, 6]]
+        assert not placement.physical_load.any()
+        assert (
+            trace[0] == "settle"
+            and ("stream", handle._executor.execution_stream) in trace
+        )
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    # Off: the 13th rebalance reads and resets as before.
+    trace.clear()
+    placement, updater, handle = build(0)
+    expert_location.set_global_expert_location_metadata(placement)
+    try:
+        snapshot = handle.snapshot_expert_load(draft=False)
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert snapshot.physical_count.tolist() == [[3, 1, 2, 5]]
+    assert trace[0] == "settle" and not placement.physical_load.any()
 
 
 def test_device_rejects_storage_commands_before_submitting_any_work():
