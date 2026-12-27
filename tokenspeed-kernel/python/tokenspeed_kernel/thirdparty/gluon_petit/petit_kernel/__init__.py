@@ -475,6 +475,12 @@ class MegaMoeConfig:
         # own, with batched route-output stores and a resident grid.
         if ops.mega_moe_prompt_stage2(solution_id, num_tokens):
             tile += "/ps2"
+        # 8-bit route returns (their table): a stage-1 kernel that flags its
+        # rows and a combine of 8-bit rows of their own. (A process whose
+        # table can select them builds every stage two to return flagged
+        # rows: one kernel a key either way.)
+        if ops.mega_moe_prompt_route_i8(solution_id, num_tokens):
+            tile += "/r8"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

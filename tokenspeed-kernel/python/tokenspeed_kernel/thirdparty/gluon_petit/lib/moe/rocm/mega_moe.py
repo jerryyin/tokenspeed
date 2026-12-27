@@ -1,7 +1,7 @@
 """Native MegaMoE solution registry, launch validation, and input quantizer."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
 import torch
@@ -330,6 +330,72 @@ PETIT_PROMPT_STAGE2_REGIONS = RegionTable(
 kPromptStage2Forced = PETIT_PROMPT_STAGE2_REGIONS.forced()
 
 
+# Petit's 8-bit route returns at prompt rows: a call the decode modes do not
+# cover (more than 1,024 rows a rank: an eager prompt-carrying forward) and
+# that this table selects gets its routes back from the expert ranks' stage
+# two in 8 bits instead of BF16:
+# - its stage one flags every pool row it pushes (kRouteI8Flag in the row's
+#   source-rank metadata word);
+# - a stage two built kRouteI8Capable (every stage-two launch, fused or not,
+#   of a process whose table can select a call of the geometry, since any
+#   rank's call may serve a flagged row whatever its own rows) quantizes a
+#   flagged row's BF16 values, as main's epilogue stages them, to offset
+#   INT8 with one E8M0 scale a 32 columns (the reference's served route_i8:
+#   5,280 bytes a route at DeepSeek V4.1 Flash's 5,120 columns against main's
+#   10,240), and returns every unflagged row with main's stores;
+# - its combine dequantizes and sums the routes in FP32 in main's route
+#   order, then rounds to BF16 as main's.
+# Every receiver decides for its own rows, so ranks of one call may differ:
+# a rank whose call is out of the table (decode rows, an empty rank) gets
+# main's BF16 rows and outputs bit-identical to main's. A flagged row's
+# returned values are within half a quantization step, 2^(e - 128) of its
+# group's E8M0 exponent e (at most max|v| / 127 of the group), of main's
+# BF16 values; the summed output within the routes' weighted half-steps and
+# a BF16 rounding (test_distributed_petit_prompt_route_i8). r2-pmoe's reading of
+# r2-trace: at h2's 200-240k summed prompt tokens the setter rank's stage
+# two returns 1.455 GB of BF16 rows a layer at 397 GB/s (73.9 % of XGMI
+# egress); 8-bit rows halve those bytes and the combine's reads.
+# By default it runs only in PETIT_PROMPT_ROUTE_I8_REGIONS' rows
+# (_PROMPT_ROUTE_I8_ROWS: gfx950, EP8, a Petit geometry and the rows a rank
+# the EP8 screen timed faster, with the hour's GSM8K start in agreement).
+# The table holds no row until then, so it is off by default and no kernel
+# changes; the rows proposed (r2-p6r) are the target's two geometries (384
+# slots, and the 416-slot replicated placement) at 1,025-32,768 rows a rank.
+# Its forcing switch, TOKENSPEED_PETIT_PROMPT_ROUTE_I8 (read once at import):
+# unset, the table; "1", every call of at least one row the decode modes do
+# not cover, of a geometry whose returned columns are its hidden columns
+# (MegaMoESolutionAdapter.RouteI8Supported); "0", none, and no stage two is
+# built kRouteI8Capable.
+_PROMPT_ROUTE_I8_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r2-p6r (predicted -13 to -84 ms a "
+    "prompt-carrying round; screened with petit_layer.py at EP8 and its "
+    "GSM8K start before an hour): r2-pmoe's reading of r2-trace's setter "
+    "rank, whose stage two returns 1.455 GB of BF16 rows a layer at 73.9 % "
+    "of XGMI egress; 8-bit returns within half a step of the BF16 values "
+    "(test_distributed_petit_prompt_route_i8)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_PROMPT_ROUTE_I8_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_ROUTE_I8_REGIONS = RegionTable(
+    name="petit_prompt_route_i8",
+    switch="TOKENSPEED_PETIT_PROMPT_ROUTE_I8",
+    rows=tuple(
+        RegionRow(
+            impl="route_i8",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_ROUTE_I8_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_ROUTE_I8_ROWS
+    ),
+    forced_impl="route_i8",
+)
+kPromptRouteI8Forced = PETIT_PROMPT_ROUTE_I8_REGIONS.forced()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -483,7 +549,13 @@ class MegaMoESolutionAdapter:
         share_w2=False,
         weight_policy=False,
         prompt_stage2=False,
+        route_i8=False,
+        route_i8_capable=False,
     ):
+        # route_i8 (8-bit route returns, without fuse_stage2): stage one flags
+        # its pool rows and the combine reads 8-bit rows. route_i8_capable
+        # (every launch of a process whose table can select 8-bit returns):
+        # the stage two, fused or not, returns a flagged row in 8 bits.
         # prompt_stage2 (the prompt rows' stage two, without fuse_stage2):
         # the stage-2 kernel's batched route-output stores and resident grid.
         # weight_policy (PR 6's weight policy, with fuse_stage2):
@@ -514,10 +586,20 @@ class MegaMoESolutionAdapter:
             stage1_kw["kPipelinedDispatch"] = True
         assert not (prompt_stage2 and fuse_stage2)
         stage2_kw = {"kPromptStage2": True} if prompt_stage2 else {}
+        assert route_i8_capable or not route_i8
+        assert not (route_i8 and fuse_stage2)
+        if route_i8:
+            stage1_kw["kRouteI8"] = True
+        if route_i8_capable:
+            stage2_kw["kRouteI8Capable"] = True
+            if fuse_stage2:
+                # The stage-1 launch runs the stage two (MegaMoEStage12).
+                stage1_kw["kRouteI8Capable"] = True
+        combine_kw = {"kRouteI8": True} if route_i8 else {}
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external, **stage1_kw),
             MegaMoETwoStageCommComputeKernel(Config, external, **stage2_kw),
-            MegaMoECombineKernel(self.Config, reduce_routes),
+            MegaMoECombineKernel(self.Config, reduce_routes, **combine_kw),
         )
 
     @cache
@@ -629,6 +711,44 @@ class MegaMoESolutionAdapter:
         key = self.RegionKey(num_tokens)
         return PETIT_PROMPT_STAGE2_REGIONS.resolve(key, kPromptStage2Forced) != MAIN
 
+    def RouteI8Supported(self):
+        """Whether this geometry can return 8-bit rows: its returned columns
+        are its hidden columns (the scales follow them in the row), in whole
+        256-column W2 tiles."""
+        C = self.Config
+        return C.kComputeHiddenSize == C.kHiddenSize and C.kHiddenSize % 256 == 0
+
+    def RouteI8Capable(self):
+        """Whether this process's stage twos, fused or not, must return a
+        flagged row in 8 bits: the forcing switch forces it on, or it is
+        unset and some row of ``PETIT_PROMPT_ROUTE_I8_REGIONS`` covers this
+        solution's platform, layout and geometry at some rows (every rank of
+        the job reads the same table and switch, so every rank agrees)."""
+        if kPromptRouteI8Forced is False or not self.RouteI8Supported():
+            return False
+        if kPromptRouteI8Forced:
+            return True
+        key = self.RegionKey(0)
+        return any(
+            row.impl != MAIN and row.covers(replace(key, rows=row.rows.lo))
+            for row in PETIT_PROMPT_ROUTE_I8_REGIONS.rows
+        )
+
+    def PromptRouteI8(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank that the decode modes
+        do not cover gets its routes back in 8 bits (stage one flags its rows,
+        the combine reads 8-bit rows): where ``PETIT_PROMPT_ROUTE_I8_REGIONS``
+        or its forcing switch selects it, for a geometry that supports it,
+        never for an empty call."""
+        if (
+            num_tokens <= 0
+            or self.FusedStage2(num_tokens)
+            or not self.RouteI8Supported()
+        ):
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_PROMPT_ROUTE_I8_REGIONS.resolve(key, kPromptRouteI8Forced) != MAIN
+
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
         computes when narrower than ``kInterDim``, else 0 (all of them): a
@@ -689,6 +809,14 @@ class MegaMoESolutionAdapter:
             stage2_kw["prompt_stage2"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
+        # Only a process whose table can select 8-bit returns names
+        # route_i8_capable (every launch, since a peer's call may flag rows
+        # this rank's stage two returns), and only a call the table selects
+        # names route_i8, so off keeps the old Kernels cache entries.
+        if self.RouteI8Capable():
+            stage2_kw["route_i8_capable"] = True
+            if self.PromptRouteI8(p.num_tokens):
+                stage2_kw["route_i8"] = True
         compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
         if compute_inter:
             stage2_kw["compute_inter"] = compute_inter
@@ -836,6 +964,24 @@ def MegaMoEPromptStage2(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.PromptStage2(int(num_tokens))
+
+
+def MegaMoEPromptRouteI8(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows gets its routes back in
+    8 bits (``MegaMoESolutionAdapter.PromptRouteI8``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PromptRouteI8(int(num_tokens))
+
+
+def MegaMoERouteI8Capable(solution_id):
+    """Whether this process's stage twos return flagged rows in 8 bits
+    (``MegaMoESolutionAdapter.RouteI8Capable``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.RouteI8Capable()
 
 
 def MegaMoEDecodeModes(solution_id, num_tokens):

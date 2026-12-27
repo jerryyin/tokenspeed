@@ -2912,3 +2912,239 @@ def test_distributed_petit_prompt_stage2_bit_exact(profile_name):
             module.kPromptLogicalWidthForced,
             module.kPromptStage2Forced,
         ) = initial
+
+
+def _route_output_module():
+    """Petit's route-output module (the 8-bit format's host references)."""
+    petit._import_petit_kernel()
+    import lib.moe.rocm.ops.mega_moe.route_output as route_output
+
+    return route_output
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash",))
+def test_distributed_petit_prompt_route_i8(profile_name):
+    """8-bit route returns at prompt rows against main's BF16 returns.
+
+    With PETIT_PROMPT_ROUTE_I8_REGIONS forced on, a rank whose call has more
+    than 1,024 rows (which the decode modes leave to the separate stage two)
+    gets its routes back as offset INT8 with an E8M0 scale a 32 columns; every
+    other rank (the decode modes' fused stage two at 1,024 rows or fewer at
+    EP8, an empty rank) gets main's BF16 rows, though its peers' and its own
+    stage two are built to return 8-bit rows. Checked against main's kernels
+    in the same process, reduced and as routes, with dense random weights and
+    the sparse weights of the exact reference, with and without the prompt
+    rows' stage two (P6s2):
+    - a decode or empty rank's outputs equal main's bit for bit;
+    - a prompt rank's routes equal main's BF16 routes quantized and
+      dequantized by the host reference (RouteI8QuantizeReference /
+      RouteI8DequantizeReference) bit for bit, and its reduced output their
+      FP32 sum in top-k order (RouteI8CombineReference) bit for bit, with
+      power-of-two route weights so that main's weighted BF16 rows are its
+      routes times the weights exactly;
+    - the tolerance against main's output: within the routes' half steps
+      (RouteI8ErrorBound) and one BF16 rounding; for the sparse weights also
+      against the exact reference, at main's tolerance plus that bound.
+    Rows with an FP32-subnormal value (where the device may flush) are left
+    to the tolerance checks; at least 99 % of a rank's rows (less 2) are
+    checked bit for bit.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
+    route_output = _route_output_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    capacity = _capacity(profile, ws)
+    initial = (
+        module.kDecodeModesForced,
+        module.kPromptStage2Forced,
+        module.kPromptRouteI8Forced,
+    )
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    def bf16_ulp(value):
+        magnitude = value.float().abs().clamp_min(2.0**-126)
+        return torch.exp2(torch.floor(torch.log2(magnitude)) - 7)
+
+    try:
+        module.kDecodeModesForced = None
+        cases = [
+            ("prompt-1025", [1025] * ws),
+            ("prompt-4096", [4096] * ws),
+            ("mixed", [4096, 1025, 0, 1164, 466, 2048, 1, 3000][:ws]),
+        ]
+        for case, counts in cases:
+            count = counts[rank]
+            assert max(counts) <= capacity, (case, capacity)
+            values = torch.arange(count * profile.hidden, device=device)
+            x = (
+                ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+                .reshape(count, profile.hidden)
+                .to(torch.bfloat16)
+            )
+            if count >= 3:
+                x[0] = 0
+                x[1, 96:128] = 0
+                x[2] = (x[2].float() * 2.0**-20).to(torch.bfloat16)
+            ids, _ = _routing(count, rank, profile, ws, device)
+            token = torch.arange(count, device=device)[:, None]
+            route = torch.arange(profile.top_k, device=device)[None, :]
+            # Powers of two: main's weighted BF16 rows are its unweighted
+            # routes times the weights exactly.
+            weights = torch.exp2(-(1 + (token + 2 * route) % 3).float()).contiguous()
+            for kind, layer in layers.items():
+                for stage2 in (False, True):
+                    module.kPromptStage2Forced = stage2
+                    outputs = {}
+                    selected = False
+                    for name, forced in (("main", False), ("route_i8", True)):
+                        module.kPromptRouteI8Forced = forced
+                        workspace = petit._get_workspace(
+                            device, layer._moe_backend_state.profile
+                        )
+                        if count:
+                            solution = workspace.config._solution_id_for_tokens(count)
+                            decoding = module.MegaMoEDecodeModes(solution, count)
+                            selected = module.MegaMoEPromptRouteI8(solution, count)
+                            assert selected is (forced and not decoding)
+                            assert module.MegaMoERouteI8Capable(solution) is forced
+
+                        def call(do_finalize=True):
+                            out = kernel_moe_apply(
+                                plan,
+                                x,
+                                layer,
+                                x.new_empty((count, 0)),
+                                topk_weights=weights,
+                                topk_ids=ids,
+                                num_tokens_global=sum(counts),
+                                max_num_tokens_per_gpu=max(counts),
+                                do_finalize=do_finalize,
+                                low_latency=None,
+                                overlap_fn=None,
+                                shared_input=None,
+                                shared_weight=None,
+                                shared_out=None,
+                                routing_staged=False,
+                            )
+                            return out if do_finalize else out[0]
+
+                        outputs[name] = {
+                            "eager": call().clone(),
+                            "routes": call(False).clone(),
+                        }
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                    main, r8 = outputs["main"], outputs["route_i8"]
+
+                    def check():
+                        label = f"{case} {kind} stage2={stage2} rows={count}"
+                        assert torch.isfinite(main["eager"]).all(), label
+                        assert torch.isfinite(r8["eager"]).all(), label
+                        if not selected:
+                            for key, value in r8.items():
+                                torch.testing.assert_close(
+                                    value, main[key], atol=0, rtol=0, msg=label
+                                )
+                            return
+                        routes = main["routes"].reshape(
+                            count, profile.top_k, profile.hidden
+                        )
+                        weighted = (routes.float() * weights[..., None]).to(
+                            torch.bfloat16
+                        )
+                        normal = (
+                            ~(
+                                (weighted.float().abs() < 2.0**-126)
+                                & (weighted.float() != 0)
+                            )
+                            .flatten(1)
+                            .any(dim=1)
+                        )
+                        normal &= (
+                            ~(
+                                (routes.float().abs() < 2.0**-126)
+                                & (routes.float() != 0)
+                            )
+                            .flatten(1)
+                            .any(dim=1)
+                        )
+                        # Almost every row is checked bit for bit.
+                        assert int(normal.sum()) >= 0.99 * count - 2, label
+                        q, e = route_output.RouteI8QuantizeReference(routes)
+                        expected_routes = route_output.RouteI8DequantizeReference(
+                            q, e
+                        ).to(torch.bfloat16)
+                        got_routes = r8["routes"].reshape(routes.shape)
+                        torch.testing.assert_close(
+                            got_routes[normal],
+                            expected_routes[normal],
+                            atol=0,
+                            rtol=0,
+                            msg=label + " routes",
+                        )
+                        expected = route_output.RouteI8CombineReference(weighted)
+                        torch.testing.assert_close(
+                            r8["eager"][normal],
+                            expected[normal],
+                            atol=0,
+                            rtol=0,
+                            msg=label + " reduced",
+                        )
+                        bound = route_output.RouteI8ErrorBound(weighted)
+                        limit = (
+                            bound * (1 + 2.0**-10)
+                            + bf16_ulp(r8["eager"])
+                            + bf16_ulp(main["eager"])
+                        )
+                        diff = (r8["eager"].float() - main["eager"].float()).abs()
+                        assert bool((diff <= limit).all()), (
+                            label,
+                            float((diff - limit).max()),
+                        )
+                        if kind == "sparse":
+                            exact = _reference(x, ids, weights, profile).float()
+                            far = (r8["eager"].float() - exact).abs()
+                            assert bool(
+                                (far <= limit + 2e-6 + 8e-3 * exact.abs()).all()
+                            ), (label, float((far - limit).max()))
+
+                    all_ranks(check)
+                    dist.barrier()
+    finally:
+        (
+            module.kDecodeModesForced,
+            module.kPromptStage2Forced,
+            module.kPromptRouteI8Forced,
+        ) = initial

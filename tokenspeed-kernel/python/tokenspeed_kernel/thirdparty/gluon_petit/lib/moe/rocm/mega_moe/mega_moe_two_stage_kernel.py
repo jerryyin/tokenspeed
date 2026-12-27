@@ -29,7 +29,9 @@ from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2BatchedEpilogue,
     MegaMoETwoStage2Epilogue,
+    MegaMoETwoStage2RouteI8Epilogue,
     MegaMoETwoStage2WideEpilogue,
+    MegaMoETwoStage2WideRouteI8Epilogue,
     SourceRouteReducer,
 )
 from lib.moe.rocm.ops.mega_moe.token_shuffle_direct_push import DirectPushTokenShuffle
@@ -77,6 +79,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kShareW2=False,
         kWeightPolicy=False,
         kPromptStage2=False,
+        kRouteI8=False,
+        kRouteI8Capable=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -102,6 +106,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # and the launch runs kPromptStage2CtasPerCu CTAs a CU at 4 waves an
         # EU (kLaunchAttrs), all resident, instead of 5 a CU of which 3 fit.
         assert not (kPromptStage2 and kFuseStage2)
+        # Petit's 8-bit route returns (PETIT_PROMPT_ROUTE_I8_REGIONS):
+        # kRouteI8 (opt-in, a stage-1 launch of a call in the table): the
+        # dispatch flags every pool row it pushes (kRouteI8Flag), asking for
+        # the row back in 8 bits. kRouteI8Capable (opt-in, every stage-two
+        # launch, fused or not, of a process whose table can select a call):
+        # the stage-2 epilogue returns a flagged row in 8 bits
+        # (MegaMoETwoStage2RouteI8Epilogue / ...WideRouteI8Epilogue) and every
+        # other row with main's stores.
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -110,6 +122,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("share_w2",) if kShareW2 else ())
             + (("weight_policy",) if kWeightPolicy else ())
             + (("prompt_stage2",) if kPromptStage2 else ())
+            + (("route_i8",) if kRouteI8 else ())
+            + (("route_i8_capable",) if kRouteI8Capable else ())
         )
         self.Config = Config
         for field in (
@@ -124,11 +138,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         ):
             setattr(self, field, getattr(Config, field))
         self.kPromptStage2 = kPromptStage2
-        self.Stage2Epilogue = (
-            MegaMoETwoStage2BatchedEpilogue(self.Stage2Tiles)
-            if kPromptStage2
-            else MegaMoETwoStage2Epilogue(self.Stage2Tiles)
-        )
+        self.kRouteI8Capable = kRouteI8Capable
+        if kRouteI8Capable:
+            self.Stage2Epilogue = MegaMoETwoStage2RouteI8Epilogue(
+                self.Stage2Tiles, kBatchedMetadata=kPromptStage2
+            )
+        else:
+            self.Stage2Epilogue = (
+                MegaMoETwoStage2BatchedEpilogue(self.Stage2Tiles)
+                if kPromptStage2
+                else MegaMoETwoStage2Epilogue(self.Stage2Tiles)
+            )
         # LLVM function attributes the stage-2 launch adds to its LDS's.
         self.kLaunchAttrs = kPromptStage2LaunchAttrs if kPromptStage2 else ()
         self.ActivationQuantizer = MxFp4ActivationQuantizer(Config)
@@ -137,7 +157,11 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             Config
         ), MegaMoETwoStageScheduler(Config)
         self.TokenDispatch = DirectPushTokenShuffle(
-            Config, kExternalInputs, kInputBf16, kPipelinedDispatch
+            Config,
+            kExternalInputs,
+            kInputBf16,
+            kPipelinedDispatch,
+            **({"kRouteI8": True} if kRouteI8 else {}),
         )
         for field in (
             "kNumWarps",
@@ -178,7 +202,11 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.kShareW2 = kShareW2
         assert self.kStage2Wide or not kShareW2
         if self.kStage2Wide:
-            self.Stage2Epilogue = MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+            self.Stage2Epilogue = (
+                MegaMoETwoStage2WideRouteI8Epilogue(self.Stage2Tiles)
+                if kRouteI8Capable
+                else MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+            )
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
@@ -1045,11 +1073,19 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 class MegaMoECombineKernel(DeviceTemplate):
     kNumSMs, kNumWarps, kThreads, kOutputHandoffGridSyncIndex = 128, 8, 512, 4
 
-    def __init__(self, Config, kReduceRoutes):
-        self._key = (Config.cache_key, kReduceRoutes)
+    def __init__(self, Config, kReduceRoutes, kRouteI8=False):
+        # kRouteI8 (opt-in, a call in PETIT_PROMPT_ROUTE_I8_REGIONS, whose
+        # stage one flagged its rows): the route rows hold 8-bit returns.
+        self._key = (Config.cache_key, kReduceRoutes) + (
+            ("route_i8",) if kRouteI8 else ()
+        )
         self.Config, self.Workspace = Config, MegaMoEWorkspace(Config)
         self.Reducer = SourceRouteReducer(
-            Config, self.kNumSMs, self.kThreads, kReduceRoutes
+            Config,
+            self.kNumSMs,
+            self.kThreads,
+            kReduceRoutes,
+            **({"kRouteI8": True} if kRouteI8 else {}),
         )
 
     @device_method

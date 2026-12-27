@@ -38,6 +38,7 @@ def _petit_switches_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
     monkeypatch.setattr(_launch_module(), "kPromptLogicalWidthForced", False)
     monkeypatch.setattr(_launch_module(), "kPromptStage2Forced", False)
+    monkeypatch.setattr(_launch_module(), "kPromptRouteI8Forced", False)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
@@ -1176,3 +1177,495 @@ def test_weight_policy_switch(monkeypatch) -> None:
         module.MegaMoETwoStageCommComputeKernel(
             adapter.Config, True, kWeightPolicy=True
         )
+
+
+def _prompt_route_i8_region(module, ranks, experts, top_k, n) -> bool:
+    # Whether PETIT_PROMPT_ROUTE_I8_REGIONS' rows cover an EP``ranks`` call of
+    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
+    # 2560): the table's data, read independently of the adapter.
+    return any(
+        row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and n in row.rows
+        for row in module.PETIT_PROMPT_ROUTE_I8_REGIONS.rows
+    )
+
+
+def _prompt_route_i8_capable(module, ranks, experts, top_k, forced) -> bool:
+    # Whether a process's stage twos must return flagged rows in 8 bits: the
+    # switch's "1", or (unset) a row of the table at this geometry and EP.
+    if forced is not None:
+        return bool(forced)
+    return any(
+        row.layout == f"ep{ranks}" and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        for row in module.PETIT_PROMPT_ROUTE_I8_REGIONS.rows
+    )
+
+
+def test_petit_prompt_route_i8_regions_rows_and_probes() -> None:
+    # PETIT_PROMPT_ROUTE_I8_REGIONS: gfx950, EP8, the target's two Petit
+    # geometries at most (not the DSpark draft's), rows a rank above the
+    # decode modes' (1,025-32,768 proposed by r2-p6r; none until the EP8
+    # screen and the hour's GSM8K start: off by default); every row cites its
+    # evidence, and the boundary probes reach one past each edge and another
+    # platform.
+    module = _launch_module()
+    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_ROUTE_I8"
+    assert table.forced_impl == "route_i8"
+    assert table.implementations == (("route_i8",) if table.rows else ())
+    assert {row.shape for row in table.rows} <= {
+        (384, 6, 5120, 2560),
+        (416, 6, 5120, 2560),
+    }
+    assert all(
+        row.evidence
+        and row.layout == "ep8"
+        and row.platform == "gfx950"
+        and row.rows.lo >= 1025
+        and row.rows.hi is not None
+        and row.rows.hi <= 32768
+        for row in table.rows
+    )
+    decode = module.PETIT_DECODE_REGIONS
+    assert all(
+        not a.overlaps(b) for a in table.rows for b in decode.rows
+    ), "the prompt rows' table starts above the decode modes' rows"
+    probes = {}
+    for key, impl in table.boundary_probes():
+        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
+    expected = {}
+    for row in table.rows:
+        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
+        expected[("gfx950", shape, lo)] = {"route_i8"}
+        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
+        expected[("gfx950", shape, hi)] = {"route_i8"}
+        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
+        expected[("not-gfx950", shape, lo)] = {module.MAIN}
+    assert probes == expected
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_route_i8_switch_values(value, forced) -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
+    assert table.forced({table.switch: value}) is forced
+    assert table.forced({}) is None
+    for bad in ("4", "on", "-1"):
+        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_ROUTE_I8"):
+            table.forced({table.switch: bad})
+
+
+@pytest.mark.parametrize(
+    "ranks,experts,top_k", ((8, 384, 6), (8, 416, 6), (8, 128, 3), (4, 384, 6))
+)
+@pytest.mark.parametrize("decode", (None, False))
+@pytest.mark.parametrize("forced", (None, True, False))
+@pytest.mark.parametrize("stage2", (False, True))
+def test_petit_prompt_route_i8_follows_the_region(
+    monkeypatch, ranks, experts, top_k, decode, forced, stage2
+) -> None:
+    # With the switch unset, a call above the decode modes' 1,024 rows gets
+    # its routes back in 8 bits exactly where this table holds its rows (none
+    # until the EP8 screen); "1" on every call of at least one row the decode
+    # modes leave, "0" on none. The decision composes with the prompt rows'
+    # stage two (P6s2) and changes no other: the decode modes, the dispatch,
+    # the logical width and the stage-2 tile stay theirs; only the stage-1
+    # kernel and the combine are its own (/r8).
+    module = _launch_module()
+    from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
+
+    monkeypatch.setattr(module, "kDecodeModesForced", decode)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", forced)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+    capable = _prompt_route_i8_capable(module, ranks, experts, top_k, forced)
+    for n in (0, 1, 466, 1024, *_PROMPT_ROWS):
+        solution = config._solution_id_for_tokens(n)
+        adapter = module._MegaMoESolution(solution)
+        decoding = (
+            ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
+        )
+        in_region = _prompt_route_i8_region(module, ranks, experts, top_k, n)
+        route_i8 = (
+            not decoding and n > 0 and (in_region if forced is None else bool(forced))
+        )
+        assert adapter.RouteI8Supported()
+        assert adapter.RouteI8Capable() is capable
+        assert module.MegaMoERouteI8Capable(solution) is capable
+        assert ops.mega_moe_route_i8_capable(solution) is capable
+        assert adapter.DecodeModes(n) is decoding, n
+        assert adapter.PromptRouteI8(n) is route_i8, n
+        assert module.MegaMoEPromptRouteI8(solution, n) is route_i8, n
+        assert ops.mega_moe_prompt_route_i8(solution, n) is route_i8, n
+        assert not route_i8 or capable
+        assert module.MegaMoEStage2Tile(solution, n) == ("fused" if decoding else "m32")
+        assert adapter.PipelinedDispatch(n) is decoding
+        assert adapter.ComputeInterDim(n, 2304) == (2304 if decoding else 0), n
+        prompt_stage2 = stage2 and not decoding and n > 0
+        assert adapter.PromptStage2(n) is prompt_stage2
+        tile = module.MegaMoEStage1Tile(solution, n)
+        suffix = "/f12/pd/li" if decoding else ""
+        assert config.variant_key(n, reduce_routes=True)[1] == tile + suffix + (
+            "/ps2" if prompt_stage2 else ""
+        ) + ("/r8" if route_i8 else ""), n
+
+
+def test_petit_prompt_route_i8_needs_value_columns(monkeypatch) -> None:
+    # A geometry whose stage two returns padded columns (GPT-OSS: 2,880 hidden
+    # columns computed as 3,072) cannot hold the scales after the values: the
+    # switch's "1" selects no call there and builds no stage two capable.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", True)
+    config = pk.MegaMoeConfig(
+        world_size=8,
+        num_experts=128,
+        topk=4,
+        model_dim=2880,
+        activation=pk.MegaMoeActivation.mxfp4,
+        activation_function=pk.MegaMoeActivationFunction("swiglu"),
+        stages=pk.MegaMoeStages.two_stage,
+        inter_dim=3072,
+        has_bias=True,
+        max_tokens_per_rank=4096,
+    )
+    for n in (1, 1025, 4096):
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+        assert not adapter.RouteI8Supported()
+        assert not adapter.RouteI8Capable()
+        assert not adapter.PromptRouteI8(n)
+        assert not config.variant_key(n, reduce_routes=True)[1].endswith("/r8")
+
+
+def test_petit_prompt_route_i8_keeps_main_at_every_main_probe(monkeypatch) -> None:
+    # The off-region check from the table: every boundary probe whose verdict
+    # is main gets main's BF16 returns with the switch unset (an adapter keyed
+    # at the probe), and every probe inside gets 8-bit returns.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        decoding = adapter.DecodeModes(key.rows)
+        assert adapter.PromptRouteI8(key.rows) is (
+            impl != module.MAIN and not decoding
+        ), key
+
+
+def test_route_i8_kernels() -> None:
+    # 8-bit returns: route_i8_capable replaces only the stage-2 epilogue (the
+    # four-wave one, batched with the prompt rows' stage two, or the fused
+    # launch's four- or eight-wave one) with its capable twin; route_i8 adds
+    # the dispatch's flag to stage one and the 8-bit reader to the combine.
+    # Tiles, input staging, LDS, grids and attributes stay as they were, and
+    # neither keyword leaves every kernel main's.
+    module = _launch_module()
+    from lib.moe.rocm.ops.mega_moe.route_output import (
+        MegaMoETwoStage2BatchedEpilogue,
+        MegaMoETwoStage2Epilogue,
+        MegaMoETwoStage2RouteI8Epilogue,
+        MegaMoETwoStage2WideEpilogue,
+        MegaMoETwoStage2WideRouteI8Epilogue,
+        kRouteI8Flag,
+    )
+
+    assert kRouteI8Flag == 1 << 31
+    for ranks, experts, top_k in ((8, 384, 6), (8, 416, 6), (4, 384, 6)):
+        config = _config(ranks, experts, top_k, 32768)
+        adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+        for m64, w8 in ((False, False), (True, False), (True, True)):
+            for compute_inter in (0, 2304):
+                kw = {"compute_inter": compute_inter} if compute_inter else {}
+                for stage2_kw in ({}, {"prompt_stage2": True}):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, **kw, **stage2_kw)
+                    c1, c2, cc = adapter.Kernels(
+                        True, m64, w8, True, route_i8_capable=True, **kw, **stage2_kw
+                    )
+                    r1, r2, rc = adapter.Kernels(
+                        True,
+                        m64,
+                        w8,
+                        True,
+                        route_i8=True,
+                        route_i8_capable=True,
+                        **kw,
+                        **stage2_kw,
+                    )
+                    batched = bool(stage2_kw)
+                    # main's (or P6s2's) kernels without the keywords
+                    assert b1.TokenDispatch.kSourceRankFlags == 0
+                    assert not b2.kRouteI8Capable and not bc.Reducer.kRouteI8
+                    assert type(b2.Stage2Epilogue) is (
+                        MegaMoETwoStage2BatchedEpilogue
+                        if batched
+                        else MegaMoETwoStage2Epilogue
+                    )
+                    # capable: the stage-2 epilogue only
+                    assert c1.cache_key == b1.cache_key and cc.cache_key == bc.cache_key
+                    assert c2.cache_key != b2.cache_key and c2.kRouteI8Capable
+                    assert type(c2.Stage2Epilogue) is MegaMoETwoStage2RouteI8Epilogue
+                    assert c2.Stage2Epilogue.kBatchedMetadata is batched
+                    assert c2.Stage2Epilogue.cache_key != b2.Stage2Epilogue.cache_key
+                    assert c2.Stage2Tiles is b2.Stage2Tiles
+                    assert c2.kShmWords == b2.kShmWords
+                    assert c2.kStage2GridBlocks == b2.kStage2GridBlocks
+                    assert c2.kLaunchAttrs == b2.kLaunchAttrs
+                    assert c2.Stage2Epilogue.kShmWords == b2.Stage2Epilogue.kShmWords
+                    # route_i8: stage one's flag and the combine's reader
+                    assert r2.cache_key == c2.cache_key
+                    assert r1.cache_key not in (b1.cache_key, c1.cache_key)
+                    assert r1.TokenDispatch.kSourceRankFlags == kRouteI8Flag
+                    assert r1.kShmWords == b1.kShmWords
+                    assert rc.cache_key != bc.cache_key and rc.Reducer.kRouteI8
+                    assert rc.kNumSMs == bc.kNumSMs
+        # The fused stage two (the decode modes): the stage-1 launch's
+        # epilogue is the capable one; its dispatch is not flagged.
+        for m64, w8, wide in ((True, False, False), (True, True, True)):
+            f1, _, fc = adapter.Kernels(True, m64, w8, True, fuse_stage2=True)
+            g1, _, gc = adapter.Kernels(
+                True, m64, w8, True, fuse_stage2=True, route_i8_capable=True
+            )
+            assert gc.cache_key == fc.cache_key
+            assert g1.cache_key != f1.cache_key and g1.kRouteI8Capable
+            assert g1.TokenDispatch.kSourceRankFlags == 0
+            assert g1.kShmWords == f1.kShmWords
+            assert type(f1.Stage2Epilogue) is (
+                MegaMoETwoStage2WideEpilogue if wide else MegaMoETwoStage2Epilogue
+            )
+            assert type(g1.Stage2Epilogue) is (
+                MegaMoETwoStage2WideRouteI8Epilogue
+                if wide
+                else MegaMoETwoStage2RouteI8Epilogue
+            )
+            assert g1.Stage2Epilogue.kShmWords == f1.Stage2Epilogue.kShmWords
+        with pytest.raises(AssertionError):
+            adapter.Kernels(True, True, True, True, route_i8=True)
+        with pytest.raises(AssertionError):
+            adapter.Kernels(
+                True,
+                True,
+                True,
+                True,
+                fuse_stage2=True,
+                route_i8=True,
+                route_i8_capable=True,
+            )
+
+
+@pytest.mark.parametrize("num_tokens", (0, 466, 1024, 1025, 4096))
+@pytest.mark.parametrize("forced", (None, True, False))
+@pytest.mark.parametrize("stage2", (False, True))
+def test_route_i8_launch_kernels(monkeypatch, num_tokens, forced, stage2) -> None:
+    # Invoke launches, on every call of a process whose table can select
+    # 8-bit returns, a capable stage two (the fused one at decode rows), and
+    # flags stage one and reads 8-bit rows in the combine only on a call the
+    # table or switch selects; grids and attributes are as without it.
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", forced)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, args, kwargs))
+
+            return launch
+
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=True,
+    )
+    assert adapter.Invoke(params, compile_only=False) == 0
+    capable = _prompt_route_i8_capable(module, 8, 384, 6, forced)
+    decoding = 0 < num_tokens <= 1024
+    route_i8 = (
+        num_tokens > 1024
+        and capable
+        and (
+            _prompt_route_i8_region(module, 8, 384, 6, num_tokens)
+            if forced is None
+            else bool(forced)
+        )
+    )
+    assert adapter.PromptRouteI8(num_tokens) is route_i8
+    kernels = {name: args[-1] for name, _, args, _ in launches}
+    combine = kernels["MegaMoECombine"]
+    assert combine.Reducer.kRouteI8 is route_i8
+    if decoding:
+        assert [n for n, _, _, _ in launches] == ["MegaMoEStage12", "MegaMoECombine"]
+        fused = kernels["MegaMoEStage12"]
+        assert fused.kRouteI8Capable is capable
+        assert fused.TokenDispatch.kSourceRankFlags == 0
+        return
+    assert [n for n, _, _, _ in launches] == [
+        "MegaMoEStage1",
+        "MegaMoEStage2",
+        "MegaMoECombine",
+    ]
+    stage1, stage2_kernel = kernels["MegaMoEStage1"], kernels["MegaMoEStage2"]
+    assert stage2_kernel.kRouteI8Capable is capable
+    assert stage1.TokenDispatch.kSourceRankFlags == (1 << 31 if route_i8 else 0)
+    prompt_stage2 = stage2 and num_tokens > 0
+    assert stage2_kernel.kPromptStage2 is prompt_stage2
+    assert launches[1][1] == ((4 if prompt_stage2 else 5) * C.kNumSMs,)
+    assert launches[0][1] == (C.kNumSMs,)
+
+
+def test_petit_prompt_route_i8_variants_are_compiled(monkeypatch) -> None:
+    # Startup compiles every variant a rank can launch (variant_token_counts):
+    # with the table, the 8-bit returns' stage-1 kernels and combines (/r8)
+    # are among them where the table holds the row, each prompt row's key is
+    # one of them, and the decode modes' keys and the counts are unchanged.
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", False)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
+    main_counts = config.variant_token_counts(reduce_routes=True)
+    for forced in (None, True):
+        monkeypatch.setattr(module, "kPromptRouteI8Forced", forced)
+        counts = config.variant_token_counts(reduce_routes=True)
+        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+        for n, key in main_keys.items():
+            assert config.variant_key(n, reduce_routes=True) == key
+        for n in _PROMPT_ROWS:
+            key = config.variant_key(n, reduce_routes=True)
+            on = forced or _prompt_route_i8_region(module, 8, 384, 6, n)
+            assert key in keys and key[1].endswith("/r8") is bool(on), n
+        assert counts == main_counts
+
+
+def _route_rows(seed, tokens=64, top_k=6, hidden=5120):
+    # BF16 rows like a stage two's weighted returns: Gaussian values with a
+    # heavy-tailed scale per 32-column group, an all-zero group, a group of
+    # one nonzero value, tiny and large magnitudes and exact powers of two.
+    import torch
+
+    g = torch.Generator().manual_seed(seed)
+    rows = torch.randn((tokens, top_k, hidden), generator=g)
+    groups = rows.view(tokens, top_k, hidden // 32, 32)
+    groups *= torch.exp2(
+        torch.randint(-20, 12, (tokens, top_k, hidden // 32, 1), generator=g)
+    )
+    groups[0, 0, 0] = 0.0
+    groups[0, 0, 1] = 0.0
+    groups[0, 0, 1, 5] = -3.0
+    groups[1, 1, 2] = 2.0 ** torch.arange(-16, 16).float()
+    groups[1, 1, 3] = 448.0 * 2.0**10
+    groups[2, 2, 4, ::2] = 127.0
+    groups[2, 2, 4, 1::2] = -127.5
+    return rows.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("seed", (0, 1, 2))
+def test_route_i8_reference_format(seed) -> None:
+    # The 8-bit row format both kernels implement (RouteI8QuantizeReference /
+    # RouteI8DequantizeReference, the bits the GPU test checks the kernels
+    # against): bytes in [1, 255] (u8 = q + 128, |q| <= 127), an all-zero
+    # group's scale 0 and bytes 128; each group's E8M0 exponent the smallest
+    # whose step holds its largest value in 127 steps, one smaller would
+    # not; every value within half a step (and an FP32 rounding of the
+    # offset) of its BF16 value; a value on the grid returns exactly.
+    import torch
+    from lib.moe.rocm.ops.mega_moe.route_output import (
+        RouteI8DequantizeReference,
+        RouteI8QuantizeReference,
+        RouteI8RowBytes,
+    )
+
+    assert RouteI8RowBytes(5120) == 5280
+    rows = _route_rows(seed)
+    values, scales = RouteI8QuantizeReference(rows)
+    assert values.dtype == scales.dtype == torch.uint8
+    assert values.shape == rows.shape and scales.shape == rows.shape[:-1] + (160,)
+    x = rows.float().view(*rows.shape[:-1], 160, 32)
+    amax = x.abs().amax(dim=-1)
+    zero = amax == 0
+    assert bool(zero[0, 0, 0]) and int(scales[0, 0, 0]) == 0
+    assert bool((values.view_as(x)[zero] == 128).all())
+    assert bool((values[~zero.repeat_interleave(32, dim=-1)] >= 1).all())
+    nz = ~zero
+    step = torch.exp2(scales.double() - 127.0)
+    assert bool((amax.double()[nz] <= 127.0 * step[nz] * (1 + 2**-20)).all())
+    assert bool((amax.double()[nz] > 127.0 * step[nz] / 2).all())
+    back = RouteI8DequantizeReference(values, scales).double().view_as(x)
+    err = (back - x.double()).abs()
+    half = (step / 2)[..., None]
+    assert bool((err <= half * (1 + 2**-15)).all())
+    again, again_scales = RouteI8QuantizeReference(back.view_as(rows).float())
+    assert torch.equal(again_scales, scales) and torch.equal(again, values)
+    # A power-of-two factor moves only the exponents (the GPU test's weights).
+    scaled, scaled_scales = RouteI8QuantizeReference(
+        (rows.float() * 0.25).to(rows.dtype)
+    )
+    assert torch.equal(scaled, values)
+    assert torch.equal(scaled_scales[nz], scales[nz] - 2)
+
+
+@pytest.mark.parametrize("seed", (0, 1))
+def test_route_i8_reference_combine_tolerance(seed) -> None:
+    # The tolerance 8-bit returns introduce against main's BF16 returns, as
+    # the GPU test asserts it: the FP32 route sums differ by at most the
+    # routes' half steps (RouteI8ErrorBound), each output then rounded to
+    # BF16 once; and on Gaussian rows (one scale), the summed output's RMS
+    # error is under 1 % of its RMS (printed; BF16 returns' under 0.3 %).
+    import torch
+    from lib.moe.rocm.ops.mega_moe.route_output import (
+        RouteI8CombineReference,
+        RouteI8ErrorBound,
+    )
+
+    rows = _route_rows(seed)
+    main = rows.double().sum(dim=1)
+    i8 = RouteI8CombineReference(rows).double()
+    bound = RouteI8ErrorBound(rows).double()
+    bf16_ulp = torch.exp2(torch.floor(torch.log2(i8.abs().clamp_min(1e-38))) - 7)
+    assert bool(((i8 - main).abs() <= bound * (1 + 2**-10) + bf16_ulp).all())
+    g = torch.Generator().manual_seed(seed + 100)
+    plain = torch.randn((256, 6, 5120), generator=g).to(torch.bfloat16)
+    exact = plain.double().sum(dim=1)
+    rms = exact.pow(2).mean().sqrt()
+    i8_rms = (RouteI8CombineReference(plain).double() - exact).pow(2).mean().sqrt()
+    bf16_rms = (exact.float().to(torch.bfloat16).double() - exact).pow(2).mean().sqrt()
+    print(
+        f"route_i8 seed={seed} relative RMS error: 8-bit {float(i8_rms / rms):.5f} "
+        f"BF16 {float(bf16_rms / rms):.5f}"
+    )
+    assert i8_rms / rms < 1e-2, float(i8_rms / rms)
+    assert bf16_rms / rms < 3e-3, float(bf16_rms / rms)

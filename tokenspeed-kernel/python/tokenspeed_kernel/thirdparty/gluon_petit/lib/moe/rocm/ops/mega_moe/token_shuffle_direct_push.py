@@ -20,6 +20,7 @@ from lib.moe.rocm.comm.barrier import (
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.memory_ops import MakeBufferResource
+from lib.moe.rocm.ops.mega_moe.route_output import kRouteI8Flag
 from lib.moe.rocm.ops.mega_moe.token_shuffle_common import TokenShuffleCommon
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from lib.tal.device import DeviceTemplate, device_method
@@ -103,8 +104,17 @@ class DirectPushTokenShuffle(DeviceTemplate):
     """
 
     def __init__(
-        self, Config, kExternalInputs, kInputBf16=False, kPipelinedDispatch=False
+        self,
+        Config,
+        kExternalInputs,
+        kInputBf16=False,
+        kPipelinedDispatch=False,
+        kRouteI8=False,
     ):
+        # kRouteI8 (opt-in, PETIT_PROMPT_ROUTE_I8_REGIONS): every pool row this
+        # rank pushes carries kRouteI8Flag in its source-rank metadata word,
+        # asking the expert rank's stage two (built kRouteI8Capable) to return
+        # the row in 8 bits.
         # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
         # every case and loads each row whole, one row ahead (its route two
         # ahead), before storing the previous one (PushRowsPipelined); the
@@ -114,8 +124,11 @@ class DirectPushTokenShuffle(DeviceTemplate):
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
+            + (("route_i8",) if kRouteI8 else ())
         )
         self.kPipelinedDispatch = kPipelinedDispatch
+        # The bits the pool rows' source-rank word carries beside the rank.
+        self.kSourceRankFlags = kRouteI8Flag if kRouteI8 else 0
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
@@ -482,7 +495,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.Workspace.TokenMetadata(state.workspace_, destination),
             pool_index * 8,
             0,
-            (route, state.workspace_.rank_id_),
+            (route, state.workspace_.rank_id_ | self.kSourceRankFlags),
             2,
             self.kSystemStore,
             header_owner,
@@ -1271,7 +1284,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         _store_words_in_range(
             self.Workspace.TokenMetadata(state.workspace_, destination),
             pool_index * 8,
-            (route, state.workspace_.rank_id_ + route * 0),
+            (route, (state.workspace_.rank_id_ | self.kSourceRankFlags) + route * 0),
             2,
             self.kSystemStore,
             header_owner,
