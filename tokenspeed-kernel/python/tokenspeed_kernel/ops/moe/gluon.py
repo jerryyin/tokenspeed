@@ -4164,8 +4164,12 @@ def gluon_petit_mxfp4_megamoe_apply(
         topk_weights: Precomputed route weights for every local token.
         topk_ids: Precomputed global expert ids for every local token.
         num_tokens_global: Unused global token-count hint.
-        max_num_tokens_per_gpu: Unused; the workspace is sized for the
-            server's largest per-rank batch.
+        max_num_tokens_per_gpu: The most rows any rank's call of this round
+            carries (the per-rank counts every rank holds for the dispatch,
+            the same on every rank): whether the round's stage twos return
+            8-bit rows (P6r-d, PETIT_PROMPT_ROUTE_I8_REGIONS) is decided from
+            it. None, or fewer than this rank's rows: unknown. The workspace
+            is sized for the server's largest per-rank batch.
         do_finalize: Whether to produce the combined output. If ``False``,
             every local token's routes return to this rank unweighted and
             unsummed.
@@ -4180,13 +4184,14 @@ def gluon_petit_mxfp4_megamoe_apply(
         ``[local_tokens, top_k, model_dim]`` in ``topk_ids`` order, so no
         permute map is returned.
     """
-    del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+    del plan, router_logits, num_tokens_global
     del enable_pdl, low_latency
     if topk_weights is None or topk_ids is None:
         raise ValueError(
             "Gluon Petit MegaMoE requires precomputed top-k ids and weights"
         )
     num_tokens = int(x.shape[0])
+    round_rows = _petit_round_rows(num_tokens, max_num_tokens_per_gpu)
 
     state = w._moe_backend_state
     profile = state.profile
@@ -4251,6 +4256,7 @@ def gluon_petit_mxfp4_megamoe_apply(
             w13_bias=state.w13_bias,
             w2_bias=state.w2_bias,
             inputs=inputs,
+            round_rows=round_rows,
         )
         _zero_filler_rows(routes, num_tokens)
         return routes, topk_weights, None
@@ -4265,8 +4271,20 @@ def gluon_petit_mxfp4_megamoe_apply(
         w2_bias=state.w2_bias,
         out=output,
         inputs=inputs,
+        round_rows=round_rows,
         **({"input_bf16": True} if input_bf16 else {}),
     )
+
+
+def _petit_round_rows(num_tokens: int, max_num_tokens_per_gpu: int | None) -> int:
+    """Petit's ``round_rows`` for a call of ``num_tokens`` rows: the round's
+    busiest rank's rows (``max_num_tokens_per_gpu``, the per-rank counts every
+    rank holds for the dispatch), or -1 (unknown: every stage two of a process
+    whose table can select 8-bit returns is built to return them) when it is
+    missing or below this rank's own rows."""
+    if max_num_tokens_per_gpu is None or int(max_num_tokens_per_gpu) < num_tokens:
+        return -1
+    return int(max_num_tokens_per_gpu)
 
 
 def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:

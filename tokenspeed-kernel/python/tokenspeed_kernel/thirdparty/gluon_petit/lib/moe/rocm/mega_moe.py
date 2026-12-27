@@ -70,6 +70,14 @@ class MegaMoEParams:
     # inter_dim (0: inter_dim); the decode modes compute only it (rounded up
     # to 256 columns) on the calls they cover.
     logical_inter_dim: int = 0
+    # The most rows any rank's call of this round carries (the per-rank row
+    # counts every rank holds for the dispatch, max_num_tokens_per_gpu: the
+    # same value on every rank, at least num_tokens); it decides whether the
+    # round's stage twos return 8-bit rows (MegaMoESolutionAdapter.
+    # RoundRouteI8). None: num_tokens (every rank carries this call's rows, as
+    # a single-rank tool's call); -1: unknown (every stage two of a process
+    # whose table can select 8-bit returns is built to return them).
+    round_rows: int | None = None
 
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -337,8 +345,8 @@ kPromptStage2Forced = PETIT_PROMPT_STAGE2_REGIONS.forced()
 # - its stage one flags every pool row it pushes (kRouteI8Flag in the row's
 #   source-rank metadata word);
 # - a stage two built kRouteI8Capable (every stage-two launch, fused or not,
-#   of a process whose table can select a call of the geometry, since any
-#   rank's call may serve a flagged row whatever its own rows) quantizes a
+#   of a round in which some rank's call may be selected, since any rank's
+#   call may serve a flagged row whatever its own rows) quantizes a
 #   flagged row's BF16 values, as main's epilogue stages them, to offset
 #   INT8 with one E8M0 scale a 32 columns (the reference's served route_i8:
 #   5,280 bytes a route at DeepSeek V4.1 Flash's 5,120 columns against main's
@@ -355,6 +363,22 @@ kPromptStage2Forced = PETIT_PROMPT_STAGE2_REGIONS.forced()
 # r2-trace: at h2's 200-240k summed prompt tokens the setter rank's stage
 # two returns 1.455 GB of BF16 rows a layer at 397 GB/s (73.9 % of XGMI
 # egress); 8-bit rows halve those bytes and the combine's reads.
+# The capable stage two is built per round (P6r-d), not per process: a round
+# is capable when its busiest rank's rows (MegaMoEParams.round_rows, the
+# maximum of the per-rank row counts every rank already holds for the
+# dispatch: max_num_tokens_per_gpu, no new collective) reach the fewest rows
+# a rank the table selects (MegaMoESolutionAdapter.RouteI8RoundRows). Every
+# rank reads the same counts, so every rank of a round agrees; a rank whose
+# call is selected carries at least those rows, so its round is capable on
+# every rank. Every other round (every decode-only round, every captured
+# decode graph, a prompt-carrying round whose calls are all below the rows)
+# launches exactly main's kernels with main's arguments, so it pays no
+# capable epilogue (r2-scr3 timed that epilogue at 1.02x of main's decode
+# call at 466 rows a rank). The rows' spans end at 32,768 rows a rank, the
+# served capacity (test_petit_prompt_route_i8_regions_rows_and_probes), so
+# there "the busiest rank reaches the rows" is "some rank's call is in the
+# rows"; past a span's end (a larger workspace) a round may be capable with
+# no rank selected, which costs the epilogue and changes no output.
 # By default it runs only in PETIT_PROMPT_ROUTE_I8_REGIONS' rows
 # (_PROMPT_ROUTE_I8_ROWS: gfx950, EP8, a Petit geometry and the rows a rank
 # the EP8 screen timed faster, with the hour's GSM8K start in agreement).
@@ -364,8 +388,9 @@ kPromptStage2Forced = PETIT_PROMPT_STAGE2_REGIONS.forced()
 # Its forcing switch, TOKENSPEED_PETIT_PROMPT_ROUTE_I8 (read once at import):
 # unset, the table; "1", every call of at least one row the decode modes do
 # not cover, of a geometry whose returned columns are its hidden columns
-# (MegaMoESolutionAdapter.RouteI8Supported); "0", none, and no stage two is
-# built kRouteI8Capable.
+# (MegaMoESolutionAdapter.RouteI8Supported), with every round's stage twos
+# built kRouteI8Capable (decode-only rounds too); "0", none, and no stage two
+# is built kRouteI8Capable.
 _PROMPT_ROUTE_I8_EVIDENCE = (
     "dsv41-mi355-dep8-catch-up-vllm r2-p6r (predicted -13 to -84 ms a "
     "prompt-carrying round; screened with petit_layer.py at EP8 and its "
@@ -534,6 +559,8 @@ class MegaMoESolutionAdapter:
     def __init__(self, solution):
         self.Config = MegaMoEConfigSelector(solution)
         self.Workspace = MegaMoEWorkspace(self.Config)
+        # RouteI8RoundRows per (decode switch, decode rows, 8-bit rows).
+        self._route_i8_round_rows = {}
 
     @cache
     def Kernels(
@@ -719,11 +746,12 @@ class MegaMoESolutionAdapter:
         return C.kComputeHiddenSize == C.kHiddenSize and C.kHiddenSize % 256 == 0
 
     def RouteI8Capable(self):
-        """Whether this process's stage twos, fused or not, must return a
-        flagged row in 8 bits: the forcing switch forces it on, or it is
-        unset and some row of ``PETIT_PROMPT_ROUTE_I8_REGIONS`` covers this
+        """Whether some round's stage twos of this process, fused or not, may
+        return a flagged row in 8 bits: the forcing switch forces it on, or it
+        is unset and some row of ``PETIT_PROMPT_ROUTE_I8_REGIONS`` covers this
         solution's platform, layout and geometry at some rows (every rank of
-        the job reads the same table and switch, so every rank agrees)."""
+        the job reads the same table and switch, so every rank agrees). Which
+        rounds: ``RoundRouteI8``."""
         if kPromptRouteI8Forced is False or not self.RouteI8Supported():
             return False
         if kPromptRouteI8Forced:
@@ -748,6 +776,55 @@ class MegaMoESolutionAdapter:
             return False
         key = self.RegionKey(num_tokens)
         return PETIT_PROMPT_ROUTE_I8_REGIONS.resolve(key, kPromptRouteI8Forced) != MAIN
+
+    def RouteI8RoundRows(self):
+        """The fewest rows a round's busiest rank carries for its stage twos to
+        be built to return 8-bit rows: 0 with the forcing switch's "1" (every
+        round), -1 when no round's are (the switch's "0", an unsupported
+        geometry, no row of the table at this geometry), else the fewest rows
+        a rank whose call ``PromptRouteI8`` selects."""
+        if not self.RouteI8Capable():
+            return -1
+        if kPromptRouteI8Forced:
+            return 0
+        key = (
+            kDecodeModesForced,
+            PETIT_DECODE_REGIONS.rows,
+            PETIT_PROMPT_ROUTE_I8_REGIONS.rows,
+        )
+        cached = self._route_i8_round_rows.get(key)
+        if cached is not None:
+            return cached
+        fewest = -1
+        region = self.RegionKey(0)
+        for row in PETIT_PROMPT_ROUTE_I8_REGIONS.rows:
+            if row.impl == MAIN or not row.covers(replace(region, rows=row.rows.lo)):
+                continue
+            hi = self.Config.kMaxTokensPerRank
+            if row.rows.hi is not None:
+                hi = min(hi, row.rows.hi)
+            # The decode modes keep a call's stage two fused below their
+            # bound: the first selected call is the first past them.
+            n = max(1, row.rows.lo)
+            while n <= hi and not self.PromptRouteI8(n):
+                n += 1
+            if n <= hi and (fewest < 0 or n < fewest):
+                fewest = n
+        self._route_i8_round_rows[key] = fewest
+        return fewest
+
+    def RoundRouteI8(self, round_rows):
+        """Whether a round whose busiest rank carries ``round_rows`` rows
+        builds its stage twos (fused or not, on every rank) to return 8-bit
+        rows: ``round_rows`` reaches ``RouteI8RoundRows`` (every round with
+        the forcing switch's "1"; none with "0"). A negative ``round_rows``
+        (unknown) is capable wherever some round may be (``RouteI8Capable``).
+        Any rank whose call ``PromptRouteI8`` selects carries at least
+        ``RouteI8RoundRows`` rows, so its round is capable on every rank."""
+        fewest = self.RouteI8RoundRows()
+        if fewest < 0:
+            return False
+        return round_rows < 0 or round_rows >= fewest
 
     def ComputeInterDim(self, num_tokens, logical_inter_dim):
         """The intermediate columns a call of ``num_tokens`` rows a rank
@@ -788,6 +865,7 @@ class MegaMoESolutionAdapter:
             or p.inter_dim != C.kInterDim
             or not 0 <= p.logical_inter_dim <= C.kInterDim
             or external_input_count not in (0, 3)
+            or (p.round_rows is not None and 0 <= p.round_rows < p.num_tokens)
         ):
             return kFusedMoEErrorInvalidArgument
         # Only a call a switch takes names its keyword, so off keeps the old
@@ -809,11 +887,13 @@ class MegaMoESolutionAdapter:
             stage2_kw["prompt_stage2"] = True
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
-        # Only a process whose table can select 8-bit returns names
-        # route_i8_capable (every launch, since a peer's call may flag rows
-        # this rank's stage two returns), and only a call the table selects
-        # names route_i8, so off keeps the old Kernels cache entries.
-        if self.RouteI8Capable():
+        # Only a round in which some rank's call may be selected names
+        # route_i8_capable (every rank's launch, since a peer's call may flag
+        # rows this rank's stage two returns), and only a call the table
+        # selects names route_i8, so every other round keeps main's Kernels
+        # cache entries and launches.
+        round_rows = p.num_tokens if p.round_rows is None else p.round_rows
+        if self.RoundRouteI8(round_rows):
             stage2_kw["route_i8_capable"] = True
             if self.PromptRouteI8(p.num_tokens):
                 stage2_kw["route_i8"] = True
@@ -982,6 +1062,26 @@ def MegaMoERouteI8Capable(solution_id):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.RouteI8Capable()
+
+
+def MegaMoERouteI8RoundRows(solution_id):
+    """The fewest rows a round's busiest rank carries for its stage twos to
+    return flagged rows in 8 bits: 0 every round, -1 none
+    (``MegaMoESolutionAdapter.RouteI8RoundRows``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.RouteI8RoundRows()
+
+
+def MegaMoERoundRouteI8(solution_id, round_rows):
+    """Whether a round whose busiest rank carries ``round_rows`` rows builds
+    its stage twos to return flagged rows in 8 bits
+    (``MegaMoESolutionAdapter.RoundRouteI8``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.RoundRouteI8(int(round_rows))
 
 
 def MegaMoEDecodeModes(solution_id, num_tokens):

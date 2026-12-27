@@ -168,6 +168,7 @@ def MegaMoe(
     compile_only,
     input_bf16=False,
     logical_inter_dim=0,
+    round_rows=None,
 ):
     """Launch MegaMoE; return reduced rows or, without reduction, the routes.
 
@@ -178,6 +179,9 @@ def MegaMoe(
     ``logical_inter_dim`` (0: the weights' width) is the model's intermediate
     width when the weights are zero-padded past it; calls that
     Petit's decode modes cover compute only that width.
+    ``round_rows`` (``MegaMoEParams.round_rows``) is the most rows any rank's
+    call of this round carries, the same on every rank (None: ``num_tokens``;
+    -1: unknown); it decides whether the round's stage twos return 8-bit rows.
     """
     info = LookupSolution(heap, solution_id)
     device = heap.device_index
@@ -304,6 +308,7 @@ def MegaMoe(
             torch.cuda.current_stream(device),
             bool(input_bf16),
             int(logical_inter_dim),
+            None if round_rows is None else int(round_rows),
         )
         CheckKernelStatus(MegaMoECompute(params, solution_id, compile_only), "MegaMoE")
     return out

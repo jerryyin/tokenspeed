@@ -3148,3 +3148,249 @@ def test_distributed_petit_prompt_route_i8(profile_name):
             module.kPromptStage2Forced,
             module.kPromptRouteI8Forced,
         ) = initial
+
+
+# P6r-d's rows as the EP8 screen timed them (r2-scr3): the target's two
+# geometries at 4,096-32,768 rows a rank.
+_ROUTE_I8_SCREENED_ROWS = 4096, 32768
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(),
+    reason="requires torchrun with eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash",))
+def test_distributed_petit_prompt_route_i8_round(profile_name):
+    """8-bit route returns built per round (P6r-d), with the rows on.
+
+    PETIT_PROMPT_ROUTE_I8_REGIONS holds the screened rows (4,096-32,768 rows
+    a rank of the target's two geometries) and the switch is unset; every
+    rank passes the round's per-rank counts' maximum (max_num_tokens_per_gpu)
+    as the dispatch does. Against main's kernels (the switch's "0") in the
+    same process, with and without the prompt rows' stage two (P6s2):
+    - a round mixing a rank in the rows with decode-sized and empty ranks:
+      every rank's stage two (the fused one at decode rows) is built capable
+      and only the rank in the rows flags its rows; that rank's output is
+      within P6r's tolerance of main's (the routes' half steps,
+      RouteI8ErrorBound, and a BF16 rounding of each), every other rank's
+      equals main's bit for bit;
+    - a decode-only round and a prompt-carrying round whose calls are all
+      below the rows: every rank launches main's kernels (the Kernels
+      keywords main passes, no route_i8_capable) and its output equals
+      main's bit for bit;
+    - startup's compile (kernel_warmup) with the rows on compiles every Petit
+      kernel these rounds launch: none compiles while they run.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
+    route_output = _route_output_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    _dense_weights(layer, rank)
+    kernel_moe_process_weights(plan, layer)
+    capacity = _capacity(profile, ws)
+    if capacity < _ROUTE_I8_SCREENED_ROWS[0]:
+        pytest.skip(f"{profile_name} holds {capacity} rows a rank at EP{ws}")
+    workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
+    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
+    screened = module.RegionTable(
+        name=table.name,
+        switch=table.switch,
+        rows=tuple(
+            module.RegionRow(
+                impl="route_i8",
+                platform="gfx950",
+                model="*",
+                layout="ep8",
+                rows=module.Span(*_ROUTE_I8_SCREENED_ROWS),
+                shape=shape,
+                evidence="test_distributed_petit_prompt_route_i8_round",
+            )
+            for shape in ((384, 6, 5120, 2560), (416, 6, 5120, 2560))
+        ),
+        forced_impl=table.forced_impl,
+    )
+    adapter_class = module.MegaMoESolutionAdapter
+    kernels = adapter_class.Kernels
+    initial = (
+        module.kDecodeModesForced,
+        module.kPromptStage2Forced,
+        module.kPromptRouteI8Forced,
+    )
+    keywords = []
+
+    def recorded_kernels(self, *args, **kwargs):
+        keywords.append(dict(kwargs))
+        return kernels(self, *args, **kwargs)
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    def bf16_ulp(value):
+        magnitude = value.float().abs().clamp_min(2.0**-126)
+        return torch.exp2(torch.floor(torch.log2(magnitude)) - 7)
+
+    lo = _ROUTE_I8_SCREENED_ROWS[0]
+    cases = (
+        ("mixed", [lo, 64, 466, 0, 1, 1024, 64, 466][:ws]),
+        ("decode", [64, 466, 1024, 1, 0, 64, 466, 1024][:ws]),
+        ("prompt-below", [lo - 1, 2048, 1025, 466, 0, 64, 3000, 1164][:ws]),
+    )
+    inputs = {}
+    for case, counts in cases:
+        count = counts[rank]
+        values = torch.arange(count * profile.hidden, device=device)
+        x = (
+            ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+            .reshape(count, profile.hidden)
+            .to(torch.bfloat16)
+        )
+        ids, _ = _routing(count, rank, profile, ws, device)
+        token = torch.arange(count, device=device)[:, None]
+        route = torch.arange(profile.top_k, device=device)[None, :]
+        # Powers of two: main's weighted BF16 rows are its unweighted routes
+        # times the weights exactly.
+        weights = torch.exp2(-(1 + (token + 2 * route) % 3).float()).contiguous()
+        inputs[case] = counts, x, ids, weights
+
+    def call(case, do_finalize=True):
+        counts, x, ids, weights = inputs[case]
+        out = kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((counts[rank], 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=do_finalize,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            routing_staged=False,
+        )
+        out = out if do_finalize else out[0]
+        torch.cuda.synchronize()
+        dist.barrier()
+        return out.clone()
+
+    compiled = []
+    previous = triton.knobs.runtime.jit_cache_hook
+
+    def cache_hook(**kwargs):
+        if kwargs["fn"].name in _PETIT_KERNELS | {"MegaMoEStage12"}:
+            compiled.append((kwargs["fn"].name, kwargs["key"]))
+        return previous(**kwargs) if previous is not None else None
+
+    try:
+        module.PETIT_PROMPT_ROUTE_I8_REGIONS = screened
+        adapter_class.Kernels = recorded_kernels
+        module.kDecodeModesForced = None
+        for stage2 in (False, True):
+            module.kPromptStage2Forced = stage2
+            # Startup's compile with the rows on (the switch unset).
+            module.kPromptRouteI8Forced = None
+            workspace.variants_compiled = False
+            with kernel_warmup(enabled=True):
+                call("decode")
+            assert workspace.variants_compiled
+            outputs = {}
+            triton.knobs.runtime.jit_cache_hook = cache_hook
+            try:
+                for case, _ in cases:
+                    del keywords[:]
+                    outputs[case, "rows"] = call(case)
+                    outputs[case, "rows-keywords"] = list(keywords)
+            finally:
+                triton.knobs.runtime.jit_cache_hook = previous
+            label = f"stage2={stage2} rank={rank}"
+            all_ranks(lambda: _no_compiles(compiled, label))
+            module.kPromptRouteI8Forced = False
+            for case, _ in cases:
+                del keywords[:]
+                outputs[case, "main"] = call(case)
+                outputs[case, "main-keywords"] = list(keywords)
+            outputs["mixed", "main-routes"] = call("mixed", do_finalize=False)
+
+            def check():
+                for case, counts in cases:
+                    count = counts[rank]
+                    in_rows = lo <= count <= _ROUTE_I8_SCREENED_ROWS[1]
+                    tag = f"{case} {label} rows={count}"
+                    main, rows = outputs[case, "main"], outputs[case, "rows"]
+                    main_kw = outputs[case, "main-keywords"]
+                    rows_kw = outputs[case, "rows-keywords"]
+                    assert rows_kw and len(rows_kw) == len(main_kw), tag
+                    assert torch.isfinite(rows).all(), tag
+                    if case != "mixed":
+                        # main's kernels and outputs
+                        assert rows_kw == main_kw, tag
+                        assert not any("route_i8_capable" in k for k in rows_kw)
+                        torch.testing.assert_close(rows, main, atol=0, rtol=0, msg=tag)
+                        continue
+                    # every rank's stage two capable, the rank in the rows flagged
+                    assert all(k.get("route_i8_capable") for k in rows_kw), tag
+                    assert all(bool(k.get("route_i8")) is in_rows for k in rows_kw)
+                    stripped = [
+                        {
+                            k: v
+                            for k, v in kw.items()
+                            if k not in ("route_i8", "route_i8_capable")
+                        }
+                        for kw in rows_kw
+                    ]
+                    assert stripped == main_kw, tag
+                    if not in_rows:
+                        torch.testing.assert_close(rows, main, atol=0, rtol=0, msg=tag)
+                        continue
+                    _, _, _, weights = inputs[case]
+                    routes = outputs[case, "main-routes"].reshape(
+                        count, profile.top_k, profile.hidden
+                    )
+                    weighted = (routes.float() * weights[..., None]).to(torch.bfloat16)
+                    bound = route_output.RouteI8ErrorBound(weighted)
+                    limit = bound * (1 + 2.0**-10) + bf16_ulp(rows) + bf16_ulp(main)
+                    diff = (rows.float() - main.float()).abs()
+                    assert bool((diff <= limit).all()), (
+                        tag,
+                        float((diff - limit).max()),
+                    )
+
+            all_ranks(check)
+            dist.barrier()
+    finally:
+        triton.knobs.runtime.jit_cache_hook = previous
+        adapter_class.Kernels = kernels
+        module.PETIT_PROMPT_ROUTE_I8_REGIONS = table
+        (
+            module.kDecodeModesForced,
+            module.kPromptStage2Forced,
+            module.kPromptRouteI8Forced,
+        ) = initial
+        workspace.variants_compiled = False
+
+
+def _no_compiles(compiled, label):
+    assert not compiled, f"{label} compiled Petit kernels in serving: {compiled}"

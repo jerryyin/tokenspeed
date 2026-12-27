@@ -434,7 +434,7 @@ class MegaMoeConfig:
         ops.mega_moe_workspace_info(0, self._solution_id)
 
     def variant_key(
-        self, num_tokens: int, *, reduce_routes: bool
+        self, num_tokens: int, *, reduce_routes: bool, round_capable: bool = False
     ) -> tuple[str, str, str, str]:
         """Return ``(producer geometry, stage-1 tile, num_tokens class, output class)``.
 
@@ -443,6 +443,9 @@ class MegaMoeConfig:
         external-input choice are fixed per caller). The output class is the
         size class of the combine's output: ``[num_tokens, model_dim]`` rows
         when ``reduce_routes``, else ``[num_tokens, topk, model_dim]`` routes.
+        ``round_capable``: the call's round builds its stage twos to return
+        8-bit rows (``round_capable(round_rows)``), a stage-two kernel of its
+        own (``/c8``).
         """
         geometry = _select_mega_moe_producer_geometry(
             self.num_experts, self.activation_function, num_tokens
@@ -476,11 +479,14 @@ class MegaMoeConfig:
         if ops.mega_moe_prompt_stage2(solution_id, num_tokens):
             tile += "/ps2"
         # 8-bit route returns (their table): a stage-1 kernel that flags its
-        # rows and a combine of 8-bit rows of their own. (A process whose
-        # table can select them builds every stage two to return flagged
-        # rows: one kernel a key either way.)
+        # rows and a combine of 8-bit rows of their own (only in a capable
+        # round: a call they select makes its round capable).
         if ops.mega_moe_prompt_route_i8(solution_id, num_tokens):
             tile += "/r8"
+        # A round whose stage twos return flagged rows in 8 bits: a stage-two
+        # epilogue (in the fused launch, the stage-1 kernel) of its own.
+        if round_capable:
+            tile += "/c8"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
@@ -502,6 +508,33 @@ class MegaMoeConfig:
             first.setdefault(key, num_tokens)
         return tuple(sorted(first.values()))
 
+    def route_i8_round_rows(self) -> int:
+        """The fewest rows a round's busiest rank carries for the round's stage
+        twos to return 8-bit rows (``RouteI8RoundRows``): 0 every round, -1
+        none."""
+        return int(ops.mega_moe_route_i8_round_rows(self._solution_id))
+
+    def round_capable(self, round_rows: int) -> bool:
+        """Whether a round whose busiest rank carries ``round_rows`` rows (-1:
+        unknown) builds its stage twos to return 8-bit rows."""
+        return bool(ops.mega_moe_round_route_i8(self._solution_id, int(round_rows)))
+
+    def variant_launches(self, *, reduce_routes: bool) -> tuple[tuple[int, int], ...]:
+        """Return one ``(num_tokens, round_rows)`` launch for each kernel
+        variant a rank can launch: each count of ``variant_token_counts`` in a
+        round that keeps main's stage two (the round of its own rows, below
+        ``route_i8_round_rows``: decode-only and out-of-region rounds), then
+        each in a round whose stage twos return 8-bit rows (the busiest rank
+        at least ``route_i8_round_rows``), where the process has one."""
+        counts = self.variant_token_counts(reduce_routes=reduce_routes)
+        fewest = self.route_i8_round_rows()
+        launches = []
+        if fewest != 0:
+            launches += [(n, n) for n in counts if fewest < 0 or n < fewest]
+        if fewest >= 0:
+            launches += [(n, max(n, fewest)) for n in counts]
+        return tuple(launches)
+
     def compile_variants(
         self,
         heap: object,
@@ -517,9 +550,11 @@ class MegaMoeConfig:
     ) -> None:
         """Compile, without launching, every kernel variant this rank can launch.
 
-        Each count of ``variant_token_counts``, reduced and as routes, is
-        prepared exactly as ``run``/``run_routes`` prepare it with external
-        ``inputs`` views, and its kernels are compiled but not launched:
+        Each launch of ``variant_launches`` (a count of
+        ``variant_token_counts`` in each kind of round it can run in), reduced
+        and as routes, is prepared exactly as ``run``/``run_routes`` prepare
+        it with external ``inputs`` views, and its kernels are compiled but
+        not launched:
         nothing is a collective, no buffer is written, and ranks may call this
         independently. Compiles hit Triton's cache after the first process.
         A count whose output exceeds 2 GiB allocates that output for the
@@ -527,7 +562,7 @@ class MegaMoeConfig:
         ``run(..., input_bf16=True)`` makes with BF16 ``inputs.tokens``.
         """
         for reduce in (True, False):
-            for num_tokens in self.variant_token_counts(reduce_routes=reduce):
+            for num_tokens, round_rows in self.variant_launches(reduce_routes=reduce):
                 views = MegaMoeInputViews(
                     inputs.tokens[:num_tokens],
                     None if inputs.scales is None else inputs.scales[:num_tokens],
@@ -559,6 +594,7 @@ class MegaMoeConfig:
                     inputs=views,
                     compile_only=True,
                     input_bf16=input_bf16,
+                    round_rows=round_rows,
                 )
 
     @property
@@ -633,8 +669,13 @@ class MegaMoeConfig:
         out: torch.Tensor | None = None,
         inputs: MegaMoeInputViews | None = None,
         input_bf16: bool = False,
+        round_rows: int | None = None,
     ) -> torch.Tensor:
-        """Run the reduced MegaMoE. ``input_bf16``: ``inputs.tokens`` holds the
+        """Run the reduced MegaMoE. ``round_rows``: the most rows any rank's
+        call of this round carries, the same on every rank (None:
+        ``num_tokens``, every rank's call this size; -1: unknown), which
+        decides whether the round's stage twos return 8-bit rows (P6r-d).
+        ``input_bf16``: ``inputs.tokens`` holds the
         BF16 ``[num_tokens, model_dim]`` rows themselves (no scales), which
         stage 1's producer blocks quantize as ``quantize`` would, so the
         separate quantize launch is not needed; the output is bit-identical.
@@ -654,6 +695,7 @@ class MegaMoeConfig:
             inputs=inputs,
             compile_only=False,
             input_bf16=input_bf16,
+            round_rows=round_rows,
         )
 
     def run_routes(
@@ -668,11 +710,13 @@ class MegaMoeConfig:
         w13_bias: torch.Tensor | None,
         w2_bias: torch.Tensor | None,
         inputs: MegaMoeInputViews,
+        round_rows: int | None = None,
     ) -> torch.Tensor:
         """Run dispatch and both stages, returning each token's routes unsummed.
 
         Returns ``[num_tokens, topk, model_dim]`` BF16 routes in ``topk``
         order, each the expert output scaled by its expert weight.
+        ``round_rows`` as ``run``'s.
         """
         return self._launch(
             heap,
@@ -687,6 +731,7 @@ class MegaMoeConfig:
             out=None,
             inputs=inputs,
             compile_only=False,
+            round_rows=round_rows,
         )
 
     def _launch(
@@ -705,6 +750,7 @@ class MegaMoeConfig:
         inputs: MegaMoeInputViews | None,
         compile_only: bool,
         input_bf16: bool = False,
+        round_rows: int | None = None,
     ) -> torch.Tensor:
         num_tokens = int(num_tokens)
         if num_tokens < 0 or num_tokens > self.max_tokens_per_rank:
@@ -775,4 +821,5 @@ class MegaMoeConfig:
                 if self.logical_inter_dim
                 else {}
             ),
+            **({} if round_rows is None else {"round_rows": int(round_rows)}),
         )

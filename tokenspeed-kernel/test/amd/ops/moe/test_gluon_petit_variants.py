@@ -1202,6 +1202,33 @@ def _prompt_route_i8_capable(module, ranks, experts, top_k, forced) -> bool:
     )
 
 
+def _prompt_route_i8_round_rows(
+    module, ranks, experts, top_k, forced, decode=None, capacity=32768
+) -> int:
+    # The fewest rows a round's busiest rank carries for its stage twos to be
+    # built to return 8-bit rows (P6r-d), from the table's data: 0 with the
+    # switch's "1", -1 with "0" or no row at this geometry and EP, else the
+    # lowest selected count of a row (past the decode modes' rows, 1-1,024 at
+    # EP8 unless their switch says otherwise).
+    if forced is not None:
+        return 0 if forced else -1
+    decode_hi = (1024 if ranks == 8 else 0) if decode is None else 0
+    fewest = [
+        max(row.rows.lo, decode_hi + 1, 1)
+        for row in module.PETIT_PROMPT_ROUTE_I8_REGIONS.rows
+        if row.layout == f"ep{ranks}"
+        and tuple(row.shape) == (experts, top_k, 5120, 2560)
+        and max(row.rows.lo, decode_hi + 1, 1) <= min(row.rows.hi, capacity)
+    ]
+    return min(fewest) if fewest else -1
+
+
+def _round_capable(fewest, round_rows) -> bool:
+    # Whether a round whose busiest rank carries round_rows rows (-1: unknown)
+    # builds its stage twos capable, given _prompt_route_i8_round_rows.
+    return fewest >= 0 and (round_rows < 0 or round_rows >= fewest)
+
+
 def test_petit_prompt_route_i8_regions_rows_and_probes() -> None:
     # PETIT_PROMPT_ROUTE_I8_REGIONS: gfx950, EP8, the target's two Petit
     # geometries at most (not the DSpark draft's), rows a rank above the
@@ -1223,8 +1250,11 @@ def test_petit_prompt_route_i8_regions_rows_and_probes() -> None:
         and row.layout == "ep8"
         and row.platform == "gfx950"
         and row.rows.lo >= 1025
-        and row.rows.hi is not None
-        and row.rows.hi <= 32768
+        # Every row ends at the served capacity, 32,768 rows a rank: the
+        # round's capability is decided from its busiest rank's rows
+        # (RoundRouteI8, P6r-d), which then reach a row exactly when some
+        # rank's call is in it.
+        and row.rows.hi == 32768
         for row in table.rows
     )
     decode = module.PETIT_DECODE_REGIONS
@@ -1294,11 +1324,26 @@ def test_petit_prompt_route_i8_follows_the_region(
         assert adapter.RouteI8Capable() is capable
         assert module.MegaMoERouteI8Capable(solution) is capable
         assert ops.mega_moe_route_i8_capable(solution) is capable
+        fewest = _prompt_route_i8_round_rows(
+            module, ranks, experts, top_k, forced, decode
+        )
+        assert (fewest >= 0) is capable
+        assert adapter.RouteI8RoundRows() == fewest
+        assert module.MegaMoERouteI8RoundRows(solution) == fewest
+        assert ops.mega_moe_route_i8_round_rows(solution) == fewest
+        assert config.route_i8_round_rows() == fewest
+        for round_rows in (-1, 0, 1, 466, 1024, 1025, 4095, 4096, 32768):
+            expected = _round_capable(fewest, round_rows)
+            assert adapter.RoundRouteI8(round_rows) is expected, round_rows
+            assert module.MegaMoERoundRouteI8(solution, round_rows) is expected
+            assert config.round_capable(round_rows) is expected
         assert adapter.DecodeModes(n) is decoding, n
         assert adapter.PromptRouteI8(n) is route_i8, n
         assert module.MegaMoEPromptRouteI8(solution, n) is route_i8, n
         assert ops.mega_moe_prompt_route_i8(solution, n) is route_i8, n
         assert not route_i8 or capable
+        # A call the table selects makes its own round capable (P6r-d).
+        assert not route_i8 or adapter.RoundRouteI8(n)
         assert module.MegaMoEStage2Tile(solution, n) == ("fused" if decoding else "m32")
         assert adapter.PipelinedDispatch(n) is decoding
         assert adapter.ComputeInterDim(n, 2304) == (2304 if decoding else 0), n
@@ -1309,6 +1354,14 @@ def test_petit_prompt_route_i8_follows_the_region(
         assert config.variant_key(n, reduce_routes=True)[1] == tile + suffix + (
             "/ps2" if prompt_stage2 else ""
         ) + ("/r8" if route_i8 else ""), n
+        assert (
+            config.variant_key(n, reduce_routes=True, round_capable=True)[1]
+            == tile
+            + suffix
+            + ("/ps2" if prompt_stage2 else "")
+            + ("/r8" if route_i8 else "")
+            + "/c8"
+        ), n
 
 
 def test_petit_prompt_route_i8_needs_value_columns(monkeypatch) -> None:
@@ -1460,11 +1513,16 @@ def test_route_i8_kernels() -> None:
 @pytest.mark.parametrize("num_tokens", (0, 466, 1024, 1025, 4096))
 @pytest.mark.parametrize("forced", (None, True, False))
 @pytest.mark.parametrize("stage2", (False, True))
-def test_route_i8_launch_kernels(monkeypatch, num_tokens, forced, stage2) -> None:
-    # Invoke launches, on every call of a process whose table can select
-    # 8-bit returns, a capable stage two (the fused one at decode rows), and
-    # flags stage one and reads 8-bit rows in the combine only on a call the
-    # table or switch selects; grids and attributes are as without it.
+@pytest.mark.parametrize("round_rows", (None, -1, 32768))
+def test_route_i8_launch_kernels(
+    monkeypatch, num_tokens, forced, stage2, round_rows
+) -> None:
+    # Invoke launches, on every call of a round whose busiest rank reaches the
+    # table's rows (round_rows; None: the call's own rows; -1: unknown, every
+    # call of a process whose table can select 8-bit returns), a capable
+    # stage two (the fused one at decode rows), and flags stage one and reads
+    # 8-bit rows in the combine only on a call the table or switch selects;
+    # grids and attributes are as without it.
     import contextlib
 
     import lib.streams
@@ -1510,9 +1568,12 @@ def test_route_i8_launch_kernels(monkeypatch, num_tokens, forced, stage2) -> Non
         workspace=SimpleNamespace(device=None),
         rank=0,
         reduce_routes=True,
+        round_rows=round_rows,
     )
     assert adapter.Invoke(params, compile_only=False) == 0
-    capable = _prompt_route_i8_capable(module, 8, 384, 6, forced)
+    fewest = _prompt_route_i8_round_rows(module, 8, 384, 6, forced)
+    capable = _round_capable(fewest, num_tokens if round_rows is None else round_rows)
+    assert (fewest >= 0) is _prompt_route_i8_capable(module, 8, 384, 6, forced)
     decoding = 0 < num_tokens <= 1024
     route_i8 = (
         num_tokens > 1024
@@ -1547,28 +1608,263 @@ def test_route_i8_launch_kernels(monkeypatch, num_tokens, forced, stage2) -> Non
     assert launches[0][1] == (C.kNumSMs,)
 
 
-def test_petit_prompt_route_i8_variants_are_compiled(monkeypatch) -> None:
-    # Startup compiles every variant a rank can launch (variant_token_counts):
-    # with the table, the 8-bit returns' stage-1 kernels and combines (/r8)
-    # are among them where the table holds the row, each prompt row's key is
-    # one of them, and the decode modes' keys and the counts are unchanged.
+def test_route_i8_round_rows_below_the_call_are_refused(monkeypatch) -> None:
+    # round_rows is the round's busiest rank's rows: fewer than the call's own
+    # is a caller's error (ranks could disagree on the round), refused before
+    # any launch; -1 (unknown) and None (the call's own) are taken.
     module = _launch_module()
+    config = _config(8, 384, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    C = adapter.Config
+    rows = object()
+    params = module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=4096,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=True,
+        round_rows=4095,
+    )
+    assert adapter.Invoke(params, compile_only=True) == (
+        module.kFusedMoEErrorInvalidArgument
+    )
+
+
+def test_petit_round_rows_from_the_dispatch_counts() -> None:
+    # TokenSpeed's Petit apply hands Petit the round's busiest rank's rows,
+    # max_num_tokens_per_gpu (the per-rank counts every rank holds for the
+    # dispatch): no new collective. Missing, or below the call's own rows,
+    # it is unknown (-1).
+    from tokenspeed_kernel.ops.moe import gluon
+
+    assert gluon._petit_round_rows(466, 1024) == 1024
+    assert gluon._petit_round_rows(0, 26934) == 26934
+    assert gluon._petit_round_rows(4096, 4096) == 4096
+    assert gluon._petit_round_rows(4096, None) == -1
+    assert gluon._petit_round_rows(4096, 2048) == -1
+
+
+def _with_route_i8_rows(module, monkeypatch, lo=4096, hi=32768):
+    # PETIT_PROMPT_ROUTE_I8_REGIONS with a row for each of the target's two
+    # geometries at lo-hi rows a rank (the screened rows' shape), whatever the
+    # tree's table holds, as the adapter reads it.
+    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
+    rows = tuple(
+        module.RegionRow(
+            impl="route_i8",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=module.Span(lo, hi),
+            shape=shape,
+            evidence="test",
+        )
+        for shape in ((384, 6, 5120, 2560), (416, 6, 5120, 2560))
+    )
+    monkeypatch.setattr(
+        module,
+        "PETIT_PROMPT_ROUTE_I8_REGIONS",
+        module.RegionTable(
+            name=table.name,
+            switch=table.switch,
+            rows=rows,
+            forced_impl=table.forced_impl,
+        ),
+    )
+
+
+@pytest.mark.parametrize("rows", ("tree", "screened"))
+@pytest.mark.parametrize("stage2", (False, True))
+@pytest.mark.parametrize("experts", (384, 416))
+def test_petit_prompt_route_i8_variants_are_compiled(
+    monkeypatch, rows, stage2, experts
+) -> None:
+    # Startup compiles every variant a rank can launch (variant_launches), in
+    # each kind of round it can run in (P6r-d):
+    # - a round below the table's rows (every decode-only round, every
+    #   captured decode graph, a prompt-carrying round whose calls are all
+    #   outside the rows) compiles and launches main's variants: exactly
+    #   main's keys, at main's counts below the rows;
+    # - a round reaching the rows compiles every count's capable variant
+    #   (/c8), with the 8-bit returns' own stage one and combine (/r8) where
+    #   the table selects the call; the switch's "1" makes every round so.
+    module = _launch_module()
+    if rows == "screened":
+        _with_route_i8_rows(module, monkeypatch)
     monkeypatch.setattr(module, "kDecodeModesForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    config = _config(8, experts, 6, 32768, logical_inter_dim=2304)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", False)
-    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
     main_counts = config.variant_token_counts(reduce_routes=True)
+    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in main_counts}
+    assert config.variant_launches(reduce_routes=True) == tuple(
+        (n, n) for n in main_counts
+    )
+    probes = sorted({*range(0, 32769, 61), 1024, 1025, 4095, 4096, *_PROMPT_ROWS})
+    main_probe_keys = {n: config.variant_key(n, reduce_routes=True) for n in probes}
     for forced in (None, True):
         monkeypatch.setattr(module, "kPromptRouteI8Forced", forced)
-        counts = config.variant_token_counts(reduce_routes=True)
-        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-        for n, key in main_keys.items():
-            assert config.variant_key(n, reduce_routes=True) == key
-        for n in _PROMPT_ROWS:
-            key = config.variant_key(n, reduce_routes=True)
-            on = forced or _prompt_route_i8_region(module, 8, 384, 6, n)
-            assert key in keys and key[1].endswith("/r8") is bool(on), n
-        assert counts == main_counts
+        fewest = _prompt_route_i8_round_rows(module, 8, experts, 6, forced)
+        launches = config.variant_launches(reduce_routes=True)
+        main_rounds = [(n, r) for n, r in launches if not config.round_capable(r)]
+        capable_rounds = [(n, r) for n, r in launches if config.round_capable(r)]
+        assert all(r == n for n, r in main_rounds)
+        assert all(r >= n for n, r in capable_rounds)
+        # Rounds below the rows: main's variants, keys and counts.
+        below = [n for n in main_counts if fewest < 0 or n < fewest]
+        assert [n for n, _ in main_rounds] == below
+        for n in below:
+            assert config.variant_key(n, reduce_routes=True) == main_keys[n], n
+        compiled = {
+            config.variant_key(n, reduce_routes=True, round_capable=c)
+            for n, r in launches
+            for c in (config.round_capable(r),)
+        }
+        for n in probes:
+            if fewest < 0 or (fewest > 0 and n < fewest):
+                # A round of n rows a rank on every rank: main's key.
+                key = config.variant_key(n, reduce_routes=True)
+                assert key == main_probe_keys[n] and key in compiled, n
+            if fewest >= 0:
+                key = config.variant_key(n, reduce_routes=True, round_capable=True)
+                assert key in compiled, n
+                on = forced or _prompt_route_i8_region(module, 8, experts, 6, n)
+                assert key[1].endswith("/r8/c8") is bool(on and n > 1024), n
+        if fewest < 0:
+            # The tree's table empty: no round is capable; main's launches.
+            assert launches == tuple((n, n) for n in main_counts)
+        if forced:
+            assert fewest == 0 and not main_rounds
+        if rows == "screened" and forced is None:
+            assert fewest == 4096
+
+
+def _invoke_launches(module, monkeypatch, config, num_tokens, round_rows, rank):
+    # The launches one rank's Invoke makes for a call of num_tokens rows in a
+    # round whose busiest rank carries round_rows rows: (name, grid, the
+    # arguments but the kernel, the keywords, the kernel's cache key).
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, args, kwargs))
+
+            return launch
+
+    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: "live")
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    C = adapter.Config
+    params = module.MegaMoEParams(
+        out="out",
+        output_row_stride=C.kHiddenSize,
+        w13="w13",
+        w2="w2",
+        scales_w13="s13",
+        scales_w2="s2",
+        input_tokens="tokens",
+        input_topk_ids="ids",
+        input_topk_weights="weights",
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=rank,
+        reduce_routes=True,
+        logical_inter_dim=2304,
+        round_rows=round_rows,
+    )
+    assert adapter.Invoke(params, compile_only=False) == 0
+    return [
+        (name, grid, args[:-1], kwargs, args[-1].cache_key, args[-1])
+        for name, grid, args, kwargs in launches
+    ]
+
+
+@pytest.mark.parametrize("experts", (384, 416))
+@pytest.mark.parametrize("stage2", (False, True))
+@pytest.mark.parametrize(
+    "case,counts",
+    (
+        # decode-only rounds (the decode modes' fused launch on every rank)
+        ("decode", (64, 466, 1024, 1, 0, 64, 466, 1024)),
+        ("decode-idle", (0, 0, 0, 0, 0, 0, 0, 3)),
+        # prompt-carrying rounds whose calls are all below the rows
+        ("prompt-below", (1025, 2048, 4095, 466, 0, 64, 3000, 1164)),
+        # prompt-carrying rounds with one or more ranks in the rows
+        ("one-in", (4096, 64, 466, 0, 1, 1024, 2048, 3000)),
+        ("one-in-26934", (26934, 75, 66, 0, 466, 64, 1, 1024)),
+        ("all-in", (26934, 32768, 4096, 16384, 26934, 8192, 25568, 32768)),
+    ),
+)
+def test_petit_prompt_route_i8_round_selects_every_rank(
+    monkeypatch, experts, stage2, case, counts
+) -> None:
+    # P6r-d with the screened rows on (4,096-32,768 rows a rank of the
+    # target's two geometries) and the switch unset: each of 8 ranks decides
+    # from the round's per-rank counts every rank holds for the dispatch
+    # (round_rows = max(counts), the same on every rank; no new collective).
+    # - No rank in the rows: every rank launches exactly main's kernels with
+    #   main's grids, arguments and keywords (the switch's "0" here).
+    # - Some rank in the rows: every rank's stage two (fused at decode rows)
+    #   is the capable one, since it may return that rank's flagged rows;
+    #   only a rank in the rows flags its dispatch and reads 8-bit rows.
+    module = _launch_module()
+    _with_route_i8_rows(module, monkeypatch)
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
+    config = _config(8, experts, 6, 32768, logical_inter_dim=2304)
+    round_rows = max(counts)
+    in_rows = [4096 <= n <= 32768 for n in counts]
+    for rank, n in enumerate(counts):
+        monkeypatch.setattr(module, "kPromptRouteI8Forced", False)
+        main = _invoke_launches(module, monkeypatch, config, n, round_rows, rank)
+        monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+        rows = _invoke_launches(module, monkeypatch, config, n, round_rows, rank)
+        names = [launch[0] for launch in rows]
+        assert names == [launch[0] for launch in main], (case, rank)
+        stage2_kernel = rows[0 if names[0] == "MegaMoEStage12" else 1][-1]
+        stage1_kernel, combine = rows[0][-1], rows[-1][-1]
+        if not any(in_rows):
+            # main's kernels, grids, arguments and keywords
+            assert [launch[:5] for launch in rows] == [launch[:5] for launch in main], (
+                case,
+                rank,
+            )
+            assert not stage2_kernel.kRouteI8Capable
+            assert stage1_kernel.TokenDispatch.kSourceRankFlags == 0
+            assert not combine.Reducer.kRouteI8
+            continue
+        assert stage2_kernel.kRouteI8Capable, (case, rank)
+        assert stage1_kernel.TokenDispatch.kSourceRankFlags == (
+            1 << 31 if in_rows[rank] else 0
+        ), (case, rank)
+        assert combine.Reducer.kRouteI8 is in_rows[rank], (case, rank)
+        # grids, arguments and keywords as main's: only kernels differ
+        assert [launch[:4] for launch in rows] == [launch[:4] for launch in main]
 
 
 def _route_rows(seed, tokens=64, top_k=6, hidden=5120):
