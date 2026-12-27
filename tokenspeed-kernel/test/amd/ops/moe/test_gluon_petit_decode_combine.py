@@ -462,6 +462,8 @@ def test_invoke_launches_one_kernel_with_the_decode_combine(
 def test_routes_and_prompt_rows_keep_the_separate_combine(monkeypatch):
     module = _module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
+    # P6f-4's early stage two by its table (empty at these calls), not forced
+    monkeypatch.setattr(module, "kPromptEarlyStage2Forced", None)
     monkeypatch.setattr(module, "kDecodeCombineForced", True)
     _, launches, _ = _invoke(monkeypatch, 466, reduce_routes=False)
     assert [n for n, _, _ in launches] == ["MegaMoEStage12", "MegaMoECombine"]

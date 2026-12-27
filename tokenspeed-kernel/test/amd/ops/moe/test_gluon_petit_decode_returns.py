@@ -433,6 +433,8 @@ def test_invoke_passes_the_returns_kernel(monkeypatch, num_tokens, forced, combi
 def test_prompt_rows_and_ep4_keep_mains_stage_two(monkeypatch):
     module = _module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
+    # P6f-4's early stage two by its table (empty at these calls), not forced
+    monkeypatch.setattr(module, "kPromptEarlyStage2Forced", None)
     monkeypatch.setattr(module, "kDecodeReturnsForced", True)
     for kwargs in ({"num_tokens": 1025}, {"num_tokens": 466, "ranks": 4}):
         _, launches = _invoke(monkeypatch, **kwargs)
