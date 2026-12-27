@@ -25,6 +25,13 @@ from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import MegaMoEStreamWeightsConfig
 from lib.moe.rocm.mem.bias import NoopBiasLayout
 from lib.moe.rocm.memory_ops import MakeBufferResource
+from lib.moe.rocm.ops.mega_moe.decode_combine import (
+    MegaMoEDecodeCombine,
+    kDecodeCombineRouteStoreAux,
+    kTicketsBlockTile,
+    kTicketsBlockTilePair,
+    kTicketsPairTilePair,
+)
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2BatchedEpilogue,
@@ -81,6 +88,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kPromptStage2=False,
         kRouteI8=False,
         kRouteI8Capable=False,
+        kDecodeCombine=0,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -114,6 +122,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # the stage-2 epilogue returns a flagged row in 8 bits
         # (MegaMoETwoStage2RouteI8Epilogue / ...WideRouteI8Epilogue) and every
         # other row with main's stores.
+        # kDecodeCombine (opt-in, with kFuseStage2; Petit's decode combine,
+        # PETIT_DECODE_COMBINE_REGIONS): the reducer CTAs of the combine run
+        # inside the launch (MegaMoEStage12Combine, decode_combine.py), 0 for
+        # none. Its stage two returns its rows with write-through stores.
+        assert kFuseStage2 or not kDecodeCombine
+        assert not (kDecodeCombine and kRouteI8Capable)
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -124,6 +138,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("prompt_stage2",) if kPromptStage2 else ())
             + (("route_i8",) if kRouteI8 else ())
             + (("route_i8_capable",) if kRouteI8Capable else ())
+            + (("decode_combine", kDecodeCombine) if kDecodeCombine else ())
         )
         self.Config = Config
         for field in (
@@ -206,6 +221,30 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 MegaMoETwoStage2WideRouteI8Epilogue(self.Stage2Tiles)
                 if kRouteI8Capable
                 else MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+            )
+        self.kDecodeCombine = kDecodeCombine
+        if kDecodeCombine:
+            # The decode combine: the fused stage two's epilogue returns its
+            # rows with system-scope write-through stores, which a CTA's
+            # drain completes before its tickets are counted (the same values
+            # to the same bytes), and the combine's reducers finish the launch.
+            epilogue = copy.copy(self.Stage2Epilogue)
+            epilogue._key = (epilogue._key, "write_through")
+            epilogue.kRouteStoreAux = kDecodeCombineRouteStoreAux
+            self.Stage2Epilogue = epilogue
+            self.DecodeCombine = MegaMoEDecodeCombine(
+                Config,
+                self.Scheduler,
+                (
+                    kTicketsPairTilePair
+                    if kShareW2
+                    else (
+                        kTicketsBlockTilePair if self.kStage2Wide else kTicketsBlockTile
+                    )
+                ),
+                self.kNumSMs,
+                self.kThreads,
+                kDecodeCombine,
             )
         self.kComputeWords = max(
             self.Stage1Op.kShmWords,
@@ -728,6 +767,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         CTA (the launch's CTAs are all resident, as for the dispatch).
         """
         l.barrier()
+        # The tickets this CTA runs (with kDecodeCombine: its finish count).
+        done = l.full((), 0, l.uint32)
         valid = l.full((), True, l.int1)
         while valid:
             logical_id = self.NextDynamicWork(workspace, shm, sm_id, tid, 0, 1)
@@ -742,6 +783,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             else:
                 valid, work = self.Scheduler.GetStage2Work(scheduler, wtid, logical_id)
             if valid:
+                if self.kDecodeCombine:
+                    done += 1
                 work = Work(
                     work.phase,
                     amdgcn_readfirstlane(work.expert_idx),
@@ -803,6 +846,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                         wid,
                         wtid,
                     )
+        return done
 
     @device_method
     def ComputeStage1Only(
@@ -1034,6 +1078,88 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         )
 
     @device_method
+    def RunStage12CombineKernel(
+        self,
+        w13,
+        scales_w13,
+        num_tokens,
+        padded_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        out,
+        output_row_stride,
+        shm,
+        sm_id,
+        tid,
+    ):
+        """RunStage12Kernel, then the combine in the same launch
+        (kDecodeCombine, decode_combine.py): each CTA, after its last
+        stage-two ticket, counts its tickets on the rank's finish count (the
+        rank's last signals every rank) and leaves, or, as one of the last
+        kDecodeCombine arrivals, zeroes its share of the filler rows
+        ``num_tokens`` to ``padded_tokens`` of ``out``, waits for every rank
+        and sums its share of the tokens' routes into ``out``."""
+        wid, wtid = tid // 64, tid % 64
+        workspace = self.Workspace.Initialize(base, rank)
+        dispatch = self.TokenDispatch.Construct(
+            num_tokens, workspace, shm, input_tokens, input_topk_ids, input_topk_weights
+        )
+        dispatch, dispatch_epoch = self.TokenDispatch.Run(
+            dispatch, sm_id, tid, wid, wtid
+        )
+        self.TokenDispatch.WaitForLocalPlan(dispatch, dispatch_epoch, tid)
+        scheduler = self.Scheduler.Construct(workspace)
+        scheduler = self.Scheduler.FetchRecvSumPerExpert(scheduler, wtid)
+        self.ComputeStage1Only(
+            workspace,
+            scheduler,
+            shm,
+            dispatch,
+            dispatch_epoch,
+            w13,
+            scales_w13,
+            w13_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+        done = self.ComputeStage2Fused(
+            workspace,
+            scheduler,
+            shm,
+            w2,
+            scales_w2,
+            w2_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+        self.DecodeCombine.Finish(
+            workspace,
+            scheduler,
+            self.WorkId(shm),
+            out,
+            num_tokens,
+            padded_tokens,
+            output_row_stride,
+            dispatch_epoch,
+            done,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+
+    @device_method
     def RunStage2Kernel(
         self,
         out,
@@ -1233,6 +1359,50 @@ def _stage12(
 
 
 @g.jit
+def _stage12_combine(
+    Kernel: l.constexpr,
+    w13,
+    scales_w13,
+    num_tokens,
+    padded_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    out,
+    output_row_stride,
+    shm,
+    sm_id,
+    tid,
+):
+    Kernel.RunStage12CombineKernel(
+        w13,
+        scales_w13,
+        num_tokens,
+        padded_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        out,
+        output_row_stride,
+        shm,
+        sm_id,
+        tid,
+    )
+
+
+@g.jit
 def _stage2(Kernel: l.constexpr, w2, scales_w2, w2_bias, base, rank, shm, sm_id, tid):
     Kernel.RunStage2Kernel(None, w2, scales_w2, 0, w2_bias, base, rank, shm, sm_id, tid)
 
@@ -1366,6 +1536,67 @@ def MegaMoEStage12(
         input_tokens,
         input_topk_ids,
         input_topk_weights,
+        shm,
+        l.program_id(0).to(l.uint32),
+        tid,
+    )
+    storage._keep_alive()
+
+
+@g.jit
+def MegaMoEStage12Combine(
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    live_rows,
+    out,
+    output_row_stride,
+    Kernel: l.constexpr,
+):
+    """MegaMoEStage12 and MegaMoECombine in one launch (opt-in, Kernel built
+    with kFuseStage2 and kDecodeCombine; Petit's decode combine,
+    decode_combine.py): MegaMoEStage12's arguments, then MegaMoECombine's
+    ``out`` (``num_tokens`` BF16 rows of ``output_row_stride`` elements) and
+    stride. The first ``num_tokens * live // padded`` rows (the int32 pair at
+    ``live_rows``) get their routes' FP32 sums and the rest BF16 +0.0, so the
+    filler rows need no zeroing launch. Launch Kernel.kNumSMs CTAs on every
+    rank, including ranks with no tokens; no MegaMoECombine follows.
+    """
+    tid = l.arange(
+        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Kernel.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    _stage12_combine(
+        Kernel,
+        w13,
+        scales_w13,
+        _live_rows(num_tokens, live_rows),
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        out,
+        output_row_stride,
         shm,
         l.program_id(0).to(l.uint32),
         tid,

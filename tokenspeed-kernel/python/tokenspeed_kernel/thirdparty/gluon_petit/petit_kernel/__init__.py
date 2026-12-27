@@ -464,6 +464,15 @@ class MegaMoeConfig:
             # kernel, whose tickets pick their weight loads' cache policy.
             if ops.mega_moe_weight_policy(solution_id, num_tokens):
                 tile += "/wp"
+            # Petit's decode combine (its table): the fused launch's own
+            # stage-1 kernel, which runs the combine of a reduced call (never
+            # in a round whose stage twos return 8-bit rows).
+            if (
+                reduce_routes
+                and not round_capable
+                and ops.mega_moe_decode_combine(solution_id, num_tokens)
+            ):
+                tile += "/fc"
         # The decode modes' pipelined dispatch: its own stage-1 kernel.
         if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
             tile += "/pd"
@@ -612,6 +621,21 @@ class MegaMoeConfig:
         return num_tokens > 0 and bool(
             ops.mega_moe_decode_modes(
                 self._solution_id_for_tokens(num_tokens), num_tokens
+            )
+        )
+
+    def decode_combine(self, num_tokens: int, round_rows: int | None = None) -> bool:
+        """Whether one rank's finalized call of ``num_tokens`` rows runs
+        Petit's decode combine (``PETIT_DECODE_COMBINE_REGIONS`` or its forcing
+        switch, TOKENSPEED_PETIT_DECODE_COMBINE): the combine inside its fused
+        stage-1 launch, which also writes the padded replay's filler rows as
+        zeros, so the call needs no zeroing launch
+        (tokenspeed_kernel.ops.moe.gluon). ``round_rows`` as ``run``'s: a
+        round whose stage twos return 8-bit rows keeps the separate combine."""
+        num_tokens = int(num_tokens)
+        return num_tokens > 0 and bool(
+            ops.mega_moe_decode_combine(
+                self._solution_id_for_tokens(num_tokens), num_tokens, round_rows
             )
         )
 

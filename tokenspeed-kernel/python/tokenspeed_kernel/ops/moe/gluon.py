@@ -4211,7 +4211,9 @@ def gluon_petit_mxfp4_megamoe_apply(
         output = x.new_empty((num_tokens, profile.model_dim))
         # Before the launches: a trace then books the zeroing to the routed
         # experts, ahead of Petit's quantize, and Combine writes the live rows.
-        _zero_filler_rows(output, num_tokens)
+        # Petit's decode combine writes the filler rows' zeros in its launch.
+        if not _launch_zeroes_filler_rows(workspace, num_tokens, round_rows):
+            _zero_filler_rows(output, num_tokens)
     direct = None
     if num_tokens and do_finalize and workspace.config.decode_modes(num_tokens):
         # Petit's decode modes: Stage1 reads the router's ids and weights
@@ -4285,6 +4287,24 @@ def _petit_round_rows(num_tokens: int, max_num_tokens_per_gpu: int | None) -> in
     if max_num_tokens_per_gpu is None or int(max_num_tokens_per_gpu) < num_tokens:
         return -1
     return int(max_num_tokens_per_gpu)
+
+
+def _launch_zeroes_filler_rows(
+    workspace: _Workspace, num_tokens: int, round_rows: int | None = None
+) -> bool:
+    """Whether a finalized call's Petit launch writes its padded replay's
+    filler rows itself (Petit's decode combine, TOKENSPEED_PETIT_DECODE_COMBINE
+    or its region table: the combine inside the fused stage-1 launch stores
+    their zeros), so the call launches no ``_zero_filler_rows``. ``round_rows``
+    is the call's (``_petit_round_rows``): a round whose stage twos return
+    8-bit rows keeps the separate combine and the zeroing launch. A stand-in
+    config without the method keeps the zeroing launch."""
+    decode_combine = getattr(workspace.config, "decode_combine", None)
+    if not num_tokens or decode_combine is None:
+        return False
+    if round_rows is None:
+        return bool(decode_combine(num_tokens))
+    return bool(decode_combine(num_tokens, round_rows=round_rows))
 
 
 def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:

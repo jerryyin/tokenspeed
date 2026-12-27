@@ -39,6 +39,7 @@ def _petit_switches_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kPromptLogicalWidthForced", False)
     monkeypatch.setattr(_launch_module(), "kPromptStage2Forced", False)
     monkeypatch.setattr(_launch_module(), "kPromptRouteI8Forced", False)
+    monkeypatch.setattr(_launch_module(), "kDecodeCombineForced", False)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):

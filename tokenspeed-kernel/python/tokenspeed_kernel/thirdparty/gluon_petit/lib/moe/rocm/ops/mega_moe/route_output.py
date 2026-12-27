@@ -34,6 +34,14 @@ class Context(NamedTuple):
 
 
 class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
+    # The cache policy of WriteBack's route-output stores (here and in the
+    # eight-wave MegaMoETwoStage2WideEpilogue): non-temporal. Petit's decode
+    # combine (mega_moe.PETIT_DECODE_COMBINE_REGIONS) builds a copy with
+    # system-scope write-through stores (kSC0Bit | kSC1Bit, decode_combine.py),
+    # whose completion its CTA's drain then waits for: the same values to the
+    # same bytes.
+    kRouteStoreAux = BufferResource.kNTBit
+
     def __init__(self, TileSchedule):
         super().__init__(TileSchedule)
         self.Workspace = MegaMoEWorkspace(self.Config)
@@ -93,7 +101,7 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
                 value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
                 col = tile_col + pair_col * 2
                 BufferResource.StoreU32(
-                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                    output_row, col * 2, 0, value, self.kRouteStoreAux
                 )
 
 
@@ -208,7 +216,7 @@ class MegaMoETwoStage2WideEpilogue(MegaMoETwoStage2Epilogue):
                 value = lds_load(output + row * (self.kTileCols // 2) + pair_col)
                 col = tile_col + pair_col * 2
                 BufferResource.StoreU32(
-                    output_row, col * 2, 0, value, BufferResource.kNTBit
+                    output_row, col * 2, 0, value, self.kRouteStoreAux
                 )
 
 

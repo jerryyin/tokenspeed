@@ -20,6 +20,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoEStage1,
     MegaMoEStage2,
     MegaMoEStage12,
+    MegaMoEStage12Combine,
     MegaMoETwoStageCommComputeKernel,
     raw_lds_attrs,
 )
@@ -216,6 +217,89 @@ def _share_w2_forced(decode_modes_forced, environ=os.environ):
 
 
 kShareW2Forced = _share_w2_forced(kDecodeModesForced)
+
+
+# Petit's decode combine (N2c; MegaMoEStage12Combine, decode_combine.py): a
+# finalized call (reduce_routes) whose stage two the decode modes fuse into
+# the stage-1 launch runs the combine in that launch too, instead of
+# MegaMoECombine's launch after it, and clears a padded graph replay's filler
+# rows there, so gluon_petit_mxfp4_megamoe_apply launches no
+# _zero_padded_moe_rows_kernel before it:
+# - stage two returns its rows with system-scope write-through stores, and a
+#   CTA past its last ticket drains them and counts its tickets on the rank's
+#   finish count; the rank's last ticket signals every rank (MegaMoECombine's
+#   epoch words, so a rank whose call takes the separate combine pairs with
+#   it);
+# - the first 128 CTAs to finish leave the launch at once, so their CUs take
+#   the forked shared expert's tail as they do beside the separate combine;
+#   the last kDecodeCombineReducers (128, MegaMoECombine's grid) zero their
+#   share of the filler rows, wait for every rank and sum the tokens' routes
+#   with the separate combine's reducer. No CTA waits for another CTA of its
+#   rank.
+# Live rows are bit-identical to the separate combine's (each token's routes
+# summed in FP32 in route order by one wave whatever the grid) and the filler
+# rows hold BF16 +0.0, as the zeroing launch's. r2-n2 (r2-trace's decode-only
+# round at 78.5 rows a rank): MegaMoECombine net of its peer wait 24.9 us a
+# layer and the zeroing launch 6.75 us, which vLLM's one fused launch does not
+# spend. It is not the top3 campaign's TOKENSPEED_PETIT_FUSED_COMBINE=2, which
+# the rebuild-on-main campaign did not carry: that kept all 256 CTAs to the end
+# of the launch and exposed the shared expert's tail (r7-sx).
+# By default it runs only in PETIT_DECODE_COMBINE_REGIONS' rows
+# (_DECODE_COMBINE_ROWS: gfx950, EP8, a Petit geometry and the rows a rank
+# the EP8 screen timed faster). The table holds no row until that screen, so
+# it is off by default; PETIT_DECODE_COMBINE_PROPOSED is the region proposed
+# (r3-n2c): the decode modes' rows. Its forcing switch,
+# TOKENSPEED_PETIT_DECODE_COMBINE (read once at import): unset, the table;
+# "1", every finalized call the decode modes' fused stage two runs (refused
+# with the decode modes forced off); "0", none.
+kDecodeCombineReducers = 128
+_DECODE_COMBINE_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-n2c (proposed; screened with "
+    "petit_layer.py --stages at EP8, the shared expert forked, before an "
+    "hour): r2-n2's reading of r2-trace's decode-only round at 78.5 rows a "
+    "rank, MegaMoECombine 24.9 us a layer net of its peer wait and "
+    "_zero_padded_moe_rows_kernel 6.75 us; outputs bit-identical "
+    "(test_distributed_petit_decode_combine_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none yet (off by default).
+_DECODE_COMBINE_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_DECODE_COMBINE_REGIONS = RegionTable(
+    name="petit_decode_combine",
+    switch="TOKENSPEED_PETIT_DECODE_COMBINE",
+    rows=tuple(
+        RegionRow(
+            impl="decode_combine",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_DECODE_COMBINE_EVIDENCE,
+        )
+        for geometry, rows in _DECODE_COMBINE_ROWS
+    ),
+    forced_impl="decode_combine",
+)
+# The rows a screen would admit into _DECODE_COMBINE_ROWS: the decode modes'.
+PETIT_DECODE_COMBINE_PROPOSED = tuple(
+    (row.shape, row.rows) for row in PETIT_DECODE_REGIONS.rows
+)
+
+
+def _decode_combine_forced(decode_modes_forced, environ=os.environ):
+    """``PETIT_DECODE_COMBINE_REGIONS``' forcing switch, read from
+    ``environ``; forcing it on with the decode modes forced off (whose fused
+    stage two it runs in) is refused."""
+    forced = PETIT_DECODE_COMBINE_REGIONS.forced(environ)
+    if forced and decode_modes_forced is False:
+        raise ValueError(
+            f"{PETIT_DECODE_COMBINE_REGIONS.switch}=1 needs Petit's decode "
+            f"modes, which {PETIT_DECODE_REGIONS.switch}=0 turns off"
+        )
+    return forced
+
+
+kDecodeCombineForced = _decode_combine_forced(kDecodeModesForced)
 
 
 # The logical intermediate width at prompt rows: a call the decode modes do
@@ -593,7 +677,11 @@ class MegaMoESolutionAdapter:
         prompt_stage2=False,
         route_i8=False,
         route_i8_capable=False,
+        decode_combine=False,
     ):
+        # decode_combine (Petit's decode combine, with fuse_stage2 and
+        # reduce_routes): the stage-1 launch runs the combine too
+        # (MegaMoEStage12Combine); the combine kernel returned is not launched.
         # route_i8 (8-bit route returns, without fuse_stage2): stage one flags
         # its pool rows and the combine reads 8-bit rows. route_i8_capable
         # (every launch of a process whose table can select 8-bit returns):
@@ -623,6 +711,9 @@ class MegaMoESolutionAdapter:
                 stage1_kw["kShareW2"] = True
             if weight_policy:
                 stage1_kw["kWeightPolicy"] = True
+        if decode_combine:
+            assert fuse_stage2 and reduce_routes
+            stage1_kw["kDecodeCombine"] = kDecodeCombineReducers
         if pipelined_dispatch:
             # The stage-1 kernel's dispatch pushes pipelined rows.
             stage1_kw["kPipelinedDispatch"] = True
@@ -724,6 +815,23 @@ class MegaMoESolutionAdapter:
         weight-load cache policy from its expert's block count: the shared
         W2 options (at every stage-1 tile)."""
         return self.SharedW2(num_tokens)
+
+    def DecodeCombine(self, num_tokens, round_rows=None):
+        """Whether a finalized call of ``num_tokens`` rows a rank runs the
+        combine inside its fused stage-1 launch (Petit's decode combine):
+        where the decode modes fuse stage two, ``PETIT_DECODE_COMBINE_REGIONS``
+        or its forcing switch selects it, and the call's round does not build
+        its stage twos to return 8-bit rows (``RoundRouteI8(round_rows)``;
+        ``round_rows`` None: the call's own rows, as ``Invoke`` reads it), so
+        its epilogue keeps main's stores. Every rank of a round agrees on that
+        round's capability, so a capable round keeps the separate combine on
+        every rank."""
+        if round_rows is None:
+            round_rows = num_tokens
+        if not self.FusedStage2(num_tokens) or self.RoundRouteI8(round_rows):
+            return False
+        key = self.RegionKey(num_tokens)
+        return PETIT_DECODE_COMBINE_REGIONS.resolve(key, kDecodeCombineForced) != MAIN
 
     def PipelinedDispatch(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
@@ -887,6 +995,17 @@ class MegaMoESolutionAdapter:
         # Kernels cache entries and kernels.
         stage2_kw = {}
         fuse_stage2 = self.FusedStage2(p.num_tokens)
+        round_rows = p.num_tokens if p.round_rows is None else p.round_rows
+        # Only a call the decode combine covers names decode_combine, so off
+        # keeps the old Kernels cache entries and kernels; a round whose stage
+        # twos return 8-bit rows keeps the separate combine.
+        decode_combine = (
+            fuse_stage2
+            and p.reduce_routes
+            and self.DecodeCombine(p.num_tokens, round_rows)
+        )
+        if decode_combine:
+            stage2_kw["decode_combine"] = True
         if fuse_stage2:
             stage2_kw["fuse_stage2"] = True
             # Only a call the switch covers names share_w2, so off keeps the
@@ -907,7 +1026,6 @@ class MegaMoESolutionAdapter:
         # rows this rank's stage two returns), and only a call the table
         # selects names route_i8, so every other round keeps main's Kernels
         # cache entries and launches.
-        round_rows = p.num_tokens if p.round_rows is None else p.round_rows
         if self.RoundRouteI8(round_rows):
             stage2_kw["route_i8_capable"] = True
             if self.PromptRouteI8(p.num_tokens):
@@ -937,6 +1055,32 @@ class MegaMoESolutionAdapter:
             return {"grid": blocks} if compile_only else {}
 
         with torch.cuda.stream(native_stream(p.stream, p.workspace.device)):
+            if decode_combine:
+                # The decode combine: one launch, which writes every row of
+                # out (the live rows' sums, the filler rows' zeros).
+                Launch(MegaMoEStage12Combine, (C.kNumSMs,))(
+                    p.w13,
+                    p.scales_w13,
+                    p.num_tokens,
+                    p.w13_bias,
+                    p.w2,
+                    p.scales_w2,
+                    p.w2_bias,
+                    p.workspace,
+                    p.rank,
+                    p.input_tokens,
+                    p.input_topk_ids,
+                    p.input_topk_weights,
+                    live_rows,
+                    p.out,
+                    p.output_row_stride,
+                    stage1,
+                    num_warps=stage1.kNumWarps,
+                    enable_fp_fusion=False,
+                    llvm_fn_attrs=raw_lds_attrs(stage1, stage2),
+                    **Grid((C.kNumSMs,)),
+                )
+                return 0
             if fuse_stage2:
                 Launch(MegaMoEStage12, (C.kNumSMs,))(
                     p.w13,
@@ -1106,6 +1250,19 @@ def MegaMoEDecodeModes(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.DecodeModes(int(num_tokens))
+
+
+def MegaMoEDecodeCombine(solution_id, num_tokens, round_rows=None):
+    """Whether a finalized call of ``num_tokens`` rows a rank, in a round whose
+    busiest rank carries ``round_rows`` rows (None: the call's own), runs
+    Petit's decode combine (the combine and the filler rows' zeros inside its
+    fused stage-1 launch; ``MegaMoESolutionAdapter.DecodeCombine``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.DecodeCombine(
+        int(num_tokens), None if round_rows is None else int(round_rows)
+    )
 
 
 def MegaMoEStage2ShareW2(solution_id, num_tokens):

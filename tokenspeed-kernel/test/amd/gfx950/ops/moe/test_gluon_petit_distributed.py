@@ -32,6 +32,7 @@ import argparse
 import itertools
 import os
 import sys
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -642,7 +643,9 @@ def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
     )
 
 
-_PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
+_PETIT_KERNELS = frozenset(
+    {"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine", "MegaMoEStage12Combine"}
+)
 
 
 @pytest.mark.skipif(
@@ -1316,6 +1319,386 @@ def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
 
     all_ranks(check)
     dist.barrier()
+    assert pair.tolist() == [1, 1]
+
+
+def _decode_combine_apply(plan, layer, x, ids, weights, counts, rows, finalize=True):
+    """One Petit call of ``rows`` rows a rank, as the decode-combine tests run it."""
+    out = kernel_moe_apply(
+        plan,
+        x[:rows],
+        layer,
+        x.new_empty((rows, 0)),
+        topk_weights=weights[:rows],
+        topk_ids=ids[:rows],
+        num_tokens_global=sum(counts),
+        max_num_tokens_per_gpu=max(counts),
+        do_finalize=finalize,
+        low_latency=None,
+        overlap_fn=None,
+        shared_input=None,
+        shared_weight=None,
+        shared_out=None,
+        routing_staged=False,
+    )
+    return out if finalize else out[0]
+
+
+def _decode_combine_rows(count, rank, profile, device):
+    """Decode rows with the quantizer's special cases (an all-zero row, an
+    all-zero 32-value group, a row scaled by 2^-100)."""
+    values = torch.arange(count * profile.hidden, device=device)
+    x = (
+        ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+        .reshape(count, profile.hidden)
+        .to(torch.bfloat16)
+    )
+    if count >= 3:
+        x[0] = 0
+        x[1, 96:128] = 0
+        x[2] = (x[2].float() * 2.0**-100).to(torch.bfloat16)
+    return x
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(),
+    reason="requires torchrun with eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_decode_combine_bit_exact(profile_name):
+    """Petit's decode combine (TOKENSPEED_PETIT_DECODE_COMBINE, forced on
+    here) changes no output bit and clears the filler rows itself.
+
+    With the decode modes and the shared W2 options at their tables (the
+    served build), a finalized EP8 call of 1-1,024 rows a rank runs the
+    combine inside its fused stage-1 launch (MegaMoEStage12Combine) and
+    launches neither MegaMoECombine nor the filler rows' zeroing kernel. Every
+    output must equal the separate combine's bit for bit: eager, deferred
+    routes (which keep the separate combine), a captured graph replayed at
+    (1, 1) and as a padded decode replay with a (live, padded) request pair
+    per rank, an idle rank (0 live requests) among them. Before each padded
+    replay the captured output is filled with NaN, so a filler row the launch
+    did not write shows. Cases: the served 466 and 582 rows a rank (eight-wave
+    tiles with shared W2), 60 rows (the four-wave m32 tile), the 1,024-row
+    edge, and mixed rows with one rank at 1,100 rows (past the decode modes:
+    three launches and the separate combine, paired with its peers' decode
+    combine through the same epoch signals) and one at 0. Sparse weights are
+    checked against the exact reference too.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    pair = petit.gluon_petit_live_requests(device)
+    per_request = _DECODE_ROWS_PER_REQUEST
+    initial = (
+        module.kDecodeModesForced,
+        module.kShareW2Forced,
+        module.kDecodeCombineForced,
+    )
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    cases = [
+        # (name, rows a rank, padded requests, live requests a rank)
+        ("served-466", [466] * ws, None, None),
+        ("served-582", [582] * ws, 97, [78, 97, 60, 91, 85, 97, 70, 64]),
+        ("m32-60", [60] * ws, 10, [7, 10, 3, 9, 0, 5, 10, 1]),
+        ("edge-1024", [1024] * ws, None, None),
+        ("mixed", [1, 33, 64, 65, 0, 97, 466, 1100], None, None),
+    ]
+    try:
+        # The served build's tables for the decode modes and shared W2.
+        module.kDecodeModesForced = None
+        module.kShareW2Forced = None
+        for case, counts, padded_requests, lives in cases:
+            count = counts[rank]
+            x = _decode_combine_rows(count, rank, profile, device)
+            ids, weights = _served_decode_routing(count, rank, profile, device, 0)
+            for kind, layer in layers.items():
+                workspace = petit._get_workspace(
+                    device, layer._moe_backend_state.profile
+                )
+                outputs = {}
+                for name, combine in (("separate", False), ("decode_combine", True)):
+                    module.kDecodeCombineForced = combine
+                    if count:
+                        solution = workspace.config._solution_id_for_tokens(count)
+                        fused = module.MegaMoEStage2Tile(solution, count) == "fused"
+                        assert fused == (count <= 1024)
+                        assert module.MegaMoEDecodeCombine(solution, count) == (
+                            combine and fused
+                        )
+                        assert petit._launch_zeroes_filler_rows(workspace, count) == (
+                            combine and fused
+                        )
+                    result = {
+                        "eager": _decode_combine_apply(
+                            plan, layer, x, ids, weights, counts, count
+                        ).clone(),
+                        "routes": _decode_combine_apply(
+                            plan, layer, x, ids, weights, counts, count, False
+                        ).clone(),
+                    }
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    graph = torch.cuda.CUDAGraph()
+                    graph_ids, graph_weights = ids.clone(), weights.clone()
+                    with torch.cuda.graph(graph):
+                        captured = _decode_combine_apply(
+                            plan, layer, x, graph_ids, graph_weights, counts, count
+                        )
+                    graph.replay()
+                    result["replay"] = captured.clone()
+                    if padded_requests is not None:
+                        captured.fill_(float("nan"))
+                        pair[0].fill_(lives[rank])
+                        pair[1].fill_(padded_requests)
+                        try:
+                            graph.replay()
+                            result["padded-replay"] = captured.clone()
+                        finally:
+                            pair.fill_(1)
+                        result["live-eager"] = _decode_combine_apply(
+                            plan,
+                            layer,
+                            x,
+                            ids,
+                            weights,
+                            counts,
+                            lives[rank] * per_request,
+                        ).clone()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    del graph
+                    outputs[name] = result
+
+                def check():
+                    base = outputs["separate"]
+                    for name, got in outputs.items():
+                        for key, value in got.items():
+                            torch.testing.assert_close(
+                                value,
+                                base[key],
+                                atol=0,
+                                rtol=0,
+                                equal_nan=False,
+                                msg=f"{case} {kind} {name} {key}",
+                            )
+                        torch.testing.assert_close(
+                            got["replay"], got["eager"], atol=0, rtol=0
+                        )
+                        if padded_requests is not None:
+                            live_rows = lives[rank] * per_request
+                            torch.testing.assert_close(
+                                got["padded-replay"][:live_rows],
+                                got["live-eager"],
+                                atol=0,
+                                rtol=0,
+                            )
+                            filler = got["padded-replay"][live_rows:]
+                            assert not torch.isnan(filler).any(), (case, name)
+                            assert torch.count_nonzero(filler) == 0, (case, name)
+                    assert torch.isfinite(base["eager"]).all()
+                    if kind == "sparse" and count:
+                        expected = _reference(x, ids, weights, profile)
+                        torch.testing.assert_close(
+                            outputs["decode_combine"]["eager"],
+                            expected,
+                            atol=2e-6,
+                            rtol=8e-3,
+                        )
+                    print(
+                        f"[decode-combine] rank {rank} {profile_name} {case} {kind}: "
+                        f"{count} rows, {len(base)} outputs bit-identical"
+                    )
+
+                all_ranks(check)
+                dist.barrier()
+    finally:
+        (
+            module.kDecodeModesForced,
+            module.kShareW2Forced,
+            module.kDecodeCombineForced,
+        ) = initial
+    assert pair.tolist() == [1, 1]
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(),
+    reason="requires torchrun with eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("combine", (False, True))
+def test_distributed_petit_decode_combine_replays_without_hanging(combine):
+    """Many replays of captured decode steps with Petit's decode combine
+    complete, under the conditions its protocol must survive.
+
+    Each rank captures one graph per rank r and per row count (582 rows a
+    rank, the served eight-wave tile with shared W2, and 60, the four-wave
+    m32 tile): rank r's graph spins ``_sleep`` before its calls on rank r
+    only (one late rank, as a decode round's skew), forks a BF16 GEMM onto a
+    side stream that holds CUs beside the calls (as the forked shared expert
+    does), and runs PETIT_DECODE_COMBINE_LAYERS (8) back-to-back calls of one
+    layer, each a fused launch with the combine inside. The graphs replay
+    PETIT_DECODE_COMBINE_REPLAYS times (3,000), rotating the late rank and
+    cycling (live, padded) request pairs per rank (an idle rank among them).
+    Every 50 replays a recorded event must complete within
+    PETIT_DECODE_COMBINE_TIMEOUT_S (120 s), else the test fails naming the
+    replay instead of hanging. Afterwards each graph's last replay must equal
+    eager calls bit for bit (the live rows; the filler rows zero). The same
+    replays with the separate combine (``combine`` False) are the control: a
+    hang in both is not the decode combine's.
+    """
+    profile = _PROFILES["dsv41_flash"]
+    ws = _WORLD_SIZE
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    replays = int(os.environ.get("PETIT_DECODE_COMBINE_REPLAYS", "3000"))
+    timeout_s = float(os.environ.get("PETIT_DECODE_COMBINE_TIMEOUT_S", "120"))
+    calls = int(os.environ.get("PETIT_DECODE_COMBINE_LAYERS", "8"))
+    per_request = _DECODE_ROWS_PER_REQUEST
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    pair = petit.gluon_petit_live_requests(device)
+    initial = (
+        module.kDecodeModesForced,
+        module.kShareW2Forced,
+        module.kDecodeCombineForced,
+    )
+    sizes = {582: 97, 60: 10}
+    live_cycles = {
+        582: (
+            (97,) * 8,
+            (78, 97, 60, 91, 85, 97, 70, 64),
+            (1, 97, 0, 50, 97, 2, 96, 3),
+        ),
+        60: ((10,) * 8, (7, 10, 3, 9, 0, 5, 10, 1), (0, 0, 10, 1, 2, 3, 4, 5)),
+    }
+    side = torch.cuda.Stream(device)
+    a = torch.randn((2048, 5120), device=device, dtype=torch.bfloat16)
+    b = torch.randn((5120, 5120), device=device, dtype=torch.bfloat16)
+    try:
+        module.kDecodeModesForced = None
+        module.kShareW2Forced = None
+        module.kDecodeCombineForced = combine
+        inputs, graphs, outs = {}, {}, {}
+        for rows in sizes:
+            counts = [rows] * ws
+            x = _decode_combine_rows(rows, rank, profile, device)
+            ids, weights = _served_decode_routing(rows, rank, profile, device, 1)
+            inputs[rows] = (x, ids, weights, counts)
+            solution = petit._get_workspace(
+                device, layer._moe_backend_state.profile
+            ).config._solution_id_for_tokens(rows)
+            assert module.MegaMoEDecodeCombine(solution, rows) == combine
+            _decode_combine_apply(plan, layer, x, ids, weights, counts, rows)
+            torch.cuda.synchronize()
+            dist.barrier()
+            for late in range(ws):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    if late == rank:
+                        torch.cuda._sleep(2_000_000)
+                    fork = torch.cuda.Event()
+                    fork.record()
+                    side.wait_event(fork)
+                    with torch.cuda.stream(side):
+                        shared = a @ b
+                    results = [
+                        _decode_combine_apply(
+                            plan, layer, x, ids, weights, counts, rows
+                        )
+                        for _ in range(calls)
+                    ]
+                    join = torch.cuda.Event()
+                    join.record(side)
+                    torch.cuda.current_stream().wait_event(join)
+                graphs[rows, late] = graph
+                outs[rows, late] = (results, shared)
+                torch.cuda.synchronize()
+                dist.barrier()
+        order = [(rows, late) for late in range(ws) for rows in sizes]
+        done = torch.cuda.Event()
+        last_pair = {}
+        try:
+            for i in range(replays):
+                rows, late = order[i % len(order)]
+                lives = live_cycles[rows][(i // len(order)) % len(live_cycles[rows])]
+                pair[0].fill_(lives[rank])
+                pair[1].fill_(sizes[rows])
+                graphs[rows, late].replay()
+                last_pair[rows, late] = lives[rank]
+                if (i + 1) % 50 == 0 or i + 1 == replays:
+                    done.record()
+                    start = time.monotonic()
+                    while not done.query():
+                        if time.monotonic() - start > timeout_s:
+                            raise AssertionError(
+                                f"rank {rank}: replay {i} ({rows} rows, late rank "
+                                f"{late}, live {lives[rank]}/{sizes[rows]}) not done "
+                                f"after {timeout_s} s (decode combine {combine})"
+                            )
+                        time.sleep(0.01)
+        finally:
+            pair.fill_(1)
+        torch.cuda.synchronize()
+        dist.barrier()
+        print(
+            f"[decode-combine] rank {rank}: combine {combine}, {replays} replays "
+            f"of {calls} calls done"
+        )
+        mismatches = []
+        for (rows, late), (results, _) in outs.items():
+            x, ids, weights, counts = inputs[rows]
+            live_rows = last_pair[rows, late] * per_request
+            eager = _decode_combine_apply(
+                plan, layer, x, ids, weights, counts, live_rows
+            )
+            for k, got in enumerate(results):
+                if not torch.equal(got[:live_rows], eager) or torch.count_nonzero(
+                    got[live_rows:]
+                ):
+                    mismatches.append((rows, late, k))
+        torch.cuda.synchronize()
+        dist.barrier()
+        assert not mismatches, f"rank {rank}: {mismatches[:8]}"
+    finally:
+        (
+            module.kDecodeModesForced,
+            module.kShareW2Forced,
+            module.kDecodeCombineForced,
+        ) = initial
     assert pair.tolist() == [1, 1]
 
 
