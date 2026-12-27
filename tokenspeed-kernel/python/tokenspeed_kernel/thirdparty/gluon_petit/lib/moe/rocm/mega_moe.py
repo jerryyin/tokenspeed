@@ -19,6 +19,7 @@ from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
     MegaMoECombineKernel,
     MegaMoEStage1,
+    MegaMoEStage1Early,
     MegaMoEStage2,
     MegaMoEStage12,
     MegaMoEStage12Combine,
@@ -728,6 +729,103 @@ PETIT_PROMPT_STAGE1_M128_REGIONS = RegionTable(
 kPromptStage1M128Forced = PETIT_PROMPT_STAGE1_M128_REGIONS.forced()
 
 
+# The prompt rows' early stage two (P6f-4; MegaMoEStage1Early): a call the
+# decode modes do not cover (more than 1,024 rows a rank: an eager
+# prompt-carrying forward) whose stage one runs the eight-wave tile, of a
+# bias-free geometry, runs its stage-two tickets partly inside the stage-1
+# launch:
+# - after its last stage-1 ticket, a CTA claims stage-two pair tickets of up
+#   to two 32-row blocks of one expert by two W2 tiles (the fused launch's
+#   eight-wave tickets, PR 6's shared-W2 pair: each half of the CTA the
+#   four-wave ticket's waves, each wave's W2 loads shared by both blocks, so
+#   a CU keeps as many returned rows in flight as the separate launch's 16
+#   four-wave waves; the returns' destinations loaded before the K loop and
+#   stored back to back, or P6r's 8-bit returns in a capable round) from a
+#   shared pair-major queue, each waiting only for its own blocks' stage-1
+#   tiles, so the returns start on the XGMI links while stage one still
+#   runs;
+# - one CTA in K of each claim shard (an XCD) leaves stage one after a
+#   ticket claimed past P/16 of the rank's stage-1 tickets (the reference's
+#   g2_early: aiter FlyDSL mega_moe_large_m.py, its EP8 tune early_p 7 of
+#   16, one CTA in 2); the others leave when their shard's queue is empty;
+# - no CTA claims a stage-two ticket once every stage-1 ticket has
+#   finished, so the launch ends at most one stage-two ticket after stage
+#   one, and the stage-2 launch (kStage2Claimed: one four-wave ticket a
+#   claim at its own tile and occupancy, P6s2's batched returns where P6s2
+#   runs) claims the tickets left from the same queue.
+# Every ticket runs once, and its arithmetic is the separate launch's per
+# column (the eight-wave ticket's waves are the four-wave ticket's), so every
+# output equals main's bit for bit
+# (test_distributed_petit_prompt_early_stage2_bit_exact). r2-pmoe's identity:
+# the three serial launches cost +43.5 ms a prompt-carrying round at the
+# setter against the reference's one launch, whose GEMM2 starts per tile
+# while GEMM1 runs. By default it runs only in PETIT_PROMPT_EARLY_STAGE2_REGIONS'
+# rows (_PROMPT_EARLY_STAGE2_ROWS: gfx950, EP8, a Petit geometry and the rows
+# a rank an EP8 screen times faster). The table holds no row until then, so
+# it is off by default and no kernel changes; the rows proposed (r3-p6f4) are
+# the target's two geometries (384 slots, and the 416-slot replicated
+# placement) at 4,096-32,768 rows a rank. Its forcing switch,
+# TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2 (read once at import): unset, the
+# table; "1", every call the decode modes leave that runs the eight-wave
+# stage-1 tile, of a bias-free geometry; "0", none. The early set (K, P) is
+# kPromptEarlyStage2Set, (2, 7) unless the screen's sub-variant variable
+# TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2_SET ("K,P": 2 <= K <= 32, 1 <= P <=
+# 16; P 16: no CTA leaves early, the tail only) names another, to be folded
+# into the chosen variant once screened.
+_PROMPT_EARLY_STAGE2_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-p6f4 (predicted, to be screened with "
+    "petit_layer.py at EP8 before an hour): r2-pmoe's identity at r2-trace's "
+    "setter rank, three serial launches +43.5 ms a prompt-carrying round "
+    "against the reference's one launch; outputs bit-identical "
+    "(test_distributed_petit_prompt_early_stage2_bit_exact)"
+)
+# (geometry, rows a rank) of each row: none until the EP8 screen times them.
+_PROMPT_EARLY_STAGE2_ROWS: tuple[tuple[tuple[int, int, int, int], Span], ...] = ()
+PETIT_PROMPT_EARLY_STAGE2_REGIONS = RegionTable(
+    name="petit_prompt_early_stage2",
+    switch="TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2",
+    rows=tuple(
+        RegionRow(
+            impl="early_stage2",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            rows=rows,
+            shape=geometry,
+            evidence=_PROMPT_EARLY_STAGE2_EVIDENCE,
+        )
+        for geometry, rows in _PROMPT_EARLY_STAGE2_ROWS
+    ),
+    forced_impl="early_stage2",
+)
+kPromptEarlyStage2Forced = PETIT_PROMPT_EARLY_STAGE2_REGIONS.forced()
+PETIT_PROMPT_EARLY_STAGE2_SET_VARIABLE = "TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2_SET"
+kPromptEarlyStage2DefaultSet = (2, 7)
+
+
+def _prompt_early_stage2_set(environ=os.environ):
+    """The early set (K, P): one CTA in K of each claim shard leaves stage
+    one past P/16 of the stage-1 tickets. ``TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2_SET``
+    ("K,P") names another than kPromptEarlyStage2DefaultSet for a screen;
+    K below 2 would leave a shard's stage-1 queue to no CTA."""
+    value = environ.get(PETIT_PROMPT_EARLY_STAGE2_SET_VARIABLE, "").strip()
+    if not value:
+        return kPromptEarlyStage2DefaultSet
+    try:
+        k, p = (int(part) for part in value.split(","))
+    except ValueError:
+        k = p = 0
+    if not (2 <= k <= 32 and 1 <= p <= 16):
+        raise ValueError(
+            f"{PETIT_PROMPT_EARLY_STAGE2_SET_VARIABLE}={value!r}: expected "
+            "'K,P' with 2 <= K <= 32 and 1 <= P <= 16"
+        )
+    return (k, p)
+
+
+kPromptEarlyStage2Set = _prompt_early_stage2_set()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -888,7 +986,12 @@ class MegaMoESolutionAdapter:
         decode_combine=False,
         decode_returns=False,
         prompt_stage1_m128=False,
+        early_stage2=(),
     ):
+        # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
+        # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
+        # after its stage one (MegaMoEStage1Early), its early set (K, P); the
+        # stage-2 kernel claims the tickets left (kStage2Claimed).
         # decode_returns (Petit's decode returns, with fuse_stage2): the fused
         # stage two loads its rows' destinations ahead and returns them as
         # 16-byte stores (MegaMoETwoStage2*ReturnsEpilogue).
@@ -948,10 +1051,16 @@ class MegaMoESolutionAdapter:
         assert not (route_i8 and fuse_stage2)
         if route_i8:
             stage1_kw["kRouteI8"] = True
+        if early_stage2:
+            assert w8 and not (fuse_stage2 or share_w2 or weight_policy)
+            assert not (decode_combine or decode_returns)
+            stage1_kw["kEarlyStage2"] = tuple(early_stage2)
+            stage2_kw["kStage2Claimed"] = True
         if route_i8_capable:
             stage2_kw["kRouteI8Capable"] = True
-            if fuse_stage2:
-                # The stage-1 launch runs the stage two (MegaMoEStage12).
+            if fuse_stage2 or early_stage2:
+                # The stage-1 launch runs (some of) the stage two
+                # (MegaMoEStage12, MegaMoEStage1Early).
                 stage1_kw["kRouteI8Capable"] = True
         combine_kw = {"kRouteI8": True} if route_i8 else {}
         return (
@@ -1126,6 +1235,35 @@ class MegaMoESolutionAdapter:
         key = self.RegionKey(num_tokens)
         return (
             PETIT_PROMPT_STAGE1_M128_REGIONS.resolve(key, kPromptStage1M128Forced)
+            != MAIN
+        )
+
+    def PromptEarlyStage2Supported(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank can run the early
+        stage two: a call the decode modes leave (stage two in its own
+        launch) whose stage one runs the eight-wave tile, of a bias-free
+        geometry whose W2 tiles pair (256-column tiles, an even count)."""
+        C = self.Config
+        return (
+            num_tokens > 0
+            and not self.FusedStage2(num_tokens)
+            and self.Stage1Tile(num_tokens)[1]
+            and C.kSolution.bias_dtype == FusedMoEDataType.kNone
+            and C.kGroupN == 256
+            and (C.kComputeHiddenSize // C.kGroupN) % 2 == 0
+        )
+
+    def PromptEarlyStage2(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank runs the prompt rows'
+        early stage two (stage-two tickets inside the stage-1 launch, the
+        rest claimed by the stage-2 launch): where
+        ``PETIT_PROMPT_EARLY_STAGE2_REGIONS`` or its forcing switch selects
+        it, for a call that can (``PromptEarlyStage2Supported``)."""
+        if not self.PromptEarlyStage2Supported(num_tokens):
+            return False
+        key = self.RegionKey(num_tokens)
+        return (
+            PETIT_PROMPT_EARLY_STAGE2_REGIONS.resolve(key, kPromptEarlyStage2Forced)
             != MAIN
         )
 
@@ -1314,6 +1452,11 @@ class MegaMoESolutionAdapter:
         # so off keeps the old Kernels cache entries and kernels.
         if not fuse_stage2 and self.PromptStage1M128(p.num_tokens):
             stage2_kw["prompt_stage1_m128"] = True
+        # Only a call the table or switch covers names early_stage2, so off
+        # keeps the old Kernels cache entries and kernels.
+        early_stage2 = not fuse_stage2 and self.PromptEarlyStage2(p.num_tokens)
+        if early_stage2:
+            stage2_kw["early_stage2"] = kPromptEarlyStage2Set
         if self.PipelinedDispatch(p.num_tokens):
             stage2_kw["pipelined_dispatch"] = True
         # Only a round in which some rank's call may be selected names
@@ -1405,6 +1548,29 @@ class MegaMoESolutionAdapter:
                     llvm_fn_attrs=raw_lds_attrs(stage1, stage2),
                     **Grid((C.kNumSMs,)),
                 )
+            elif early_stage2:
+                # The early stage two: stage-two tickets inside the stage-1
+                # launch, whose own LDS request covers their storage.
+                Launch(MegaMoEStage1Early, (C.kNumSMs,))(
+                    p.w13,
+                    p.scales_w13,
+                    p.num_tokens,
+                    p.w13_bias,
+                    p.w2,
+                    p.scales_w2,
+                    p.w2_bias,
+                    p.workspace,
+                    p.rank,
+                    p.input_tokens,
+                    p.input_topk_ids,
+                    p.input_topk_weights,
+                    live_rows,
+                    stage1,
+                    num_warps=stage1.kNumWarps,
+                    enable_fp_fusion=False,
+                    llvm_fn_attrs=raw_lds_attrs(stage1),
+                    **Grid((C.kNumSMs,)),
+                )
             else:
                 Launch(MegaMoEStage1, (C.kNumSMs,))(
                     p.w13,
@@ -1423,6 +1589,9 @@ class MegaMoESolutionAdapter:
                     llvm_fn_attrs=raw_lds_attrs(stage1),
                     **Grid((C.kNumSMs,)),
                 )
+            if not fuse_stage2:
+                # With the early stage two, this launch claims the tickets
+                # the stage-1 launch left (stage2.kStage2Claimed).
                 Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
                     p.w2,
                     p.scales_w2,
@@ -1522,6 +1691,15 @@ def MegaMoEPromptStage1M128(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.PromptStage1M128(int(num_tokens))
+
+
+def MegaMoEPromptEarlyStage2(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows runs the prompt rows'
+    early stage two (``MegaMoESolutionAdapter.PromptEarlyStage2``)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PromptEarlyStage2(int(num_tokens))
 
 
 def MegaMoEPromptRouteI8(solution_id, num_tokens):

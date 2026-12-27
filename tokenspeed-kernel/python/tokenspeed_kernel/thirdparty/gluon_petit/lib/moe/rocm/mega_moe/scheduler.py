@@ -147,6 +147,25 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         return first(group_gather(lane_tokens, expert % 64, 64))
 
     @device_method
+    def Stage1Tickets(self, state, wtid):
+        """The rank's stage-1 tickets: its experts' stage-1 blocks
+        (``kStage1M`` rows each) by ``kLinear1Tiles`` column tiles, the
+        tickets GetStage1Work / GetStage1GroupedWork map (wave-uniform)."""
+        wtid = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        total_blocks = l.full((), 0, l.uint32)
+        for i in l.static_range(self.kNumExpertsPerLane):
+            lane_tokens = state.expert_metadata_[i][0]
+            lane_blocks = l.where(
+                i * 64 + wtid < self.kNumExpertsPerRank,
+                (lane_tokens + self.kStage1M - 1) // self.kStage1M,
+                0,
+            )
+            total_blocks += first(group_gather(wave_inclusive_sum(lane_blocks), 63, 64))
+        return total_blocks * self.kLinear1Tiles
+
+    @device_method
     def EmptyWork(self):
         zero = l.full((), 0, l.uint32)
         return Work(zero, zero, zero, zero, zero, zero)
@@ -461,6 +480,13 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         wtid = l.arange(
             0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
         ).to(l.uint32)
+        return self.GetStage2WidePairWorkAt(state, wtid, stage2_id)
+
+    @device_method
+    def GetStage2WidePairWorkAt(self, state, wtid, stage2_id):
+        """GetStage2WidePairWork with the wave's lane index ``wtid`` given
+        (a 64-lane tensor of GetStage2WidePairWork's layout): the prompt
+        rows' claimed stage two passes one its loop cannot hoist."""
         kPairRows: l.constexpr = 2 * self.kSortedTokenBlock
         kTilePairs: l.constexpr = self.kLinear2Tiles // 2
         target_pair = stage2_id // kTilePairs

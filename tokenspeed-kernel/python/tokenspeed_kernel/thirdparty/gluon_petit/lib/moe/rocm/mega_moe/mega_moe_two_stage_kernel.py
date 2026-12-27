@@ -8,6 +8,7 @@ from lib.gemm.rocm.intrinsics import (
     amdgcn_readfirstlane,
     amdgcn_s_waitcnt,
     lds_load,
+    lds_store,
     lds_store_masked,
 )
 from lib.moe.rocm.comm.barrier import (
@@ -20,7 +21,11 @@ from lib.moe.rocm.comm.barrier import (
     wave_barrier,
 )
 from lib.moe.rocm.fused_moe import ClearMat
-from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
+from lib.moe.rocm.mega_moe.scheduler import (
+    MegaMoETwoStageScheduler,
+    SchedulerState,
+    Work,
+)
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import MegaMoEStreamWeightsConfig
 from lib.moe.rocm.mem.bias import NoopBiasLayout
@@ -50,6 +55,7 @@ from lib.tal.tensor_ops import (
     atomic_add,
     atomic_or,
     is_first_thread,
+    load_words,
     prevent_loop_unroll,
     store_words,
     wave_id,
@@ -65,6 +71,20 @@ from tokenspeed_kernel._triton import tl
 # CTAs, so every CTA's statically strided tickets run in one round.
 kPromptStage2CtasPerCu = 4
 kPromptStage2LaunchAttrs = (("amdgpu-waves-per-eu", "4,4"),)
+
+# The prompt rows' early stage two (kEarlyStage2; P6f-4,
+# PETIT_PROMPT_EARLY_STAGE2_REGIONS): the 32-bit word of the rank's local
+# area that counts the stage-1 tickets the stage-1 launch has finished, at
+# this offset from the second work-head set's first head (the head's 64-byte
+# line holds the head in its first word only; the dispatch clears that word,
+# and the claimed stage-two launch resets this one).
+kEarlyStage2DoneWordOffset = 32
+# The early stage two's shared queue counts stage-two tickets of one 32-row
+# block by one W2 tile (the separate launch's), four a pair ticket: a pair
+# of an expert's blocks (2p, 2p + 1; GetStage2WidePairWork) by a pair of W2
+# tiles. The stage-1 launch claims a pair ticket (four), the claimed stage-2
+# launch one ticket at a time.
+kEarlyStage2PairTickets = 4
 
 
 class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
@@ -93,6 +113,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kDecodeCombine=0,
         kDecodeReturns=False,
         kPromptStage1M128=False,
+        kEarlyStage2=(),
+        kStage2Claimed=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -146,6 +168,35 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # bit a 128-column stage-1 tile, so stage two waits for all of them
         # (20 at 2,560 columns, 18 at 2,304) instead of 10 / 9.
         assert not (kPromptStage1M128 and kFuseStage2)
+        # kEarlyStage2 = (K, P) (opt-in, the stage-1 launch of a prompt-row
+        # call; P6f-4, PETIT_PROMPT_EARLY_STAGE2_REGIONS): the stage-1 launch
+        # (MegaMoEStage1Early) runs stage two's tickets too, as eight-wave
+        # pair tickets of up to two 32-row blocks of one expert by two W2
+        # tiles (RunStage2FusedPair / RunStage2Fused, each half of the CTA
+        # the four-wave ticket's waves), each behind its own blocks' stage-1
+        # tiles, claimed from the shared stage-two heads while the rank's
+        # stage one runs: one CTA in K of each claim shard leaves
+        # stage one after a ticket claimed past P/16 of the stage-1 tickets
+        # (the reference's g2_early), every other CTA when its shard's
+        # stage-1 queue is empty; no CTA claims a stage-two ticket once every
+        # stage-1 ticket has finished. K >= 2 keeps CTAs that drain every
+        # shard's stage-1 queue (so every ticket a stage-two ticket waits for
+        # is finished by a resident CTA).
+        # kStage2Claimed (opt-in, the stage-2 launch after such a stage one):
+        # stage two claims the tickets the stage-1 launch left from the same
+        # heads (one four-wave ticket, RunStage2, a claim), at its own tile
+        # and occupancy, and resets the done count.
+        assert not kEarlyStage2 or (
+            len(kEarlyStage2) == 2
+            and kEarlyStage2[0] >= 2
+            and 1 <= kEarlyStage2[1] <= 16
+            and not kFuseStage2
+            and not kPromptStage2
+            and not kWeightPolicy
+            and not kDecodeReturns
+            and Config.kNumWarps == 8
+        )
+        assert not kStage2Claimed or not (kFuseStage2 or kEarlyStage2)
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("input_bf16",) if kInputBf16 else ())
@@ -159,6 +210,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("decode_combine", kDecodeCombine) if kDecodeCombine else ())
             + (("decode_returns",) if kDecodeReturns else ())
             + (("prompt_stage1_m128",) if kPromptStage1M128 else ())
+            + (("early_stage2",) + tuple(kEarlyStage2) if kEarlyStage2 else ())
+            + (("stage2_claimed",) if kStage2Claimed else ())
         )
         self.Config = Config
         for field in (
@@ -237,20 +290,45 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # Fused stage 2 in an eight-wave stage-1 launch: a ticket is one
         # 32-row block by two adjacent W2 tiles, one per four waves.
         self.kFuseStage2 = kFuseStage2
-        self.kStage2Wide = kFuseStage2 and Config.kNumWarps == 8
-        if kFuseStage2:
+        self.kEarlyStage2 = bool(kEarlyStage2)
+        self.kEarlyStage2K, self.kEarlyStage2P = tuple(kEarlyStage2) or (0, 0)
+        self.kStage2Claimed = kStage2Claimed
+        self.kEarlyStage2PairTickets = kEarlyStage2PairTickets
+        self.kEarlyStage2DoneOffset = (
+            self.Workspace.DirectPushWorkHeadOffset(0, 1) + kEarlyStage2DoneWordOffset
+        )
+        self.kStage2Wide = (kFuseStage2 or bool(kEarlyStage2)) and Config.kNumWarps == 8
+        if kFuseStage2 or kEarlyStage2 or kStage2Claimed:
             assert Config.kNumWarps in (4, 8)
             assert isinstance(Config.Stage2Bias, NoopBiasLayout) or not self.kStage2Wide
             assert self.Scheduler.kLinear2Tiles % 2 == 0 or not self.kStage2Wide
         self.kShareW2 = kShareW2
         assert self.kStage2Wide or not kShareW2
+        if kEarlyStage2 or kStage2Claimed:
+            # The tickets run as pairs of W2 tiles (GetStage2WidePairWork).
+            assert self.Scheduler.kLinear2Tiles % 2 == 0
+            assert isinstance(Config.Stage2Bias, NoopBiasLayout)
         if self.kStage2Wide:
             self.Stage2Epilogue = (
                 MegaMoETwoStage2WideRouteI8Epilogue(self.Stage2Tiles)
                 if kRouteI8Capable
-                else MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+                else (
+                    # The early stage two's returns: the rows' destinations
+                    # loaded before the K loop and 16-byte stores back to
+                    # back (main's non-temporal policy), as the prompt rows'
+                    # batched four-wave epilogue issues its stores.
+                    MegaMoETwoStage2WideReturnsEpilogue(self.Stage2Tiles)
+                    if kEarlyStage2
+                    else MegaMoETwoStage2WideEpilogue(self.Stage2Tiles)
+                )
             )
         self.kDecodeReturns = kDecodeReturns
+        # The fused stage two (one block or a pair) loads its rows'
+        # destinations before its K loop (_DecodeReturnsWriteBack's
+        # epilogues).
+        self.kLoadedReturns = kDecodeReturns or (
+            bool(kEarlyStage2) and not kRouteI8Capable
+        )
         if kDecodeReturns:
             # Petit's decode returns: the fused stage two's epilogue (eight-
             # or four-wave) with its rows' destinations loaded ahead and
@@ -289,11 +367,17 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             self.Stage1Op.kShmWords,
             self.ActivationQuantizer.kQuantizeShmWords,
             self.Stage2Epilogue.kShmWords,
-            self.Stage2Input.kInputShmWords * (2 if kShareW2 else 1),
+            self.Stage2Input.kInputShmWords * (2 if kShareW2 or kEarlyStage2 else 1),
         )
         self.kUnionWords = max(self.kComputeWords, self.TokenDispatch.kShmWords, 1)
         self.kWorkIdWord = 0 if self.kOverlapStage1WorkId else self.kUnionWords
         self.kShmWords = self.kUnionWords + (0 if self.kOverlapStage1WorkId else 1)
+        if kStage2Claimed:
+            # The claimed stage two's expert metadata (a word a lane, receive
+            # counts then first pool blocks, a 64-lane group each), read from
+            # LDS each claim instead of held in registers through the ticket.
+            self.kClaimMetadataWord = self.kShmWords
+            self.kShmWords += 2 * 64 * self.Scheduler.kNumExpertsPerLane
         assert Config.kGroupN == 256 and Config.kStage1GroupN in (128, 256)
         assert self.kInterDim % 512 == 0 and self.kK256Tiles >= 2
         assert self.kNumSMs % self.kWorkShards == 0
@@ -340,6 +424,53 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         lds_store_masked(
             self.WorkId(shm) + l.full(tid.shape, 0, l.uint32, tid.type.layout),
             shard + local_work * self.kWorkShards,
+            leader,
+        )
+        l.barrier()
+        return lds_load(self.WorkId(shm))
+
+    @device_method
+    def EarlyStage2DoneOffset(self):
+        # The early stage two's finished stage-1 ticket count (kEarlyStage2).
+        return self.kEarlyStage2DoneOffset
+
+    @device_method
+    def NextEarlyStage2Work(self, workspace, shm, sm_id, tid, stage1_tickets):
+        """NextDynamicWork's stage-two claim (the second head set) of the
+        early stage two, made only while the rank's stage one runs: the
+        CTA's first thread reads the finished stage-1 ticket count and, below
+        ``stage1_tickets``, claims the next pair ticket of its shard's head
+        (kEarlyStage2PairTickets of the head's tickets; the head stays a
+        multiple of them, as only this launch claims before the claimed
+        stage-2 launch), returning the pair's id ``shard + 8 * pair``, else
+        claims nothing and returns an id past every ticket. The CTA's waves
+        read the one decision from LDS, so they agree."""
+        sm_id = l.inline_asm_elementwise(
+            "", "=s,0", [sm_id], l.uint32, is_pure=False, pack=1
+        )
+        shard = sm_id & (self.kWorkShards - 1)
+        leader = is_first_thread(tid)
+        done = load_words(
+            workspace.local_,
+            0,
+            self.EarlyStage2DoneOffset(),
+            1,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+            leader,
+        ).to(l.uint32)
+        running = done < stage1_tickets
+        local_work = atomic_add(
+            workspace.local_,
+            self.Workspace.DirectPushWorkHeadOffset(shard, 1),
+            0,
+            self.kEarlyStage2PairTickets,
+            BufferResource.kAtomicScopeAgent,
+            leader & running,
+        ).to(l.uint32)
+        pair = local_work // self.kEarlyStage2PairTickets
+        lds_store_masked(
+            self.WorkId(shm) + l.full(tid.shape, 0, l.uint32, tid.type.layout),
+            l.where(running, shard + pair * self.kWorkShards, 0xFFFFFFFF).to(l.uint32),
             leader,
         )
         l.barrier()
@@ -425,12 +556,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # to memory and publish them as the dispatch publishes payload rows.
         kStoreScope: l.constexpr = (
             BufferResource.kSC0Bit | BufferResource.kSC1Bit
-            if self.kFuseStage2
+            if self.kFuseStage2 or self.kEarlyStage2
             else BufferResource.kSC1Bit
         )
         kMaskScope: l.constexpr = (
             BufferResource.kAtomicScopeSystem
-            if self.kFuseStage2
+            if self.kFuseStage2 or self.kEarlyStage2
             else BufferResource.kAtomicScopeAgent
         )
         route_in_slice, col_lane = tid // 32, tid % 32
@@ -471,6 +602,18 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 0,
                 1 << work.tile,
                 kMaskScope,
+                is_first_thread(tid),
+            )
+        if self.kEarlyStage2:
+            # One more finished stage-1 ticket (after its masks): while the
+            # count is below the rank's tickets, a CTA past stage one claims
+            # stage-two tickets (NextEarlyStage2Work).
+            atomic_add(
+                workspace.local_,
+                self.EarlyStage2DoneOffset(),
+                0,
+                1,
+                BufferResource.kAtomicScopeAgent,
                 is_first_thread(tid),
             )
         l.barrier()
@@ -600,7 +743,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         tile_col = work.tile * self.Config.kGroupN
         context = Context(workspace, pool_base, work.work_m)
         route_weights = self.Stage2Epilogue.LoadRouteWeights(context, wtid)
-        if self.kDecodeReturns:
+        if self.kLoadedReturns:
             # The rows' destinations, loaded before the K loop.
             metadata = self.Stage2Epilogue.LoadRowMetadata(context, wid, wtid)
         bias = self.Stage2Epilogue.PrefetchBias(tiles, tile_col, tid)
@@ -640,7 +783,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         accum = self.Stage2Epilogue.Apply(accum, bias, route_weights)
         self.Stage2Epilogue.WriteShm(shm, accum, wid, wtid)
         l.barrier()
-        if self.kDecodeReturns:
+        if self.kLoadedReturns:
             self.Stage2Epilogue.WriteBackLoaded(
                 context, shm, tile_col, wid, wtid, metadata
             )
@@ -707,7 +850,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         context1 = Context(workspace, pool_base + kBlockRows, work.work_m - kBlockRows)
         route_weights0 = self.Stage2Epilogue.LoadRouteWeights(context0, wtid)
         route_weights1 = self.Stage2Epilogue.LoadRouteWeights(context1, wtid)
-        if self.kDecodeReturns:
+        if self.kLoadedReturns:
             # Both blocks' rows' destinations, loaded before the K loop.
             metadata0 = self.Stage2Epilogue.LoadRowMetadata(context0, wid, wtid)
             metadata1 = self.Stage2Epilogue.LoadRowMetadata(context1, wid, wtid)
@@ -769,7 +912,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         accum0 = self.Stage2Epilogue.Apply(accum0, bias, route_weights0)
         self.Stage2Epilogue.WriteShm(shm, accum0, wid, wtid)
         l.barrier()
-        if self.kDecodeReturns:
+        if self.kLoadedReturns:
             self.Stage2Epilogue.WriteBackLoaded(
                 context0, shm, tile_col, wid, wtid, metadata0
             )
@@ -779,7 +922,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         accum1 = self.Stage2Epilogue.Apply(accum1, bias, route_weights1)
         self.Stage2Epilogue.WriteShm(shm, accum1, wid, wtid)
         l.barrier()
-        if self.kDecodeReturns:
+        if self.kLoadedReturns:
             self.Stage2Epilogue.WriteBackLoaded(
                 context1, shm, tile_col, wid, wtid, metadata1
             )
@@ -997,6 +1140,186 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                             wid,
                             wtid,
                         )
+                    if self.kEarlyStage2:
+                        # One CTA in K of each claim shard (sm_id // 8, its
+                        # index in the shard; the hardware places CTA w on
+                        # XCD w % 8) leaves stage one after a ticket claimed
+                        # past P/16 of the rank's stage-1 tickets; the others
+                        # drain their shard's queue. The limit is recomputed
+                        # here, so no register holds it through the tile.
+                        kEarlyK: l.constexpr = self.kEarlyStage2K
+                        kEarlyP: l.constexpr = self.kEarlyStage2P
+                        if ((sm_id // self.kWorkShards) % kEarlyK) == 0:
+                            valid = (
+                                logical_id.to(l.uint32)
+                                < self.Scheduler.Stage1Tickets(scheduler, wtid)
+                                * kEarlyP
+                                // 16
+                            )
+
+    @device_method
+    def ComputeStage2Early(
+        self,
+        workspace,
+        scheduler,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        sm_id,
+        tid,
+        wid,
+        wtid,
+    ):
+        """The early stage two (kEarlyStage2), after this CTA's stage one:
+        while the rank's stage one runs, claim a pair ticket from the shared
+        heads (up to two adjacent 32-row blocks of one expert by two adjacent
+        W2 tiles, pair-major: GetStage2WidePairWork) and run it behind its
+        own blocks' stage-1 tiles: two blocks by RunStage2FusedPair (each
+        wave's W2 loads shared by both blocks' accumulators), an expert's
+        last single block by RunStage2Fused, each half of the CTA the
+        four-wave ticket's waves. A pair ticket keeps as many returned rows in
+        flight a CU (8 waves by 8 rows) as the separate launch's 16 four-wave
+        waves by 8 rows; the tickets left go to the claimed stage-2 launch.
+
+        Every CTA of the launch is resident (each waits in the dispatch for
+        every CTA's count before any computes), every stage-1 ticket is
+        claimed by a CTA still in stage one (each shard keeps CTAs that drain
+        its queue: K >= 2), and a claimed stage-1 ticket waits only for its
+        dispatched rows, so every tile a ticket here waits for finishes.
+        """
+        l.barrier()
+        stage1_tickets = self.Scheduler.Stage1Tickets(scheduler, wtid)
+        valid = l.full((), True, l.int1)
+        while valid:
+            logical_id = self.NextEarlyStage2Work(
+                workspace, shm, sm_id, tid, stage1_tickets
+            )
+            valid, work = self.Scheduler.GetStage2WidePairWork(
+                scheduler, wtid, logical_id
+            )
+            if valid:
+                work = Work(
+                    work.phase,
+                    amdgcn_readfirstlane(work.expert_idx),
+                    amdgcn_readfirstlane(work.pool_block),
+                    amdgcn_readfirstlane(work.pool_row),
+                    amdgcn_readfirstlane(work.work_m),
+                    amdgcn_readfirstlane(work.tile),
+                )
+                if work.work_m > self.kStage2BlockRows:
+                    self.RunStage2FusedPair(
+                        workspace,
+                        shm,
+                        w2,
+                        scales_w2,
+                        w2_bias,
+                        work,
+                        tid,
+                        wid,
+                        wtid,
+                    )
+                else:
+                    self.RunStage2Fused(
+                        workspace,
+                        shm,
+                        w2,
+                        scales_w2,
+                        w2_bias,
+                        work,
+                        tid,
+                        wid,
+                        wtid,
+                    )
+
+    @device_method
+    def ComputeStage2Claimed(
+        self,
+        workspace,
+        scheduler,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        sm_id,
+        tid,
+        wid,
+        wtid,
+    ):
+        """The stage-2 launch after an early stage two (kStage2Claimed):
+        claim the tickets the stage-1 launch left from the same heads, one
+        32-row block by one W2 tile at a time, and run each as a four-wave
+        ticket (RunStage2), at this launch's own tile and occupancy.
+
+        Claim ``c`` of shard ``y`` is ticket ``c % 4`` of pair ticket
+        ``y + 8 * (c // 4)`` (GetStage2WidePairWork): its block ``c % 4 // 2``
+        of the pair, W2 tile ``c % 2`` of the pair's two; the second block
+        of an expert's last single block is no ticket (claimed and skipped).
+        """
+        lane = l.arange(
+            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+        ).to(l.uint32)
+        metadata_shm = shm + self.kClaimMetadataWord
+        for i in l.static_range(self.Scheduler.kNumExpertsPerLane):
+            tokens, block_base = scheduler.expert_metadata_[i]
+            # Every wave stores the same words.
+            lds_store(metadata_shm + (2 * i) * 64 + lane, tokens)
+            lds_store(metadata_shm + (2 * i + 1) * 64 + lane, block_base)
+        l.barrier()
+        valid = l.full((), True, l.int1)
+        while valid:
+            # Wave-uniform (one LDS word), in scalar registers.
+            claim = amdgcn_readfirstlane(
+                self.NextDynamicWork(workspace, shm, sm_id, tid, 0, 1)
+            )
+            shard = claim % self.kWorkShards
+            local = claim // self.kWorkShards
+            sub = local % self.kEarlyStage2PairTickets
+            # The expert metadata from LDS each claim: held in registers
+            # through the loop (with the pair prefix the mapping derives from
+            # it) it would push the four-wave ticket past its 128 a lane.
+            claim_lane = l.inline_asm_elementwise(
+                "", "=v,0", [lane], l.uint32, is_pure=False, pack=1
+            )
+            metadata = ()
+            for i in l.static_range(self.Scheduler.kNumExpertsPerLane):
+                metadata += (
+                    (
+                        lds_load(metadata_shm + (2 * i) * 64 + claim_lane),
+                        lds_load(metadata_shm + (2 * i + 1) * 64 + claim_lane),
+                    ),
+                )
+            valid, work = self.Scheduler.GetStage2WidePairWorkAt(
+                SchedulerState(scheduler.workspace_, metadata),
+                claim_lane,
+                shard + (local // self.kEarlyStage2PairTickets) * self.kWorkShards,
+            )
+            # An invalid pair is EmptyWork's (0 rows): no ticket either.
+            half = sub // 2
+            work_m = amdgcn_readfirstlane(work.work_m)
+            if work_m > half * self.kStage2BlockRows:
+                pool_block = amdgcn_readfirstlane(work.pool_block) + half
+                self.RunStage2(
+                    workspace,
+                    shm,
+                    w2,
+                    scales_w2,
+                    w2_bias,
+                    Work(
+                        work.phase,
+                        amdgcn_readfirstlane(work.expert_idx),
+                        pool_block,
+                        pool_block * self.kStage2BlockRows,
+                        l.minimum(
+                            work_m - half * self.kStage2BlockRows,
+                            self.kStage2BlockRows,
+                        ),
+                        amdgcn_readfirstlane(work.tile) + sub % 2,
+                    ),
+                    tid,
+                    wid,
+                    wtid,
+                )
 
     @device_method
     def ComputeStage2Only(
@@ -1147,6 +1470,71 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         )
 
     @device_method
+    def RunStage1EarlyKernel(
+        self,
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+    ):
+        """RunStage1Kernel, then the early stage two (kEarlyStage2): early
+        CTAs leave stage one past their limit, and every CTA past stage one
+        runs stage-two tickets while the rank's stage one runs."""
+        wid, wtid = tid // 64, tid % 64
+        workspace = self.Workspace.Initialize(base, rank)
+        dispatch = self.TokenDispatch.Construct(
+            num_tokens, workspace, shm, input_tokens, input_topk_ids, input_topk_weights
+        )
+        dispatch, dispatch_epoch = self.TokenDispatch.Run(
+            dispatch, sm_id, tid, wid, wtid
+        )
+        self.TokenDispatch.WaitForLocalPlan(dispatch, dispatch_epoch, tid)
+        scheduler = self.Scheduler.Construct(workspace)
+        scheduler = self.Scheduler.FetchRecvSumPerExpert(scheduler, wtid)
+        self.ComputeStage1Only(
+            workspace,
+            scheduler,
+            shm,
+            dispatch,
+            dispatch_epoch,
+            w13,
+            scales_w13,
+            w13_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+        # The expert counts again (final since the dispatch), so stage one's
+        # loop keeps no register for what only stage two reads.
+        scheduler = self.Scheduler.FetchRecvSumPerExpert(
+            self.Scheduler.Construct(workspace), wtid
+        )
+        self.ComputeStage2Early(
+            workspace,
+            scheduler,
+            shm,
+            w2,
+            scales_w2,
+            w2_bias,
+            sm_id,
+            tid,
+            wid,
+            wtid,
+        )
+
+    @device_method
     def RunStage12CombineKernel(
         self,
         w13,
@@ -1251,18 +1639,43 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         workspace = self.Workspace.Initialize(base, rank)
         scheduler = self.Scheduler.Construct(workspace)
         scheduler = self.Scheduler.FetchRecvSumPerExpert(scheduler, wtid)
-        self.ComputeStage2Only(
-            workspace,
-            scheduler,
-            shm,
-            w2,
-            scales_w2,
-            w2_bias,
-            sm_id,
-            tid,
-            wid,
-            wtid,
-        )
+        if self.kStage2Claimed:
+            # The early stage two's done count back to 0 for the next
+            # stage-1 launch (nothing reads it in this launch).
+            store_words(
+                workspace.local_,
+                0,
+                self.EarlyStage2DoneOffset(),
+                0,
+                1,
+                BufferResource.kSC1Bit,
+                is_first_thread(tid) & (sm_id == 0),
+            )
+            self.ComputeStage2Claimed(
+                workspace,
+                scheduler,
+                shm,
+                w2,
+                scales_w2,
+                w2_bias,
+                sm_id,
+                tid,
+                wid,
+                wtid,
+            )
+        else:
+            self.ComputeStage2Only(
+                workspace,
+                scheduler,
+                shm,
+                w2,
+                scales_w2,
+                w2_bias,
+                sm_id,
+                tid,
+                wid,
+                wtid,
+            )
 
 
 class MegaMoECombineKernel(DeviceTemplate):
@@ -1409,6 +1822,44 @@ def _stage12(
     tid,
 ):
     Kernel.RunStage12Kernel(
+        w13,
+        scales_w13,
+        num_tokens,
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        sm_id,
+        tid,
+    )
+
+
+@g.jit
+def _stage1_early(
+    Kernel: l.constexpr,
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    shm,
+    sm_id,
+    tid,
+):
+    Kernel.RunStage1EarlyKernel(
         w13,
         scales_w13,
         num_tokens,
@@ -1592,6 +2043,62 @@ def MegaMoEStage12(
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
     _stage12(
+        Kernel,
+        w13,
+        scales_w13,
+        _live_rows(num_tokens, live_rows),
+        w13_bias,
+        w2,
+        scales_w2,
+        w2_bias,
+        base,
+        rank,
+        input_tokens,
+        input_topk_ids,
+        input_topk_weights,
+        shm,
+        l.program_id(0).to(l.uint32),
+        tid,
+    )
+    storage._keep_alive()
+
+
+@g.jit
+def MegaMoEStage1Early(
+    w13,
+    scales_w13,
+    num_tokens,
+    w13_bias,
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    input_tokens,
+    input_topk_ids,
+    input_topk_weights,
+    live_rows,
+    Kernel: l.constexpr,
+):
+    """MegaMoEStage1 with the early stage two (opt-in, Kernel built with
+    kEarlyStage2; P6f-4, PETIT_PROMPT_EARLY_STAGE2_REGIONS): dispatch, W13
+    and activation, with stage-two tickets of the blocks whose stage-1 tiles
+    finished run by CTAs past stage one while the rank's stage one runs.
+
+    Arguments are MegaMoEStage12's; launch Kernel.kNumSMs CTAs on every rank,
+    then MegaMoEStage2 with the stage-2 Kernel built kStage2Claimed (it runs
+    the tickets this launch left), then MegaMoECombine.
+    """
+    tid = l.arange(
+        0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Kernel.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    _stage1_early(
         Kernel,
         w13,
         scales_w13,

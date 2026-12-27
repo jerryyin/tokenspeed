@@ -500,6 +500,11 @@ class MegaMoeConfig:
         # their own.
         if ops.mega_moe_prompt_stage1_m128(solution_id, num_tokens):
             tile += "/m128"
+        # The prompt rows' early stage two (its table): a stage-1 kernel that
+        # runs stage-two tickets and a stage-2 kernel that claims the rest,
+        # of their own.
+        if ops.mega_moe_prompt_early_stage2(solution_id, num_tokens):
+            tile += "/es2"
         # 8-bit route returns (their table): a stage-1 kernel that flags its
         # rows and a combine of 8-bit rows of their own (only in a capable
         # round: a call they select makes its round capable).

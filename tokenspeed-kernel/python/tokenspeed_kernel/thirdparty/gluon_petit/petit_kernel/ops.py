@@ -10,6 +10,9 @@ from lib.moe.rocm.mega_moe import (
     MegaMoEPipelinedDispatch as mega_moe_pipelined_dispatch,
 )
 from lib.moe.rocm.mega_moe import MegaMoEPromptCombine as mega_moe_prompt_combine
+from lib.moe.rocm.mega_moe import (
+    MegaMoEPromptEarlyStage2 as mega_moe_prompt_early_stage2,
+)
 from lib.moe.rocm.mega_moe import MegaMoEPromptRouteI8 as mega_moe_prompt_route_i8
 from lib.moe.rocm.mega_moe import MegaMoEPromptStage1M128 as mega_moe_prompt_stage1_m128
 from lib.moe.rocm.mega_moe import MegaMoEPromptStage2 as mega_moe_prompt_stage2

@@ -4350,3 +4350,330 @@ def test_distributed_petit_prompt_stage1_m128_bit_exact(profile_name):
             module.kPromptRouteI8Forced,
             module.kPromptStage1M128Forced,
         ) = initial
+
+
+_EARLY_STAGE2_SETS = ((2, 7), (8, 4), (2, 16))
+
+
+def _early_stage2_switches(module):
+    return (
+        module.kDecodeModesForced,
+        module.kPromptLogicalWidthForced,
+        module.kPromptStage2Forced,
+        module.kPromptRouteI8Forced,
+        module.kPromptStage1M128Forced,
+        module.kPromptCombineForced,
+        module.kPromptEarlyStage2Forced,
+        module.kPromptEarlyStage2Set,
+    )
+
+
+def _set_early_stage2_switches(module, values):
+    (
+        module.kDecodeModesForced,
+        module.kPromptLogicalWidthForced,
+        module.kPromptStage2Forced,
+        module.kPromptRouteI8Forced,
+        module.kPromptStage1M128Forced,
+        module.kPromptCombineForced,
+        module.kPromptEarlyStage2Forced,
+        module.kPromptEarlyStage2Set,
+    ) = values
+
+
+def _wait_or_hang(event, seconds: float, what: str) -> None:
+    """Poll ``event`` until it completes, failing as a hang after ``seconds``
+    (a launch whose CTAs wait on work no CTA will do never completes)."""
+    deadline = time.monotonic() + seconds
+    while not event.query():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{what}: not complete after {seconds} s (hang)")
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_r32"))
+def test_distributed_petit_prompt_early_stage2_bit_exact(profile_name):
+    """The prompt rows' early stage two changes no output bit.
+
+    Calls of more than 1,024 rows a rank, which the decode modes leave to
+    main's kernels, running stage-two tickets inside the stage-1 launch
+    (MegaMoEStage1Early: early CTAs past P/16 of the stage-1 tickets, every
+    CTA past its stage one while the rank's stage one runs) and the rest in
+    the claimed stage-2 launch (PETIT_PROMPT_EARLY_STAGE2_REGIONS, forced on
+    here, with three early sets: the reference's (2, 7), a small set (8, 4)
+    and the tail only (2, 16)), must equal main's three launches bit for
+    bit, reduced and as routes, with dense random weights and with the
+    sparse weights of the exact reference, which both must also pass (with
+    BF16 returns); with P6s2's stage two, P6r's 8-bit returns, P6f-1's
+    combine and P6f-3's 128-row stage-1 tile off and on (each the same in
+    both runs); ranks of one call may differ in rows (a rank at 1,024 rows or
+    fewer takes the decode modes at EP8, an empty rank none). The 16,384-row
+    case gives every CTA many stage-two tickets inside the stage-1 launch.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    capacity = _capacity(profile, ws)
+    initial = _early_stage2_switches(module)
+
+    def all_ranks(check):
+        error = None
+        try:
+            check()
+        except AssertionError as exc:
+            error = exc
+        flag = torch.tensor([int(error is not None)], device=device)
+        dist.all_reduce(flag)
+        if error is not None:
+            raise error
+        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+    try:
+        module.kDecodeModesForced = None
+        module.kPromptLogicalWidthForced = False
+        cases = [
+            ("prompt-1025", [1025] * ws),
+            ("prompt-4096", [4096] * ws),
+            ("prompt-16384", [16384] * ws),
+            ("mixed", [4096, 1025, 0, 1164, 466, 2048, 1, 3000][:ws]),
+        ]
+        # (P6s2, P6r, P6f-3, P6f-1)
+        settings = (
+            (False, False, False, False),
+            (True, True, False, True),
+            (True, True, True, True),
+            (False, False, True, False),
+        )
+        for case, counts in cases:
+            count = counts[rank]
+            assert max(counts) <= capacity, (case, capacity)
+            values = torch.arange(count * profile.hidden, device=device)
+            x = (
+                ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+                .reshape(count, profile.hidden)
+                .to(torch.bfloat16)
+            )
+            if count >= 3:
+                x[0] = 0
+                x[1, 96:128] = 0
+                x[2] = (x[2].float() * 2.0**-100).to(torch.bfloat16)
+            ids, weights = _routing(count, rank, profile, ws, device)
+            for kind, layer in layers.items():
+                if case == "prompt-16384" and kind == "sparse":
+                    continue
+                for stage2, route_i8, m128, combine in settings:
+                    module.kPromptStage2Forced = stage2
+                    module.kPromptRouteI8Forced = route_i8
+                    module.kPromptStage1M128Forced = m128
+                    module.kPromptCombineForced = combine
+                    outputs = {}
+                    runs = [("main", False, None)] + [
+                        (f"es2-{k}-{p}", True, (k, p)) for k, p in _EARLY_STAGE2_SETS
+                    ]
+                    for name, forced, early_set in runs:
+                        module.kPromptEarlyStage2Forced = forced
+                        if early_set is not None:
+                            module.kPromptEarlyStage2Set = early_set
+                        if count > 1024:
+                            workspace = petit._get_workspace(
+                                device, layer._moe_backend_state.profile
+                            )
+                            solution = workspace.config._solution_id_for_tokens(count)
+                            assert not module.MegaMoEDecodeModes(solution, count)
+                            assert (
+                                module.MegaMoEPromptEarlyStage2(solution, count)
+                                is forced
+                            )
+                            assert module.MegaMoEPromptStage2(solution, count) is stage2
+                            assert (
+                                module.MegaMoEPromptRouteI8(solution, count) is route_i8
+                            )
+                            assert (
+                                module.MegaMoEPromptStage1M128(solution, count) is m128
+                            )
+                            assert (
+                                module.MegaMoEPromptCombine(solution, count) is combine
+                            )
+
+                        def call(do_finalize=True):
+                            out = kernel_moe_apply(
+                                plan,
+                                x,
+                                layer,
+                                x.new_empty((count, 0)),
+                                topk_weights=weights,
+                                topk_ids=ids,
+                                num_tokens_global=sum(counts),
+                                max_num_tokens_per_gpu=max(counts),
+                                do_finalize=do_finalize,
+                                low_latency=None,
+                                overlap_fn=None,
+                                shared_input=None,
+                                shared_weight=None,
+                                shared_out=None,
+                                routing_staged=False,
+                            )
+                            return out if do_finalize else out[0]
+
+                        outputs[name] = {
+                            "eager": call().clone(),
+                            "routes": call(False).clone(),
+                        }
+                        done = torch.cuda.Event()
+                        done.record()
+                        _wait_or_hang(done, 300.0, f"{case} {kind} {name}")
+                        dist.barrier()
+                    base = outputs["main"]
+                    tag = (
+                        f"{case} {kind} ps2={stage2} r8={route_i8} m128={m128} "
+                        f"pc={combine}"
+                    )
+
+                    def check():
+                        for name, output in outputs.items():
+                            for key, value in output.items():
+                                torch.testing.assert_close(
+                                    value,
+                                    base[key],
+                                    atol=0,
+                                    rtol=0,
+                                    msg=f"{tag} {name} {key}",
+                                )
+                        assert torch.isfinite(base["eager"]).all()
+                        if kind == "sparse" and count and not route_i8:
+                            expected = _reference(x, ids, weights, profile)
+                            for name in outputs:
+                                torch.testing.assert_close(
+                                    outputs[name]["eager"],
+                                    expected,
+                                    atol=2e-6,
+                                    rtol=8e-3,
+                                )
+
+                    all_ranks(check)
+                    dist.barrier()
+    finally:
+        _set_early_stage2_switches(module, initial)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_r32"))
+def test_distributed_petit_prompt_early_stage2_many_launches(profile_name):
+    """The early stage two neither hangs nor drifts over many launches.
+
+    Its waits all sit inside the stage-1 launch (stage-two tickets behind
+    their blocks' stage-1 tiles, early CTAs leaving stage one, the done count
+    the claimed stage-2 launch resets), so a missed reset or a stranded
+    ticket would show as a launch that never completes or a later call that
+    differs. Here, with the reference's early set and P6s2, P6r, P6f-1 and
+    P6f-3 on: 64 eager calls back to back with no synchronization between
+    them, then a CUDA graph of 8 calls captured and replayed 32 times; every
+    stream point must complete within its limit (else: a hang), and every
+    output equal the main path's eager output bit for bit.
+    """
+    profile = _PROFILES[profile_name]
+    ws = _WORLD_SIZE
+    if ws not in profile.world_sizes:
+        pytest.skip(f"{profile_name} is not registered for EP{ws}")
+    module = _petit_launch_module()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    plan = _make_plan(profile, ws)
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    _dense_weights(layer, rank)
+    kernel_moe_process_weights(plan, layer)
+    initial = _early_stage2_switches(module)
+    counts = [4096, 1025, 0, 1164, 466, 2048, 1, 3000][:ws]
+    count = counts[rank]
+    values = torch.arange(count * profile.hidden, device=device)
+    x = (
+        ((((values * 13 + rank * 7) % 127) - 63).float() * 4.0)
+        .reshape(count, profile.hidden)
+        .to(torch.bfloat16)
+    )
+    ids, weights = _routing(count, rank, profile, ws, device)
+
+    def call():
+        return kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((count, 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=True,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            routing_staged=False,
+        )
+
+    try:
+        module.kDecodeModesForced = None
+        module.kPromptLogicalWidthForced = False
+        module.kPromptStage2Forced = True
+        module.kPromptRouteI8Forced = True
+        module.kPromptStage1M128Forced = True
+        module.kPromptCombineForced = True
+        module.kPromptEarlyStage2Forced = False
+        expected = call().clone()
+        torch.cuda.synchronize()
+        dist.barrier()
+        module.kPromptEarlyStage2Forced = True
+        module.kPromptEarlyStage2Set = module.kPromptEarlyStage2DefaultSet
+        eager = [call() for _ in range(64)]
+        done = torch.cuda.Event()
+        done.record()
+        _wait_or_hang(done, 600.0, "64 eager calls")
+        dist.barrier()
+        for i, out in enumerate(eager):
+            torch.testing.assert_close(out, expected, atol=0, rtol=0, msg=f"eager {i}")
+        del eager
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = [call() for _ in range(8)]
+        for replay in range(32):
+            graph.replay()
+            done = torch.cuda.Event()
+            done.record()
+            _wait_or_hang(done, 120.0, f"graph replay {replay}")
+            for i, out in enumerate(captured):
+                torch.testing.assert_close(
+                    out, expected, atol=0, rtol=0, msg=f"replay {replay} call {i}"
+                )
+        dist.barrier()
+    finally:
+        _set_early_stage2_switches(module, initial)
