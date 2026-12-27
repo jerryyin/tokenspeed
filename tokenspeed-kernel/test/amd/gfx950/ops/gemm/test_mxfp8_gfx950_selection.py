@@ -39,6 +39,14 @@ dep8_regions = importlib.import_module(
 )
 
 
+@pytest.fixture(autouse=True)
+def decode_ext_unset(monkeypatch):
+    """The selections pinned here are the served ones: the DEP8 decode-kernel
+    extension's switch (TOKENSPEED_DSV41_MXFP8_DECODE_EXT) as unset, whatever
+    this process's environment holds; its own tests set it."""
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", None)
+
+
 @pytest.fixture
 def forced(monkeypatch):
     """Set the DEP8 tables' forcing switch as TOKENSPEED_DSV41_MXFP8_DEP8 does
@@ -581,3 +589,95 @@ def test_unset_switch_serves_the_screened_selection_at_the_served_rows(
             served = _launch_options(monkeypatch, m, n, k)
             forced(None)
             assert _launch_options(monkeypatch, m, n, k) == served, (n, k, m)
+
+
+# D2x (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the DEP8 decode-kernel
+# extension (dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS and
+# DEP8_EXT_DECODE_CONFIGS) and its switch TOKENSPEED_DSV41_MXFP8_DECODE_EXT.
+_EXT_WQ_A = (64, 64, 256, 1, 4, 4, 1, 8)
+_EXT_IDX = (64, 128, 256, 1, 4, 3, 1, 8)
+_IDX_CANONICAL_768 = (128, 64, 256, 4, 1, 3, 1, 8)
+_EXT_ROWS = {
+    (1792, 5120): range(513, 769),
+    (4096, 1280): range(513, 769),
+    (5120, 8192): range(257, 513),
+}
+
+
+def _ext_view(m, n, k):
+    supported = decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
+    return (
+        _selection(m, n, k),
+        decode._choose_preshuffled_config(m, n, k),
+        supported,
+        (
+            decode.gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=False, preshuffled=True
+            )
+            if supported
+            else None
+        ),
+    )
+
+
+@pytest.mark.parametrize("dep8", [None, True, False])
+@pytest.mark.parametrize("ext", [None, False])
+def test_dsv41_dep8_decode_ext_off_leaves_every_selection(
+    monkeypatch, forced, dep8, ext
+):
+    """TOKENSPEED_DSV41_MXFP8_DECODE_EXT unset (no region rows) or "0": at
+    1-1,099 rows of every DEP8 shape the kernel, the row-major and the
+    preshuffled configs and the split-K counters are those of the tree
+    without the extension, under each DEP8 switch value."""
+    forced(dep8)
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", ext)
+    rows = range(1, 1100)
+    shapes = list(_DSV41_DEP8.values())
+    with_entries = {(m, s): _ext_view(m, *s) for s in shapes for m in rows}
+    monkeypatch.setattr(dep8_regions, "DEP8_PRESHUFFLED_DECODE_CONFIGS", {})
+    monkeypatch.setattr(dep8_regions, "DEP8_EXT_DECODE_CONFIGS", {})
+    without = {(m, s): _ext_view(m, *s) for s in shapes for m in rows}
+    assert with_entries == without
+
+
+@pytest.mark.parametrize("dep8", [None, True, False])
+def test_dsv41_dep8_decode_ext_forced_runs_at_its_rows(monkeypatch, forced, dep8):
+    """ "1": wq_a_wkv and idx_wq_b take the decode kernel at 513-768 rows, on
+    the preshuffled weight with the 512 buckets' tiles (no split, so no
+    counters) and on the row-major weight with the DEP8 768 bucket or the
+    fallback; wo_b takes the decode kernel at 257-512 rows with the DEP8 768
+    bucket's tile; every other row and shape selects as with the switch
+    unset."""
+    forced(dep8)
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", None)
+    probe = (1, 256, 257, 300, 426, 512, 513, 600, 768, 769, 800, 1024)
+    unset = {(m, s): _ext_view(m, *s) for s in _DSV41_DEP8.values() for m in probe}
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", True)
+    for (m, shape), view in unset.items():
+        if m in _EXT_ROWS.get(shape, ()):
+            continue
+        assert _ext_view(m, *shape) == view, (m, shape)
+    for m in range(513, 769):
+        assert _selection(m, 1792, 5120) == ("decode", _DECODE_2X2_128X64)
+        assert decode._choose_preshuffled_config(m, 1792, 5120) == _EXT_WQ_A
+        assert _selection(m, 4096, 1280) == ("decode", _IDX_CANONICAL_768)
+        assert decode._choose_preshuffled_config(m, 4096, 1280) == _EXT_IDX
+        for shape in ((1792, 5120), (4096, 1280)):
+            assert (
+                decode.gluon_mm_mxfp8_decode_num_counters_gfx950(
+                    m, *shape, fp32_scales=False, preshuffled=True
+                )
+                == 0
+            )
+    for m in range(257, 513):
+        assert _selection(m, 5120, 8192) == ("decode", _WO_B_DECODE_768)
+        assert decode._choose_preshuffled_config(m, 5120, 8192) is None
+    # The served preparation already keeps both preshuffled copies (main's
+    # #4688 table), and makes none for wo_b.
+    for shape in ((1792, 5120), (4096, 1280)):
+        assert shape in decode._PRESHUFFLED_DECODE_CONFIGS
+        assert decode.supports_preshuffled_mxfp8_decode_gfx950(*shape)
+        assert dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS[shape][768] == (
+            decode._PRESHUFFLED_DECODE_CONFIGS[shape][512]
+        )
+    assert not decode.supports_preshuffled_mxfp8_decode_gfx950(5120, 8192)

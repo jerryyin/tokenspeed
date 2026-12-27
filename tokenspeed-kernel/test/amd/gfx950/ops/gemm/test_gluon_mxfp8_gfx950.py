@@ -611,3 +611,68 @@ def test_mxfp8_launch_metadata_reports_flops_and_tensor_bytes(
         "flops8": 2 * m * n * k,
         "bytes": expected_bytes,
     }
+
+
+# P2n (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the non-temporal output
+# stores (TOKENSPEED_DSV41_MXFP8_NT_STORE) write the same BF16 values to the
+# same addresses: bitwise the cached stores, on the 256x256 tile with and
+# without the DEP8 launch options and on the smaller tiles, masked edges
+# included; split-K launches keep the cached store (no NT_STORE_ALLOWED).
+@pytest.mark.parametrize(
+    "m,n,k,block_m,block_n,splits",
+    [
+        # DeepSeek V4.1 DEP8 prompt rows: wo_b, wq_b, shared gate_up, wq_a_wkv.
+        (32768, 5120, 8192, 256, 256, 1),
+        (32768, 32768, 1280, 256, 256, 1),
+        (22408, 4608, 5120, 256, 256, 1),
+        (8192, 1792, 5120, 256, 256, 1),
+        # The 128x256 and 128x128 tiles a prompt-row table entry could name.
+        (8192, 5120, 8192, 128, 256, 1),
+        (8192, 32768, 1280, 128, 128, 1),
+        # Ragged and masked edges, and a split-K launch (cached partials).
+        (1531, 1296, 2304, 256, 256, 1),
+        (37, 208, 1280, 256, 256, 1),
+        (2048, 5120, 8192, 256, 256, 2),
+    ],
+)
+@pytest.mark.parametrize("launch_options", [True, False])
+def test_mxfp8_gemm_nt_store_is_bitwise_the_cached_store(
+    monkeypatch, m, n, k, block_m, block_n, splits, launch_options
+) -> None:
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
+    monkeypatch.setitem(
+        mxfp8_mm._NATIVE_TUNED_CONFIGS,
+        (n, k),
+        ((m, m, mxfp8_mm._NativeLaunchConfig(block_m, block_n, splits)),),
+    )
+    if not launch_options:
+        monkeypatch.setattr(
+            mxfp8_mm, "_large_tile_launch_options", _WARP_GRID_STORE_AND_POINTER_WALK
+        )
+    seen = []
+    launch = mxfp8_mm._launch_pipeline_fp32_or_native
+
+    def spy(*args, **kwargs):
+        seen.append(dict(kwargs.get("launch_options", {})))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp8_mm, "_launch_pipeline_fp32_or_native", spy)
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    kwargs = dict(alpha=None, block_size=[1, 32], out=None)
+    kwargs["shuffled_B_scales"] = prepare_shuffled_mxfp8_weight_scales(b, b_scales)
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", True)
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", False)
+    expected = launch_gluon_mm_mxfp8_gfx950(
+        a, b, a_scales, b_scales, torch.bfloat16, **kwargs
+    )
+    assert seen[0].get("NT_STORE_ALLOWED", False) is (splits == 1)
+    assert "NT_STORE_ALLOWED" not in seen[1]
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def _WARP_GRID_STORE_AND_POINTER_WALK(m, n, k):
+    return dict(mxfp8_mm._MAIN_LARGE_TILE_OPTIONS)

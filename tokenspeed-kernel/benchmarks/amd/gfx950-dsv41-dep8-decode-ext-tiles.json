@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "suite_id": "amd-gfx950-dsv41-dep8-decode-ext-tiles",
+  "description": "DeepSeek V4.1 Flash DEP8 C=1024, r3-gemm's screen sweep at r2-h6-H's rows, one case a row (served weight preparation, cold cache, validated): the decode-kernel extension's candidates (TOKENSPEED_DSV41_MXFP8_DECODE_EXT; dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS and DEP8_EXT_DECODE_CONFIGS), wq_a_wkv and idx_wq_b at 522-636 rows on main's preshuffled copy and wo_b at 426-510 rows, each the served selection and forced decode configs (decode_config, the extension's entry among them); and the serial prompt projections (wo_b, wq_b, wq_a_wkv) at 32,768 rows, the served selection and forced large tiles (large_tile_config), timed eager.",
+  "environment": {
+    "vendor": "amd",
+    "arch": "9.5"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "cases": [],
+  "case_files": [
+    "gfx950/dsv41_flash/dep8_decode_ext_tiles.json"
+  ]
+}

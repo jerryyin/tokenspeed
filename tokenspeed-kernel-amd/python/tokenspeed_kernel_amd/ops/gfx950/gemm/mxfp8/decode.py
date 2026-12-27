@@ -1907,11 +1907,24 @@ _PRESHUFFLED_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 }
 
 
+def _preshuffled_decode_configs(M: int, N: int, K: int) -> dict[int, _Config]:
+    """The preshuffled-weight configs of an ``[M, K] x [N, K]`` launch:
+    ``_PRESHUFFLED_DECODE_CONFIGS``' and, where ``dep8_regions`` runs its
+    decode-kernel extension at these rows
+    (``TOKENSPEED_DSV41_MXFP8_DECODE_EXT``), its preshuffled entries over
+    them."""
+    table = _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {})
+    dep8 = dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS.get((N, K))
+    if dep8 and dep8_regions.uses_decode_ext(N, K, M):
+        return {**table, **dep8}
+    return table
+
+
 def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
     if not 1 <= M <= MAX_M:
         return None
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
-    table = _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {})
+    table = _preshuffled_decode_configs(M, N, K)
     finer = [rows for rows in table if M <= rows < bucket]
     return table[min(finer)] if finer else table.get(bucket)
 
@@ -1927,11 +1940,18 @@ def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
 def _tuned_decode_configs(M: int, N: int, K: int) -> dict[int, _Config]:
     """The tuned configs by M bucket of an ``[M, K] x [N, K]`` launch:
     ``_DECODE_CONFIGS``' and, where ``dep8_regions`` runs the DEP8 tables at
-    these rows (``TOKENSPEED_DSV41_MXFP8_DEP8``), its buckets over them."""
+    these rows (``TOKENSPEED_DSV41_MXFP8_DEP8``), its buckets over them; where
+    it runs its decode-kernel extension (``TOKENSPEED_DSV41_MXFP8_DECODE_EXT``),
+    that extension's row-major buckets under those."""
     table = _DECODE_CONFIGS.get((N, K), {})
     dep8 = dep8_regions.DEP8_DECODE_CONFIGS.get((N, K))
     if dep8 and dep8_regions.uses_tables(N, K, M):
-        return {**table, **dep8}
+        table = {**table, **dep8}
+    # Where the DEP8 decode-kernel extension runs, its row-major buckets
+    # bring the rows to this kernel (a bucket in force wins).
+    ext = dep8_regions.DEP8_EXT_DECODE_CONFIGS.get((N, K))
+    if ext and dep8_regions.uses_decode_ext(N, K, M):
+        table = {**ext, **table}
     return table
 
 

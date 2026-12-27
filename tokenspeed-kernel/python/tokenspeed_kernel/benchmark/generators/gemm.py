@@ -810,6 +810,31 @@ def _mxfp8_config_alias(
             entries.append(
                 (table, (N, K), {b: c for b, c in dep8_decode.items() if b <= 256})
             )
+    # The DEP8 decode-kernel extension (TOKENSPEED_DSV41_MXFP8_DECODE_EXT):
+    # a forced decode config replaces its entries' bucket too (at 513-768
+    # rows it runs on the preshuffled weight where they run); a forced large
+    # tile removes them, so the selection takes the large tile there.
+    for ext_name in (
+        "DEP8_PRESHUFFLED_DECODE_CONFIGS",
+        "DEP8_EXT_DECODE_CONFIGS",
+    ):
+        ext_table = getattr(dep8_regions, ext_name, None)
+        if ext_table is None or (N, K) not in ext_table:
+            continue
+        if name == "decode_config":
+            bucket = next(bound for bound in decode.DECODE_M_BUCKETS if M <= bound)
+            if bucket in ext_table[(N, K)]:
+                entries.append(
+                    (ext_table, (N, K), {**ext_table[(N, K)], bucket: config})
+                )
+        else:
+            entries.append(
+                (
+                    ext_table,
+                    (N, K),
+                    {b: c for b, c in ext_table[(N, K)].items() if b <= 256},
+                )
+            )
     forced_tables = dep8_regions is not None and name != "decode_config"
     served_forced = dep8_regions.FORCED if forced_tables else None
     if forced_tables:

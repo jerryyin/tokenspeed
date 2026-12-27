@@ -1,0 +1,3060 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m522-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m522-n1792-k5120-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m522-n1792-k5120-mxfp8-d64x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9703
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m522-n1792-k5120-mxfp8-d64x128x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9704
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m522-n1792-k5120-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9705
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m558-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9706
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m558-n1792-k5120-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9707
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m558-n1792-k5120-mxfp8-d64x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9708
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m558-n1792-k5120-mxfp8-d64x128x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9709
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m558-n1792-k5120-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9710
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m594-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9711
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m594-n1792-k5120-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9712
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m594-n1792-k5120-mxfp8-d64x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9713
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m594-n1792-k5120-mxfp8-d64x128x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9714
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m594-n1792-k5120-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9715
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m636-n1792-k5120-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9716
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m636-n1792-k5120-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9717
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m636-n1792-k5120-mxfp8-d64x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9718
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m636-n1792-k5120-mxfp8-d64x128x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9719
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m636-n1792-k5120-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9720
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m522-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9721
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m522-n4096-k1280-mxfp8-d64x128x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9722
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m522-n4096-k1280-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9723
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m522-n4096-k1280-mxfp8-d128x128x256w1x8b2s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              256,
+              1,
+              8,
+              2,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9724
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m522-n4096-k1280-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 522,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9725
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m558-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9726
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m558-n4096-k1280-mxfp8-d64x128x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9727
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m558-n4096-k1280-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9728
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m558-n4096-k1280-mxfp8-d128x128x256w1x8b2s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              256,
+              1,
+              8,
+              2,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9729
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m558-n4096-k1280-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 558,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9730
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m594-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9731
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m594-n4096-k1280-mxfp8-d64x128x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9732
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m594-n4096-k1280-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9733
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m594-n4096-k1280-mxfp8-d128x128x256w1x8b2s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              256,
+              1,
+              8,
+              2,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9734
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m594-n4096-k1280-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 594,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9735
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m636-n4096-k1280-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9736
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m636-n4096-k1280-mxfp8-d64x128x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9737
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m636-n4096-k1280-mxfp8-d64x64x256w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              64,
+              256,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9738
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m636-n4096-k1280-mxfp8-d128x128x256w1x8b2s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              256,
+              1,
+              8,
+              2,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9739
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/idx_wq_b-m636-n4096-k1280-mxfp8-d128x64x256w1x4b3s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 636,
+          "N": 4096,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              256,
+              1,
+              4,
+              3,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9740
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9741
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8-d128x128x128w2x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9742
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8-d128x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9743
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8-d128x128x128w2x4b4s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              2,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9744
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8-d64x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9745
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m426-n5120-k8192-mxfp8-d128x64x128w2x2b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 426,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              128,
+              2,
+              2,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9746
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9747
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8-d128x128x128w2x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9748
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8-d128x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9749
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8-d128x128x128w2x4b4s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              2,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9750
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8-d64x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9751
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m468-n5120-k8192-mxfp8-d128x64x128w2x2b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 468,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              128,
+              2,
+              2,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9752
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9753
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8-d128x128x128w2x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9754
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8-d128x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9755
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8-d128x128x128w2x4b4s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              2,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9756
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8-d64x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9757
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m486-n5120-k8192-mxfp8-d128x64x128w2x2b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 486,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              128,
+              2,
+              2,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9758
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9759
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8-d128x128x128w2x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9760
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8-d128x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9761
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8-d128x128x128w2x4b4s2",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              128,
+              128,
+              2,
+              4,
+              4,
+              2,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9762
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8-d64x128x128w1x4b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              64,
+              128,
+              128,
+              1,
+              4,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9763
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m510-n5120-k8192-mxfp8-d128x64x128w2x2b4s1",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 510,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "decode_config": [
+            [
+              128,
+              64,
+              128,
+              2,
+              2,
+              4,
+              1,
+              8
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9764
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m32768-n5120-k8192-mxfp8-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9765,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m32768-n5120-k8192-mxfp8-t128x256s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9766,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m32768-n5120-k8192-mxfp8-t256x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9767,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wo_b-m32768-n5120-k8192-mxfp8-t128x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 5120,
+          "K": 8192,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9768,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_b-m32768-n32768-k1280-mxfp8-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9769,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_b-m32768-n32768-k1280-mxfp8-t128x256s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9770,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_b-m32768-n32768-k1280-mxfp8-t256x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9771,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_b-m32768-n32768-k1280-mxfp8-t128x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 32768,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9772,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m32768-n1792-k5120-mxfp8-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served"
+        },
+        "cold_cache": true,
+        "seed": 9773,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m32768-n1792-k5120-mxfp8-t128x256s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              256,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9774,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m32768-n1792-k5120-mxfp8-t256x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              256,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9775,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/wq_a_wkv-m32768-n1792-k5120-mxfp8-t128x128s1-eager",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 32768,
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [
+            [
+              1,
+              32
+            ]
+          ],
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1
+          },
+          "weight_preparation": "served",
+          "large_tile_config": [
+            [
+              128,
+              128,
+              1
+            ]
+          ]
+        },
+        "cold_cache": true,
+        "seed": 9776,
+        "timing_mode": "eager"
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}

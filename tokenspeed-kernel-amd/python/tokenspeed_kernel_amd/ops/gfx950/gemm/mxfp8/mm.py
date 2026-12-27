@@ -110,6 +110,19 @@ def _large_tile_launch_options(m: int, n: int, k: int) -> dict[str, bool]:
     return _MAIN_LARGE_TILE_OPTIONS
 
 
+def _nt_store_launch_option(
+    m: int, n: int, k: int, splits: int, fp32_scales: bool
+) -> dict[str, bool]:
+    """Non-temporal output stores (``NT_STORE_ALLOWED``) for a one-split
+    UE8M0 launch where ``dep8_regions`` runs them at these rows
+    (``TOKENSPEED_DSV41_MXFP8_NT_STORE``); else nothing, so every other launch
+    keeps its binary. Split-K partials are read back by the reduce, so they
+    keep the cached store."""
+    if splits == 1 and not fp32_scales and dep8_regions.uses_nt_store(n, k, m):
+        return {"NT_STORE_ALLOWED": True}
+    return {}
+
+
 _SUPPORTED_OUTPUT_DTYPES = {torch.float16, torch.bfloat16}
 
 
@@ -461,6 +474,64 @@ def _store_fp32_quadrant(
 
 
 @gluon.jit
+def _store_quadrants_nt(
+    acc_tl,
+    acc_bl,
+    acc_tr,
+    acc_br,
+    c_tl_base,
+    c_bl_base,
+    c_tr_base,
+    c_br_base,
+    c_offsets,
+    offs_cm,
+    offs_cn,
+    m_rem,
+    n_rem,
+    store_layout: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    MASKED: gl.constexpr,
+):
+    """The UE8M0 tile's four output quadrants as gluon_mm_mxfp8_gfx950 stores
+    them (its layout, offsets and masks), each store non-temporal (".cs": the
+    nt bit), so a large output streams past the caches (P2n,
+    dep8_regions.DEP8_MXFP8_NT_STORE_REGIONS)."""
+    # Each quadrant converted right before its store, as the cached path
+    # does, so no two converted quadrants are live at once.
+    if MASKED:
+        top_mask = offs_cm[:, None] < m_rem
+        bot_mask = offs_cm[:, None] + BLOCK_M // 2 < m_rem
+        left_mask = offs_cn[None, :] < n_rem
+        right_mask = offs_cn[None, :] + BLOCK_N // 2 < n_rem
+        c_tl = gl.convert_layout(acc_tl.to(c_tl_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(
+            c_tl, c_tl_base, c_offsets, mask=top_mask & left_mask, cache=".cs"
+        )
+        c_bl = gl.convert_layout(acc_bl.to(c_bl_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(
+            c_bl, c_bl_base, c_offsets, mask=bot_mask & left_mask, cache=".cs"
+        )
+        c_tr = gl.convert_layout(acc_tr.to(c_tr_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(
+            c_tr, c_tr_base, c_offsets, mask=top_mask & right_mask, cache=".cs"
+        )
+        c_br = gl.convert_layout(acc_br.to(c_br_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(
+            c_br, c_br_base, c_offsets, mask=bot_mask & right_mask, cache=".cs"
+        )
+    else:
+        c_tl = gl.convert_layout(acc_tl.to(c_tl_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(c_tl, c_tl_base, c_offsets, cache=".cs")
+        c_bl = gl.convert_layout(acc_bl.to(c_bl_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(c_bl, c_bl_base, c_offsets, cache=".cs")
+        c_tr = gl.convert_layout(acc_tr.to(c_tr_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(c_tr, c_tr_base, c_offsets, cache=".cs")
+        c_br = gl.convert_layout(acc_br.to(c_br_base.dtype.element_ty), store_layout)
+        cdna4.buffer_store(c_br, c_br_base, c_offsets, cache=".cs")
+
+
+@gluon.jit
 def _scale_tile(
     ring, ring_index, full, tile, layout: gl.constexpr, SCALE_MODE: gl.constexpr
 ):
@@ -570,6 +641,10 @@ def gluon_mm_mxfp8_gfx950(
     # False: the 256x256 tile stores through the [WARPS_M, WARPS_N] layout
     # (QUADRANT_STORE, below).
     QUADRANT_STORE_ALLOWED: gl.constexpr = True,
+    # True: the UE8M0 output stores carry the nt bit (NT_STORE, below; the
+    # launcher passes it only for one-split launches where
+    # dep8_regions.DEP8_MXFP8_NT_STORE_REGIONS runs it).
+    NT_STORE_ALLOWED: gl.constexpr = False,
     # Grouped GEMM (DeepSeek V4.1's wo_a at prompt rows): N is groups of
     # GROUP_N columns and the columns of group g read A and its scales
     # g * stride_ag / stride_asg elements past the bases; 0 is the plain GEMM
@@ -2579,7 +2654,30 @@ def gluon_mm_mxfp8_gfx950(
             acc_tr = acc_tr * sa_top[:, None] * sb_right[None, :]
             acc_br = acc_br * sa_bot[:, None] * sb_right[None, :]
 
-        if SMALL_M or SMALL_N:
+        # Non-temporal output stores (P2n): the same values, layout and
+        # masks, each store with the ".cs" cache modifier.
+        NT_STORE: gl.constexpr = NT_STORE_ALLOWED and not CHANNEL_SCALES
+        if NT_STORE:
+            _store_quadrants_nt(
+                acc_tl,
+                acc_bl,
+                acc_tr,
+                acc_br,
+                c_tl_base,
+                c_bl_base,
+                c_tr_base,
+                c_br_base,
+                c_offsets,
+                offs_cm,
+                offs_cn,
+                m_rem,
+                n_rem,
+                store_layout,
+                BLOCK_M,
+                BLOCK_N,
+                SMALL_M or SMALL_N,
+            )
+        elif SMALL_M or SMALL_N:
             top_mask = offs_cm[:, None] < m_rem
             bot_mask = offs_cm[:, None] + BLOCK_M // 2 < m_rem
             left_mask = offs_cn[None, :] < n_rem
@@ -3156,7 +3254,8 @@ def launch_gluon_mm_mxfp8_gfx950(
         ),
         channel_scales=False,
         shuffled_b_scales=shuffled_b_scales,
-        launch_options=_large_tile_launch_options(m, n, k),
+        launch_options=_large_tile_launch_options(m, n, k)
+        | _nt_store_launch_option(m, n, k, splits, fp32_scales),
     )
     if splits > 1:
         reduce_m, reduce_n = (

@@ -99,9 +99,13 @@ KWIN_EDGES = {
 
 @pytest.fixture(autouse=True)
 def unset(monkeypatch):
-    """The table as it runs with TOKENSPEED_DSV41_MXFP8_DEP8 unset, whatever
-    this process's environment holds (the switch tests set their value)."""
+    """The tables as they run with TOKENSPEED_DSV41_MXFP8_DEP8,
+    TOKENSPEED_DSV41_MXFP8_DECODE_EXT and TOKENSPEED_DSV41_MXFP8_NT_STORE unset,
+    whatever this process's environment holds (the switch tests set their
+    value)."""
     monkeypatch.setattr(dep8_regions, "FORCED", None)
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", None)
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", None)
 
 
 def test_table_key_and_switch():
@@ -259,3 +263,123 @@ def test_cli_lists_the_rows_and_probes(capsys):
     probes = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert len(probes) == len(list(TABLE.boundary_probes()))
     assert {p["impl"] for p in probes} == {MAIN, TABLES, LAUNCH}
+
+
+# D2x and P2n (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the decode kernel's
+# buckets extended (on main's preshuffled weight above 512 rows; wo_b at
+# 257-512) and the large tile's non-temporal output stores, each its own table
+# and switch, with no rows until a single-GPU screen times them faster.
+EXT_TABLE = dep8_regions.DEP8_MXFP8_DECODE_EXT_REGIONS
+NT_TABLE = dep8_regions.DEP8_MXFP8_NT_STORE_REGIONS
+PRESHUFFLED_SHAPES = {(1792, 5120), (4096, 1280)}
+# (N, K) -> the rows the extension's entries cover.
+EXT_ROWS = {(1792, 5120): Span(513, 768), (4096, 1280): Span(513, 768)} | {
+    (5120, 8192): Span(257, 512)
+}
+
+
+def test_new_tables_are_empty_with_their_own_switches():
+    assert EXT_TABLE.rows == () and NT_TABLE.rows == ()
+    assert EXT_TABLE.switch == dep8_regions.DECODE_EXT_SWITCH
+    assert dep8_regions.DECODE_EXT_SWITCH == "TOKENSPEED_DSV41_MXFP8_DECODE_EXT"
+    assert NT_TABLE.switch == dep8_regions.NT_STORE_SWITCH
+    assert dep8_regions.NT_STORE_SWITCH == "TOKENSPEED_DSV41_MXFP8_NT_STORE"
+    assert EXT_TABLE.forced_impl == dep8_regions.DECODE_EXT
+    assert NT_TABLE.forced_impl == dep8_regions.NT_STORE
+    assert len({TABLE.switch, EXT_TABLE.switch, NT_TABLE.switch}) == 3
+    assert len({TABLE.name, EXT_TABLE.name, NT_TABLE.name}) == 3
+
+
+def _k_tiles(k, config):
+    return -(-k // config[2]) // config[6]
+
+
+def test_decode_ext_entries_are_compilable_configs_at_their_rows():
+    """Preshuffled entries only for the shapes main already keeps a
+    preshuffled copy of at DEP8 (wq_a_wkv, idx_wq_b: no new memory), above 512
+    and at most 768 rows, each with a row-major bucket; wo_b's row-major 512
+    bucket. Each config is one the decode kernel compiles (whole K tiles a
+    split, enough tiles for the stages; on the preshuffled weight the split's
+    scales and A's stages inside 160 KiB of LDS)."""
+    pre = dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS
+    ext = dep8_regions.DEP8_EXT_DECODE_CONFIGS
+    assert set(pre) == PRESHUFFLED_SHAPES and set(ext) == set(EXT_ROWS)
+    assert {s: set(b) for s, b in ext.items()} == {
+        (1792, 5120): {768},
+        (4096, 1280): {768},
+        (5120, 8192): {512},
+    }
+    for shape, buckets in pre.items():
+        assert set(buckets) == set(ext[shape]) == {768}
+    for table in (pre, ext):
+        for (n, k), buckets in table.items():
+            for config in buckets.values():
+                bm, bn, bk, wm, wn, stages, split, xcds = config
+                assert len(config) == 8 and bk % 128 == 0 and xcds == 8
+                assert -(-k // bk) % split == 0
+                assert _k_tiles(k, config) >= stages - 1
+    for (n, k), buckets in pre.items():
+        for config in buckets.values():
+            bm, bn, bk, wm, wn, stages, split, _ = config
+            scale_slots = 1 << (_k_tiles(k, config) - 1).bit_length()
+            lds = stages * bm * bk + scale_slots * (bm + bn) * (bk // 32)
+            assert lds <= 160 * 1024, ((n, k), config, lds)
+    # wo_b's 512 bucket is the DEP8 768 bucket's tile.
+    assert ext[(5120, 8192)][512] == dep8_regions.DEP8_DECODE_CONFIGS[(5120, 8192)][768]
+
+
+@pytest.mark.parametrize(
+    "environ,forced",
+    [({}, None), ({dep8_regions.DECODE_EXT_SWITCH: "1"}, True)]
+    + [({dep8_regions.DECODE_EXT_SWITCH: "0"}, False)],
+)
+def test_decode_ext_switch_values(monkeypatch, environ, forced):
+    """Unset: the regions (no rows: the served path everywhere); "1":
+    DECODE_EXT wherever an entry covers the rows (wq_a_wkv's and idx_wq_b's
+    513-768, wo_b's 257-512), the served path elsewhere; "0": the served
+    path. The DEP8 tables do not move."""
+    assert EXT_TABLE.forced(environ) is forced
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", forced)
+    rows_probed = (1, 256, 257, 426, 512, 513, 558, 636, 768, 769, 1024, 32768)
+    for shape in list(MAIN_SPANS) + [(1152, 5120)]:
+        for rows in rows_probed:
+            impl = dep8_regions.resolve_decode_ext(*shape, rows)
+            on = forced is True and shape in EXT_ROWS and rows in EXT_ROWS[shape]
+            assert impl == (dep8_regions.DECODE_EXT if on else MAIN), (shape, rows)
+            assert dep8_regions.uses_decode_ext(*shape, rows) is on
+            assert dep8_regions.resolve(*shape, rows) == TABLE.lookup(
+                dep8_regions.key(*shape, rows)
+            )
+
+
+@pytest.mark.parametrize(
+    "environ,forced",
+    [({}, None), ({dep8_regions.NT_STORE_SWITCH: "1"}, True)]
+    + [({dep8_regions.NT_STORE_SWITCH: "0"}, False)],
+)
+def test_nt_store_switch_values(monkeypatch, environ, forced):
+    """Unset: no row, cached stores everywhere; "1": non-temporal stores at
+    every shape and row; "0": cached stores. The DEP8 tables do not move."""
+    assert NT_TABLE.forced(environ) is forced
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", forced)
+    for shape in list(MAIN_SPANS) + [(1152, 5120)]:
+        for rows in (1, 300, 600, 1025, 8192, 32768):
+            assert dep8_regions.uses_nt_store(*shape, rows) is (forced is True)
+            assert dep8_regions.resolve(*shape, rows) == TABLE.lookup(
+                dep8_regions.key(*shape, rows)
+            )
+
+
+@pytest.mark.parametrize("switch", ["DECODE_EXT_SWITCH", "NT_STORE_SWITCH"])
+@pytest.mark.parametrize("value", ["2", "on", " 1"])
+def test_new_switches_refuse_other_values(switch, value):
+    name = getattr(dep8_regions, switch)
+    with pytest.raises(ValueError, match=name):
+        read_force_switch(name, {name: value})
+
+
+def test_new_tables_cli_lists_no_rows(capsys):
+    name = "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions"
+    for table in ("DEP8_MXFP8_DECODE_EXT_REGIONS", "DEP8_MXFP8_NT_STORE_REGIONS"):
+        assert _main([f"{name}:{table}"]) == 0
+        assert capsys.readouterr().out.strip() == ""

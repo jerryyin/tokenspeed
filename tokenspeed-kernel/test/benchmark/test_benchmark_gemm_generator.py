@@ -1434,6 +1434,61 @@ def test_mxfp8_forced_configs_install_and_restore_the_served_tables(mi350_platfo
     assert mxfp8_mm._NATIVE_TUNED_CONFIGS.get(shape) == served_native
 
 
+@requires(
+    "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions",
+    "DEP8_PRESHUFFLED_DECODE_CONFIGS",
+)
+def test_mxfp8_forced_configs_take_the_dep8_decode_ext_entries(
+    mi350_platform, monkeypatch
+):
+    """D2x (r3-gemm): with TOKENSPEED_DSV41_MXFP8_DECODE_EXT forced, a forced
+    decode config replaces the extension's entries of its bucket too (so at
+    513-768 rows it runs on the preshuffled weight); a forced large tile
+    removes them, so the large tile takes the rows; both restore the served
+    tables."""
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, dep8_regions
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm as mxfp8_mm
+
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", True)
+    shape = (4096, 1280)
+    served = {
+        name: dict(getattr(dep8_regions, name)[shape])
+        for name in (
+            "DEP8_PRESHUFFLED_DECODE_CONFIGS",
+            "DEP8_EXT_DECODE_CONFIGS",
+        )
+    }
+    assert decode._choose_preshuffled_config(600, *shape) == (
+        served["DEP8_PRESHUFFLED_DECODE_CONFIGS"][768]
+    )
+    config = (128, 128, 256, 1, 8, 2, 1, 8)
+    with gemm_generator._mxfp8_config_alias(*shape, 600, ("decode_config", config)):
+        assert decode._choose_preshuffled_config(600, *shape) == config
+        assert decode._choose_config(600, *shape, False) == config
+        assert decode.supports_gluon_mm_mxfp8_decode_gfx950(600, *shape)
+    with gemm_generator._mxfp8_config_alias(
+        *shape, 600, ("large_tile_config", (128, 128, 1))
+    ):
+        assert decode._choose_preshuffled_config(600, *shape) is None
+        assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(600, *shape)
+        assert tuple(mxfp8_mm._native_launch_config(600, *shape)) == (128, 128, 1)
+    for name, table in served.items():
+        assert getattr(dep8_regions, name)[shape] == table
+    # wo_b's row-major 512 bucket (no preshuffled entry).
+    shape = (5120, 8192)
+    served_ext = dict(dep8_regions.DEP8_EXT_DECODE_CONFIGS[shape])
+    assert decode._choose_config(426, *shape, False) == served_ext[512]
+    config = (128, 128, 128, 2, 4, 4, 2, 8)
+    with gemm_generator._mxfp8_config_alias(*shape, 426, ("decode_config", config)):
+        assert decode._choose_config(426, *shape, False) == config
+    with gemm_generator._mxfp8_config_alias(
+        *shape, 426, ("large_tile_config", (128, 256, 3))
+    ):
+        assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(426, *shape)
+        assert tuple(mxfp8_mm._native_launch_config(426, *shape)) == (128, 256, 3)
+    assert dep8_regions.DEP8_EXT_DECODE_CONFIGS[shape] == served_ext
+
+
 @requires("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm", "supports_native_tile")
 @pytest.mark.parametrize(
     "tile", [[128, 128, 1], [256, 128, 2], [128, 64, 1], [64, 64, 1], [64, 128, 1]]

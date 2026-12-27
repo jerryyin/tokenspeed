@@ -317,6 +317,68 @@ def test_gfx950_dsv41_decode_tiles_suite_sweeps_the_decode_kernel_rows():
             assert request.cold_cache is True
 
 
+def test_gfx950_dsv41_decode_ext_tiles_suite_sweeps_the_extension_rows():
+    """r3-gemm's screen sweep at r2-h6-H's rows, one case a row (so a case ID
+    names its rows): the DEP8 decode-kernel extension
+    (TOKENSPEED_DSV41_MXFP8_DECODE_EXT), wq_a_wkv and idx_wq_b at 522-636 rows
+    and wo_b at 426-510, each the served selection and forced decode configs,
+    the extension's own entry among them; and wo_b, wq_b and wq_a_wkv at
+    32,768 rows, the served selection and three forced large tiles, eager.
+    Served weight preparation, cold cache, validated."""
+    suite = load_suite(_AMD_SUITES / "gfx950-dsv41-dep8-decode-ext-tiles.json")
+
+    assert suite.suite_id == "amd-gfx950-dsv41-dep8-decode-ext-tiles"
+    decode_rows = {
+        "wq_a_wkv": ((1792, 5120), [522, 558, 594, 636], 4),
+        "idx_wq_b": ((4096, 1280), [522, 558, 594, 636], 4),
+        "wo_b": ((5120, 8192), [426, 468, 486, 510], 5),
+    }
+    entries = {
+        "wq_a_wkv": (64, 64, 256, 1, 4, 4, 1, 8),
+        "idx_wq_b": (64, 128, 256, 1, 4, 3, 1, 8),
+        "wo_b": (128, 128, 128, 2, 4, 4, 1, 8),
+    }
+    prompt = {"wo_b": (5120, 8192), "wq_b": (32768, 1280), "wq_a_wkv": (1792, 5120)}
+    tiles = [(128, 256, 1), (256, 128, 1), (128, 128, 1)]
+    prefix = "dsv41_flash.dep8_decode_ext_tiles.gemm.mm/"
+    assert len(suite.cases) == sum(
+        len(rows) * (1 + c) for _, rows, c in decode_rows.values()
+    ) + len(prompt) * (1 + len(tiles))
+    assert len({case.id for case in suite.cases}) == len(suite.cases)
+    for case in suite.cases:
+        p = case.request.parameters
+        assert isinstance(p["M"], int) and f"-m{p['M']}-" in case.id
+        assert p["block_size"] == [1, 32] and p["weight_preparation"] == "served"
+        assert p["validation"] == {"runs": 1} and case.request.cold_cache is True
+        assert (case.request.timing_mode == "eager") is (p["M"] == 32768)
+    for name, ((n, k), rows, candidates) in decode_rows.items():
+        for m in rows:
+            requests = [
+                c.request
+                for c in suite.cases
+                if c.id.startswith(f"{prefix}{name}-m{m}-n{n}-k{k}-")
+            ]
+            assert sum("decode_config" not in r.parameters for r in requests) == 1
+            forced = {
+                tuple(r.parameters["decode_config"])
+                for r in requests
+                if "decode_config" in r.parameters
+            }
+            assert len(forced) == candidates and entries[name] in forced
+    for name, (n, k) in prompt.items():
+        requests = [
+            c.request
+            for c in suite.cases
+            if c.id.startswith(f"{prefix}{name}-m32768-n{n}-k{k}-")
+        ]
+        forced = sorted(
+            tuple(r.parameters["large_tile_config"])
+            for r in requests
+            if "large_tile_config" in r.parameters
+        )
+        assert len(requests) == 1 + len(tiles) and forced == sorted(tiles)
+
+
 def test_gfx950_dsv41_mhc_seam_suite_covers_the_served_rows():
     """The DEP8 decode rows (6 x 64, 75, 84, 100), the Mix pass's 22,408
     prompt tokens, and a 2,000-launch layer sequence in graph replay and eager;

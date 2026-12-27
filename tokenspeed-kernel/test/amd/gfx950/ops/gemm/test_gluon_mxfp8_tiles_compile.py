@@ -29,6 +29,7 @@ the GPU test's (test_gluon_mxfp8_gfx950.py), at its shapes.
 from __future__ import annotations
 
 import importlib
+import re
 
 import pytest
 import torch
@@ -267,7 +268,9 @@ def test_decode_scale_chunk_rules(config, k, chunk):
     assert decode._scale_chunk(config, k, False) == 1
 
 
-def _compile_decode(monkeypatch, m, n, k, config):
+def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
+    """Compile one decode launch; ``preshuffled`` passes B as the preshuffled
+    weight (B_PRESHUFFLED: B straight to registers)."""
     kernel = decode.gluon_mm_mxfp8_decode_gfx950
     compiled = {}
 
@@ -298,7 +301,7 @@ def _compile_decode(monkeypatch, m, n, k, config):
         config,
         tensor((4096,), torch.int32),  # split-K arrival counters
         None,
-        None,
+        tensor((n, k), torch.float8_e4m3fn) if preshuffled else None,
     )
     return compiled["kernel"], compiled["kwargs"]
 
@@ -334,3 +337,170 @@ def test_decode_per_stage_scales_where_chunks_were_slower(monkeypatch, n, k, con
     m = config[0] * 3
     _, kwargs = _compile_decode(monkeypatch, m, n, k, config)
     assert _value(kwargs["SCALE_CHUNK"]) == 1
+
+
+def _facts(amdgcn):
+    def fact(pattern):
+        return int(re.search(pattern, amdgcn).group(1))
+
+    return {
+        "vgprs": fact(r"; NumVgprs: (\d+)"),
+        "scratch": fact(r"; ScratchSize: (\d+)"),
+        "spills": fact(r"\.vgpr_spill_count:\s+(\d+)"),
+    }
+
+
+# D2x (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the DEP8 decode-kernel
+# extension's entries compile, on the preshuffled weight (B straight to
+# registers, the split's scales preloaded into LDS) and on the row-major one
+# (with the DEP8 launch options: LDS-staged scales in chunks), inside the LDS
+# the kernel may use and without spills, at DEP8 C=1,024's decode rows.
+_EXT_CASES = [
+    (m, n, k, preshuffled, bucket)
+    for (n, k), buckets in sorted(dep8_regions.DEP8_EXT_DECODE_CONFIGS.items())
+    for bucket in buckets
+    for m in ((426, 468, 486, 510) if bucket == 512 else (522, 558, 594, 636, 768))
+    for preshuffled in (
+        (True, False)
+        if (n, k) in dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS
+        else (False,)
+    )
+]
+
+
+@pytest.mark.parametrize("m,n,k,preshuffled,bucket", _EXT_CASES)
+def test_dep8_decode_ext_entries_compile_without_spills(
+    monkeypatch, m, n, k, preshuffled, bucket
+):
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", True)
+    table = (
+        dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS
+        if preshuffled
+        else dep8_regions.DEP8_EXT_DECODE_CONFIGS
+    )
+    config = table[(n, k)][bucket]
+    compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config, preshuffled)
+    assert _value(kwargs["B_PRESHUFFLED"]) is preshuffled
+    assert _value(kwargs["LDS_SCALES"]) is not preshuffled
+    amdgcn = compiled.asm["amdgcn"]
+    facts = _facts(amdgcn)
+    print(f"m={m} n={n} k={k} config={config} {facts} lds={compiled.metadata.shared}")
+    assert compiled.metadata.shared <= decode._LDS_BYTES
+    assert "v_mfma_scale_f32_16x16x128_f8f6f4" in amdgcn
+    assert facts["spills"] == 0 and facts["scratch"] == 0, facts
+
+
+def _decode_ext_sweep():
+    """(m, n, k, config, preshuffled) of every forced decode config in r3-gemm's
+    screen sweep (benchmarks/amd/gfx950-dsv41-dep8-decode-ext-tiles.json's case
+    file), at its rows; preshuffled where the served preparation keeps
+    a preshuffled copy of the shape (main's preshuffled table)."""
+    import json
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[5]
+        / "benchmarks/amd/gfx950/dsv41_flash/dep8_decode_ext_tiles.json"
+    )
+    out = []
+    for case in json.loads(path.read_text())["cases"]:
+        p = case["definition"]["parameters"]
+        if "decode_config" in p:
+            pre = (p["N"], p["K"]) in decode._PRESHUFFLED_DECODE_CONFIGS
+            out.append((p["M"], p["N"], p["K"], tuple(p["decode_config"][0]), pre))
+        elif "large_tile_config" in p:
+            out.append((p["M"], p["N"], p["K"], tuple(p["large_tile_config"][0]), None))
+    return out
+
+
+@pytest.mark.parametrize(
+    "m,n,k,config,preshuffled", [c for c in _decode_ext_sweep() if c[4] is not None]
+)
+def test_decode_ext_sweep_configs_compile_without_spills(
+    monkeypatch, m, n, k, config, preshuffled
+):
+    """Every candidate the screen times compiles inside the kernel's LDS and
+    without spills, as the served launch would run it (the DEP8 launch
+    options on)."""
+    monkeypatch.setattr(dep8_regions, "FORCED", True)
+    compiled, kwargs = _compile_decode(monkeypatch, m, n, k, config, preshuffled)
+    facts = _facts(compiled.asm["amdgcn"])
+    print(f"m={m} n={n} k={k} config={config} pre={preshuffled} {facts}")
+    assert compiled.metadata.shared <= decode._LDS_BYTES
+    assert facts["spills"] == 0 and facts["scratch"] == 0, facts
+
+
+@pytest.mark.parametrize(
+    "m,n,k,config", [c[:4] for c in _decode_ext_sweep() if c[4] is None]
+)
+def test_decode_ext_sweep_prompt_tiles_compile_without_spills(
+    monkeypatch, m, n, k, config
+):
+    """The sweep's forced large tiles at 32,768 rows compile without spills."""
+    compiled, kwargs = _compile(monkeypatch, m, n, k, *config)
+    facts = _facts(compiled.asm["amdgcn"])
+    print(f"m={m} n={n} k={k} tile={config} {facts}")
+    assert facts["spills"] == 0 and facts["scratch"] == 0, facts
+
+
+def _store_lines(amdgcn):
+    return [
+        line.split(";")[0].strip()
+        for line in amdgcn.splitlines()
+        if line.strip().startswith("buffer_store_")
+    ]
+
+
+# P2n (r3-gemm): with TOKENSPEED_DSV41_MXFP8_NT_STORE forced, a one-split
+# UE8M0 launch's output stores carry the nt bit and nothing else changes; a
+# split-K launch (FP32 partials the reduce reads back) keeps cached stores.
+@pytest.mark.parametrize(
+    "m,n,k,block_m,block_n",
+    [
+        (32768, 5120, 8192, 256, 256),
+        (32768, 32768, 1280, 256, 256),
+        (32768, 4608, 5120, 256, 256),
+        (200, 5120, 8192, 256, 256),
+        (8192, 5120, 8192, 128, 256),
+        (8192, 32768, 1280, 128, 128),
+    ],
+)
+@pytest.mark.parametrize("launch_options", [True, False])
+def test_nt_store_marks_only_the_output_stores(
+    monkeypatch, m, n, k, block_m, block_n, launch_options
+):
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", False)
+    compiled, kwargs = _compile(
+        monkeypatch, m, n, k, block_m, block_n, 1, launch_options
+    )
+    cached = compiled.asm["amdgcn"]
+    assert "NT_STORE_ALLOWED" not in kwargs
+    monkeypatch.undo()
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", True)
+    compiled, kwargs = _compile(
+        monkeypatch, m, n, k, block_m, block_n, 1, launch_options
+    )
+    nt = compiled.asm["amdgcn"]
+    assert _value(kwargs["NT_STORE_ALLOWED"]) is True
+    cached_stores, nt_stores = _store_lines(cached), _store_lines(nt)
+    facts = (_facts(nt), _facts(cached))
+    print(f"{m}x{n}x{k} {block_m}x{block_n} options={launch_options}: {facts}")
+    assert len(nt_stores) == len(cached_stores) > 0
+    assert all(line.split()[-1] == "nt" for line in nt_stores)
+    assert not any(line.split()[-1] == "nt" for line in cached_stores)
+    # No more spills or registers than the cached stores, the same MFMAs.
+    assert facts[0]["spills"] <= facts[1]["spills"]
+    assert facts[0]["scratch"] <= facts[1]["scratch"]
+    assert facts[0]["vgprs"] <= facts[1]["vgprs"]
+
+    def mfma(listing):
+        return [i.split()[0] for i in _instructions(listing) if i.startswith("v_mfma")]
+
+    assert mfma(nt) == mfma(cached)
+
+
+def test_nt_store_leaves_split_k_launches_cached(monkeypatch):
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", True)
+    _, kwargs = _compile(monkeypatch, 2048, 5120, 8192, 256, 256, 2)
+    assert "NT_STORE_ALLOWED" not in kwargs

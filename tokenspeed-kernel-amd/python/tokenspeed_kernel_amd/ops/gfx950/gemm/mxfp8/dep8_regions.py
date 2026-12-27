@@ -52,6 +52,16 @@ the launch options: ``LAUNCH``. ``TOKENSPEED_DSV41_MXFP8_DEP8`` (``SWITCH``,
 read once at import) forces the tables: unset, the regions; "1", ``TABLES``
 at every shape and row (every entry, the launch options wherever a launch
 allows them); "0", main everywhere.
+
+Two later variants have their own tables and switches, with no rows until a
+single-GPU screen times them faster (dsv41-mi355-dep8-catch-up-vllm r3-gemm):
+``DEP8_MXFP8_DECODE_EXT_REGIONS`` (``TOKENSPEED_DSV41_MXFP8_DECODE_EXT``) extends
+the decode kernel's buckets (on main's preshuffled weight copy above 512 rows,
+``DEP8_PRESHUFFLED_DECODE_CONFIGS``, and row-major ones,
+``DEP8_EXT_DECODE_CONFIGS``), and ``DEP8_MXFP8_NT_STORE_REGIONS``
+(``TOKENSPEED_DSV41_MXFP8_NT_STORE``) stores the large tile's output
+non-temporally. Each is unset: its regions; "1": on wherever it applies;
+"0": off; neither moves ``DEP8_MXFP8_REGIONS``.
 """
 
 from __future__ import annotations
@@ -416,16 +426,149 @@ def uses_launch_options(n: int, k: int, rows: int) -> bool:
     return resolve(n, k, rows) != MAIN
 
 
+# D2x (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the decode kernel's buckets
+# extended where r2-kwin timed TokenSpeed's served launch behind vLLM's at
+# DEP8 C=1,024's decode rows (6 x the busiest rank's requests).
+#
+# - On main's preshuffled weight above 512 rows. A served dense layer already
+#   keeps main's preshuffled copy (#4688, prepare_mxfp8_decode_weight) of
+#   wq_a_wkv and the indexer's wq_b, whose decode._PRESHUFFLED_DECODE_CONFIGS
+#   stop at the 512 bucket, so at 513-768 rows those calls read the row-major
+#   weight: wq_a_wkv the DEP8 768 bucket (a 128x64 tile: 140 workgroups at 558
+#   rows), idx_wq_b the 128x64 large tile. r2-kwin timed them on the
+#   preshuffled 512 bucket at 468-510 rows (22.92-23.50 and 15.72-15.94 us a
+#   call) and on those launches at 522-636 (26.52-27.96 and 19.40-19.48),
+#   against vLLM's served entries at 522-636 (21.84-22.92 and 17.12-17.24).
+#   These entries carry the 512 buckets' tiles to 768 rows (no new memory: the
+#   copies exist).
+# - wo_b on the decode kernel at 257-512 rows. There the DEP8 tables run the
+#   128x256 large tile with 3-4 K splits (54.66-56.12 us a call at 426-510
+#   rows) where the decode kernel's 768 bucket took 50.12 us at 522 rows and
+#   vLLM's 96x128 tile 44.66-50.66 (r2-kwin); its 512 bucket is that 768
+#   bucket's config.
+#
+# Keyed like decode's tables by (N, K) and M bucket (a key inside a bucket,
+# e.g. 576, serves the rows up to it), laid over them where
+# DEP8_MXFP8_DECODE_EXT_REGIONS runs DECODE_EXT: the preshuffled entries over
+# decode._PRESHUFFLED_DECODE_CONFIGS, the row-major buckets under the buckets
+# in force (they bring the rows to the decode kernel, and are what a launch
+# without the preshuffled copy runs: unaligned scales, the canonical
+# benchmark). Rows the screen times faster get region rows; none until then.
+DEP8_PRESHUFFLED_DECODE_CONFIGS: dict[
+    tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int, int]]
+] = {
+    # wq_a_wkv: main's preshuffled 512 bucket (64x64x256, 1x4 waves, 4 stages).
+    (1792, 5120): {768: (64, 64, 256, 1, 4, 4, 1, 8)},
+    # Indexer wq_b: main's preshuffled 512 bucket (64x128x256, 1x4 waves).
+    (4096, 1280): {768: (64, 128, 256, 1, 4, 3, 1, 8)},
+}
+DEP8_EXT_DECODE_CONFIGS: dict[
+    tuple[int, int], dict[int, tuple[int, int, int, int, int, int, int, int]]
+] = {
+    # wq_a_wkv: the DEP8 768 bucket (in force wherever the DEP8 tables run).
+    (1792, 5120): {768: (128, 64, 128, 2, 2, 4, 1, 8)},
+    # Indexer wq_b: main's canonical 512 tile.
+    (4096, 1280): {768: (128, 64, 256, 4, 1, 3, 1, 8)},
+    # wo_b: the DEP8 768 bucket's 128x128x128 tile on 2x4 waves.
+    (5120, 8192): {512: (128, 128, 128, 2, 4, 4, 1, 8)},
+}
+DECODE_EXT_SWITCH = "TOKENSPEED_DSV41_MXFP8_DECODE_EXT"
+# The extension's entries above.
+DECODE_EXT = "dep8_decode_ext"
+# The rows (launched, graph-padded) a single-GPU window times the extension
+# faster than the served launch; none until that screen, so the served path
+# runs everywhere by default.
+DEP8_MXFP8_DECODE_EXT_REGIONS = RegionTable(
+    name="mxfp8_dep8_decode_ext",
+    switch=DECODE_EXT_SWITCH,
+    rows=(),
+    forced_impl=DECODE_EXT,
+)
+# Its forcing switch, read once at import: unset, the regions; "1",
+# DECODE_EXT wherever an entry covers the rows; "0", the served path.
+DECODE_EXT_FORCED = DEP8_MXFP8_DECODE_EXT_REGIONS.forced()
+# decode.DECODE_M_BUCKETS above 128 rows, for the rows a bucket covers.
+_EXT_BUCKETS = (128, 256, 512, 768, 1024)
+
+# P2n (r3-gemm): the large tile's output stores non-temporal (buffer_store
+# with the ".cs" cache modifier: the nt bit), as vLLM's served prompt-row
+# GEMMs store (flydsl_mxfp8_4w_256x256x128_..._nt at 32,768 rows for
+# wq_a_wkv, idx_wq_b, wo_b and the shared expert's gate_up and down;
+# r2-kwin's raw records), so a 32,768-row output (335 MB for wo_b) streams
+# past the caches the next tiles' operands use. Only launches whose output is
+# the result (one K split; FP32 partials are read back by the reduce) and only
+# with UE8M0 scales. Rows the screen times faster get region rows.
+NT_STORE_SWITCH = "TOKENSPEED_DSV41_MXFP8_NT_STORE"
+NT_STORE = "dep8_nt_store"
+DEP8_MXFP8_NT_STORE_REGIONS = RegionTable(
+    name="mxfp8_dep8_nt_store",
+    switch=NT_STORE_SWITCH,
+    rows=(),
+    forced_impl=NT_STORE,
+)
+NT_STORE_FORCED = DEP8_MXFP8_NT_STORE_REGIONS.forced()
+
+
+def resolve_decode_ext(n: int, k: int, rows: int) -> str:
+    """``DECODE_EXT`` or ``MAIN`` for an ``[rows, K] x [N, K]`` decode launch
+    under ``DECODE_EXT_FORCED``: "1" runs it wherever an entry covers the rows
+    (and nowhere else: elsewhere the served path is all there is)."""
+    if DECODE_EXT_FORCED and not _decode_ext_covers(n, k, rows):
+        return MAIN
+    return DEP8_MXFP8_DECODE_EXT_REGIONS.resolve(key(n, k, rows), DECODE_EXT_FORCED)
+
+
+def _decode_ext_covers(n: int, k: int, rows: int) -> bool:
+    """Whether an entry's bucket covers ``rows`` (above the bucket below it,
+    up to the bucket)."""
+    buckets = set(DEP8_PRESHUFFLED_DECODE_CONFIGS.get((n, k), {}))
+    buckets |= set(DEP8_EXT_DECODE_CONFIGS.get((n, k), {}))
+    for bucket in buckets:
+        floor = max((b for b in _EXT_BUCKETS if b < bucket), default=0)
+        if floor < rows <= bucket:
+            return True
+    return False
+
+
+def uses_decode_ext(n: int, k: int, rows: int) -> bool:
+    """Whether the DEP8 decode-kernel extension's entries apply to this
+    launch."""
+    return resolve_decode_ext(n, k, rows) == DECODE_EXT
+
+
+def uses_nt_store(n: int, k: int, rows: int) -> bool:
+    """Whether a large-tile launch of ``[rows, K] x [N, K]`` stores its
+    output non-temporally (``NT_STORE_FORCED``; the launcher applies it only
+    to single-split UE8M0 launches)."""
+    return (
+        DEP8_MXFP8_NT_STORE_REGIONS.resolve(key(n, k, rows), NT_STORE_FORCED)
+        == NT_STORE
+    )
+
+
 __all__ = [
+    "DECODE_EXT",
+    "DECODE_EXT_FORCED",
+    "DECODE_EXT_SWITCH",
     "DEP8_DECODE_CONFIGS",
+    "DEP8_EXT_DECODE_CONFIGS",
+    "DEP8_MXFP8_DECODE_EXT_REGIONS",
+    "DEP8_MXFP8_NT_STORE_REGIONS",
     "DEP8_MXFP8_REGIONS",
     "DEP8_NATIVE_CONFIGS",
+    "DEP8_PRESHUFFLED_DECODE_CONFIGS",
     "FORCED",
     "LAUNCH",
+    "NT_STORE",
+    "NT_STORE_FORCED",
+    "NT_STORE_SWITCH",
     "SWITCH",
     "TABLES",
     "key",
     "resolve",
+    "resolve_decode_ext",
+    "uses_decode_ext",
     "uses_launch_options",
+    "uses_nt_store",
     "uses_tables",
 ]

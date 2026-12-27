@@ -621,3 +621,108 @@ def test_scale_chunks_are_bitwise_the_per_stage_scales(
     monkeypatch.setattr(decode, "_scale_chunk", lambda *args: 1)
     per_stage = _run_config(a, b, a_scales, b_scales, config)
     assert torch.equal(chunked.view(torch.int16), per_stage.view(torch.int16))
+
+
+# D2x (dsv41-mi355-dep8-catch-up-vllm r3-gemm): with
+# TOKENSPEED_DSV41_MXFP8_DECODE_EXT forced, wq_a_wkv and the indexer's wq_b at
+# DEP8 C=1,024's decode rows above 512 (6 x the busiest rank's requests:
+# r2-kwin's 522, 558, 594 and 636, and the bucket's edges 513 and 768) run the
+# decode kernel on main's preshuffled copy with the extension's 768 entries;
+# they match the dequantized reference and are bitwise the row-major launch of
+# the same config (the same MFMAs on the same operands in the same order).
+@pytest.mark.parametrize("m", [513, 522, 558, 594, 636, 768])
+@pytest.mark.parametrize("n,k", [(1792, 5120), (4096, 1280)])
+def test_dep8_decode_ext_preshuffled_768_matches_reference(monkeypatch, m, n, k):
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", True)
+    config = dep8_regions.DEP8_PRESHUFFLED_DECODE_CONFIGS[(n, k)][768]
+    assert decode._choose_preshuffled_config(m, n, k) == config
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    launched = []
+    launch = decode._launch
+
+    def spy(*args, **kwargs):
+        launched.append((args[5], args[8] is not None))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(decode, "_launch", spy)
+    actual = _run(
+        a, b, a_scales, b_scales, b_preshuffled=preshuffle_mxfp8_decode_weight(b)
+    )
+    assert launched[-1] == (config, True)
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+    # The same config on the row-major weight (B through LDS).
+    row_major = torch.empty_like(actual)
+    monkeypatch.setattr(decode, "_choose_config", lambda *args: config)
+    _run(a, b, a_scales, b_scales, out=row_major)
+    assert launched[-1] == (config, False)
+    assert torch.equal(actual.view(torch.int16), row_major.view(torch.int16))
+
+
+# wo_b at 257-512 rows on the decode kernel with the extension's 512 bucket
+# (the DEP8 768 bucket's tile, LDS-staged scales in chunks where the DEP8
+# launch options run): the dequantized reference at r2-kwin's 426-510 rows and
+# the bucket's edges.
+@pytest.mark.parametrize("m", [257, 426, 468, 486, 510, 512])
+@pytest.mark.parametrize("dep8", [None, False])
+def test_dep8_decode_ext_wo_b_512_matches_reference(monkeypatch, m, dep8):
+    monkeypatch.setattr(dep8_regions, "FORCED", dep8)
+    monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", True)
+    n, k = 5120, 8192
+    config = dep8_regions.DEP8_EXT_DECODE_CONFIGS[(n, k)][512]
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
+    assert decode._choose_config(m, n, k, False) == config
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    actual = _run(a, b, a_scales, b_scales)
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+
+
+@pytest.mark.parametrize("m", [522, 636])
+def test_dep8_decode_ext_rows_through_mm_take_the_decode_kernel(monkeypatch, m):
+    """Through the served selection (mm with the prepared weight, as a dense
+    layer calls it), idx_wq_b's 513-768 rows go to the decode kernel on the
+    preshuffled copy only with TOKENSPEED_DSV41_MXFP8_DECODE_EXT forced; unset
+    they keep the 128x64 large tile."""
+    from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+    from tokenspeed_kernel.ops.gemm import prepare_mxfp8_decode_weight
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    n, k = 4096, 1280
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    decode_b = prepare_mxfp8_decode_weight(b, b_scales)
+    assert decode_b is not None
+    names = []
+    launched = []
+    launch = decode._launch
+
+    def spy(*args, **kwargs):
+        launched.append(args[8] is not None)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(decode, "_launch", spy)
+    for forced in (None, True):
+        monkeypatch.setattr(dep8_regions, "DECODE_EXT_FORCED", forced)
+        KernelRegistry.get().clear_cache()
+        launched.clear()
+        out = kernel_mm(
+            a,
+            b,
+            A_scales=a_scales,
+            B_scales=b_scales,
+            out_dtype=torch.bfloat16,
+            block_size=[1, 32],
+            decode_B=decode_b,
+        )
+        torch.testing.assert_close(
+            out.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+        )
+        names.append(("decode", launched[0]) if launched else ("large", None))
+    KernelRegistry.get().clear_cache()
+    assert names == [("large", None), ("decode", True)]
