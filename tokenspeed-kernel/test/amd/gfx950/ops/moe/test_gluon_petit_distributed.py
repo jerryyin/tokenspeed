@@ -1868,12 +1868,19 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             pair.fill_(1)
         padded = captured.clone()
         padded_slots = captured_slots.clone()
+        persistent = _writes_persistent_rows(captured, device)
         unpadded = run(reference_moe, live).clone()
         torch.cuda.synchronize()
 
         def check_padded():
             torch.testing.assert_close(padded[:live], unpadded, atol=0, rtol=0)
-            assert torch.count_nonzero(padded[live:]) == 0
+            # Zero filler rows, or, where the call writes the workspace's
+            # persistent output rows (TOKENSPEED_PETIT_PERSISTENT_OUTPUT), the
+            # finite rows an earlier call left there (no zeroing launch).
+            if persistent:
+                assert bool(torch.isfinite(padded[live:]).all())
+            else:
+                assert torch.count_nonzero(padded[live:]) == 0
             # Clamped, the filler id has a slot (n_routed_experts - 1's), and no
             # filler route is counted.
             assert bool((padded_slots >= 0).all())
@@ -2479,7 +2486,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
             bins = _stage2_tickets(ids, profile, ws, rank)
             print(f"[decode-variants] rank {rank} {profile_name} {case} {bins}")
             for kind, layer in layers.items():
-                outputs = {}
+                outputs, persistent = {}, {}
                 workspace = petit._get_workspace(
                     device, layer._moe_backend_state.profile
                 )
@@ -2551,6 +2558,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         captured = call(count, graph_ids, graph_weights)
                     graph.replay()
                     result["replay"] = captured.clone()
+                    persistent[name] = _writes_persistent_rows(captured, device)
                     if padded_requests is not None:
                         live = served_live[rank]
                         pair[0].fill_(live)
@@ -2587,10 +2595,19 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                                 atol=0,
                                 rtol=0,
                             )
-                            assert (
-                                torch.count_nonzero(got["padded-replay"][live_rows:])
-                                == 0
-                            )
+                            filler = got["padded-replay"][live_rows:]
+                            if persistent[name]:
+                                # The persistent output rows launch no
+                                # zeroing: the filler rows keep what the
+                                # full replay just before wrote there.
+                                torch.testing.assert_close(
+                                    filler,
+                                    got["replay"][live_rows:],
+                                    atol=0,
+                                    rtol=0,
+                                )
+                            else:
+                                assert torch.count_nonzero(filler) == 0
                     assert torch.isfinite(base["eager"]).all()
                     if kind == "sparse" and count:
                         expected = _reference(x, ids, weights, profile)
