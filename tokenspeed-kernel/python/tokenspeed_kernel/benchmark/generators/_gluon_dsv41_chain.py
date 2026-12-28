@@ -1,0 +1,490 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EXPERIMENT: capture the served DEP8 output projections through consumption."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import os
+from pathlib import Path
+
+import torch
+from tokenspeed_kernel.benchmark.generators import dsv41, gemm, residual
+from tokenspeed_kernel.benchmark.graph import PreparedInvocation, _TorchCudaBackend
+from tokenspeed_kernel.benchmark.harness import (
+    BenchmarkCaseError,
+    BenchmarkStatus,
+    PreparedBenchmark,
+    PreparedValidation,
+    ValidationInvocation,
+)
+from tokenspeed_kernel.benchmark.validation import OutputValidationSpec
+from tokenspeed_kernel.numerics.torch.gemm import torch_mm_fp8_blockscale
+from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
+from tokenspeed_kernel.registry import KernelSpec
+from tokenspeed_kernel_amd.ops.gfx950 import mhc
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected_waves
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, dep8_regions, mm
+
+
+def _layer_weights(root, layer):
+    from safetensors import safe_open
+
+    index = json.loads((root / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    tensors = {}
+    for name in (
+        "attn.wo_a.weight",
+        "attn.wo_a.scale",
+        "attn.wo_b.weight",
+        "attn.wo_b.scale",
+        "attn.attn_sink",
+        "hc_ffn_fn",
+        "hc_ffn_scale",
+        "hc_ffn_base",
+        "ffn_norm.weight",
+    ):
+        key = f"layers.{layer}.{name}"
+        with safe_open(root / index[key], framework="pt", device="cpu") as shard:
+            tensors[name] = shard.get_tensor(key)
+    return tensors
+
+
+def _attention_layer(raw, layer, device):
+    from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41TextConfig
+    from tokenspeed.runtime.models import deepseek_v41 as model
+
+    config = DeepseekV41TextConfig(**raw["text_config"])
+    quant = model.v41_mxfp8_config(
+        model.Fp8Config.from_config(raw["quantization_config"])
+    )
+    # All attention weights are local at head TP 1. No collective or expert
+    # is part of this graph.
+    mapping = model.Mapping(
+        rank=0,
+        world_size=1,
+        attn_tp_size=1,
+        attn_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        nprocs_per_node=1,
+        nnodes=1,
+    )
+    with torch.device(device):
+        attn = model.DeepseekV41Attention(
+            config,
+            mapping,
+            layer,
+            config.num_hidden_layers,
+            quant,
+            f"layers.{layer}.attn",
+            aux_stream=None,
+        )
+    return config, attn
+
+
+def _inputs(root, config, attn, source, rows, seed):
+    values = residual._mhc_seam_inputs(seed, rows, config.hc_mult, config.hidden_size)
+    _, skip, post, comb, pre, mixer, scale, base, norm, _ = values
+    if source == "checkpoint":
+        weights = _layer_weights(root, attn.layer_id)
+
+        def load(name):
+            return weights[name].to(device=skip.device)
+
+        a = gemm._expand_weight(load("attn.wo_a.weight"), load("attn.wo_a.scale"))
+        b, bs = load("attn.wo_b.weight"), load("attn.wo_b.scale")
+        mixer, scale, base = (load("hc_ffn_" + key) for key in ("fn", "scale", "base"))
+        norm, sink = load("ffn_norm.weight"), load("attn.attn_sink")
+    else:
+        _, raw = gemm._random_tensors(
+            seed, torch.bfloat16, (rows, 8 * 4096), (8192, 4096)
+        )
+        a = gemm._expand_weight(*gemm._grouped_weight(raw, seed))
+        (raw,) = gemm._random_tensors(seed + 1, torch.bfloat16, (5120, 8192))
+        b, bs = gemm._grouped_weight(raw, seed + 1)
+        sink = None
+
+    attn.wo_a.weight.copy_(a)
+    attn._prepare_wo_a_decode_weight()
+    linear = attn.wo_b
+    linear.weight.copy_(b)
+    linear.weight_scale_inv.weight_loader(linear.weight_scale_inv, bs)
+    linear.quant_method.process_weights_after_loading(linear)
+    if (
+        attn.wo_a_decode_weight is None
+        or linear.quant_method.prepared_weight_scales is not None
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE, "no exact grouped MXFP8 output route"
+        )
+    attn.rotary_emb._prepare_cache(skip.device)
+    tables = sink, attn.rotary_emb.cos_sin_cache, attn.rotary_emb.inverse_cos_sin_cache
+    return (
+        tables,
+        (skip, post, comb, pre, mixer, scale, base, norm),
+        (a, b, bs.view(torch.uint8)),
+    )
+
+
+def _check_bytes(actual, expected):
+    for name, got, want in zip(
+        (
+            "attention codes",
+            "attention scales",
+            "A codes",
+            "A scales",
+            "B",
+            "residual",
+            "pre",
+            "post",
+            "comb",
+            "normalized",
+        ),
+        actual,
+        expected,
+        strict=True,
+    ):
+        if (
+            got.dtype != want.dtype
+            or got.shape != want.shape
+            or not torch.equal(
+                got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)
+            )
+        ):
+            raise AssertionError(f"decode chain differs at {name}")
+
+
+@contextlib.contextmanager
+def _observe_launches():
+    """Record pointers and specialization choices during validation capture only."""
+    calls = []
+    with contextlib.ExitStack() as stack:
+        for kernel in (
+            selected_waves.gluon_dsv41_selected_attention_waves_gfx950,
+            decode.gluon_mm_mxfp8_decode_gfx950,
+            mm.gluon_mm_mxfp8_gfx950,
+            mm.gluon_mm_mxfp8_reduce_gfx950,
+            mhc.gluon_mega_mhc_gfx950,
+        ):
+
+            def record(*args, op=kernel, **kwargs):
+                calls.append((op, dict(zip(op.arg_names, args)) | kwargs))
+
+            kernel.add_pre_run_hook(record)
+            stack.callback(kernel.pre_run_hooks.remove, record)
+        yield calls
+
+
+def _captured_outputs(calls, outputs, rows):
+    # The outside rows can use an unsplit B on the decode kernel.
+    split = 385 <= rows <= 512
+    grouped = decode.gluon_mm_mxfp8_decode_gfx950
+    expected = [selected_waves.gluon_dsv41_selected_attention_waves_gfx950, grouped]
+    expected += (
+        [mm.gluon_mm_mxfp8_gfx950, mm.gluon_mm_mxfp8_reduce_gfx950]
+        if split
+        else [grouped]
+    )
+    expected.append(mhc.gluon_mega_mhc_gfx950)
+    if [op for op, _ in calls] != expected:
+        raise AssertionError(f"unexpected chain: {[op.__name__ for op, _ in calls]}")
+    att, a, b, *rest = [args for _, args in calls]
+    join = rest[-1]
+    chunked = dep8_regions.uses_grouped_scales(rows, 8, 1024, 4096)
+    if not (
+        not join["QUANT"]
+        and a["GROUP_N"] == 1024
+        and a["M"] == rows
+        and att["Q_ROPE"] == att["ROPE_DIM"] == 64
+        and att["OUT_GROUP32"]
+        and att["num_warps"] == 8
+        and a["B_PRESHUFFLED"]
+        and a["QUANT"]
+        and a["SCALE_CHUNK"] == (4 if chunked else 1)
+        and a["LDS_SCALES"] == chunked
+    ):
+        raise AssertionError("wrong rotation, quantizer or grouped scale path")
+    pairs = [
+        (att["out"], a["a_ptr"]),
+        (att["out_scales"], a["a_scales_ptr"]),
+        (a["q_ptr"], b["a_ptr"]),
+        (a["qs_ptr"], b["a_scales_ptr"]),
+        (outputs[0], join["hidden_states"]),
+    ]
+    pairs.extend(
+        zip(
+            outputs[1:],
+            (
+                join[k]
+                for k in ("residual_out", "next_pre", "next_post", "next_comb", "x")
+            ),
+            strict=True,
+        )
+    )
+    if split:
+        reduce = rest[0]
+        if (b["BLOCK_M"], b["BLOCK_N"], b["SPLITS"], reduce["SPLITS"]) != (
+            128,
+            256,
+            3,
+            3,
+        ):
+            raise AssertionError("wrong wo_b split")
+        pairs.extend(
+            ((b["c_ptr"], reduce["partials_ptr"]), (reduce["c_ptr"], outputs[0]))
+        )
+    else:
+        pairs.append((b["c_ptr"], outputs[0]))
+    if any(x.data_ptr() != y.data_ptr() for x, y in pairs):
+        raise AssertionError("producer storage did not reach the next consumer")
+    return (att["out"], att["out_scales"], a["q_ptr"], a["qs_ptr"], *outputs)
+
+
+# As in GraphTimer, keep per-stream workspaces bounded across cases.
+_validation_backend = _TorchCudaBackend()
+
+
+def _replay(invoke, rows, forced):
+    backend = _validation_backend
+    stream = backend.measurement_stream()
+    stream.wait_stream(backend.current_stream())
+    graph = backend.new_graph()
+    saved = dep8_regions.GROUPED_SCALE_FORCED
+    try:
+        dep8_regions.GROUPED_SCALE_FORCED = forced
+        with backend.use_stream(stream):
+            invoke()
+            stream.synchronize()
+            with _observe_launches() as calls, backend.capture(
+                graph, stream, capture_error_mode="global"
+            ):
+                outputs = invoke()
+            tensors = _captured_outputs(calls, outputs, rows)
+            backend.replay(graph)
+            snapshot = tuple(t.clone() for t in tensors)
+            backend.replay(graph)
+            _check_bytes(tensors, snapshot)
+            stream.synchronize()
+        return snapshot
+    finally:
+        dep8_regions.GROUPED_SCALE_FORCED = saved
+        backend.cleanup_graph(graph)
+
+
+def _validation(attention, invoke, rows, inputs, weights, config):
+    from tokenspeed.runtime.models.deepseek_v41 import v41_quantize_fp8
+
+    live = attention.parameters["live_rows"]
+    a, b, bs = weights
+    a_tol = gemm._grouped_mxfp8_validation_config({})
+    b_tol = gemm._parse_validation({}, dtype=torch.bfloat16, K=b.shape[1])
+    hc_tol = residual._mhc_validation_config({})
+
+    def close(tol):
+        return OutputValidationSpec("close", {k: tol[k] for k in ("atol", "rtol")})
+
+    def run(index):
+        control = _replay(invoke, rows, False)
+        trial = _replay(invoke, rows, True)
+        _check_bytes(trial, control)
+        att_codes, att_scales, codes, scales, projected, *joined = control
+        x = dequantize_fp8_groups(att_codes.view(rows, -1), att_scales, 32)
+        y = dequantize_fp8_groups(codes, scales, 32)
+
+        def reference():
+            (expected,) = attention.validation.prepare_run(index).reference()
+            product = torch.einsum(
+                "mgk,gnk->mgn", x.view(rows, 8, 4096), a.float().view(8, 1024, 4096)
+            ).flatten(1)
+            _, exponents = v41_quantize_fp8(product.bfloat16())
+            dense = torch_mm_fp8_blockscale(
+                codes, b, scales, bs, torch.bfloat16, block_size=[32, 32]
+            )
+            hc = residual._mhc_seam_reference(
+                (projected, *inputs),
+                config.rms_norm_eps,
+                config.hc_eps,
+                config.hc_sinkhorn_iters,
+            )
+            return expected, product, exponents.view(torch.uint8).float(), dense, *hc
+
+        return ValidationInvocation(
+            candidate=lambda: (
+                x.view_as(att_codes)[:live],
+                y,
+                scales.float(),
+                projected,
+                *joined,
+            ),
+            reference=reference,
+        )
+
+    return PreparedValidation(
+        output_specs=(
+            *attention.validation.output_specs,
+            close(a_tol),
+            OutputValidationSpec("close", {"atol": a_tol["scale_atol"], "rtol": 0.0}),
+            close(b_tol),
+            *([close(hc_tol)] * 5),
+        ),
+        runs=1,
+        prepare_run=run,
+    )
+
+
+@torch.no_grad()
+def prepare(request, platform):
+    from tokenspeed.runtime.models import deepseek_v41 as model
+
+    gemm._reject_unknown_parameters(
+        request,
+        {
+            "model_profile",
+            "local_heads",
+            "swa_window",
+            "index_topk",
+            "index_heads",
+            "candidate_block_size",
+            "candidate_topk_blocks",
+            "batch",
+            "q_len_per_req",
+            "graph_batch",
+            "context_lengths",
+            "compress_ratio",
+            "output_rope",
+            "query_rope",
+            "cache_format",
+            "mxfp8_out",
+            "weights",
+            "layer",
+            "validation",
+        },
+    )
+    params = dict(request.parameters)
+    source, layer = params.pop("weights"), params.pop("layer")
+    if (
+        request.timing_mode != "graph_replay"
+        or request.selection_mode != "normal"
+        or source not in ("generated", "checkpoint")
+        or params.get("validation") != {"runs": 1}
+        or params["q_len_per_req"] != 6
+        or params["local_heads"] != 64
+        or not params["output_rope"]
+        or not params["mxfp8_out"]
+        or params["query_rope"] != "prologue"
+        or params["cache_format"] != "e4m3"
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "requires the served paired decode graph"
+        )
+    root = Path(os.environ["TOKENSPEED_DSV41_CHECKPOINT"])
+    raw = json.loads((root / "config.json").read_text())
+    text = raw["text_config"]
+    if (
+        not 0 <= layer < text["num_hidden_layers"]
+        or text["compress_ratios"][layer] != params["compress_ratio"]
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "layer and attention type disagree"
+        )
+    rows = params["graph_batch"] * params["q_len_per_req"]
+    if (rows not in (150, 420, 516, 594, 636) and rows not in range(426, 511, 6)) or (
+        params["swa_window"],
+        params["index_topk"],
+    ) != (text["sliding_window"], text["index_topk"]):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "outside decode chain coverage"
+        )
+    config, attn = _attention_layer(raw, layer, "cuda")
+    if not (
+        attn._wo_a_mxfp8_rows(rows)
+        and not attn.wo_a_fp8
+        and model.has_grouped_mxfp8_projection(rows, 8, 1024, 4096)
+        and isinstance(attn.wo_b.quant_method, model._ReferenceFp8LinearMethod)
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE, "outside model MXFP8 decode route"
+        )
+    tables, inputs, weights = _inputs(root, config, attn, source, rows, request.seed)
+    attention = dsv41.prepare_dsv41_selected_attention(
+        dataclasses.replace(
+            request,
+            family="attention",
+            mode="dsv41_selected_attention",
+            parameters=params,
+        ),
+        platform,
+        layer_inputs=tables,
+    )
+    skip, post, comb, pre, mixer, scale, base, norm_weight = inputs
+    shifted = model.prepare_mhc_shifted_weight(mixer)
+    if shifted is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE, "no shifted mHC weight"
+        )
+    norm = model.RMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(norm_weight)
+    norm.weight.copy_(norm_weight)
+
+    def invoke():
+        encoded = attention.invocation.invoke()
+        if encoded is None:
+            raise RuntimeError("attention did not provide group-32 output")
+        projected = attn._project_output_mxfp8(*encoded, reduce_output=True)
+        updated, x, mixes, quantized = model._v41_hc_post_pre(
+            skip,
+            pre,
+            model.V41HCPost(projected, post.flatten(1), comb, None),
+            hc_weights=(shifted, scale, base),
+            packed_weight=None,
+            norm=norm,
+            hc_norm_eps=config.rms_norm_eps,
+            hc_eps=config.hc_eps,
+            sinkhorn_iters=config.hc_sinkhorn_iters,
+            prefer_overlap=False,
+            quantize_fp8=False,
+            fp8_staging=None,
+        )
+        if mixes is None or x is None or quantized is not None:
+            raise RuntimeError("mHC fell back from the shifted FFN join")
+        new_pre, new_post, new_comb = mixes
+        return projected, updated, new_pre, new_post.view(rows, 4), new_comb, x
+
+    return PreparedBenchmark(
+        registration=KernelSpec(
+            name="dsv41_decode_through_mhc_gfx950",
+            family=request.family,
+            mode=request.mode,
+            solution="gluon",
+        ),
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **attention.parameters,
+            "layer": layer,
+            "weights": source,
+            "experiment": True,
+            "chunked": dep8_regions.uses_grouped_scales(rows, 8, 1024, 4096),
+        },
+        validation=_validation(attention, invoke, rows, inputs, weights, config),
+    )

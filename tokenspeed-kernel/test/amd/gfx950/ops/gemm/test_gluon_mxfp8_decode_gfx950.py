@@ -726,3 +726,271 @@ def test_dep8_decode_ext_rows_through_mm_take_the_decode_kernel(monkeypatch, m):
         names.append(("decode", launched[0]) if launched else ("large", None))
     KernelRegistry.get().clear_cache()
     assert names == [("large", None), ("decode", True)]
+
+
+@pytest.mark.parametrize("forced", [None, False, True])
+def test_grouped_scale_launch_contract(monkeypatch, forced):
+    """Exercise the real launchers, stopping at the JIT boundary on CPU."""
+    table = dep8_regions.GROUPED_SCALE_REGIONS
+    assert not table.rows
+    env = {} if forced is None else {table.switch: str(int(forced))}
+    monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", table.forced(env))
+    launches = []
+
+    class Device:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append(kwargs)
+
+    monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", Device())
+    a = torch.empty((1024, 8, 4096), dtype=torch.float8_e4m3fn)
+    sa = torch.empty((1024, 1024), dtype=torch.uint8)
+    b = torch.empty((8192, 4096), dtype=a.dtype)
+    sb = torch.empty((8192, 128), dtype=torch.uint8)
+    counters = torch.zeros(1, dtype=torch.int32)
+    for m in (144, 149, 150, 420, 425, *range(426, 512), 516, 594, 636, 637, 642):
+        args = a[:m], sa[:m], b, sb, counters
+        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(*args)
+        launch = launches.pop()
+        enabled = forced is True and m in range(426, 511, 6)
+        assert launch["LDS_SCALES"] is enabled
+        assert launch["SCALE_CHUNK"] == (4 if enabled else 1)
+        assert launch["B_PRESHUFFLED"] and launch["QUANT"]
+        # Mixed and prompt calls can have the very same physical shape.
+        decode.launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(*args)
+        assert launches.pop()["SCALE_CHUNK"] == 1
+
+    from tokenspeed_kernel.ops.gemm import gluon
+
+    monkeypatch.setattr(gluon, "zeroed_state", torch.zeros)
+    warmup_grouped_mxfp8_projection(b, sb, 8, 512)
+    assert [kw["SCALE_CHUNK"] for kw in launches] == [1] * 9 + (
+        [4] if forced else []
+    ) + [1]
+    launches.clear()
+    assert not dep8_regions.uses_grouped_scales(468, 2, 1024, 4096)
+    assert not dep8_regions.uses_grouped_scales(468, 8, 512, 4096)
+    assert not dep8_regions.uses_grouped_scales(468, 8, 1024, 2048)
+    misaligned = torch.empty((469, 1024), dtype=torch.uint8).flatten()[
+        1 : 468 * 1024 + 1
+    ]
+    with pytest.raises(ValueError, match="tile-aligned"):
+        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+            a[:468], misaligned.view(468, 1024), b, sb, counters
+        )
+    assert not launches
+
+
+def test_grouped_scale_replay_and_tails(monkeypatch):
+    torch.manual_seed(468)
+    a, b, sa, sb = _grouped_operands(512, 8)
+    # Guard rows, zero blocks, E4M3 subnormals, cancellation across a chunk
+    # boundary, and the two ends of every projection group.
+    a, b = a.float(), b.float()
+    a[1:5].zero_()
+    a[2, :, 0] = 2**-9
+    a[3, :, 1023:1025] = 1
+    b[:, 1023:1025] = torch.tensor([1.0, -1.0], device=a.device).to(a.dtype)
+    sb[:, 31:33] = 127
+    sa[3].fill_(127)
+    a[4, :, -1] = 448
+    sa[4].fill_(127)
+    b[1023::1024, -1] = 1
+    sb[1023::1024, -1] = 127
+    a, b = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn)
+    weight = preshuffle_mxfp8_decode_weight(b)
+    guard = a.view(torch.uint8).clone(), sa.clone()
+
+    def run(m):
+        return _run_grouped(a[1 : m + 1], weight, sa[1 : m + 1], sb)
+
+    monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", True)
+    warmup_grouped_mxfp8_projection(weight, sb, 8, 512)
+    with assert_no_triton_compile(gluon_mm_mxfp8_decode_gfx950):
+        for m in range(426, 511, 6):
+            monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", False)
+            control = run(m)
+            monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", True)
+            graph = torch.cuda.CUDAGraph()
+            with capture_session(graph), torch.cuda.graph(graph):
+                actual = run(m)
+            for _ in range(2):
+                graph.replay()
+                for got, want in zip(actual, control, strict=True):
+                    assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    assert torch.equal(a.view(torch.uint8), guard[0])
+    assert torch.equal(sa, guard[1])
+
+
+def test_grouped_chain_exactness_includes_padding():
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import _check_bytes
+
+    expected = [torch.zeros((3, 32), dtype=torch.bfloat16) for _ in range(10)]
+    for index in range(len(expected)):
+        actual = [v.clone() for v in expected]
+        _check_bytes(actual, expected)
+        actual[index][-1, -1] = -0.0
+        with pytest.raises(AssertionError, match="differs"):
+            _check_bytes(actual, expected)
+
+
+def test_grouped_chain_weight_layout():
+    from tokenspeed_kernel.benchmark.generators.gemm import (
+        _expand_weight,
+        _grouped_weight,
+    )
+
+    values = torch.arange(64).repeat(64, 1).bfloat16()
+    raw, compact = _grouped_weight(values, 468)
+    assert compact.shape == (2, 2)
+    expanded = _expand_weight(raw, compact)
+    for i in range(2):
+        for j in range(2):
+            block = slice(32 * i, 32 * i + 32), slice(32 * j, 32 * j + 32)
+            scale = 2.0 ** (int(compact[i, j]) - 127)
+            assert torch.equal(expanded[block].float(), raw[block].float() * scale)
+
+
+def test_grouped_chain_checkpoint_inputs():
+    import json
+    import os
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import (
+        _attention_layer,
+        _layer_weights,
+    )
+
+    if "TOKENSPEED_DSV41_CHECKPOINT" not in os.environ:
+        pytest.skip("needs the local DSV4.1 Flash checkpoint")
+    root = Path(os.environ["TOKENSPEED_DSV41_CHECKPOINT"])
+    raw = json.loads((root / "config.json").read_text())
+    for layer in range(40):
+        weights = _layer_weights(root, layer)
+        for name, shape in (("attn.wo_a", (8192, 4096)), ("attn.wo_b", (5120, 8192))):
+            assert weights[name + ".weight"].shape == shape
+            assert weights[name + ".weight"].dtype == torch.float8_e4m3fn
+            assert weights[name + ".scale"].shape == tuple(d // 32 for d in shape)
+            assert weights[name + ".scale"].dtype == torch.float8_e8m0fnu
+        assert weights["hc_ffn_fn"].shape == (24, 20480)
+        assert weights["hc_ffn_scale"].shape == (3,)
+        assert weights["hc_ffn_base"].shape == (24,)
+        assert weights["ffn_norm.weight"].shape == (5120,)
+        assert weights["attn.attn_sink"].shape == (64,)
+    for layer in (0, 2, 20):
+        _, attn = _attention_layer(raw, layer, "cpu")
+        assert attn.wo_b.weight_scale_inv.shape == (5120, 256)
+        assert all(
+            attn._wo_a_mxfp8_rows(m)
+            for m in (150, 420, *range(426, 511, 6), 516, 594, 636)
+        )
+        scale = attn.wo_b.weight_scale_inv
+        compact = _layer_weights(root, layer)["attn.wo_b.scale"]
+        with torch.no_grad():
+            scale.weight_loader(scale, compact)
+            attn.wo_b.quant_method.process_weights_after_loading(attn.wo_b)
+        assert torch.equal(scale, compact.view(torch.uint8).repeat_interleave(32, 0))
+        assert attn.wo_b.quant_method.prepared_weight_scales is None
+
+
+def test_grouped_scale_quantization_boundaries(monkeypatch):
+    """Exact sparse dot products, including cancellation between scale slots."""
+    from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
+
+    rows = 426
+    # Every column reads both ends of K and the boundary between chunks.
+    # In units of 2^-14, 1.625 + {1,2}/128 straddles the 1e-4 amax floor.
+    terms = torch.tensor(
+        [
+            [0, 0, 0, 0],
+            [2**-9, 0, 0, 0],
+            [1.625, 1 / 128, 0, 0],
+            [1.625, 2 / 128, 0, 0],
+            [0, 448, -448, 0],
+            [0, 448, -448, 2**-9],
+            [448, 0, 0, -2],
+            [448, 0, 0, 0],
+            [448, 0, 0, 2],
+            [-448, 0, 0, 0],
+        ],
+        device="cuda",
+    )
+    factors = torch.arange(rows, device="cuda") % len(terms)
+    values = terms[factors]
+    a = torch.zeros((rows, 8, 4096), device="cuda")
+    a[:, :, [0, 1023, 1024, 4095]] = values[:, None, :]
+    a = a.to(torch.float8_e4m3fn)
+    b = torch.ones((8192, 4096), device="cuda").to(a.dtype)
+    weight = preshuffle_mxfp8_decode_weight(b)
+    sb = torch.full((8192, 128), 127, device="cuda", dtype=torch.uint8)
+    exponent = torch.where((factors == 2) | (factors == 3), -14, 0)
+    sa = (127 + exponent[:, None]).expand(rows, 1024).to(torch.uint8).contiguous()
+    product = (values.sum(1) * torch.exp2(exponent.float()))[:, None].expand(rows, 8192)
+    want, scales = quantize_fp8_ue8m0_groups(product.bfloat16(), 32, min_amax=1e-4)
+    for forced in (False, True):
+        monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", forced)
+        actual = _run_grouped(a, weight, sa, sb)
+        assert torch.equal(actual[0].view(torch.uint8), want.view(torch.uint8))
+        assert torch.equal(actual[1], scales.to(torch.uint8))
+
+    # The public call owns its output. Supply guarded views to the same
+    # kernel to catch writes past the final partial tile.
+    codes_buf, scale_buf = (
+        torch.full((rows + 2, width), 0xA5, device="cuda", dtype=torch.uint8)
+        for width in (8192, 256)
+    )
+    codes = codes_buf[1:-1].view(a.dtype)
+    bytes_out = scale_buf[1:-1]
+    decode._launch(
+        a,
+        weight,
+        sa,
+        sb,
+        codes,
+        decode._choose_grouped_quant_config(rows, 8, 1024, 4096),
+        None,
+        None,
+        weight,
+        group_n=1024,
+        quant=(codes, bytes_out),
+        grouped_chunk=4,
+    )
+    for storage in (codes_buf, scale_buf):
+        assert (storage[[0, -1]] == 0xA5).all()
+    assert torch.equal(codes_buf[1:-1], want.view(torch.uint8))
+    assert torch.equal(bytes_out, scales.to(torch.uint8))
+
+
+@pytest.mark.parametrize("rows,batch", [(468, 53), (426, 71)])
+def test_grouped_chain_graph(rows, batch):
+    """Run paired captures and every independent reference without timing."""
+    import os
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+    from tokenspeed_kernel.benchmark.generators.gemm import prepare_dsv41_decode_chain
+    from tokenspeed_kernel.benchmark.harness import KernelBenchmarkHarness
+    from tokenspeed_kernel.platform import current_platform
+
+    if "TOKENSPEED_DSV41_CHAIN_SUITE" not in os.environ:
+        pytest.skip("needs the suite from dep8_served_cases.py --decode-chain")
+    suite = load_suite(Path(os.environ["TOKENSPEED_DSV41_CHAIN_SUITE"]))
+    seen = set()
+    for case in suite.cases:
+        request = case.request
+        params = request.parameters
+        if request.cold_cache or (6 * params["graph_batch"], params["batch"]) != (
+            rows,
+            batch,
+        ):
+            continue
+        key = params["compress_ratio"], params["weights"]
+        if key in seen:
+            continue
+        prepared = prepare_dsv41_decode_chain(request, current_platform())
+        result = KernelBenchmarkHarness._run_validation(prepared.validation)
+        assert result["passed"], (case.id, result)
+        seen.add(key)
+        del prepared
+    assert seen == {
+        (r, source) for r in (0, 1, 2) for source in ("generated", "checkpoint")
+    }

@@ -748,6 +748,88 @@ def mhc_seam_min_bytes(
     return {"fused_bytes": fused, "unfused_bytes": unfused}
 
 
+def _mhc_seam_inputs(
+    seed: int, tokens: int, hc_mult: int, hidden_size: int
+) -> tuple[torch.Tensor, ...]:
+    mix_width = 2 * hc_mult + hc_mult * hc_mult
+    hidden_states, residual, norm_weight, qr = _random_tensors(
+        seed,
+        (tokens, hidden_size),
+        (tokens, hc_mult, hidden_size),
+        (hidden_size,),
+        (tokens, _DSV41_Q_LORA_RANK + 512),
+    )
+    generator = torch.Generator(device="cuda").manual_seed(seed + 1)
+    post = 2.0 * torch.rand(
+        (tokens, hc_mult, 1),
+        device="cuda",
+        dtype=torch.float32,
+        generator=generator,
+    )
+    comb = torch.rand(
+        (tokens, hc_mult, hc_mult),
+        device="cuda",
+        dtype=torch.float32,
+        generator=generator,
+    )
+    comb = comb / comb.sum(-1, keepdim=True)
+    carried_pre = torch.rand(
+        (tokens, hc_mult), device="cuda", dtype=torch.float32, generator=generator
+    )
+    weight = torch.randn(
+        (mix_width, hc_mult * hidden_size),
+        device="cuda",
+        dtype=torch.float32,
+        generator=generator,
+    ).mul_(0.01)
+    scale = torch.tensor([0.7, 1.1, 0.5], device="cuda", dtype=torch.float32)
+    base = torch.randn(
+        mix_width, device="cuda", dtype=torch.float32, generator=generator
+    ).mul_(0.01)
+    return (
+        hidden_states,
+        residual,
+        post,
+        comb,
+        carried_pre,
+        weight,
+        scale,
+        base,
+        norm_weight,
+        qr,
+    )
+
+
+def _mhc_seam_reference(
+    values, rms_eps, hc_eps, sinkhorn_iters
+) -> tuple[torch.Tensor, ...]:
+    from tokenspeed_kernel.numerics.torch.residual import (
+        torch_mhc_apply_pre,
+        torch_mhc_mixes,
+        torch_mhc_post,
+    )
+
+    (
+        hidden_states,
+        residual,
+        post,
+        comb,
+        carried_pre,
+        weight,
+        scale,
+        base,
+        norm_weight,
+    ) = values[:9]
+    new_residual = torch_mhc_post(hidden_states, residual, post, comb)
+    pre, next_post, next_comb = torch_mhc_mixes(
+        new_residual, weight, scale, base, rms_eps, hc_eps, sinkhorn_iters
+    )
+    x = torch_mhc_apply_pre(
+        new_residual, carried_pre, norm_weight=norm_weight, norm_eps=rms_eps
+    )
+    return new_residual, pre, next_post, next_comb, x
+
+
 def prepare_mhc_seam(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -816,14 +898,8 @@ def prepare_mhc_seam(
     validation_config = _mhc_validation_config(parameters.get("validation"))
     if validation_config is not None and (consumer == "layer" or repeats != 1):
         raise _invalid("mhc_seam validates one attention or ffn seam (repeats 1)")
-    mix_width = 2 * hc_mult + hc_mult * hc_mult
 
     from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
-    from tokenspeed_kernel.numerics.torch.residual import (
-        torch_mhc_apply_pre,
-        torch_mhc_mixes,
-        torch_mhc_post,
-    )
     from tokenspeed_kernel.ops import residual as residual_ops
     from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 
@@ -957,52 +1033,7 @@ def prepare_mhc_seam(
         raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
 
     def generate_inputs(seed: int) -> tuple[torch.Tensor, ...]:
-        hidden_states, residual, norm_weight, qr = _random_tensors(
-            seed,
-            (tokens, hidden_size),
-            (tokens, hc_mult, hidden_size),
-            (hidden_size,),
-            (tokens, _DSV41_Q_LORA_RANK + 512),
-        )
-        generator = torch.Generator(device="cuda").manual_seed(seed + 1)
-        post = 2.0 * torch.rand(
-            (tokens, hc_mult, 1),
-            device="cuda",
-            dtype=torch.float32,
-            generator=generator,
-        )
-        comb = torch.rand(
-            (tokens, hc_mult, hc_mult),
-            device="cuda",
-            dtype=torch.float32,
-            generator=generator,
-        )
-        comb = comb / comb.sum(-1, keepdim=True)
-        carried_pre = torch.rand(
-            (tokens, hc_mult), device="cuda", dtype=torch.float32, generator=generator
-        )
-        weight = torch.randn(
-            (mix_width, hc_mult * hidden_size),
-            device="cuda",
-            dtype=torch.float32,
-            generator=generator,
-        ).mul_(0.01)
-        scale = torch.tensor([0.7, 1.1, 0.5], device="cuda", dtype=torch.float32)
-        base = torch.randn(
-            mix_width, device="cuda", dtype=torch.float32, generator=generator
-        ).mul_(0.01)
-        return (
-            hidden_states,
-            residual,
-            post,
-            comb,
-            carried_pre,
-            weight,
-            scale,
-            base,
-            norm_weight,
-            qr,
-        )
+        return _mhc_seam_inputs(seed, tokens, hc_mult, hidden_size)
 
     def seam(values, quantize: bool) -> tuple[torch.Tensor, ...]:
         (
@@ -1110,25 +1141,8 @@ def prepare_mhc_seam(
         return out
 
     def reference(values) -> tuple[torch.Tensor, ...]:
-        (
-            hidden_states,
-            residual,
-            post,
-            comb,
-            carried_pre,
-            weight,
-            scale,
-            base,
-            norm_weight,
-        ) = values[:9]
-        new_residual = torch_mhc_post(hidden_states, residual, post, comb)
-        pre, next_post, next_comb = torch_mhc_mixes(
-            new_residual, weight, scale, base, rms_eps, hc_eps, sinkhorn_iters
-        )
-        x = torch_mhc_apply_pre(
-            new_residual, carried_pre, norm_weight=norm_weight, norm_eps=rms_eps
-        )
-        out = (new_residual, pre, next_post, next_comb, x)
+        out = _mhc_seam_reference(values, rms_eps, hc_eps, sinkhorn_iters)
+        x = out[-1]
         if consumer == "attention":
             # The E4M3 codes and scales are checked through their dequantized
             # values against the reference layer input.

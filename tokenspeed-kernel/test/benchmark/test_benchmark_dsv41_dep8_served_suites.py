@@ -821,3 +821,57 @@ def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
     _stop_at_selection(monkeypatch, include_moe_and_residual=False)
     for case in suite.cases:
         _check_generator_parameters(case)
+
+
+def test_dep8_decode_chain_suite(tmp_path):
+    import json
+    from collections import defaultdict
+
+    config = tmp_path / "config.json"
+    ratios = [0] * 2 + [2] * 18 + [1] * 20
+    config.write_text(
+        json.dumps(
+            {
+                "text_config": {
+                    "num_hidden_layers": 40,
+                    "compress_ratios": ratios + [0] * 3,
+                }
+            }
+        )
+    )
+    args = ["--decode-chain", str(config), "--out", str(tmp_path)]
+    maker = _maker()
+    assert maker.main(args) == 0
+    assert maker.main([*args, "--check"]) == 0
+    with pytest.raises(SystemExit):
+        maker.main([*args, "--no-validation"])
+    suite = load_suite(tmp_path / "gfx950-dsv41-dep8-final-wo-a-chain.json")
+    assert (
+        suite.timer.replay_warmup_iterations == suite.timer.eager_warmup_iterations == 5
+    )
+    _load_builtin_generators()
+    coverage = defaultdict(set)
+    seeds = {}
+    for case in suite.cases:
+        req = case.request
+        assert (req.family, req.mode) in _BENCHMARK_GENERATORS
+        assert case.measurement_blocks == 30 and req.timing_mode == "graph_replay"
+        p = req.parameters
+        assert p["validation"] == {"runs": 1}
+        assert p["query_rope"] == "prologue" and p["output_rope"] and p["mxfp8_out"]
+        assert p["local_heads"] == 64 and p["cache_format"] == "e4m3"
+        assert p["q_len_per_req"] == 6 and p["context_lengths"] == maker.contexts(
+            p["batch"]
+        )
+        assert p["compress_ratio"] == ratios[p["layer"]]
+        key = (p["graph_batch"] * 6, p["batch"], p["weights"])
+        coverage[key + (req.cold_cache,)].add(p["layer"])
+        assert seeds.setdefault(key + (p["layer"],), req.seed) == req.seed
+    extents = {150, 420, *range(426, 511, 6), 516, 594, 636}
+    assert len(suite.cases) == len(extents) * 2 * 2 * (40 + 3)
+    for rows in extents:
+        partial = 46 if rows == 426 else min(53, rows // 6 - 1)
+        for live in (rows // 6, partial):
+            for cold in (False, True):
+                assert coverage[rows, live, "checkpoint", cold] == set(range(40))
+                assert coverage[rows, live, "generated", cold] == {0, 2, 20}

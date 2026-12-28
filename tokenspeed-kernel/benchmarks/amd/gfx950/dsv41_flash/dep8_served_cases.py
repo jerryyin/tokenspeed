@@ -694,6 +694,65 @@ def mhc(side: str) -> Cases:
     return cases
 
 
+def _projection_attention(batch, graph, ratio):
+    return {
+        **DSV41_COMMON, "batch": batch, "q_len_per_req": Q_LEN,
+        "context_lengths": contexts(batch), "graph_batch": graph,
+        "compress_ratio": ratio, "output_rope": True,
+        "query_rope": "prologue", "cache_format": "e4m3",
+    }  # fmt: skip
+
+
+def decode_chain(config: Path) -> dict[str, str]:
+    """Extend the final wo_a cases separately so historical suites stay identical."""
+    model = json.loads(config.read_text())["text_config"]
+    ratios = model["compress_ratios"][: model["num_hidden_layers"]]
+    if [ratios.count(r) for r in (0, 2, 1)] != [2, 18, 20] or len(ratios) != 40:
+        raise ValueError("expected the 40 Flash target layers")
+    cases = Cases("dsv41_flash.dep8experiment", 12000)
+    # The first partial cases reproduce 53/78 and the owner's p10 46/71.
+    graphs = (78, 71, *[g for g in range(72, 86) if g != 78], 70, 86, 99, 25, 106)
+    for graph in graphs:
+        for batch in (min(graph - 1, 46 if graph == 71 else 53), graph):
+            for ratio in RATIOS:
+                layers = [i for i, r in enumerate(ratios) if r == ratio]
+                shape = _projection_attention(batch, graph, ratio)
+                for source in ("generated", "checkpoint"):
+                    seed = cases.seed + len(cases.cases)
+                    for cold in (False, True):
+                        label = f"m{graph*Q_LEN}-b{batch}-{ratio_name(ratio)}-{source}-{'cold' if cold else 'warm'}"
+                        cases.add(
+                            "gemm",
+                            "dsv41_decode_chain",
+                            label,
+                            {
+                                **shape,
+                                "mxfp8_out": True,
+                                "weights": source,
+                                "layer": (
+                                    layers if source == "checkpoint" else layers[0]
+                                ),
+                                "validation": VALIDATE,
+                            },
+                            seed=seed,
+                        )
+                        cases.cases[-1]["definition"]["cold_cache"] = cold
+    name = "dep8_final_wo_a_chain"
+    suite = json.loads(
+        suite_text(
+            "wo-a-chain",
+            "final",
+            "EXPERIMENT: selected attention through the FFN mHC join.",
+            (name,),
+        )
+    )
+    suite["timer"]["replay_warmup_iterations"] = 5
+    return {
+        f"{CASE_DIR}/{name}.json": cases.text(),
+        "gfx950-dsv41-dep8-final-wo-a-chain.json": json.dumps(suite, indent=2) + "\n",
+    }
+
+
 def wo_a(side: str) -> Cases:
     cases = Cases(f"dsv41_flash.dep8{side}", 10300)
     main = side == "main"
@@ -742,10 +801,7 @@ def wo_a_port(cases: Cases) -> Cases:
     # DSV41_COMMON in each case: the file's GEMM cases take no model profile.
     for name, batch, graph in DECODE_ROWS:
         for ratio in RATIOS:
-            shape = {**DSV41_COMMON, "batch": batch, "q_len_per_req": Q_LEN,
-                     "context_lengths": contexts(batch), "graph_batch": graph,
-                     "compress_ratio": ratio, "output_rope": True,
-                     "query_rope": "prologue", "cache_format": "e4m3"}  # fmt: skip
+            shape = _projection_attention(batch, graph, ratio)
             label = f"{name}-b{batch}-g{graph}-{ratio_name(ratio)}-served"
             cases.add(
                 "attention", "dsv41_selected_attention", f"{label}-mxfp8",
@@ -1354,6 +1410,12 @@ def without_validation(text: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--decode-chain",
+        type=Path,
+        metavar="CONFIG",
+        help="with --out: write only the paired decode experiment using the checkpoint config.json",
+    )
     parser.add_argument("--check", action="store_true", help="compare, write nothing")
     parser.add_argument(
         "--final-generators",
@@ -1440,7 +1502,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"final parameters checked: {len(missing)} not read")
         return 1 if missing else 0
     stale = []
-    for relative, text in outputs().items():
+    if args.decode_chain and (args.out is None or args.no_validation):
+        parser.error("--decode-chain requires --out and validation")
+    files = decode_chain(args.decode_chain) if args.decode_chain else outputs()
+    for relative, text in files.items():
         if args.no_validation:
             text = without_validation(text)
         path = (args.out or AMD) / relative

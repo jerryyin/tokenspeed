@@ -211,6 +211,7 @@ def _load_builtin_generators() -> None:
     from tokenspeed_kernel.benchmark.generators.gemm import (
         prepare_dense_bmm,
         prepare_dsv4_linear_fp32,
+        prepare_dsv41_decode_chain,
         prepare_grouped_bf16_projection,
         prepare_grouped_fp8_projection,
         prepare_grouped_mxfp8_projection_fp8,
@@ -401,6 +402,9 @@ def _load_builtin_generators() -> None:
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "grouped_mxfp8_projection_fp8"), prepare_grouped_mxfp8_projection_fp8
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("gemm", "dsv41_decode_chain"), prepare_dsv41_decode_chain
     )
     # The MXFP8 wo_a at prompt rows: the same generator, by the request's mode.
     _BENCHMARK_GENERATORS.setdefault(

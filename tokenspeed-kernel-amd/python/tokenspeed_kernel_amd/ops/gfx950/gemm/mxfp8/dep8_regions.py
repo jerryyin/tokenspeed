@@ -472,6 +472,28 @@ DEP8_EXT_DECODE_CONFIGS: dict[
     # wo_b: the DEP8 768 bucket's 128x128x128 tile on 2x4 waves.
     (5120, 8192): {512: (128, 128, 128, 2, 4, 4, 1, 8)},
 }
+
+# EXPERIMENT: direct preshuffled grouped decode. No measured winners yet.
+GROUPED_SCALE_ROWS = range(426, 511, 6)
+GROUPED_SCALE_REGIONS = RegionTable(
+    name="mxfp8_grouped_scales",
+    switch="TOKENSPEED_DSV41_MXFP8_GROUPED_SCALES",
+    rows=(),
+    forced_impl="chunked",
+)
+GROUPED_SCALE_FORCED = GROUPED_SCALE_REGIONS.forced()
+
+
+def uses_grouped_scales(rows: int, groups: int, n: int, k: int) -> bool:
+    """The experiment covers only six-row verification batches on the DEP8 tile."""
+    return (
+        (groups, n, k) == (8, 1024, 4096)
+        and rows in GROUPED_SCALE_ROWS
+        and GROUPED_SCALE_REGIONS.resolve(key(n, k, rows), GROUPED_SCALE_FORCED)
+        == "chunked"
+    )
+
+
 DECODE_EXT_SWITCH = "TOKENSPEED_DSV41_MXFP8_DECODE_EXT"
 # The extension's entries above.
 DECODE_EXT = "dep8_decode_ext"
@@ -558,6 +580,10 @@ __all__ = [
     "DEP8_NATIVE_CONFIGS",
     "DEP8_PRESHUFFLED_DECODE_CONFIGS",
     "FORCED",
+    "GROUPED_SCALE_ROWS",
+    "GROUPED_SCALE_REGIONS",
+    "GROUPED_SCALE_FORCED",
+    "uses_grouped_scales",
     "LAUNCH",
     "NT_STORE",
     "NT_STORE_FORCED",

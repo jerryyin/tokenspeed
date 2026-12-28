@@ -84,6 +84,7 @@ __all__ = [
     "prepare_dense_bmm",
     "prepare_dense_mm",
     "prepare_dsv4_linear_fp32",
+    "prepare_dsv41_decode_chain",
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
     "prepare_grouped_fp8_projection",
@@ -2136,6 +2137,25 @@ def _grouped_mxfp8_validation_config(value: object) -> dict[str, float | int] | 
     }
 
 
+def _grouped_weight(values, seed):
+    rows, K = values.shape
+    generator = torch.Generator(device=values.device).manual_seed(seed)
+    blocks = torch.randint(
+        -9,
+        -3,
+        ((rows + 31) // 32, K // 32),
+        generator=generator,
+        device=values.device,
+    )
+    return values.to(_MXFP8_DTYPE), (blocks + 127).to(torch.uint8)
+
+
+def _expand_weight(raw, compact):
+    from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_blocks
+
+    return dequantize_fp8_blocks(raw, compact.view(torch.uint8), 32, 32).bfloat16()
+
+
 def prepare_grouped_mxfp8_projection_fp8(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -2242,17 +2262,8 @@ def prepare_grouped_mxfp8_projection_fp8(
             seed, torch.bfloat16, (M, groups * K), (groups * N, K)
         )
         codes, scales = quantize(rows)
-        generator = torch.Generator(device=values.device).manual_seed(seed)
-        blocks = torch.randint(
-            -9,
-            -3,
-            ((groups * N + 31) // 32, K // 32),
-            generator=generator,
-            device=values.device,
-        )
-        block_scales = torch.exp2(blocks.float()).repeat_interleave(32, 0)
-        block_scales = block_scales[: groups * N].repeat_interleave(32, 1)
-        weight = (values.to(_MXFP8_DTYPE).float() * block_scales).bfloat16()
+        raw, compact = _grouped_weight(values, seed)
+        weight = _expand_weight(raw, compact)
         prepared = gemm_ops.prepare_grouped_mxfp8_projection(
             weight.view(groups, N, K), preshuffle=path != "large_tile"
         )
@@ -2527,3 +2538,17 @@ def prepare_linear_attnres_partials(
             "scratch_dtype": "float32",
         },
     )
+
+
+def prepare_dsv41_decode_chain(
+    request: BenchmarkRequest, platform: PlatformInfo
+) -> PreparedBenchmark:
+    """Prepare a paired gfx950 decode graph from selected attention to FFN mHC.
+
+    Requires the runtime and TOKENSPEED_DSV41_CHECKPOINT. The served cases
+    maker supplies the layer, generated or checkpoint weights and attention
+    parameters. Both captures are validated before timing the selected side.
+    """
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import prepare
+
+    return prepare(request, platform)

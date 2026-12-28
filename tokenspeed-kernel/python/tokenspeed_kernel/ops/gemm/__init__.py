@@ -1990,6 +1990,20 @@ def warmup_grouped_mxfp8_projection(
         max_tokens: Largest token count a forward can carry.
     """
     output_dim, input_dim = weight.shape[0] // groups, weight.shape[1]
+    extra = None
+    if _platform.is_cdna4:
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
+
+        # Six-row graphs can select a specialization no power of two visits.
+        extra = next(
+            (
+                m
+                for m in dep8_regions.GROUPED_SCALE_ROWS
+                if m < max_tokens
+                and dep8_regions.uses_grouped_scales(m, groups, output_dim, input_dim)
+            ),
+            None,
+        )
     bucket = 1
     while True:
         # The last launch is max_tokens itself, in the bucket that holds it.
@@ -2002,6 +2016,11 @@ def warmup_grouped_mxfp8_projection(
         x_scales = torch.zeros(
             (rows, groups * input_dim // 32), dtype=torch.uint8, device=weight.device
         )
+        if extra is not None and rows > extra:
+            grouped_mxfp8_projection_quantize_fp8(
+                x[:extra], x_scales[:extra], weight, weight_scales
+            )
+            extra = None
         grouped_mxfp8_projection_quantize_fp8(x, x_scales, weight, weight_scales)
         if rows == max_tokens:
             break

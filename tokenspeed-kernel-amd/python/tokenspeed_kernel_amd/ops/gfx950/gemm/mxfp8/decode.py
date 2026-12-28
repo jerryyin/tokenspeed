@@ -240,7 +240,7 @@ def _issue_stage(
     GROUP_SIZE: gl.constexpr = 128 if FP32_SCALES else SCALE_GROUP
     kg = k0 // GROUP_SIZE
     if B_PRESHUFFLED:
-        # The split's scales sit in LDS (loaded once by the prologue).
+        # The split prologue or chunk copies supply both scales in LDS.
         a_s = k0
         b_s = k0
     elif FP32_SCALES:
@@ -383,8 +383,10 @@ def _chunked_step(
     BLOCK_K: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
     SCALE_CHUNK: gl.constexpr,
+    b_reg_offsets,
+    B_PRESHUFFLED: gl.constexpr,
 ):
-    """One steady-state step of the chunked-scale pipeline (B through LDS).
+    """One steady-state step of the chunked-scale pipeline (B via LDS or registers).
 
     K tile ``t`` is tile ``j`` of its scale chunk, held in chunk slot
     ``slot``. With ``ISSUE_CHUNK`` (``j == 0``) the step first copies the next
@@ -439,8 +441,8 @@ def _chunked_step(
         True,
         stride_ask,
         stride_bsk,
-        0,
-        False,
+        b_reg_offsets,
+        B_PRESHUFFLED,
         False,
     )
     acc = _mma_tile(
@@ -457,7 +459,7 @@ def _chunked_step(
         BLOCK_N,
         GROUPS_PER_TILE,
         False,
-        False,
+        B_PRESHUFFLED,
         t,
         smem_ls_a,
         smem_ls_b,
@@ -504,7 +506,7 @@ def _mma_tile(
     ``a_s`` (``b_s``) holds them in registers (or, with ``B_PRESHUFFLED``,
     the split's scale tiles ``smem_as`` / ``smem_bs`` do).
     """
-    if B_PRESHUFFLED:
+    if B_PRESHUFFLED and not LDS_A:
         a_s = smem_as.index(t).load(scale_a)
         b_s = smem_bs.index(t).load(scale_b)
     if LDS_A:
@@ -749,11 +751,11 @@ def gluon_mm_mxfp8_decode_gfx950(
     than 64 rows at BLOCK_K 128, 32 at 256), or that runs on one wave, keeps
     its register loads (the per-operand split serves only that rule). It needs
     native UE8M0 scales, no K tail and dword-aligned scale rows (and group
-    stride); the launcher checks. It acts on the weight read through LDS
-    only: ``B_PRESHUFFLED`` keeps its split-wide scale prologue, and the
+    stride); the launcher checks. With preshuffled weights only grouped
+    quantizing decode can opt into chunks instead of the split prologue. The
     ``SWIGLU`` epilogue's interleaved weight rows keep the register loads.
 
-    ``SCALE_CHUNK`` > 1 (where the scales stage through LDS and B does too)
+    ``SCALE_CHUNK`` > 1 (where the scales stage through LDS)
     copies ``SCALE_CHUNK`` K tiles of scales at once into one of two LDS
     chunk slots, every ``SCALE_CHUNK`` tiles, instead of one K tile's with
     every stage. A K tile's scales are 4 bytes of each of the tile's rows,
@@ -833,7 +835,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     # adds the LDS round trip, measured slower on MI355X.
     LDS_STAGE: gl.constexpr = (
         LDS_SCALES
-        and not B_PRESHUFFLED
+        and (not B_PRESHUFFLED or (QUANT and GROUP_N > 0 and SCALE_CHUNK > 1))
         and not SWIGLU
         and NUM_WARPS >= 2
         and BLOCK_M * SCALE_GROUPS >= 4 * 64
@@ -995,7 +997,7 @@ def gluon_mm_mxfp8_decode_gfx950(
     smem_as = smem_a
     smem_bs = smem_a
     scale_loads = ()
-    if B_PRESHUFFLED:
+    if B_PRESHUFFLED and CHUNK == 1:
         # Every scale byte of this split, one [rows, groups] tile per K tile,
         # loaded once. The loads go out before the pipeline fill and land in
         # LDS after it, so their latency overlaps the fill's.
@@ -1087,14 +1089,14 @@ def gluon_mm_mxfp8_decode_gfx950(
             ),
         )
 
-    if B_PRESHUFFLED:
+    if B_PRESHUFFLED and CHUNK == 1:
         for i in gl.static_range(TILES_PER_SPLIT):
             smem_as.index(i).store(scale_loads[i][0])
             smem_bs.index(i).store(scale_loads[i][1])
         gl.barrier()
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
     STEADY: gl.constexpr = TILES_PER_SPLIT - (NUM_BUFFERS - 1)
-    if B_PRESHUFFLED:
+    if B_PRESHUFFLED and CHUNK == 1:
         # The stage tuple rotates once per step; unrolling the steady state by
         # its length returns every stage to its slot, so the weight registers
         # are never copied (a copy would wait for its load and drain the
@@ -1249,6 +1251,8 @@ def gluon_mm_mxfp8_decode_gfx950(
                     BLOCK_K,
                     NUM_BUFFERS,
                     CHUNK,
+                    b_reg_offsets,
+                    B_PRESHUFFLED,
                 )
                 scales = scales[1:] + (nxt,)
         for j in gl.static_range(STEADY % CHUNK):
@@ -1297,6 +1301,8 @@ def gluon_mm_mxfp8_decode_gfx950(
                 BLOCK_K,
                 NUM_BUFFERS,
                 CHUNK,
+                b_reg_offsets,
+                B_PRESHUFFLED,
             )
             scales = scales[1:] + (nxt,)
     else:
@@ -1633,6 +1639,7 @@ def _launch(
     B_preshuffled,
     group_n=0,
     quant=None,
+    grouped_chunk=None,
 ):
     """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue, else None.
 
@@ -1663,14 +1670,16 @@ def _launch(
     # The LDS-staged scales (in chunks of K tiles) are DEP8 launch options:
     # they run where dep8_regions says so at these rows (TABLES or LAUNCH;
     # TOKENSPEED_DSV41_MXFP8_DEP8), and act where B goes through LDS in row
-    # order: the preshuffled weight keeps its scale prologue and SwiGLU its
-    # register scale loads (the kernel's LDS_STAGE).
+    # order. Grouped quantizing decode can also stage scales independently
+    # of the preshuffled weight values, which stay in registers.
     lds_scales = (
         B_preshuffled is None
         and swiglu is None
         and dep8_regions.uses_launch_options(N, K, M)
         and _lds_scales(config, K, A_scales, B_scales, stride_asg)
     )
+    if grouped_chunk is not None:
+        lds_scales = True
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
         A,
         B if B_preshuffled is None else B_preshuffled,
@@ -1722,7 +1731,8 @@ def _launch(
         stride_asg=stride_asg,
         QUANT=quant is not None,
         LDS_SCALES=lds_scales,
-        SCALE_CHUNK=(
+        SCALE_CHUNK=grouped_chunk
+        or (
             1
             if (N, K, tuple(config)) in _PER_STAGE_SCALE_CONFIGS
             else _scale_chunk(config, K, lds_scales)
@@ -2319,6 +2329,7 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
 # us at 426 / 492 / 570 rows against main's BF16 bmm and quantize 78.6 /
 # 71.5 / 74.3). The model runs it only inside the wo_a region table
 # (tokenspeed_kernel.ops.attention.dsv41.regions.WO_A_MXFP8_REGIONS).
+_GROUPED_SCALE_TILE = (64, 128, 256, 1, 4, 3, 1, 8)
 _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
     (2, 1024, 4096): {
         16: (16, 32, 256, 1, 1, 4, 2, 8),
@@ -2333,9 +2344,9 @@ _GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = 
         32: (32, 32, 256, 1, 2, 5, 1, 8),
         64: (64, 32, 128, 4, 1, 5, 1, 8),
         128: (64, 64, 256, 2, 2, 3, 1, 8),
-        256: (64, 128, 256, 1, 4, 3, 1, 8),
-        512: (64, 128, 256, 1, 4, 3, 1, 8),
-        768: (64, 128, 256, 1, 4, 3, 1, 8),
+        256: _GROUPED_SCALE_TILE,
+        512: _GROUPED_SCALE_TILE,
+        768: _GROUPED_SCALE_TILE,
         1024: (128, 256, 128, 1, 4, 3, 1, 8),
     },
 }
@@ -2394,6 +2405,14 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
     Returns:
         E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
     """
+    return _launch_grouped_quant(
+        A, A_scales, B_preshuffled, B_scales, counters, config, decode=True
+    )
+
+
+def _launch_grouped_quant(
+    A, A_scales, B_preshuffled, B_scales, counters, config, *, decode
+):
     if A.ndim != 3 or B_preshuffled.ndim != 2:
         raise ValueError("grouped MXFP8 decode GEMM expects [M, G, K] and [G * N, K]")
     M, G, K = A.shape
@@ -2447,6 +2466,13 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
         B_preshuffled,
         group_n=N,
         quant=(codes, scales),
+        grouped_chunk=(
+            4
+            if decode
+            and tuple(config) == _GROUPED_SCALE_TILE
+            and dep8_regions.uses_grouped_scales(M, G, N, K)
+            else None
+        ),
     )
     return codes, scales
 
@@ -2508,8 +2534,8 @@ def launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
             raise ValueError(
                 f"grouped MXFP8 GEMM has no prompt config for M={M} G={G} N={N} K={K}"
             )
-    return launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
-        A, A_scales, B_preshuffled, B_scales, counters, config
+    return _launch_grouped_quant(
+        A, A_scales, B_preshuffled, B_scales, counters, config, decode=False
     )
 
 

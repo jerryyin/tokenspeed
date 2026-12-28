@@ -650,8 +650,13 @@ _FOLDED_SELECTED_PARAMETERS = ("selected_kernel", "fp8_early_loads", "fp8_branch
 def prepare_dsv41_selected_attention(
     request: BenchmarkRequest,
     platform: PlatformInfo,
+    *,
+    layer_inputs: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None,
 ) -> PreparedBenchmark:
     """Prepare one paged V4.1 decode/verify attention call.
+
+    A projection chain supplies its optional sink, query and inverse RoPE
+    tables as ``layer_inputs`` and validates the same graph inputs.
 
     Each query attends to its 128-token SWA window and, for compressed layers
     (``compress_ratio`` 1 or 2), up to ``index_topk`` global rows. Every
@@ -865,7 +870,13 @@ def prepare_dsv41_selected_attention(
             "rope_cos_sin": None,
             "query_cos_sin": None,
         }
-        if output_rope:
+        if layer_inputs is not None:
+            sink, query_table, inverse_table = layer_inputs
+            if sink is not None:
+                tensors["attn_sink"] = sink
+            tensors["query_cos_sin"] = query_table
+            tensors["rope_cos_sin"] = inverse_table
+        elif output_rope:
             # The inverse RoPE table [positions, rope_dim] the decode epilogue
             # reads; its values do not change the work.
             tensors["rope_cos_sin"] = _randn(
@@ -948,7 +959,11 @@ def prepare_dsv41_selected_attention(
     chosen = call(performance)
 
     def prepare_validation_run(run_index: int) -> ValidationInvocation:
-        tensors = build(request.seed + run_index + 1)
+        tensors = (
+            performance
+            if layer_inputs is not None
+            else build(request.seed + run_index + 1)
+        )
         candidate = call(tensors)
         swa_cache, swa_slots, swa_lens = tensors["swa"]
         global_cache, global_slots, global_lens = tensors["global"]

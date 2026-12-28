@@ -939,6 +939,35 @@ each K tile's scales load into registers beside its values, and the
 store layout (`DESC_WALK_ALLOWED=False`, `QUADRANT_STORE_ALLOWED=False`),
 main's launches.
 
+#### Experimental grouped decode scales
+
+`TOKENSPEED_DSV41_MXFP8_GROUPED_SCALES=1` stages four K tiles of each
+operand's scales per copy group in two alternating LDS slots. The preshuffled
+weight values still go to registers. Only quantizing decode with eight
+1024 x 4096 groups, the 64 x 128 x 256 tile and multiples of six from 426
+through 510 rows qualifies. Startup warms that specialization too. Set
+`0` for the split-wide preload. Unset follows `GROUPED_SCALE_REGIONS`,
+initially empty. The switch is read at import.
+
+For a paired MI355X check, point `TOKENSPEED_DSV41_CHECKPOINT` at the local
+Flash snapshot and run this from `tokenspeed-kernel` with the runtime and AMD
+packages from this tree available. Use a fresh output directory.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+python3 benchmarks/amd/gfx950/dsv41_flash/dep8_served_cases.py --decode-chain "$TOKENSPEED_DSV41_CHECKPOINT/config.json" --out "$out"
+export TOKENSPEED_DSV41_CHAIN_SUITE="$out/gfx950-dsv41-dep8-final-wo-a-chain.json"
+python3 -m pytest -q test/amd/gfx950/ops/gemm/test_gluon_mxfp8_decode_gfx950.py -k 'grouped_scale or grouped_chain'
+```
+
+The optional suite leaves the original wo_a suites unchanged. Its cases
+capture selected attention with both rotations, the two output projections
+and the post/pre mHC join before expert work. With validation enabled, each
+case checks both forced paths on identical inputs, including padding, and
+compares to independent references before the harness times the selected
+path. Keep validation enabled and compare identical case IDs and cache modes.
+
 ### gfx950 FP8 block-scale decode projection
 
 `gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale
