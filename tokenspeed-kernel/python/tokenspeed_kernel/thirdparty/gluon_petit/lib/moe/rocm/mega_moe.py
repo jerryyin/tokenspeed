@@ -60,6 +60,10 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+    # The model's intermediate width when the weights are zero-padded past it
+    # (0: inter_dim); a call with rows computes only it, rounded up to 256
+    # columns (ComputeInterDim).
+    logical_inter_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -232,6 +236,85 @@ kSplitHotExpertsRegions = (
 )
 
 
+# The logical intermediate width (ComputeInterDim): a call computes only the
+# weights' logical columns rounded up to the 256-column K step, not their zero
+# padding. Bit-identical to every column, and faster only in a row region: a
+# row is on where the logical width against every column (one MoE layer, the
+# toolkit's petit_layer.py; alone, or inside the stack over the pipelined
+# dispatch) is above 1 beyond the lease's identical-kernel floor under none of
+# the test, skew 0.5 and uniform routings and their mean is below 1 beyond it,
+# and an unmeasured row only between two measured rows that are on. Above the
+# region (prefill sizes) the narrower K loop is slower.
+kLogicalInterRegions = (
+    DecodeModeRegion(
+        8,
+        384,
+        6,
+        5120,
+        2560,
+        1,
+        2560,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep8, DeepSeek V4.1 Flash at EP8, "
+            "logical width alone against every column (N-li/N-off): 1, 32, "
+            "128, 255, 256, 466, 582, 768, 1024, 2048 rows lower under test, "
+            "skew 0.5 and uniform (30 of 30, 0.8637-0.9892); r3-split block "
+            "(B), inside the stack (N-pdli/N-pd), mean over routings (floor "
+            "0.3 %): 2048 0.9616, 2560 0.9877 lower; 3072 1.0070, 4096 1.0214 "
+            "higher; r3-ep8 (N-li/N-off): 3072 1.0040 higher, 8192 and 32768 "
+            "1.0359-1.0525 higher"
+        ),
+    ),
+    DecodeModeRegion(
+        4,
+        384,
+        6,
+        5120,
+        2560,
+        128,
+        2048,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep4, DeepSeek V4.1 Flash at EP4, "
+            "logical width alone against every column (N-li/N-off): 128, 466, "
+            "582, 932, 1164, 2048 rows lower under test, skew 0.5 and uniform "
+            "(18 of 18, 0.9365-0.9737); nothing measured outside 128-2048"
+        ),
+    ),
+    DecodeModeRegion(
+        8,
+        128,
+        3,
+        5120,
+        2560,
+        5,
+        1024,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep8, DeepSeek V4.1 Flash DSpark "
+            "at EP8, logical width alone against every column (N-li/N-off): "
+            "5, 80, 466, 1024 rows, 11 of 12 cells under test, skew 0.5 and "
+            "uniform lower (0.9026-0.9776), skew 0.5 at 5 rows even (0.9446); "
+            "nothing measured outside 5-1024"
+        ),
+    ),
+    DecodeModeRegion(
+        4,
+        128,
+        3,
+        5120,
+        2560,
+        5,
+        1024,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r2-ep8b block (5), DeepSeek V4.1 "
+            "Flash DSpark at EP4, logical width alone against every column "
+            "(N-li/N-off), mean over routings (floor 0.3 %): 5 0.9139, 80 "
+            "0.9629, 466 0.9758, 1024 0.9795 lower, no cell higher; nothing "
+            "measured outside 5-1024"
+        ),
+    ),
+)
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -369,12 +452,21 @@ class MegaMoESolutionAdapter:
         *,
         fuse_stage2=False,
         split_hot_experts=False,
+        compute_inter=0,
     ):
+        # compute_inter (0: every column): the intermediate columns stages one
+        # and two compute; the combine is unchanged.
         return (
             stage1_kernel(
-                self.solution_id, external, m64, w8, fuse_stage2, split_hot_experts
+                self.solution_id,
+                external,
+                m64,
+                w8,
+                fuse_stage2,
+                split_hot_experts,
+                compute_inter,
             ),
-            stage2_kernel(self.solution_id, external),
+            stage2_kernel(self.solution_id, external, compute_inter),
             combine_kernel(self.solution_id, reduce_routes),
         )
 
@@ -431,6 +523,26 @@ class MegaMoESolutionAdapter:
             kSplitHotExpertsRegions, "split_hot_experts", self.Config, num_tokens
         )
 
+    def ComputeInterDim(self, num_tokens, logical_inter_dim):
+        """The intermediate columns a call of ``num_tokens`` rows a rank
+        computes, or 0 for all ``kInterDim`` of them: the weights' logical
+        width ``logical_inter_dim`` rounded up to the 256-column K step
+        (``MegaMoEComputeInterConfig``) when that is narrower than
+        ``kInterDim`` and at least two K steps, for the calls its geometry's
+        kLogicalInterRegions row holds (or kDecodeModesForced["logical_inter"]
+        does). The weights, scales and workspace keep their padded layout,
+        and the padded columns contributed exact zeros, added last, so outputs
+        are bit-identical; the padding is no longer streamed or multiplied."""
+        C = self.Config
+        if num_tokens <= 0 or logical_inter_dim <= 0:
+            return 0
+        compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
+        if not 2 * C.kGroupDim <= compute < C.kInterDim:
+            return 0
+        if not _decode_mode_on(kLogicalInterRegions, "logical_inter", C, num_tokens):
+            return 0
+        return compute
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two when FusedStage2 fuses stage two into
         the stage-1 launch), or with ``compile_only`` only compile them.
@@ -453,6 +565,7 @@ class MegaMoESolutionAdapter:
             or p.hidden_size != C.kComputeHiddenSize
             or p.output_row_stride not in (C.kHiddenSize, C.kComputeHiddenSize)
             or p.inter_dim != C.kInterDim
+            or not 0 <= p.logical_inter_dim <= C.kInterDim
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
@@ -460,6 +573,7 @@ class MegaMoESolutionAdapter:
         m64, w8 = self.Stage1Tile(p.num_tokens)
         fuse_stage2 = self.FusedStage2(p.num_tokens)
         split_hot_experts = self.SplitHotExperts(p.num_tokens)
+        compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
         stage1, stage2, combine = self.Kernels(
             external,
             m64,
@@ -467,6 +581,7 @@ class MegaMoESolutionAdapter:
             p.reduce_routes,
             fuse_stage2=fuse_stage2,
             split_hot_experts=split_hot_experts,
+            compute_inter=compute_inter,
         )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
@@ -505,6 +620,7 @@ class MegaMoESolutionAdapter:
                     M64=m64,
                     W8=w8,
                     SPLIT_HOT_EXPERTS=split_hot_experts,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -528,6 +644,7 @@ class MegaMoESolutionAdapter:
                     M64=m64,
                     W8=w8,
                     SPLIT_HOT_EXPERTS=split_hot_experts,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -542,6 +659,7 @@ class MegaMoESolutionAdapter:
                     SOLUTION_ID=self.solution_id,
                     SOURCES=sources,
                     EXTERNAL=external,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage2.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -615,6 +733,16 @@ def MegaMoESplitHotExperts(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.SplitHotExperts(int(num_tokens))
+
+
+def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
+    """The intermediate columns one rank's call of ``num_tokens`` rows
+    computes with weights of logical width ``logical_inter_dim``, or 0 when it
+    computes all of them (ComputeInterDim)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.ComputeInterDim(int(num_tokens), int(logical_inter_dim))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

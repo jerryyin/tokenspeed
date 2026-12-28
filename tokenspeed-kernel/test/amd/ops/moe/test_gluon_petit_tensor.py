@@ -448,6 +448,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             M64=False,
             W8=False,
             SPLIT_HOT_EXPERTS=False,
+            COMPUTE_INTER=0,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
