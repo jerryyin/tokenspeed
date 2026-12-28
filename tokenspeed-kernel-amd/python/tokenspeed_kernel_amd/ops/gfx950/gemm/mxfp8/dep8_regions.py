@@ -497,13 +497,44 @@ _EXT_BUCKETS = (128, 256, 512, 768, 1024)
 # r2-kwin's raw records), so a 32,768-row output (335 MB for wo_b) streams
 # past the caches the next tiles' operands use. Only launches whose output is
 # the result (one K split; FP32 partials are read back by the reduce) and only
-# with UE8M0 scales. Rows the screen times faster get region rows.
+# with UE8M0 scales. Rows the screen times faster get region rows: r3-scr6's
+# single-GPU window timed it at 32,768 rows only (ts-nt against ts-dense, 5
+# repetitions round-robin), lower at five projections (wq_a_wkv 0.931, wq_b
+# 0.832, wo_b 0.966, shared_gate_up 0.970, shared_down 0.929; idx_wq_b 1.000
+# overlap, no row), so each row is that one row count.
 NT_STORE_SWITCH = "TOKENSPEED_DSV41_MXFP8_NT_STORE"
 NT_STORE = "dep8_nt_store"
+_NT_STORE_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-scr6 k1-dense-gemm window (inputs/"
+    "r3-gemm/areas.json, one GPU, 5 repetitions round-robin, TokenSpeed "
+    "1b048dd2): TOKENSPEED_DSV41_MXFP8_NT_STORE=1 against the served launch "
+    "at 32,768 rows, range_compare.py ratio of medians [bounds]"
+)
+# (N, K) -> the verdict at 32,768 rows (variant/served [bounds], us a call).
+_NT_STORE_ROWS: tuple[tuple[tuple[int, int], str], ...] = (
+    ((1792, 5120), "wq_a_wkv 0.931 [0.901, 0.982] lower, 288.72 -> 268.78 us"),
+    ((32768, 1280), "wq_b 0.832 [0.827, 0.849] lower, 1576.07 -> 1311.63 us"),
+    ((5120, 8192), "wo_b 0.966 [0.957, 0.978] lower, 1117.25 -> 1079.53 us"),
+    (
+        (4608, 5120),
+        "shared_gate_up 0.970 [0.966, 0.980] lower, 699.25 -> 678.25 us",
+    ),
+    ((5120, 2304), "shared_down 0.929 [0.906, 0.969] lower, 353.62 -> 328.36 us"),
+)
 DEP8_MXFP8_NT_STORE_REGIONS = RegionTable(
     name="mxfp8_dep8_nt_store",
     switch=NT_STORE_SWITCH,
-    rows=(),
+    rows=tuple(
+        RegionRow(
+            NT_STORE,
+            platform="gfx950",
+            model="*",
+            rows=Span(32768, 32768),
+            shape=shape,
+            evidence=f"{_NT_STORE_EVIDENCE}: {verdict}",
+        )
+        for shape, verdict in _NT_STORE_ROWS
+    ),
     forced_impl=NT_STORE,
 )
 NT_STORE_FORCED = DEP8_MXFP8_NT_STORE_REGIONS.forced()
