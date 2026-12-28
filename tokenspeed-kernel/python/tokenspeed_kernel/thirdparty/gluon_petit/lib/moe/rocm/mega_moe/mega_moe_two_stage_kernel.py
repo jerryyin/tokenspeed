@@ -68,7 +68,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # kSplitHotExperts (opt-in): the dispatch splits a hot expert's list
         # over its destination's producers at every producer count.
         # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
-        # row a wave, each row loaded ahead of the previous row's stores.
+        # row a wave, each row loaded ahead of the previous row's stores, and
+        # its owner block loads routes and counts ahead of their use.
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("fuse_stage2",) if kFuseStage2 else ())
