@@ -4978,7 +4978,7 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
             batches,
             96 + 256,
             tiles,
-            (tiles * 20 << 9) + 256,
+            (tiles * 10 << 9) + 256,
         ]
 
     pair = petit.gluon_petit_live_requests(device)
@@ -5031,8 +5031,20 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
         monkeypatch.setattr(module, switch, False)
         assert not module.MegaMoEFusedPrompt(solution, n)
         assert not module.MegaMoEReadyTiles(solution, n)
+        if fused:
+            # Include an all-zero group and retain the actual control bytes.
+            # Equal decoded rows alone could hide a wrong zero-group exponent.
+            x[:1].zero_()
+            slot = layout.kRankSymBufferBase + rank * layout.kSlotStride
+            offset = slot + layout.kRouteOutputSlotOffset
+            wire = raw[offset : offset + n * 6 * 10240].view(n, 6, 10240)[:, :, :5280]
         expected = call().clone()
+        if fused:
+            weighted_wire = wire.clone()
         routes = call(False).clone()
+        if fused:
+            deferred_wire = wire.clone()
+            torch.bitwise_not(weighted_wire, out=wire)
         wait("control")
         if n:
             products = _route_reference(x, ids, profile)
@@ -5063,8 +5075,14 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
             time.sleep(0.1)
         actual = call().clone()
         wait(f"{switch} reduced")
+        if fused:
+            assert torch.equal(wire, weighted_wire)
+            torch.bitwise_not(deferred_wire, out=wire)
         got_routes = call(False).clone()
         wait(f"{switch} routes")
+        if fused:
+            assert torch.equal(wire, deferred_wire)
+            del weighted_wire, deferred_wire
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
         assert torch.equal(got_routes.view(torch.uint8), routes.view(torch.uint8))
         sent = _send_counts(layer, device, n)

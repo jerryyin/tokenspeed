@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
+# Copyright (C) 2025-2026 FlyDSL Project Contributors
 # Adapted for Gluon and Petit's peer heap by TokenSpeed. See THIRDPARTYNOTICES.
 """Experiment: large-prompt dispatch, both projections and combine in one grid.
 
 Based on aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py
 (SHA-256 9bc95e8b2389f9ea9e5cc81dfdf16d084c58cb02b98a7d16d00a152a9338aeb2).
+The gemm1.py and gemm2.py pipelines use Petit's MXFP4 operands and
+packed weights here. The mega_moe_stage2.py eight-value scatter keeps
+Petit's BF16 rounding and packs scales within each wave.
 Roles go to running workgroups. The last histogram worker plans, every
 worker can send, and the first worker past dispatch drains all W13 shards
 before taking W2. Close on completed W2 work, never grid occupancy.
@@ -14,7 +18,9 @@ from lib.gemm.rocm.cdna4_ops import scaled_mfma_tile
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
+    amdgcn_readfirstlane,
     amdgcn_s_waitcnt_barrier,
+    amdgcn_sched_barrier,
     lds_load,
     lds_load_masked,
     lds_store,
@@ -42,7 +48,14 @@ from lib.moe.rocm.mega_moe_config_selector import (
 from lib.moe.rocm.memory_ops import _load_vector4
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
-    MegaMoETwoStage2RouteI8Epilogue,
+    MegaMoETwoStage2WideReturnsEpilogue,
+    RouteI8Scale,
+    _dpp,
+    _kRouteI8Flag,
+    _kRouteI8RankMask,
+    _ldexp,
+    _readlane,
+    _round_even,
 )
 from lib.tal.device import device_method
 from lib.tal.host_device import host_device
@@ -61,6 +74,70 @@ from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import tl
 
 
+class PromptReturns(MegaMoETwoStage2WideReturnsEpilogue):
+    """One wave returns 512 weighted BF16 columns or their route-i8 encoding."""
+
+    @device_method
+    def Pack(self, words, wtid):
+        # Four adjacent lanes share a scale. Measure the rounded BF16
+        # magnitudes as bits, exactly as in RouteI8Quantize.
+        peak = l.full_like(words[0], 0, dtype=l.uint32)
+        for i in l.static_range(4):
+            word = words[i]
+            peak = l.maximum(
+                peak, l.maximum(word & 0x7FFF0000, (word << 16) & 0x7FFF0000)
+            )
+        peak = l.maximum(peak, _dpp(peak, 0xB1))
+        peak = l.maximum(peak, _dpp(peak, 0x4E))
+        scale = RouteI8Scale(peak)
+        shift = 127 - scale.to(l.int32)
+        payload = ()
+        for i in l.static_range(2):
+            packed = l.full_like(scale, 0)
+            for j in l.static_range(4):
+                bits = (words[2 * i + j // 2] << (16 - 16 * (j % 2))) & 0xFFFF0000
+                value = _round_even(_ldexp(bits.to(l.float32, bitcast=True), shift))
+                packed |= ((value.to(l.int32) + 128).to(l.uint32) & 255) << (j * 8)
+            payload += (packed,)
+        # Give each quad its own byte, then OR all four quads within
+        # each 16-lane row before gathering one word from each row.
+        byte = scale << ((wtid // 4 % 4) * 8)
+        pair = byte | _dpp(byte, 0x124)
+        four = pair | _dpp(pair, 0x128)
+        exponents = ()
+        for i in l.static_range(4):
+            exponents += (_readlane(four, 16 * i),)
+        return payload, exponents
+
+    @device_method
+    def WriteBackLoaded(self, context, shm, tile_col, wid, wtid, metadata):
+        for i in l.static_range(self.kTileRows // self.kNumWarps):
+            row = wid + i * self.kNumWarps
+            valid = row < context.work_m
+            rank = _readlane(metadata[1], i)
+            route = _readlane(metadata[0], i)
+            dst = self.Workspace.RouteOutputRows(
+                context.workspace, rank & _kRouteI8RankMask, route, 1
+            )
+            words = _load_vector4(shm + row * 256 + wtid * 4)
+            col = tile_col + wtid * 8
+            flagged = (rank & _kRouteI8Flag) != 0
+            payload, scales = self.Pack(words, wtid)
+            store_words(dst, col, 0, payload, 2, self.kRouteStoreAux, valid & flagged)
+            store_words(
+                dst,
+                self.Config.kHiddenSize + tile_col // 32,
+                0,
+                scales,
+                4,
+                self.kRouteStoreAux,
+                valid & flagged & (wtid == 0),
+            )
+            store_words(
+                dst, col * 2, 0, words, 4, self.kRouteStoreAux, valid & ~flagged
+            )
+
+
 class FusedPrompt(MegaMoETwoStageCommComputeKernel):
     # Upper half of the local grid-sync line. Entry is monotonic, Init tags
     # the cleared counters by fused launch number, independent of decode.
@@ -71,8 +148,8 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
     kSystem = BufferResource.kSC0Bit | BufferResource.kSC1Bit
 
     def __init__(self, base, external, reduce_routes):
-        # One 32-column stripe per wave in both projections. Reuse the
-        # M64 tile's weight addressing and quantize each half separately.
+        # A wave computes two 32-column stripes, gate/up or adjacent W2
+        # columns. Both use the M64 tile's native weight addressing.
         config = MegaMoEStage1M64W8Config(base)
         self.PromptInput = MegaMoEStage1M128W8Config(base).Input
         super().__init__(
@@ -86,12 +163,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         self._key += (reduce_routes,)
         self.TokenDispatch._key += ("prompt_buckets",)
         self.TokenDispatch.kPeerCoherent = self.kSystem
-        self.Stage2Epilogue = MegaMoETwoStage2RouteI8Epilogue(
-            self.Stage2Tiles, kBatchedMetadata=True
-        )
-        self.Stage2Epilogue._key += ("prompt_n32",)
-        self.Stage2Epilogue.kNumWarps = self.kNumWarps
-        self.Stage2Epilogue.kAccumFragments = 4
+        self.Stage2Epilogue = PromptReturns(self.Stage2Tiles)
         self.Stage2Epilogue.kRouteStoreAux = self.kSystem
         # Keep the ordinary prompt combine's wave count. Earlier arrivals
         # release their CUs to the shared expert on the other stream.
@@ -101,7 +173,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         )
         self.kRanks = config.kNumRanks
         self.kSlots = config.kNumExperts // self.kRanks
-        self.kColumns = self.Scheduler.kLinear2Tiles
+        self.kColumns = self.Scheduler.kLinear2Tiles // 2
         self.kGroup = 16
         self.kChunk = 32
         self.kBatchRoutes = self.kRoutesPerLane * self.kThreads
@@ -109,10 +181,11 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         assert self.kWorkShards == 8 and W.kDirectWorkShards == self.kWorkShards
         assert self.kSlots <= 64 and self.kRanks == self.kNumWarps == 8
         assert self.kNumSMs == 256 and self.kThreads == 512
-        assert self.kStage1TileCount == 10 and self.kColumns == 20
+        assert self.kStage1TileCount == self.kK256Tiles in (9, 10)
+        assert self.kColumns * self.Stage2Epilogue.kTileCols == self.kComputeHiddenSize
+        assert self.Config.W13.kLoadGlobal == 2 and self.Config.W13.kLayout == 3
         assert self.PromptInput.kGroupM == 128 and self.kGroupDim == 256
         assert self.kSenders % self.kRanks == 0
-        assert self.kK256Tiles % 2 == 0
         assert (
             W.kMaxGridSyncSlots * 4 <= self.kEntry
             and self.kReturned + 4 <= W.kCacheLineBytes
@@ -435,6 +508,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         packed = BufferResource.LoadU32(
             self.Descriptors(ws), index * 4, 0, BufferResource.kSC1Bit
         )
+        packed = amdgcn_readfirstlane(packed)
         block = self.Scheduler.ReadyPoolBlock(packed)
         return Work(
             l.full((), 0, l.uint32),
@@ -446,50 +520,38 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         )
 
     @device_method
+    def LocalId(self, tid):
+        # Recompute lane addresses at their use rather than spilling them
+        # across both matrix loops. This tied operand emits no instruction.
+        return l.inline_asm_elementwise(
+            "", "=v,0", [tid], l.uint32, is_pure=False, pack=1
+        )
+
+    @device_method
     def Up(self, ws, shm, w13, scales, work, tid):
         self.WaitForPayloadBlocks(ws, work, tid)
         system_fence_acquire()
+        tid = self.LocalId(tid)
         wid, wtid = tid // 64, tid % 64
         rows = self.Workspace.L1TokenRows(ws, ws.rank_id_, work.pool_row, work.work_m)
         inp = self.PromptInput.Initialize(rows, work.work_m)
-        self.PromptInput.PrepareScales(inp, shm, wid, wtid, 2)
         weights = self.W13Weights.Initialize(
             w13, scales, work.expert_idx, work.tile, self.Config.kDim, self.kInterDim
         )
-        weight = weights.w1_
-        gate = (ClearMat(tid, 4),) * 4
-        up = gate
+        self.PromptInput.LoadScalesAsync(inp, shm, wid, wtid)
         self.LoadA(rows, shm, 0, work.work_m, 0, self.PromptInput.kRowStride, 0, tid)
-        for k in tl.range(self.Config.kDim // 256, loop_unroll_factor=1):
-            prevent_loop_unroll()
-            stage = shm + (k % 2) * self.PromptInput.kShmStageWords
-            amdgcn_s_waitcnt_barrier(0)
-            state = self.Stage1Tiles.LoadInitial(
-                self.Stage1Tiles.Construct(inp, weight, ()), tid, wid, wtid
-            )
-            weight = state.w1
-            if k + 1 < self.Config.kDim // 256:
-                other = shm + (1 - k % 2) * self.PromptInput.kShmStageWords
-                self.LoadA(
-                    rows,
-                    other,
-                    0,
-                    work.work_m,
-                    k + 1,
-                    self.PromptInput.kRowStride,
-                    0,
-                    tid,
-                )
-            for m in l.static_range(4):
-                scale = lds_load(
-                    stage + self.PromptInput.kShmActWords + (k // 2 * 4 + m) * 64 + wtid
-                )
-                a = self.ReadA(stage + m * 1024, wtid)
-                g = self.Dot(gate[m], state.w1_tile, a, scale)
-                u = self.Dot(up[m], state.w3_tile, a, scale)
-                gate = gate[:m] + (g,) + gate[m + 1 :]
-                up = up[:m] + (u,) + up[m + 1 :]
+        amdgcn_sched_barrier(0)
+        first_b = self.LoadB(weights.w1_, wid, wtid, True)
+        amdgcn_sched_barrier(0)
+        # Both stripes may still be in flight while repacking A scales.
+        amdgcn_s_waitcnt_barrier(10)
+        self.PromptInput.RepackScales(shm, self.LocalId(tid))
+        gate, up = self.Pipeline(
+            shm, rows, 0, work.work_m, weights.w1_, first_b, tid, True
+        )
         # Reuse the two A buffers for one 64 x 256 activation at a time.
+        tid = self.LocalId(tid)
+        wid, wtid = tid // 64, tid % 64
         quant = shm.to(l.pointer_type(l.float32))
         for half in l.static_range(2):
             hidden = ()
@@ -589,37 +651,142 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
     @device_method
     def ReadA(self, stage, wtid):
         values = ()
-        for m in l.static_range(2):
-            row = wtid % 16 + m * 16
-            for half in l.static_range(2):
-                vec = (wtid // 16 + half * 4) ^ (row % 8)
-                values += (_load_vector4(stage + (row * 8 + vec) * 4),)
+        row = wtid % 16
+        for half in l.static_range(2):
+            vec = (wtid // 16 + half * 4) ^ (row % 8)
+            values += (_load_vector4(stage + (row * 8 + vec) * 4),)
         return values
 
     @device_method
-    def Dot(self, acc, weight, a, scale):
-        return scaled_mfma_tile(acc, weight.value, a, (scale,), weight.scale, 2, 2)
+    def LoadStripe(self, weight, wid, wtid, up: l.constexpr, i: l.constexpr):
+        # W13's second stripe is the corresponding column of the up
+        # projection. W2's two stripes are consecutive within a wave.
+        stripe = wid if up else 2 * wid + i
+        vo: l.constexpr = (
+            i
+            * self.Config.W13.ValueProjectionOffsetBytes(
+                self.Config.kDim, self.kInterDim
+            )
+            if up
+            else 0
+        )
+        so: l.constexpr = (
+            i
+            * self.Config.W13.ScaleProjectionOffsetBytes(
+                self.Config.kDim, self.kInterDim
+            )
+            if up
+            else 0
+        )
+        scale = self.Config.W13.LoadScale(weight, stripe, wtid, 0, so)
+        lo = self.Config.W13.LoadTile(weight, 0, stripe, wtid, vo, BufferResource.kNone)
+        hi = self.Config.W13.LoadTile(weight, 1, stripe, wtid, vo, BufferResource.kNone)
+        return (lo, hi), (scale,)
+
+    @device_method
+    def LoadB(self, weight, wid, wtid, up: l.constexpr):
+        return self.LoadStripe(weight, wid, wtid, up, 0), self.LoadStripe(
+            weight, wid, wtid, up, 1
+        )
+
+    @device_method
+    def Step(self, acc, b, stage, scales, weight, tid, up: l.constexpr, copy):
+        last: l.constexpr = len(copy) == 0
+        tid = self.LocalId(tid)
+        wid, wtid = tid // 64, tid % 64
+        pending = ()
+        a = self.ReadA(stage, wtid)
+        if not last:
+            pending = (self.LoadStripe(weight, wid, wtid, up, 0),)
+            amdgcn_sched_barrier(0)
+        for m in l.static_range(4):
+            current = a + self.ReadA(stage + m * 1024 + 512, wtid)
+            scale = lds_load(scales + m * 64 + wtid)
+            if m < 3:
+                a = self.ReadA(stage + (m + 1) * 1024, wtid)
+            amdgcn_sched_barrier(0)
+            if not last and m == 3:
+                # Issue the DMA after the final LDS read. The compiler
+                # otherwise drains it before reading the disjoint stage.
+                rows, dst, first_row, count, k = copy
+                stride: l.constexpr = (
+                    self.PromptInput.kRowStride if up else self.kInterDim // 2
+                )
+                base: l.constexpr = 0 if up else self.Workspace.L2TokenBufferOffset(0)
+                self.LoadA(rows, dst, first_row, count, k, stride, base, tid)
+                amdgcn_sched_barrier(0)
+            for i in l.static_range(2):
+                if not last and m == 3 and i == 1:
+                    pending += (self.LoadStripe(weight, wid, wtid, up, 1),)
+                values, exponents = b[i]
+                result = scaled_mfma_tile(
+                    acc[i][m], values, current, (scale,), exponents, 2, 2
+                )
+                if last:
+                    # Keep the last MFMA here. Sinking it into the epilogue
+                    # would retain both A and B across reuse of their LDS.
+                    for f in l.static_range(4):
+                        l.inline_asm_elementwise(
+                            "",
+                            "=v,0,v,v,v",
+                            [result[f][0], result[f][1], result[f][2], result[f][3]],
+                            l.float32,
+                            is_pure=False,
+                            pack=1,
+                        )
+                stripe = acc[i][:m] + (result,) + acc[i][m + 1 :]
+                acc = acc[:i] + (stripe,) + acc[i + 1 :]
+            # Limit live A fragments to this row group and its lookahead.
+            amdgcn_sched_barrier(0)
+        return acc, pending
+
+    @device_method
+    def Pipeline(self, shm, rows, first_row, count, weight, b, tid, up: l.constexpr):
+        steps: l.constexpr = self.Config.kDim // 256 if up else self.kK256Tiles
+        size: l.constexpr = self.PromptInput.kShmStageWords if up else 4096
+        acc = ((ClearMat(tid, 4),) * 4,) * 2
+        # Alternate B register sets so a loop backedge need not move
+        # in-flight loads to the preceding iteration's registers.
+        for pair in tl.range((steps - 1) // 2, loop_unroll_factor=1):
+            prevent_loop_unroll()
+            for side in l.static_range(2):
+                k = pair * 2 + side
+                stage = shm + side * size
+                scales = stage + 4096 + pair * 256 if up else shm + 8192 + k * 256
+                copy = (rows, shm + (1 - side) * size, first_row, count, k + 1)
+                weight = self.Config.W13.AdvanceStep(weight, 0, 2)
+                acc, b = self.Step(acc, b, stage, scales, weight, tid, up, copy)
+                # Two LDS copies precede four vector loads and one scale.
+                amdgcn_s_waitcnt_barrier(5)
+        if steps % 2 == 0:
+            scales = (
+                shm + 4096 + (steps - 2) // 2 * 256
+                if up
+                else shm + 8192 + (steps - 2) * 256
+            )
+            copy = (rows, shm + size, first_row, count, steps - 1)
+            weight = self.Config.W13.AdvanceStep(weight, 0, 2)
+            acc, b = self.Step(acc, b, shm, scales, weight, tid, up, copy)
+            amdgcn_s_waitcnt_barrier(5)
+        stage = shm + ((steps - 1) % 2) * size
+        scales = (
+            stage + 4096 + (steps - 1) // 2 * 256
+            if up
+            else shm + 8192 + (steps - 1) * 256
+        )
+        return self.Step(acc, b, stage, scales, weight, tid, up, ())[0]
 
     @device_method
     def Down(self, ws, shm, w2, scales, work, tid):
         self.WaitL2Block(ws, work.pool_block, tid)
         agent_fence_acquire()
-        # Recompute the W2 lane offsets here instead of spilling them
-        # across W13. The tied operand emits no instruction.
-        wid = tid // 64
-        wtid = l.inline_asm_elementwise(
-            "", "=v,0", [tid % 64], l.uint32, is_pure=False, pack=1
-        )
+        tid = self.LocalId(tid)
+        wid, wtid = tid // 64, tid % 64
         weight = self.W2Weights.Initialize(
-            w2, scales, work.expert_idx, work.tile, 0
+            w2, scales, work.expert_idx, work.tile * 2, 0
         ).w2_
-        accum = (ClearMat(tid, 4),) * 4
-        # Each wave prepares one 32-row scale group for half the K steps.
-        # Redirect unused groups into the first (allocated) block.
         start = wave_id() % 4 * 32
         base = work.pool_row + l.where(work.work_m > start, start, 0)
-        scale_lds = shm + 8192
-        b = self.Stage1Tiles.TileOps.Load(weight, tid, wid, wtid)
         self.LoadA(
             ws.local_,
             shm,
@@ -630,49 +797,47 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
             self.Workspace.L2TokenBufferOffset(0),
             tid,
         )
-        for i in l.static_range(self.kK256Tiles // 2):
+        b = self.LoadB(weight, wid, wtid, False)
+        for i in l.static_range((self.kK256Tiles + 1) // 2):
             step = i * 2 + wave_id() // 4
-            scale = self.Stage2Input.LoadScaleWord(
-                ws.local_,
-                base * self.Stage2Input.kScaleCols,
-                self.Workspace.L2ScaleBufferOffset(),
-                step,
-                wtid,
-                BufferResource.kSC1Bit,
-            )
-            lds_store(scale_lds + i * self.kThreads + tid, scale)
-        for k in tl.range(self.kK256Tiles, loop_unroll_factor=1):
-            prevent_loop_unroll()
-            # W2 uses the same 32-column weight stripes and K order as W13.
-            amdgcn_s_waitcnt_barrier(0)
-            tile = b
-            if k + 1 < self.kK256Tiles:
-                weight = self.Config.W2.AdvanceStep(weight, 0, 2)
-                b = self.Stage1Tiles.TileOps.Load(weight, tid, wid, wtid)
-                self.LoadA(
+            if step < self.kK256Tiles:
+                scale = self.Stage2Input.LoadScaleWord(
                     ws.local_,
-                    shm + (1 - k % 2) * 4096,
-                    work.pool_row,
-                    work.work_m,
-                    k + 1,
-                    self.kInterDim // 2,
-                    self.Workspace.L2TokenBufferOffset(0),
-                    tid,
+                    base * self.Stage2Input.kScaleCols,
+                    self.Workspace.L2ScaleBufferOffset(),
+                    step,
+                    wtid,
+                    BufferResource.kSC1Bit,
                 )
-            for m in l.static_range(4):
-                a = self.ReadA(shm + k % 2 * 4096 + m * 1024, wtid)
-                scale = lds_load(scale_lds + (k * 4 + m) * 64 + wtid)
-                result = self.Dot(accum[m], tile, a, scale)
-                accum = accum[:m] + (result,) + accum[m + 1 :]
+                lds_store(shm + 8192 + i * self.kThreads + tid, scale)
+        amdgcn_s_waitcnt_barrier(0)
+        left, right = self.Pipeline(
+            shm, ws.local_, work.pool_row, work.work_m, weight, b, tid, False
+        )
+        tid = self.LocalId(tid)
+        wid, wtid = tid // 64, tid % 64
+        # Fetch all metadata before peer stores enter the same VM counter.
+        returns = ()
         for m in l.static_range(4):
             rows = l.minimum(32, l.maximum(work.work_m, m * 32) - m * 32)
             context = Context(ws, work.pool_row + l.where(rows > 0, m * 32, 0), rows)
+            meta = self.Stage2Epilogue.LoadRowMetadata(context, wid, wtid)
             route_weights = self.Stage2Epilogue.LoadRouteWeights(context, wtid)
-            result = self.Stage2Epilogue.Apply(accum[m], (), route_weights)
+            returns += ((context, meta, route_weights),)
+        for m in l.static_range(4):
+            context, meta, route_weights = returns[m]
+            result = self.Stage2Epilogue.Apply(left[m] + right[m], (), route_weights)
             l.barrier()
             self.Stage2Epilogue.WriteShm(shm, result, wid, wtid)
-            l.barrier()
-            self.Stage2Epilogue.WriteBack(context, shm, work.tile * 256, wid, wtid)
+            if m == 0:
+                # Finish all route loads before the first store. A later
+                # weight wait would also drain the preceding peer writes.
+                amdgcn_s_waitcnt_barrier(0)
+            else:
+                l.barrier()
+            self.Stage2Epilogue.WriteBackLoaded(
+                context, shm, work.tile * 512, wid, wtid, meta
+            )
         l.barrier()
 
     @device_method
@@ -775,7 +940,9 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
             num_tokens, ws, shm, input_tokens, input_topk_ids, input_topk_weights
         )
         worker = self.Dispatch(state, shm, epoch, tid, tid // 64, tid % 64)
-        tiles = BufferResource.LoadU32(ws.local_, self.kTiles, 0, self.kSystem)
+        tiles = amdgcn_readfirstlane(
+            BufferResource.LoadU32(ws.local_, self.kTiles, 0, self.kSystem)
+        )
         home = (
             l.inline_asm_elementwise(
                 "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID, 0, 4)",

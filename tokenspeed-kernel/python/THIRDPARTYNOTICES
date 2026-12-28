@@ -19,6 +19,11 @@ The fused prompt experiment in Gluon Petit adapts the persistent kernel design
 of aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py for Gluon and the
 Petit peer heap. Original file SHA-256:
 9bc95e8b2389f9ea9e5cc81dfdf16d084c58cb02b98a7d16d00a152a9338aeb2
+The projection loops and eight-value returns also adapt gemm1.py, gemm2.py
+(Copyright (C) 2025-2026 FlyDSL Project Contributors), gemm_util.py and
+mega_moe_stage2.py from the same directory. TokenSpeed changed the operand
+layouts to native MXFP4, kept weighted BF16 rounding and packed the scales
+in registers for direct publication to the Petit route rows.
 The XCC register read follows hw_xcc_id in aiter/ops/flydsl/kernels/communication_ops_utils.py (SHA-256
 24e25fe9f86d2417e17dc6c824dd9c6381b6d33e69093978fae5fe341ba295f5).
 Source image: vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d

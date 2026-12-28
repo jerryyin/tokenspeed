@@ -3439,7 +3439,10 @@ def test_fused_prompt_experiment_launches(monkeypatch, reduce):
                     kernel.Workspace.kWorkspaceBytes
                     == adapter.Workspace.kWorkspaceBytes
                 )
-                assert (kernel.kStage1TileCount, kernel.kColumns) == (10, 20)
+                assert (kernel.kStage1TileCount, kernel.kK256Tiles) == (9, 9)
+                assert kernel.kColumns == 10
+                assert kernel.Stage2Epilogue.kTileCols == 512
+                assert "/li" in key[1]
                 assert not kernel.kReadyTiles and not kernel.kShareInput
 
 
@@ -3473,32 +3476,106 @@ def test_fused_prompt_experiment_scope(monkeypatch):
             assert not module.MegaMoEFusedPrompt(solution, 32768)
 
 
-def test_fused_prompt_experiment_ticket_coverage():
+def test_fused_prompt_experiment_padding():
+    import torch
+    from tokenspeed_kernel.ops.moe.gluon import (
+        _DSV41_FLASH_R32_PROFILE,
+        _pad_gate_up_pair,
+        _pad_mxfp4_pair,
+    )
+
+    # Nonzero up to the last logical nibble and exponent. Check both
+    # projection boundaries in the native layout consumed by the MFMAs.
+    def packed(pair):
+        return pk.repack_moe_kernel_layout(
+            *pair, layout=pk.MoeKernelLayout.native_mxfp4
+        )
+
+    def full(rows, cols, value):
+        return torch.full((1, rows, cols), value, dtype=torch.uint8)
+
+    gate_up = _pad_gate_up_pair(
+        full(4608, 2560, 0x77), full(4608, 160, 123), _DSV41_FLASH_R32_PROFILE
+    )
+    down = _pad_mxfp4_pair(
+        full(5120, 1152, 0x77), full(5120, 72, 123), rows=5120, columns=2560
+    )
+    w2, s2 = packed(down)
+    for matrix, fill in zip(packed(gate_up), (0x77, 123)):
+        tiles = matrix.view(2, 10, -1)
+        assert (tiles[:, :9] == fill).all()
+        assert not tiles[:, 9].any()
+    for tiles, fill in (
+        (w2.view(5120 // 16, 10, -1), 0x77),
+        (s2.view(5120 // 32, 10, -1), 123),
+    ):
+        assert (tiles[:, :9] == fill).all()
+        assert not tiles[:, 9].any()
+
+
+@pytest.mark.parametrize("logical, steps", [(0, 10), (2304, 9), (2305, 10), (2560, 10)])
+def test_fused_prompt_experiment_width(monkeypatch, logical, steps):
+    module = _launch_module()
+    monkeypatch.setattr(module, "kFusedPromptForced", True)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=logical)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(32768))
+    calls = _record_grid_launches(
+        module, monkeypatch, live_rows="pair", include_early=False
+    )
+    params = _launch_params(
+        module, adapter.Config, 32768, reduce_routes=True, round_rows=32768
+    )
+    params.logical_inter_dim = logical
+    assert adapter.Invoke(params, False) == 0
+    ((name, _, args, _),) = calls
+    assert name == "MegaMoEStage12Combine"
+    kernel = args[-1]
+    assert kernel.kStage1TileCount == kernel.kK256Tiles == steps
+    assert kernel.kInterDim == 2560 and kernel.Stage2Input.kScaleCols == 80
+
+    params.input_bf16 = True
+    calls.clear()
+    assert adapter.Invoke(params, False) == 0
+    assert calls[0][0] == "MegaMoEStage1"
+    assert calls[0][2][-1].kStage1TileCount == 10
+
+
+@pytest.mark.parametrize("width", [2304, 0])
+def test_fused_prompt_experiment_ticket_coverage(width):
     module = _launch_module()
     config = _config(8, 416, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(32768))
     kernel = adapter.Kernels(
-        True, True, True, True, route_i8=True, route_i8_capable=True, fused_prompt=True
+        True,
+        True,
+        True,
+        True,
+        route_i8=True,
+        route_i8_capable=True,
+        fused_prompt=True,
+        compute_inter=width,
     )[0]
+    columns = (width or 2560) // 256
     maximum = 8 * 32768 * 6
     full = maximum // 128
     for tiles in (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, full + 51):
         up, down = [], []
         for shard in range(kernel.kWorkShards):
             claim = 0
-            while claim * kernel.kWorkShards + shard < tiles * 10:
+            while claim * kernel.kWorkShards + shard < tiles * columns:
                 up.append(kernel.UpTicket(shard, claim, tiles))
                 claim += 1
             claim = 0
-            while (index := kernel.DownIndex(shard, claim)) < tiles * 20:
+            while (index := kernel.DownIndex(shard, claim)) < tiles * 10:
                 down.append(kernel.DownTicket(index, tiles))
                 claim += 1
-        assert sorted(up) == list(range(tiles * 10))
-        assert sorted(down) == list(range(tiles * 20))
+        assert sorted(up) == list(range(tiles * columns))
+        assert sorted(down) == list(range(tiles * 10))
         if tiles >= 8:
-            assert up[:8] == [m * 10 for m in range(8)]
+            assert up[:8] == [m * columns for m in range(8)]
         if tiles >= 16:
-            assert down[:16] == [m * 20 for m in range(16)]
+            assert down[:16] == [m * 10 for m in range(16)]
     workspace = kernel.Workspace
     assert workspace.kMaxPoolBlocks * 32 >= maximum + 52 * 31
     assert (full + 51) * 4 <= workspace.kRouteOutputReadyBytes
@@ -3516,7 +3593,7 @@ def test_fused_prompt_experiment_publish_on_completed_work():
     kernel = adapter.Kernels(
         True, True, True, True, route_i8=True, route_i8_capable=True, fused_prompt=True
     )[0]
-    maximum = (8 * 32768 * 6 // 128 + 51) * 20
+    maximum = (8 * 32768 * 6 // 128 + 51) * 10
     for arrivals, publisher in (
         ([0] * 256, 0),
         ([maximum] + [0] * 255, 0),

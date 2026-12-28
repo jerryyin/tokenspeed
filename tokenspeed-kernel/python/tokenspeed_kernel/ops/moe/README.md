@@ -1291,6 +1291,8 @@ values do not recompile it.
 
 Set `TOKENSPEED_PETIT_FUSED_PROMPT=1` before importing Petit on all eight ranks to test the persistent routed launch. Leave `TOKENSPEED_PETIT_READY_TILES` unset and set `TOKENSPEED_PETIT_SHARE_INPUT=0`. The default and `0` keep the ordinary path. The experiment covers 16,384 through 32,768 rows per rank on the 32,768-row DeepSeek V4.1 Flash workspace (416 physical slots, six routes, hidden width 5,120 and padded intermediate width 2,560). It requires 8-bit route returns, separate input quantization and the ordinary padded weight layout. Keep other Petit overrides unset.
 
+The experiment keeps the physical strides and skips the last 256 intermediate columns only for weights declared zero-padded from 2,304. Each group computes 128 rows and carries the next weights and scales across matrix steps. Nine gate/up tiles publish the intermediate rows. Ten 512-column down-projection tiles return each result after weighted BF16 rounding. For a route requesting INT8, each lane writes eight values and the wave writes their 16 group scales together.
+
 After quantization one grid buckets and sends routes, computes both projections and combines the returned rows. The shared expert still runs on its own stream. Check `MegaMoEFusedPrompt(solution_id, num_tokens)` for selection. The distributed test selected by `-k fused_prompt_ep8` checks the executing grid's counters, previous Petit outputs and an independent sparse-weight reference. This is a fixed-placement experiment. Live placement changes and serving require separate validation.
 
 ## Gluon Petit MegaMoE filler rows (`gluon.py`)

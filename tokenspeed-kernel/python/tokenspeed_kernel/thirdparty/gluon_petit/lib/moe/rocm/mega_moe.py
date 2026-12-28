@@ -1044,7 +1044,7 @@ class MegaMoESolutionAdapter:
         # each ticket's weight loads cached or streamed by its expert's blocks.
         # share_w2 (PR 6's shared W2, with fuse_stage2 and w8):
         # the fused stage two's tickets share W2 across two blocks.
-        # compute_inter (a decode mode, the logical width): stage one and two
+        # compute_inter (logical width): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
         Config = (
             self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
@@ -1052,7 +1052,7 @@ class MegaMoESolutionAdapter:
         if fused_prompt:
             if not (route_i8 and route_i8_capable and w8) or (
                 input_bf16
-                or compute_inter
+                or compute_inter not in (0, 2304)
                 or share_input
                 or ready_tiles
                 or fuse_stage2
@@ -1495,14 +1495,17 @@ class MegaMoESolutionAdapter:
         key = self.RegionKey(num_tokens)
         return PETIT_PROMPT_COMBINE_REGIONS.resolve(key, kPromptCombineForced) != MAIN
 
-    def ComputeInterDim(self, num_tokens, logical_inter_dim):
-        """The intermediate columns a call of ``num_tokens`` rows a rank
-        computes when narrower than ``kInterDim``, else 0 (all of them): a
-        call the decode modes cover, or one the prompt rows' logical width
-        covers (``PromptLogicalWidth``), and the weights' logical width
-        ``logical_inter_dim`` (rounded up to the 256-column tile) below
-        ``kInterDim``."""
+    def ComputeInterDim(self, num_tokens, logical_inter_dim, *, input_bf16=False):
+        """Return the intermediate columns to compute, or 0 for physical width.
+
+        Decode and logical-width prompt modes round up to whole tiles.
+        Fused prompts require prequantized input and exact Flash padding.
+        """
         C = self.Config
+        # The same physical solution also accepts unpadded weights. Only
+        # the declared Flash padding permits dropping the last K step.
+        if not input_bf16 and self.FusedPrompt(num_tokens):
+            return 2304 if logical_inter_dim == 2304 else 0
         if logical_inter_dim <= 0 or not (
             self.DecodeModes(num_tokens) or self.PromptLogicalWidth(num_tokens)
         ):
@@ -1593,7 +1596,9 @@ class MegaMoESolutionAdapter:
             stage2_kw["route_i8_capable"] = True
             if self.PromptRouteI8(p.num_tokens):
                 stage2_kw["route_i8"] = True
-        compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
+        compute_inter = self.ComputeInterDim(
+            p.num_tokens, p.logical_inter_dim, input_bf16=p.input_bf16
+        )
         if compute_inter:
             stage2_kw["compute_inter"] = compute_inter
         if p.input_bf16:
