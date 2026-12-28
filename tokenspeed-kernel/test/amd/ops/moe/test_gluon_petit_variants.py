@@ -329,6 +329,32 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                         assert getattr(l2, flag) == getattr(b2, flag)
 
 
+def test_dispatch_holds_a_whole_row_a_wave() -> None:
+    # The dispatch copies one payload row a wave, each loaded whole ahead of
+    # the previous row's stores, and its owner block loads several routes a
+    # thread before counting or listing them.
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for fused in (False, True):
+                    stage1, _, _ = adapter.Kernels(
+                        True, m64, w8, True, fuse_stage2=fused
+                    )
+                    dispatch = stage1.TokenDispatch
+                    # kRowPasses 16-byte pieces a lane (DSv4.1: 2,560 + 160
+                    # bytes, 170 pieces, 3 passes).
+                    assert (
+                        dispatch.kRowPasses * 64
+                        >= dispatch.kRowVecs
+                        > (dispatch.kRowPasses - 1) * 64
+                    )
+                    assert dispatch.kThreads % 64 == 0
+                    assert dispatch.kRouteLoadsAhead > 1
+
+
 @pytest.mark.parametrize("mode", ["fused_stage2", "split_hot_experts", "logical_inter"])
 def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
     # Each region row turns its mode on exactly at its first and last rows a
