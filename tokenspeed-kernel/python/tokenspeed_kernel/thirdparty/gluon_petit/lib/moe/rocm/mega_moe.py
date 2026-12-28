@@ -60,6 +60,10 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+    # The model's intermediate width when the weights are zero-padded past it
+    # (0: inter_dim); a call with rows computes only it, rounded up to 256
+    # columns (ComputeInterDim).
+    logical_inter_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -323,10 +327,16 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes, *, fuse_stage2=False):
+    def Kernels(
+        self, external, m64, w8, reduce_routes, *, fuse_stage2=False, compute_inter=0
+    ):
+        # compute_inter (0: every column): the intermediate columns stages one
+        # and two compute; the combine is unchanged.
         return (
-            stage1_kernel(self.solution_id, external, m64, w8, fuse_stage2),
-            stage2_kernel(self.solution_id, external),
+            stage1_kernel(
+                self.solution_id, external, m64, w8, fuse_stage2, compute_inter
+            ),
+            stage2_kernel(self.solution_id, external, compute_inter),
             combine_kernel(self.solution_id, reduce_routes),
         )
 
@@ -370,6 +380,25 @@ class MegaMoESolutionAdapter:
         _, w8 = self.Stage1Tile(num_tokens)
         return not w8 or isinstance(self.Config.Stage2Bias, NoopBiasLayout)
 
+    def ComputeInterDim(self, num_tokens, logical_inter_dim):
+        """The intermediate columns a call of ``num_tokens`` rows a rank
+        computes, or 0 for all ``kInterDim`` of them: the weights' logical
+        width ``logical_inter_dim`` rounded up to the 256-column K step
+        (``MegaMoEComputeInterConfig``) when that is narrower than
+        ``kInterDim`` and at least two K steps, for every call with rows
+        (kDecodeModesForced["logical_inter"] bounds them, 0 for every
+        column). The weights, scales and workspace keep their padded layout,
+        and the padded columns contributed exact zeros, added last, so outputs
+        are bit-identical; the padding is no longer streamed or multiplied."""
+        C = self.Config
+        forced = kDecodeModesForced.get("logical_inter")
+        if num_tokens <= 0 or logical_inter_dim <= 0:
+            return 0
+        if forced is not None and num_tokens > forced:
+            return 0
+        compute = (logical_inter_dim + C.kGroupDim - 1) // C.kGroupDim * C.kGroupDim
+        return compute if 2 * C.kGroupDim <= compute < C.kInterDim else 0
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two when FusedStage2 fuses stage two into
         the stage-1 launch), or with ``compile_only`` only compile them.
@@ -392,14 +421,21 @@ class MegaMoESolutionAdapter:
             or p.hidden_size != C.kComputeHiddenSize
             or p.output_row_stride not in (C.kHiddenSize, C.kComputeHiddenSize)
             or p.inter_dim != C.kInterDim
+            or not 0 <= p.logical_inter_dim <= C.kInterDim
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
         external = external_input_count == 3
         m64, w8 = self.Stage1Tile(p.num_tokens)
         fuse_stage2 = self.FusedStage2(p.num_tokens)
+        compute_inter = self.ComputeInterDim(p.num_tokens, p.logical_inter_dim)
         stage1, stage2, combine = self.Kernels(
-            external, m64, w8, p.reduce_routes, fuse_stage2=fuse_stage2
+            external,
+            m64,
+            w8,
+            p.reduce_routes,
+            fuse_stage2=fuse_stage2,
+            compute_inter=compute_inter,
         )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
@@ -437,6 +473,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -459,6 +496,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -473,6 +511,7 @@ class MegaMoESolutionAdapter:
                     SOLUTION_ID=self.solution_id,
                     SOURCES=sources,
                     EXTERNAL=external,
+                    COMPUTE_INTER=compute_inter,
                     num_warps=stage2.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -537,6 +576,16 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
+    """The intermediate columns one rank's call of ``num_tokens`` rows
+    computes with weights of logical width ``logical_inter_dim``, or 0 when it
+    computes all of them (ComputeInterDim)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.ComputeInterDim(int(num_tokens), int(logical_inter_dim))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

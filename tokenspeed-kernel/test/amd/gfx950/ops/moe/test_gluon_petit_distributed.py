@@ -1238,17 +1238,20 @@ def _petit_launch_module():
 
 # Every decode mode forced off (the launch module's kDecodeModesForced): the
 # old kernels.
-_DECODE_MODES_OFF = {"fused_stage2": 0}
+_DECODE_MODES_OFF = {"fused_stage2": 0, "logical_inter": 0}
 
 
 def _decode_variants(capacity: int) -> dict:
     """test_distributed_petit_decode_variants_bit_exact's variants: name ->
-    the kDecodeModesForced it runs under ("default" every mode off, each
-    other variant its modes on for every call: row bounds ``capacity``)."""
+    the kDecodeModesForced it runs under ("default" every mode off: the old
+    kernels at the full intermediate width; each other variant its modes on
+    for every call: row bounds ``capacity``)."""
     c = capacity
     on = {
         "default": {},
         "fused_stage2": dict(fused_stage2=c),
+        "logical_inter": dict(logical_inter=c),
+        "all_modes": dict(fused_stage2=c, logical_inter=c),
     }
     return {name: {**_DECODE_MODES_OFF, **modes} for name, modes in on.items()}
 
@@ -1338,6 +1341,12 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name, monkeypatch):
                     assert module.MegaMoEStage2Tile(solution, count) == (
                         "fused" if forced["fused_stage2"] else "m32"
                     )
+                    # The weights are padded from the logical 2,304 columns
+                    # to 2,560; the logical width computes the 2,304 only.
+                    assert workspace.config.logical_inter_dim == 2304
+                    assert module.MegaMoEComputeInterDim(
+                        solution, count, workspace.config.logical_inter_dim
+                    ) == (2304 if forced["logical_inter"] else 0)
 
                 def call(rows, ids_now, weights_now, do_finalize=True):
                     out = kernel_moe_apply(

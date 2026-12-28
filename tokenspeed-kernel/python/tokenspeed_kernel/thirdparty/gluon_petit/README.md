@@ -47,6 +47,18 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Logical intermediate width
+
+A model whose experts are narrower than the registered solution has its
+weights zero-padded to the solution's intermediate width (DeepSeek V4.1 Flash:
+2,304 columns padded to 2,560; `MegaMoeConfig.logical_inter_dim` carries the
+2,304). Every call with rows computes only the logical width, rounded up to
+the 256-column K step (`MegaMoEComputeInterConfig`): 9 stage-1 tiles a block
+and 9 stage-2 K steps instead of 10. Layouts keep the padded width, so
+prefill and decode share the weights, and outputs are bit-identical (the
+padding added exact zeros last). A width that rounds to the padded width, or
+to less than two K steps, computes every column.
+
 ## Decode modes
 
 A decode mode is a kernel choice that is bit-exact against the path it
@@ -124,7 +136,8 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 Triton's compile hooks serialize each launch specialization as JSON. Each
 kernel takes the solution ID and a digest of the vendored device helpers as
 named compile-time arguments. Both projection stages take the external input
-flag. Only Stage 1 takes the tile flags, and only Combine takes the route
+flag and the intermediate columns they compute (`COMPUTE_INTER`, 0 for all of
+them). Only Stage 1 takes the tile flags, and only Combine takes the route
 reduction flag. The launcher and Gluon compiler use the same builders to
 construct the device helpers from these values. Changing the Stage 1 tile
 leaves Stage 2 and Combine specializations unchanged for the same solution.
