@@ -1096,21 +1096,25 @@ def test_overlap_q_quotient_is_the_division() -> None:
         assert torch.equal(_codes(got), _codes(qq / s_tiny))
 
 
-def test_prefill_fp8_overlap_table_is_empty_and_keyed_by_layer_kind() -> None:
-    """CPU: the overlapped prologue's region table has no row, so with the
-    switch unset the served prologue runs at every key (the prompt-carrying
-    rounds' P1-P3 calls among them); ``1`` forces it everywhere, ``0`` keeps
-    main's; the key's layout is ``kvp1/swa`` for window-only rows (128 keys
-    or fewer) and ``kvp1/csa`` above; the module read the switch once, at
-    import, as ``read_force_switch`` reads the environment."""
+def test_prefill_fp8_overlap_table_is_keyed_by_layer_kind() -> None:
+    """CPU: the overlapped prologue's region table has one row a layer kind
+    (r3-scr6's screen: 64 heads, 8,192-32,400 rows a call), so with the
+    switch unset it runs there (the prompt-carrying rounds' P1-P3 calls) and
+    the served prologue at every other key; ``1`` forces it everywhere,
+    ``0`` keeps main's; the key's layout is ``kvp1/swa`` for window-only rows
+    (128 keys or fewer) and ``kvp1/csa`` above; the module read the switch
+    once, at import, as ``read_force_switch`` reads the environment."""
     import os
 
-    from tokenspeed_kernel.regions import MAIN, read_force_switch
+    from tokenspeed_kernel.regions import MAIN, Span, read_force_switch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import prefill_fp8_route
 
     route = prefill_fp8_route
     table = route.PREFILL_FP8_OVERLAP_REGIONS
-    assert table.rows == ()
+    assert {(row.layout, row.heads, row.rows) for row in table.rows} == {
+        ("kvp1/swa", Span(64, 64), Span(8192, 32400)),
+        ("kvp1/csa", Span(64, 64), Span(8192, 32400)),
+    }
     assert table.switch == "TOKENSPEED_DSV41_PREFILL_FP8_OVERLAP"
     assert table.forced_impl == route.PREFILL_FP8_OVERLAP
     assert route._FORCED is read_force_switch(table.switch, os.environ)
@@ -1118,15 +1122,16 @@ def test_prefill_fp8_overlap_table_is_empty_and_keyed_by_layer_kind() -> None:
     assert route.prefill_fp8_overlap_key(64, 32400, 640).layout == "kvp1/csa"
     assert route.prefill_fp8_overlap_key(64, 32400, 133).layout == "kvp1/csa"
     for heads in (64, 128):
-        for rows in (1, 1024, 8192, 32400, 32768, 32769):
+        for rows in (1, 1024, 8191, 8192, 16384, 32400, 32401, 32768, 32769):
             for width in (128, 640):
                 key = route.prefill_fp8_overlap_key(heads, rows, width)
-                assert table.lookup(key) == MAIN
-                assert route.prefill_fp8_overlap(heads, rows, width, None) is False
+                row = heads == 64 and 8192 <= rows <= 32400
+                assert table.lookup(key) == (route.PREFILL_FP8_OVERLAP if row else MAIN)
+                assert route.prefill_fp8_overlap(heads, rows, width, None) is row
                 assert route.prefill_fp8_overlap(heads, rows, width, True) is True
                 assert route.prefill_fp8_overlap(heads, rows, width, False) is False
                 assert route.prefill_fp8_overlap(heads, rows, width) is (
-                    route._FORCED is True
+                    route._FORCED is True or (route._FORCED is None and row)
                 )
 
 
@@ -1244,7 +1249,8 @@ def test_fp8_prefill_overlap_compiles_without_spills(
     four heads' scales), no LDS access
     or barrier before tile 0's gather, and q quantized after that gather is
     issued. ``overlap=False`` launches the served kernel (no OVERLAP
-    argument), as ``None`` does with the table empty and the switch unset."""
+    argument); ``None`` with the switch unset takes the table's row at these
+    32,400 rows and 64 heads (r3-scr6), the overlapped launch."""
     if not is_cdna4():
         pytest.skip("gfx950 FP8 prefill")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import prefill_fp8_route
@@ -1258,7 +1264,7 @@ def test_fp8_prefill_overlap_compiles_without_spills(
     routed_kwargs, _ = _compile_fp8_prefill_overlap(
         monkeypatch, None, rope, out_group32, kv_rows=kv_rows
     )
-    assert "OVERLAP" not in routed_kwargs
+    assert routed_kwargs["OVERLAP"] is True
     kwargs, compiled = _compile_fp8_prefill_overlap(
         monkeypatch, True, rope, out_group32, kv_rows=kv_rows
     )
