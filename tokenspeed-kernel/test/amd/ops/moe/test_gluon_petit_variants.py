@@ -27,12 +27,16 @@ where a test names one (no device needed).
 import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
+# Every decode mode forced off (the launch module's kDecodeModesForced): the
+# old kernels. A test that forces one mode keeps the others off.
+_DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0}
+
 
 @pytest.fixture(autouse=True)
 def _decode_modes_off(monkeypatch):
     # The enumerations below are the old kernels': force Petit's decode modes
     # off whatever their region tables select.
-    monkeypatch.setattr(_launch_module(), "kDecodeModesForced", {"fused_stage2": 0})
+    monkeypatch.setattr(_launch_module(), "kDecodeModesForced", dict(_DECODE_MODES_OFF))
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -115,7 +119,9 @@ def test_fused_stage2_switch_names_its_variants(monkeypatch) -> None:
         for n in (0, 1, 466, 582, 1024, 1025)
     }
     assert all("f12" not in key[1] for key in base_keys.values())
-    monkeypatch.setattr(module, "kDecodeModesForced", {"fused_stage2": 1024})
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "fused_stage2": 1024}
+    )
     for n, key in base_keys.items():
         suffix = "/f12" if 0 < n <= 1024 else ""
         assert config.variant_key(n, reduce_routes=True) == (
@@ -170,7 +176,9 @@ def test_fused_stage2_keeps_the_stage2_launch_for_biased_eight_wave_tiles(
     from tokenspeed_kernel.ops.moe.gluon import _GPT_OSS_120B_PROFILE, _megamoe_config
 
     module = _launch_module()
-    monkeypatch.setattr(module, "kDecodeModesForced", {"fused_stage2": 4096})
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "fused_stage2": 4096}
+    )
     config = _megamoe_config(_GPT_OSS_120B_PROFILE, 8, 4096)
     for n, tile in ((466, "fused"), (1023, "fused"), (1024, "m32"), (2048, "m32")):
         solution = config._solution_id_for_tokens(n)
@@ -186,7 +194,7 @@ def test_fused_stage2_keeps_the_stage2_launch_for_biased_eight_wave_tiles(
         adapter.Kernels(True, True, True, True, fuse_stage2=True)
 
 
-@pytest.mark.parametrize("mode", ["fused_stage2"])
+@pytest.mark.parametrize("mode", ["fused_stage2", "split_hot_experts"])
 def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
     # Each region row turns its mode on exactly at its first and last rows a
     # rank for its geometry, where the variant key changes class too (so
@@ -201,6 +209,11 @@ def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
             module.kFusedStage2Regions,
             lambda adapter, n: adapter.FusedStage2(n),
             "/f12",
+        ),
+        "split_hot_experts": (
+            module.kSplitHotExpertsRegions,
+            lambda adapter, n: adapter.SplitHotExperts(n),
+            "/sh",
         ),
     }[mode]
     assert table
@@ -243,6 +256,77 @@ def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
         for n in (1, 466, 1024):
             adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
             assert not on(adapter, n), (profile.name, n)
+
+
+def test_split_hot_experts_switch_names_its_variants(monkeypatch) -> None:
+    # kDecodeModesForced["split_hot_experts"] = N: calls of 64..N rows a rank
+    # at a producer count other than 56 (192 at EP8 below 512 rows) launch a
+    # stage-1 kernel whose dispatch splits hot experts' lists over their
+    # destination's producers, a variant of its own (with or without the
+    # fused stage two) that startup must compile. Below 64 rows no list can
+    # be split, and 56 producers always split.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    rows = (0, 1, 63, 64, 466, 511, 512, 582, 1024, 1025)
+    base_keys = {n: config.variant_key(n, reduce_routes=True) for n in rows}
+    assert all("/sh" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "split_hot_experts": 1024}
+    )
+    for n, key in base_keys.items():
+        suffix = "/sh" if 64 <= n < 512 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        ), n
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(63))
+    assert adapter.Config.kProducerBlocks == 192 and not adapter.SplitHotExperts(63)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(582))
+    assert adapter.Config.kProducerBlocks == 56 and not adapter.SplitHotExperts(582)
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 64 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+    monkeypatch.setattr(
+        module,
+        "kDecodeModesForced",
+        {**_DECODE_MODES_OFF, "split_hot_experts": 1024, "fused_stage2": 1024},
+    )
+    for n, key in base_keys.items():
+        suffix = ("/f12" if 0 < n <= 1024 else "") + ("/sh" if 64 <= n < 512 else "")
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        ), n
+
+
+def test_split_hot_experts_kernels_replace_stage1_dispatch_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for fused in (False, True):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, fuse_stage2=fused)
+                    s1, s2, sc = adapter.Kernels(
+                        True, m64, w8, True, fuse_stage2=fused, split_hot_experts=True
+                    )
+                    assert s1.cache_key != b1.cache_key
+                    assert s2.cache_key == b2.cache_key and sc.cache_key == bc.cache_key
+                    sd, bd = s1.TokenDispatch, b1.TokenDispatch
+                    assert sd.kSplitHotExperts and not bd.kSplitHotExperts
+                    assert sd.cache_key != bd.cache_key
+                    # Only which producer copies which rows changes: the same
+                    # workspace, LDS and producer geometry.
+                    assert s1.kShmWords == b1.kShmWords
+                    assert sd.kShmWords == bd.kShmWords
+                    assert sd.kProducerBlocks == bd.kProducerBlocks
 
 
 def test_device_views_name_callees_by_configuration() -> None:

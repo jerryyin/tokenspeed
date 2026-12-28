@@ -195,6 +195,43 @@ kFusedStage2Regions = (
 )
 
 
+# The dispatch's hot-expert split at 192 producers: an expert's list of 64
+# rows or more from this rank goes from all of its destination's producer
+# blocks, an even slice each, as the 56-producer geometry always does, instead
+# of from one block while the destination's other producers idle. Bit-identical
+# to the old assignment, and faster only under concentrated routing: a row is
+# on where the skew 1.0 or 1.5 routing's pooled split on/off ratio (one MoE
+# layer, the toolkit's petit_layer.py, inside the stack) is below 1 beyond the
+# lease's identical-kernel floor and no routing of test, uniform and skew 0.5,
+# 1.0 and 1.5 is above it beyond the floor; an unmeasured row is on only
+# between two measured rows that are, and so is a measured row whose mean over
+# the five routings is even (within the floor) between two. The rows lie in
+# 64..511 rows a rank: below 64 no list can be split, and from 512 rows a rank
+# DeepSeek V4.1 Flash at EP8 runs 56 producers, which always split.
+kSplitHotExpertsRegions = (
+    DecodeModeRegion(
+        8,
+        384,
+        6,
+        5120,
+        2560,
+        160,
+        511,
+        evidence=(
+            "dsv41-mi355-petit-decode-modes r3-split block (A), DeepSeek V4.1 "
+            "Flash at EP8, split on/off in the stack (N-shpdlif/N-pdlif) under "
+            "test, skew 0.5, uniform, skew 1.0, skew 1.5 (floor 0.3 %): 32, "
+            "64, 96 higher under skew 0.5 or 1.0 or 1.5; 128 even under all "
+            "five; 160 lower under skew 1.0 (0.9884) and 1.5 (0.9541), even "
+            "under the rest; 192 to 511 on, 224 joined (mean 0.9980, even; "
+            "skew 0.5 1.0055 and skew 1.5 1.0106 higher); 511 the top of the "
+            "192-producer range. A gain only under concentrated routing "
+            "(skew 1.0 and 1.5): which regime decode serves is not recorded"
+        ),
+    ),
+)
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -323,9 +360,20 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes, *, fuse_stage2=False):
+    def Kernels(
+        self,
+        external,
+        m64,
+        w8,
+        reduce_routes,
+        *,
+        fuse_stage2=False,
+        split_hot_experts=False,
+    ):
         return (
-            stage1_kernel(self.solution_id, external, m64, w8, fuse_stage2),
+            stage1_kernel(
+                self.solution_id, external, m64, w8, fuse_stage2, split_hot_experts
+            ),
             stage2_kernel(self.solution_id, external),
             combine_kernel(self.solution_id, reduce_routes),
         )
@@ -370,6 +418,19 @@ class MegaMoESolutionAdapter:
         _, w8 = self.Stage1Tile(num_tokens)
         return not w8 or isinstance(self.Config.Stage2Bias, NoopBiasLayout)
 
+    def SplitHotExperts(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank splits an expert's list
+        of 64 rows or more over its destination's producers: its geometry's
+        kSplitHotExpertsRegions row holds the count (or
+        kDecodeModesForced["split_hot_experts"] does). Never below 64 rows a
+        rank, where no list reaches 64 rows, nor with 56 producers, whose
+        dispatch always splits."""
+        if num_tokens < 64 or self.Config.kProducerBlocks == 56:
+            return False
+        return _decode_mode_on(
+            kSplitHotExpertsRegions, "split_hot_experts", self.Config, num_tokens
+        )
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two when FusedStage2 fuses stage two into
         the stage-1 launch), or with ``compile_only`` only compile them.
@@ -398,8 +459,14 @@ class MegaMoESolutionAdapter:
         external = external_input_count == 3
         m64, w8 = self.Stage1Tile(p.num_tokens)
         fuse_stage2 = self.FusedStage2(p.num_tokens)
+        split_hot_experts = self.SplitHotExperts(p.num_tokens)
         stage1, stage2, combine = self.Kernels(
-            external, m64, w8, p.reduce_routes, fuse_stage2=fuse_stage2
+            external,
+            m64,
+            w8,
+            p.reduce_routes,
+            fuse_stage2=fuse_stage2,
+            split_hot_experts=split_hot_experts,
         )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
@@ -437,6 +504,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    SPLIT_HOT_EXPERTS=split_hot_experts,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -459,6 +527,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    SPLIT_HOT_EXPERTS=split_hot_experts,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -537,6 +606,15 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoESplitHotExperts(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows splits hot experts'
+    lists over their destination's producers (SplitHotExperts)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.SplitHotExperts(int(num_tokens))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):
