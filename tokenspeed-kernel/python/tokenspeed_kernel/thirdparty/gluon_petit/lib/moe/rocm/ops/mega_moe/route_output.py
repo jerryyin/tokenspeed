@@ -545,6 +545,7 @@ def _write_route_row_i8_capable(
     wtid,
     kTileCols: l.constexpr,
     kHiddenSize: l.constexpr,
+    kStoreAux: l.constexpr,
 ):
     """Return one staged tile row to its route: main's BF16 stores when the
     row's receiver did not ask for 8-bit returns, else the same staged words
@@ -563,14 +564,14 @@ def _write_route_row_i8_capable(
         pair_col = col_part * 64 + wtid
         value = lds_load(output + row * (kTileCols // 2) + pair_col)
         col = tile_col + pair_col * 2
-        BufferResource.StoreU32(bf16_row, col * 2, 0, value, BufferResource.kNTBit)
+        BufferResource.StoreU32(bf16_row, col * 2, 0, value, kStoreAux)
         packed, scale = RouteI8Quantize(value)
-        _store_short(i8_row, col, packed, BufferResource.kNTBit, is_i8)
+        _store_short(i8_row, col, packed, kStoreAux, is_i8)
         _store_byte(
             i8_row,
             kHiddenSize + col // 32,
             scale,
-            BufferResource.kNTBit,
+            kStoreAux,
             is_i8 & (wtid % 16 == 0),
         )
 
@@ -642,6 +643,7 @@ class _RouteI8CapableWriteBack:
                 wtid,
                 self.kTileCols,
                 self.Config.kHiddenSize,
+                self.kRouteStoreAux,
             )
 
 

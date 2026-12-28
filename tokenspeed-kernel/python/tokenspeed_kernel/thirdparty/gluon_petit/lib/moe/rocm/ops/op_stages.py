@@ -344,7 +344,12 @@ class TwoStageStage2Epilogue(DeviceTemplate):
                     value = accum[fragment][component]
                     packed = amdgcn_cvt_pk_bf16_f32(value, value)
                     row = mi * 16 + r
-                    col = wid * 64 + ni * 16 + q * 4 + component
+                    col = (
+                        wid * (self.kTileCols // self.kNumWarps)
+                        + ni * 16
+                        + q * 4
+                        + component
+                    )
                     _native_store_ushort_component(
                         output,
                         row * self.kTileCols + col,

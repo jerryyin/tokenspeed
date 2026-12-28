@@ -40,6 +40,7 @@ def _petit_switches_off(monkeypatch):
         "kShareW2Forced",
         "kShareInputForced",
         "kReadyTilesForced",
+        "kFusedPromptForced",
         "kDecodeCombineForced",
         "kDecodeReturnsForced",
         "kPromptLogicalWidthForced",
@@ -348,7 +349,13 @@ def _record_grid_launches(module, monkeypatch, *, live_rows, include_early):
 
             return launch
 
-    names = ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine")
+    names = (
+        "MegaMoEStage1",
+        "MegaMoEStage12",
+        "MegaMoEStage12Combine",
+        "MegaMoEStage2",
+        "MegaMoECombine",
+    )
     if include_early:
         names += ("MegaMoEStage1Early",)
     for name in names:
@@ -3362,3 +3369,167 @@ def test_ready_tiles_publication_and_drain(width):
         assert returned == [
             (block, col) for _, block, _ in generation for col in range(20)
         ]
+
+
+@pytest.mark.parametrize("reduce", [True, False])
+def test_fused_prompt_experiment_launches(monkeypatch, reduce):
+    module = _launch_module()
+    table = module.PETIT_FUSED_PROMPT_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_FUSED_PROMPT" and not table.rows
+    for switch in (
+        "kDecodeModesForced",
+        "kPromptRouteI8Forced",
+        "kPromptStage2Forced",
+        "kPromptCombineForced",
+    ):
+        monkeypatch.setattr(module, switch, None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    calls = _record_grid_launches(
+        module, monkeypatch, live_rows="pair", include_early=False
+    )
+    baseline = {}
+    for value, forced in ((None, None), ("0", False), ("1", True)):
+        assert table.forced({table.switch: value} if value else {}) is forced
+        monkeypatch.setattr(module, "kFusedPromptForced", forced)
+        compiled = {
+            config.variant_key(
+                n, reduce_routes=reduce, round_capable=config.round_capable(r)
+            )
+            for n, r in config.variant_launches(reduce_routes=reduce)
+        }
+        for n in (0, 468, 1024, 4096, 16383, 16384, 26934, 32768):
+            solution = config._solution_id_for_tokens(n)
+            adapter = module._MegaMoESolution(solution)
+            enabled = bool(forced) and n >= 16384
+            assert module.MegaMoEFusedPrompt(solution, n) is enabled
+            for r in (n, -1, 32768):
+                key = config.variant_key(
+                    n, reduce_routes=reduce, round_capable=config.round_capable(r)
+                )
+                assert key in compiled
+                assert ("m128_w8_fused_prompt" in key[1]) is enabled
+                params = _launch_params(
+                    module, adapter.Config, n, reduce_routes=reduce, round_rows=r
+                )
+                params.logical_inter_dim = 2304
+                calls.clear()
+                assert adapter.Invoke(params, False) == 0
+                signature = [
+                    (name, grid, args[-1].cache_key, kw)
+                    for name, grid, args, kw in calls
+                ]
+                if value is None:
+                    baseline[n, r] = signature
+                if not enabled:
+                    assert signature == baseline[n, r]
+                    continue
+                ((name, grid, args, kw),) = calls
+                assert (name, grid, kw["num_warps"]) == (
+                    "MegaMoEStage12Combine",
+                    (256,),
+                    8,
+                )
+                kernel = args[-1]
+                assert isinstance(kernel, module.FusedPrompt) and args[12] == "pair"
+                assert kernel.Reducer.kReduceRoutes is reduce
+                assert kernel.Reducer.kNumSMs == kernel.kReducers == 128
+                assert kernel.TokenDispatch.kSourceRankFlags == 1 << 31
+                assert kernel.Stage2Epilogue.kRouteStoreAux == kernel.kSystem
+                assert (
+                    kernel.Workspace.kWorkspaceBytes
+                    == adapter.Workspace.kWorkspaceBytes
+                )
+                assert (kernel.kStage1TileCount, kernel.kColumns) == (10, 20)
+                assert not kernel.kReadyTiles and not kernel.kShareInput
+
+
+def test_fused_prompt_experiment_scope(monkeypatch):
+    module = _launch_module()
+    monkeypatch.setattr(module, "kFusedPromptForced", True)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    for args in (
+        (4, 384, 6, 32768),
+        (8, 384, 6, 32768),
+        (8, 128, 3, 32768),
+        (8, 416, 6, 16384),
+    ):
+        config = _config(*args)
+        assert not module.MegaMoEFusedPrompt(
+            config._solution_id_for_tokens(16384), 16384
+        )
+    config = _config(8, 416, 6, 32768)
+    solution = config._solution_id_for_tokens(32768)
+    assert module.MegaMoEFusedPrompt(solution, 32768)
+    for switch, value in (
+        ("kShareInputForced", True),
+        ("kReadyTilesForced", True),
+        ("kPromptEarlyStage2Forced", True),
+        ("kPromptStage1M128Forced", True),
+        ("kPromptLogicalWidthForced", True),
+        ("kPromptRouteI8Forced", False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, switch, value)
+            assert not module.MegaMoEFusedPrompt(solution, 32768)
+
+
+def test_fused_prompt_experiment_ticket_coverage():
+    module = _launch_module()
+    config = _config(8, 416, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(32768))
+    kernel = adapter.Kernels(
+        True, True, True, True, route_i8=True, route_i8_capable=True, fused_prompt=True
+    )[0]
+    maximum = 8 * 32768 * 6
+    full = maximum // 128
+    for tiles in (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, full + 51):
+        up, down = [], []
+        for shard in range(kernel.kWorkShards):
+            claim = 0
+            while claim * kernel.kWorkShards + shard < tiles * 10:
+                up.append(kernel.UpTicket(shard, claim, tiles))
+                claim += 1
+            claim = 0
+            while (index := kernel.DownIndex(shard, claim)) < tiles * 20:
+                down.append(kernel.DownTicket(index, tiles))
+                claim += 1
+        assert sorted(up) == list(range(tiles * 10))
+        assert sorted(down) == list(range(tiles * 20))
+        if tiles >= 8:
+            assert up[:8] == [m * 10 for m in range(8)]
+        if tiles >= 16:
+            assert down[:16] == [m * 20 for m in range(16)]
+    workspace = kernel.Workspace
+    assert workspace.kMaxPoolBlocks * 32 >= maximum + 52 * 31
+    assert (full + 51) * 4 <= workspace.kRouteOutputReadyBytes
+    block = workspace.kMaxPoolBlocks - 4
+    packed = kernel.Scheduler.ReadyBlock(51, block, 128)
+    assert kernel.Scheduler.ReadyExpert(packed) == 51
+    assert kernel.Scheduler.ReadyPoolBlock(packed) == block
+    assert kernel.Scheduler.ReadyRows(packed) == 128
+
+
+def test_fused_prompt_experiment_publish_on_completed_work():
+    module = _launch_module()
+    config = _config(8, 416, 6, 32768)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(32768))
+    kernel = adapter.Kernels(
+        True, True, True, True, route_i8=True, route_i8_capable=True, fused_prompt=True
+    )[0]
+    maximum = (8 * 32768 * 6 // 128 + 51) * 20
+    for arrivals, publisher in (
+        ([0] * 256, 0),
+        ([maximum] + [0] * 255, 0),
+        ([0, 8, 0, 11, 1] + [0] * 251, 4),
+        ([0] * 255 + [20], 255),
+    ):
+        count = 0
+        published = []
+        total = sum(arrivals)
+        for index, finished in enumerate(arrivals):
+            if kernel.Publishes(count, finished, total):
+                published.append(index)
+            count += kernel.ReturnDelta(finished)
+            assert count & 511 == index + 1
+        assert published == [publisher]
+        assert count >> 9 == total

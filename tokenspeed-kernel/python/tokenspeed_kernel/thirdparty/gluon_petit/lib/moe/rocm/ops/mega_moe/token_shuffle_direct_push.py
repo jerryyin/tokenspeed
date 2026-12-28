@@ -948,6 +948,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         parity,
         expected,
         kDispatchBlocks: l.constexpr,
+        kPublishRows: l.constexpr = 0,
     ):
         destination = producer_slot % self.kNumRanks
         wait_xgpu_signal_relaxed(
@@ -960,6 +961,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
         l.barrier()
         if self.kInputBf16:
             self.WaitForQuantizedRows(state)
+        if kPublishRows:
+            system_fence_acquire()
         if self.kShareInput:
             # Both publications precede the acquire: our owner's route
             # ordinals (epoch gate) and the destination's plan bases.
@@ -1025,17 +1028,33 @@ class DirectPushTokenShuffle(DeviceTemplate):
                         plan[0] * worker // workers,
                         plan[0] * (worker + 1) // workers,
                     )
-                    self.CopyPayloadRows(
-                        state,
-                        destination,
-                        local_expert,
-                        plan[1],
-                        begin,
-                        end,
-                        tid,
-                        wid,
-                        wtid,
-                    )
+                    if kPublishRows:
+                        # Let a waiting prompt tile start before a hot
+                        # expert's entire stripe has crossed the link.
+                        for start in range(begin, end, kPublishRows):
+                            self.CopyPayloadRows(
+                                state,
+                                destination,
+                                local_expert,
+                                plan[1],
+                                start,
+                                l.minimum(end, start + kPublishRows),
+                                tid,
+                                wid,
+                                wtid,
+                            )
+                    else:
+                        self.CopyPayloadRows(
+                            state,
+                            destination,
+                            local_expert,
+                            plan[1],
+                            begin,
+                            end,
+                            tid,
+                            wid,
+                            wtid,
+                        )
             return
 
         for task_index in range(producer_slot, self.kNumExperts, kDispatchBlocks):

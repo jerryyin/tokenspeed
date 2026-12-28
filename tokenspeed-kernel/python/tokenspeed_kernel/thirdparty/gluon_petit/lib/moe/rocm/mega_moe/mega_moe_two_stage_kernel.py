@@ -2346,7 +2346,10 @@ def MegaMoEStage12Combine(
     output_row_stride,
     Kernel: l.constexpr,
 ):
-    """MegaMoEStage12 and MegaMoECombine in one launch (opt-in, Kernel built
+    """Both projections and combine in one launch. FusedPrompt routes the
+    live prefix and leaves filler zeroing to the ordinary prompt caller.
+
+    Decode (opt-in, Kernel built
     with kFuseStage2 and kDecodeCombine; Petit's decode combine,
     decode_combine.py): MegaMoEStage12's arguments, then MegaMoECombine's
     ``out`` (``num_tokens`` BF16 rows of ``output_row_stride`` elements) and

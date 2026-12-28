@@ -15,6 +15,7 @@ from lib.moe.rocm.fused_moe import (
     kFusedMoEErrorInvalidSolution,
     kFusedMoEErrorUnsupported,
 )
+from lib.moe.rocm.mega_moe.fused_prompt import FusedPrompt
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
     MegaMoECombineKernel,
@@ -979,6 +980,15 @@ PETIT_READY_TILES_REGIONS = RegionTable(
 kReadyTilesForced = PETIT_READY_TILES_REGIONS.forced()
 
 
+PETIT_FUSED_PROMPT_REGIONS = RegionTable(
+    name="petit_fused_prompt",
+    switch="TOKENSPEED_PETIT_FUSED_PROMPT",
+    rows=(),
+    forced_impl="fused_prompt",
+)
+kFusedPromptForced = PETIT_FUSED_PROMPT_REGIONS.forced()
+
+
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
         self.Config = MegaMoEConfigSelector(solution)
@@ -1008,6 +1018,7 @@ class MegaMoESolutionAdapter:
         early_stage2=(),
         share_input=False,
         ready_tiles=False,
+        fused_prompt=False,
     ):
         # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
         # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
@@ -1038,6 +1049,19 @@ class MegaMoESolutionAdapter:
         Config = (
             self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
         )
+        if fused_prompt:
+            if not (route_i8 and route_i8_capable and w8) or (
+                input_bf16
+                or compute_inter
+                or share_input
+                or ready_tiles
+                or fuse_stage2
+                or early_stage2
+                or prompt_stage1_m128
+            ):
+                raise ValueError("incompatible fused prompt configuration")
+            kernel = FusedPrompt(Config, external, reduce_routes)
+            return kernel, kernel, kernel
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
             if w8
@@ -1166,6 +1190,27 @@ class MegaMoESolutionAdapter:
             return False
         key = self.RegionKey(self.Config.kMaxTokensPerRank)
         return PETIT_SHARE_INPUT_REGIONS.resolve(key, kShareInputForced) != MAIN
+
+    def FusedPrompt(self, num_tokens):
+        if not kFusedPromptForced and not PETIT_FUSED_PROMPT_REGIONS.rows:
+            return False
+        if not (
+            self.IsReplicatedFlash()
+            and 16384 <= num_tokens <= self.Config.kMaxTokensPerRank
+        ):
+            return False
+        return (
+            PETIT_FUSED_PROMPT_REGIONS.resolve(
+                self.RegionKey(num_tokens), kFusedPromptForced
+            )
+            != MAIN
+            and self.PromptRouteI8(num_tokens)
+            and not self.ShareInput()
+            and not self.ReadyTiles(num_tokens)
+            and not self.PromptEarlyStage2(num_tokens)
+            and not self.PromptStage1M128(num_tokens)
+            and not self.PromptLogicalWidth(num_tokens)
+        )
 
     def ReadyTiles(self, num_tokens):
         if not kReadyTilesForced and not PETIT_READY_TILES_REGIONS.rows:
@@ -1468,7 +1513,8 @@ class MegaMoESolutionAdapter:
     def Invoke(self, params, compile_only):
         """Launch or compile the selected dispatch, projections and combine.
 
-        Ready tiles use four launches, ordinary decode two and prompt three.
+        Fused prompt uses one launch after input quantization, ready tiles
+        four, ordinary decode two and ordinary prompt three.
 
         ``compile_only`` builds exactly the specializations a launch with the
         same params would (tile, producer geometry, rank, Triton's integer
@@ -1554,6 +1600,9 @@ class MegaMoESolutionAdapter:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
             stage2_kw["input_bf16"] = True
+        fused_prompt = not p.input_bf16 and self.FusedPrompt(p.num_tokens)
+        if fused_prompt:
+            stage2_kw["fused_prompt"] = True
         ready_tiles = self.ReadyTiles(p.num_tokens)
         if ready_tiles:
             stage2_kw["ready_tiles"] = True
@@ -1565,7 +1614,7 @@ class MegaMoESolutionAdapter:
         )
         # The prompt rows' combine replaces only the combine kernel (its own
         # cache entry), so off keeps main's Kernels entries and kernels.
-        if self.PromptCombine(p.num_tokens):
+        if not fused_prompt and self.PromptCombine(p.num_tokens):
             combine = self.PromptCombineKernel(
                 p.reduce_routes, route_i8=stage2_kw.get("route_i8", False)
             )
@@ -1581,9 +1630,9 @@ class MegaMoESolutionAdapter:
             return {"grid": blocks} if compile_only else {}
 
         with torch.cuda.stream(native_stream(p.stream, p.workspace.device)):
-            if decode_combine:
-                # The decode combine: one launch, which writes every row of
-                # out (the live rows' sums, the filler rows' zeros).
+            if decode_combine or fused_prompt:
+                # Decode zeroes filler rows here. Fused prompt keeps the
+                # ordinary prompt caller's zeroing and writes live rows.
                 Launch(MegaMoEStage12Combine, (C.kNumSMs,))(
                     p.w13,
                     p.scales_w13,
@@ -1757,6 +1806,8 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
+    if adapter.FusedPrompt(int(num_tokens)):
+        return "m128_w8_fused_prompt"
     m64, w8 = adapter.Stage1Tile(int(num_tokens))
     return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
 
@@ -1768,7 +1819,14 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     rows = int(num_tokens)
+    if adapter.FusedPrompt(rows):
+        return "fused"
     return "fused" if adapter.FusedStage2(rows) or adapter.ReadyTiles(rows) else "m32"
+
+
+def MegaMoEFusedPrompt(solution_id, num_tokens):
+    """Whether the prompt experiment uses a single persistent routed launch."""
+    return _MegaMoESolution(int(solution_id)).FusedPrompt(int(num_tokens))
 
 
 def MegaMoEReadyTiles(solution_id, num_tokens):

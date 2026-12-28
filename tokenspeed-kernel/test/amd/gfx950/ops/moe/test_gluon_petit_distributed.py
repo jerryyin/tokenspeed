@@ -255,6 +255,7 @@ def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
     if profile.name == "dsv41_flash_r32" and (
         _petit_launch_module().kShareInputForced
         or _petit_launch_module().kReadyTilesForced
+        or _petit_launch_module().kFusedPromptForced
     ):
         return 32768
     return gluon_petit_capacity(
@@ -4909,12 +4910,12 @@ _ready_tiles_devices = pytest.mark.skipif(
 
 @_ready_tiles_devices
 def test_distributed_petit_ready_tiles_prompt(monkeypatch):
-    _check_ready_tiles(monkeypatch, prompt=True)
+    _check_prompt_or_decode(monkeypatch, prompt=True)
 
 
 @_ready_tiles_devices
 def test_distributed_petit_ready_tiles_decode(monkeypatch):
-    _check_ready_tiles(monkeypatch, prompt=False)
+    _check_prompt_or_decode(monkeypatch, prompt=False)
 
 
 @_ready_tiles_devices
@@ -4922,7 +4923,19 @@ def test_distributed_petit_ready_tiles_movement():
     _check_rebalance_replay("dsv41_flash_r32", ready_tiles=True)
 
 
-def _check_ready_tiles(monkeypatch, *, prompt):
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_PETIT_FUSED_PROMPT") != "1"
+    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT", "0") != "0"
+    or "TOKENSPEED_PETIT_READY_TILES" in os.environ,
+    reason="experiment requires eight gfx950 GPUs and only fused prompt forced",
+)
+def test_distributed_petit_fused_prompt_ep8(monkeypatch):
+    _check_prompt_or_decode(monkeypatch, prompt=True, fused=True)
+
+
+def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
     module = _petit_launch_module()
     profile = _PROFILES["dsv41_flash_r32"]
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -4937,9 +4950,37 @@ def _check_ready_tiles(monkeypatch, *, prompt):
     kernel_moe_process_weights(plan, layer)
     workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
     config = workspace.config
-    assert module.kReadyTilesForced and not module.MegaMoEShareInput(
-        config._solution_id
-    )
+    switch = "kFusedPromptForced" if fused else "kReadyTilesForced"
+    assert module.kFusedPromptForced if fused else module.kReadyTilesForced
+    assert not module.MegaMoEShareInput(config._solution_id)
+    if fused:
+        # These words are written by the running experiment grid only.
+        layout = module._MegaMoESolution(config._solution_id).Workspace
+        raw = workspace.heap.local_tensor().view(torch.uint8)
+        start = layout.kLocalOffsetBase
+        kernel = module.FusedPrompt
+        counters = raw[start + kernel.kEntry : start + kernel.kReturned + 4].view(
+            torch.int32
+        )
+        entry = counters[0].item()
+
+    def check_grid(ids, launches):
+        nonlocal entry
+        entry += launches * 256
+        sent = _expert_counts(ids, 416)
+        dist.all_reduce(sent)
+        tiles = ((sent.view(8, 52)[rank] + 127) // 128).sum().item()
+        batches = max(1, (ids.shape[0] * 6 + 2047) // 2048)
+        assert counters.tolist() == [
+            entry,
+            entry // 256,
+            batches + 256,
+            batches,
+            96 + 256,
+            tiles,
+            (tiles * 20 << 9) + 256,
+        ]
+
     pair = petit.gluon_petit_live_requests(device)
     done = torch.cuda.Event()
 
@@ -4947,7 +4988,9 @@ def _check_ready_tiles(monkeypatch, *, prompt):
         done.record()
         _wait_or_hang(done, 180, label)
 
-    if prompt:
+    if fused:
+        cases = [[32768] * 8, [26934] * 8]
+    elif prompt:
         cases = [[32768] * 8, [26934] * 8, [32768, 4096, 1025, 468, 33, 1, 0, 0]]
     else:
         cases = [[n] * 8 for n in (426, 468, 486, 510, 522, 558, 594, 636)]
@@ -4985,7 +5028,8 @@ def _check_ready_tiles(monkeypatch, *, prompt):
             )
             return result if finalize else result[0]
 
-        monkeypatch.setattr(module, "kReadyTilesForced", False)
+        monkeypatch.setattr(module, switch, False)
+        assert not module.MegaMoEFusedPrompt(solution, n)
         assert not module.MegaMoEReadyTiles(solution, n)
         expected = call().clone()
         routes = call(False).clone()
@@ -5009,19 +5053,54 @@ def _check_ready_tiles(monkeypatch, *, prompt):
             opposite = call().clone()
             x.neg_()
             wait("refreshed control")
-        monkeypatch.setattr(module, "kReadyTilesForced", True)
-        assert module.MegaMoEReadyTiles(solution, n) is (n >= 256)
+        if fused:
+            assert counters[0].item() == entry
+        monkeypatch.setattr(module, switch, True)
+        assert module.MegaMoEFusedPrompt(solution, n) is fused
+        assert module.MegaMoEReadyTiles(solution, n) is (not fused and n >= 256)
         dist.barrier()
         if rank == 7:
             time.sleep(0.1)
         actual = call().clone()
-        wait("ready reduced")
+        wait(f"{switch} reduced")
         got_routes = call(False).clone()
-        wait("ready tiles")
+        wait(f"{switch} routes")
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
         assert torch.equal(got_routes.view(torch.uint8), routes.view(torch.uint8))
-        counters = _send_counts(layer, device, n)
-        assert torch.equal(counters, _expert_counts(ids, 416)[:, None].expand(-1, 2))
+        sent = _send_counts(layer, device, n)
+        assert torch.equal(sent, _expert_counts(ids, 416)[:, None].expand(-1, 2))
+        if fused:
+            check_grid(ids, 2)
+        if fused and n == 26934:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = call()
+            # Replay different routes in the same heap. Reverse all inputs
+            # together so the bitwise control reverses along with them.
+            for tensor in (x, ids, weights, expected):
+                tensor.copy_(tensor.flip(0))
+            try:
+                for live in ((0, 1, 31, 32, 33, 127, 129, n)[rank], 0, n):
+                    pair[0].fill_(live)
+                    pair[1].fill_(n)
+                    graph.replay()
+                    graph.replay()
+                    wait("fused prompt experiment replay")
+                    check_grid(ids[:live], 2)
+                    assert torch.equal(
+                        captured[:live].view(torch.uint8),
+                        expected[:live].view(torch.uint8),
+                    )
+                    assert torch.isfinite(captured).all()
+                    if not _writes_persistent_rows(captured, device):
+                        assert torch.count_nonzero(captured[live:]) == 0
+                    sent = _send_counts(layer, device, n)
+                    assert torch.equal(
+                        sent, _expert_counts(ids[:live], 416)[:, None].expand(-1, 2)
+                    )
+            finally:
+                pair.fill_(1)
+            del graph
         if not prompt:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -5051,9 +5130,9 @@ def _check_ready_tiles(monkeypatch, *, prompt):
                 assert torch.isfinite(captured).all()
                 if not _writes_persistent_rows(captured, device):
                     assert torch.count_nonzero(captured[6 * live :]) == 0
-                counters = _send_counts(layer, device, n)
+                sent = _send_counts(layer, device, n)
                 assert torch.equal(
-                    counters,
+                    sent,
                     _expert_counts(ids[: 6 * live], 416)[:, None].expand(-1, 2),
                 )
             finally:
