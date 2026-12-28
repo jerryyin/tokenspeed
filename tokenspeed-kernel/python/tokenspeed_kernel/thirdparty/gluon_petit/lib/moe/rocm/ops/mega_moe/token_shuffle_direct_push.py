@@ -53,8 +53,13 @@ class DirectPushState(NamedTuple):
 
 
 class DirectPushTokenShuffle(DeviceTemplate):
-    def __init__(self, Config, kExternalInputs):
-        self._key = (Config.cache_key, kExternalInputs)
+    def __init__(self, Config, kExternalInputs, kSplitHotExperts):
+        # kSplitHotExperts (opt-in): every producer count splits an expert's
+        # list of 64 rows or more over its destination's producers.
+        self._key = (Config.cache_key, kExternalInputs) + (
+            ("split_hot_experts",) if kSplitHotExperts else ()
+        )
+        self.kSplitHotExperts = kSplitHotExperts
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
@@ -653,7 +658,13 @@ class DirectPushTokenShuffle(DeviceTemplate):
             expected.to(l.int32),
         )
         l.barrier()
-        if kDispatchBlocks == 56 and kDispatchBlocks >= self.kNumRanks:
+        # An expert's list of 64 rows or more goes from all of its
+        # destination's producers, an even slice each: with 56 producers, and
+        # with kSplitHotExperts at every producer count (with 192 producers at
+        # EP8 a hot expert's rows otherwise go from one block).
+        if (
+            kDispatchBlocks == 56 or self.kSplitHotExperts
+        ) and kDispatchBlocks >= self.kNumRanks:
             kProducersPerDestination: l.constexpr = kDispatchBlocks // self.kNumRanks
             destination_producer = producer_slot // self.kNumRanks
             if wave_id() == 0:

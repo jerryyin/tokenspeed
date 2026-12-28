@@ -81,6 +81,28 @@ def _fused_stage2_max_tokens() -> int:
 kFusedStage2MaxTokens = _fused_stage2_max_tokens()
 
 
+def _split_hot_experts_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS=N`` (read once at import): calls
+    of at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
+    MegaMoEStage12) whose dispatch splits an expert's list of 64 rows or more
+    from this rank over all of its destination's producer blocks, an even
+    slice each, as the 56-producer geometry always does. With 192 producers
+    (EP8 below 512 rows a rank) one block otherwise pushes a hot expert's
+    rows alone while the destination's other producers idle, and sets their
+    arrival bits only after the last of them. Outputs are bit-identical (the
+    same bytes to the same pool rows, the same arrival bits). Unset or 0 (the
+    default) launches exactly the old kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS", "0") or 0)
+    if value < 0:
+        raise ValueError(
+            f"TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS must be >= 0; got {value}"
+        )
+    return value
+
+
+kSplitHotExpertsMaxTokens = _split_hot_experts_max_tokens()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -209,9 +231,11 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes, fuse_stage2):
+    def Kernels(self, external, m64, w8, reduce_routes, fuse_stage2, split_hot_experts):
         return (
-            stage1_kernel(self.solution_id, external, m64, w8, fuse_stage2),
+            stage1_kernel(
+                self.solution_id, external, m64, w8, fuse_stage2, split_hot_experts
+            ),
             stage2_kernel(self.solution_id, external),
             combine_kernel(self.solution_id, reduce_routes),
         )
@@ -249,6 +273,12 @@ class MegaMoESolutionAdapter:
         that count (decode)."""
         return 0 < num_tokens <= kFusedStage2MaxTokens
 
+    def SplitHotExperts(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank splits hot experts'
+        lists over their destination's producers at every producer count:
+        ``TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS`` set to at least that count."""
+        return 0 < num_tokens <= kSplitHotExpertsMaxTokens
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
         fused stage two), or with ``compile_only`` only compile them.
@@ -277,8 +307,9 @@ class MegaMoESolutionAdapter:
         external = external_input_count == 3
         m64, w8 = self.Stage1Tile(p.num_tokens)
         fuse_stage2 = self.FusedStage2(p.num_tokens)
+        split_hot_experts = self.SplitHotExperts(p.num_tokens)
         stage1, stage2, combine = self.Kernels(
-            external, m64, w8, p.reduce_routes, fuse_stage2
+            external, m64, w8, p.reduce_routes, fuse_stage2, split_hot_experts
         )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
@@ -316,6 +347,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    SPLIT_HOT_EXPERTS=split_hot_experts,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -338,6 +370,7 @@ class MegaMoESolutionAdapter:
                     EXTERNAL=external,
                     M64=m64,
                     W8=w8,
+                    SPLIT_HOT_EXPERTS=split_hot_experts,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -417,6 +450,16 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoESplitHotExperts(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows splits hot experts'
+    lists over their destination's producers at every producer count
+    (TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.SplitHotExperts(int(num_tokens))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

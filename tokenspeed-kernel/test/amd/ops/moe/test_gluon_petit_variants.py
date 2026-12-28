@@ -28,10 +28,11 @@ from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
 
 @pytest.fixture(autouse=True)
-def _fused_stage2_off(monkeypatch):
-    # The enumerations below are the default path's: pin
-    # TOKENSPEED_PETIT_FUSED_STAGE2 off whatever the environment sets.
+def _decode_switches_off(monkeypatch):
+    # The enumerations below are the default path's: pin Petit's decode
+    # switches off whatever the environment sets.
     monkeypatch.setattr(_launch_module(), "kFusedStage2MaxTokens", 0)
+    monkeypatch.setattr(_launch_module(), "kSplitHotExpertsMaxTokens", 0)
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
@@ -136,8 +137,8 @@ def test_fused_stage2_kernels_replace_stage1_only() -> None:
         config = _config(ranks, experts, top_k, 32768)
         adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
         for m64, w8 in ((False, False), (True, False), (True, True)):
-            b1, b2, bc = adapter.Kernels(True, m64, w8, True, False)
-            f1, f2, fc = adapter.Kernels(True, m64, w8, True, True)
+            b1, b2, bc = adapter.Kernels(True, m64, w8, True, False, False)
+            f1, f2, fc = adapter.Kernels(True, m64, w8, True, True, False)
             assert f1.cache_key != b1.cache_key
             assert f2.cache_key == b2.cache_key and fc.cache_key == bc.cache_key
             assert f1.kFuseStage2 and not b1.kFuseStage2
@@ -169,8 +170,8 @@ def test_device_views_name_callees_by_configuration() -> None:
 
     config = _config(8, 384, 6, 4096)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(466))
-    m32, _, _ = adapter.Kernels(True, False, False, True, False)
-    w8, _, _ = adapter.Kernels(True, True, True, True, False)
+    m32, _, _ = adapter.Kernels(True, False, False, True, False, False)
+    w8, _, _ = adapter.Kernels(True, True, True, True, False, False)
     first = _CompileTimeView(m32.Stage1Tiles).mangle()
     assert first == _CompileTimeView(m32.Stage1Tiles).mangle()
     assert first != _CompileTimeView(w8.Stage1Tiles).mangle()
@@ -178,3 +179,62 @@ def test_device_views_name_callees_by_configuration() -> None:
         _CompileTimeView(m32.Stage2Tiles).mangle()
         == _CompileTimeView(w8.Stage2Tiles).mangle()
     )
+
+
+def test_split_hot_experts_switch_names_its_variants(monkeypatch) -> None:
+    # TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS=N: calls of 1..N rows a rank launch a
+    # stage-1 kernel whose dispatch splits hot experts' lists over their
+    # destination's producers, a variant of its own (with or without the
+    # fused stage two) that startup must compile.
+    module = _launch_module()
+    config = _config(8, 384, 6, 4096)
+    base_counts = config.variant_token_counts(reduce_routes=True)
+    base_keys = {
+        n: config.variant_key(n, reduce_routes=True)
+        for n in (0, 1, 466, 582, 1024, 1025)
+    }
+    assert all("/sh" not in key[1] for key in base_keys.values())
+    monkeypatch.setattr(module, "kSplitHotExpertsMaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/sh" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(base_counts) <= set(counts) and 1025 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+    monkeypatch.setattr(module, "kFusedStage2MaxTokens", 1024)
+    for n, key in base_keys.items():
+        suffix = "/f12/sh" if 0 < n <= 1024 else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+
+
+def test_split_hot_experts_kernels_replace_stage1_dispatch_only() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for fused in (False, True):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, fused, False)
+                    s1, s2, sc = adapter.Kernels(True, m64, w8, True, fused, True)
+                    assert s1.cache_key != b1.cache_key
+                    assert s2.cache_key == b2.cache_key and sc.cache_key == bc.cache_key
+                    sd, bd = s1.TokenDispatch, b1.TokenDispatch
+                    assert sd.kSplitHotExperts and not bd.kSplitHotExperts
+                    assert sd.cache_key != bd.cache_key
+                    # Only which producer copies which rows changes: the same
+                    # workspace, LDS and producer geometry.
+                    assert s1.kShmWords == b1.kShmWords
+                    assert sd.kShmWords == bd.kShmWords
+                    assert sd.kProducerBlocks == bd.kProducerBlocks

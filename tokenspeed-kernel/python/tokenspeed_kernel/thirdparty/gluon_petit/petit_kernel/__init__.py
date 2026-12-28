@@ -439,6 +439,9 @@ class MegaMoeConfig:
         # its own stage-1 kernel.
         if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
             tile += "/f12"
+        # TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS: its own stage-1 kernel.
+        if ops.mega_moe_split_hot_experts(solution_id, num_tokens):
+            tile += "/sh"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
