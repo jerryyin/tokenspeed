@@ -21,6 +21,7 @@ from lib.moe.rocm.fused_moe import ClearMat, FusedMoESolutionId
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
+    MegaMoEComputeInterConfig,
     MegaMoEConfigSelector,
     MegaMoEStage1M64W4Config,
     MegaMoEStage1M64W8Config,
@@ -101,8 +102,13 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # one's tile (kGroupM is 64 in the M64 configs a fused stage two
         # runs in).
         self.kStage2BlockRows = Config.kSortedTokenBlock
-        self.kK256Tiles = self.kInterDim // self.kGroupDim
-        self.kStage1TileCount = self.kInterDim // Config.kStage1GroupN
+        # kInterDim is every layout's width (weights, pool rows, scales);
+        # MegaMoEComputeInterConfig computes only its first kComputeInterDim
+        # columns: fewer stage-1 tiles a block and stage-2 K steps, the same
+        # strides.
+        kComputeInterDim = getattr(Config, "kComputeInterDim", self.kInterDim)
+        self.kK256Tiles = kComputeInterDim // self.kGroupDim
+        self.kStage1TileCount = kComputeInterDim // Config.kStage1GroupN
         self.kStage2GridBlocks, self.kWorkShards = self.kNumSMs * 5, 8
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
         # Fused stage 2 in an eight-wave stage-1 launch: a ticket is one
@@ -914,8 +920,16 @@ def _config(solution_id):
 
 
 @g.constexpr_function
-def stage1_kernel(solution_id, external, m64, w8, fuse_stage2=False):
+def _compute_config(solution_id, compute_inter):
+    # compute_inter (0: every column): the intermediate columns stages one and
+    # two compute.
     config = _config(solution_id)
+    return MegaMoEComputeInterConfig(config, compute_inter) if compute_inter else config
+
+
+@g.constexpr_function
+def stage1_kernel(solution_id, external, m64, w8, fuse_stage2=False, compute_inter=0):
+    config = _compute_config(solution_id, compute_inter)
     if w8:
         config = MegaMoEStage1M64W8Config(config)
     elif m64:
@@ -924,8 +938,10 @@ def stage1_kernel(solution_id, external, m64, w8, fuse_stage2=False):
 
 
 @g.constexpr_function
-def stage2_kernel(solution_id, external):
-    return MegaMoETwoStageCommComputeKernel(_config(solution_id), external)
+def stage2_kernel(solution_id, external, compute_inter=0):
+    return MegaMoETwoStageCommComputeKernel(
+        _compute_config(solution_id, compute_inter), external
+    )
 
 
 @g.constexpr_function
@@ -962,6 +978,7 @@ def MegaMoEStage1(
     EXTERNAL: l.constexpr,
     M64: l.constexpr,
     W8: l.constexpr,
+    COMPUTE_INTER: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
 
@@ -974,7 +991,9 @@ def MegaMoEStage1(
     Only the first num_tokens * live // padded rows are dispatched, with
     (live, padded) the int32 pair at live_rows.
     """
-    stage: l.constexpr = stage1_kernel(SOLUTION_ID, EXTERNAL, M64, W8, False)
+    stage: l.constexpr = stage1_kernel(
+        SOLUTION_ID, EXTERNAL, M64, W8, False, COMPUTE_INTER
+    )
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
@@ -1022,6 +1041,7 @@ def MegaMoEStage12(
     EXTERNAL: l.constexpr,
     M64: l.constexpr,
     W8: l.constexpr,
+    COMPUTE_INTER: l.constexpr,
 ):
     """MegaMoEStage1 and MegaMoEStage2 in one launch (the calls
     MegaMoESolutionAdapter.FusedStage2 selects): dispatch, W13 and activation,
@@ -1032,7 +1052,9 @@ def MegaMoEStage12(
     Arguments are MegaMoEStage1's with MegaMoEStage2's weights; launch
     stage.kNumSMs CTAs on every rank, then MegaMoECombine as after stage two.
     """
-    stage: l.constexpr = stage1_kernel(SOLUTION_ID, EXTERNAL, M64, W8, True)
+    stage: l.constexpr = stage1_kernel(
+        SOLUTION_ID, EXTERNAL, M64, W8, True, COMPUTE_INTER
+    )
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
@@ -1073,6 +1095,7 @@ def MegaMoEStage2(
     SOLUTION_ID: l.constexpr,
     SOURCES: l.constexpr,
     EXTERNAL: l.constexpr,
+    COMPUTE_INTER: l.constexpr,
 ):
     """Project stage-one intermediates through W2 and return weighted routes.
 
@@ -1081,7 +1104,7 @@ def MegaMoEStage2(
     with the same symmetric workspace and rank. Every rank participates,
     including empty ranks. Results go to source-rank workspace slots for combine.
     """
-    stage: l.constexpr = stage2_kernel(SOLUTION_ID, EXTERNAL)
+    stage: l.constexpr = stage2_kernel(SOLUTION_ID, EXTERNAL, COMPUTE_INTER)
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
