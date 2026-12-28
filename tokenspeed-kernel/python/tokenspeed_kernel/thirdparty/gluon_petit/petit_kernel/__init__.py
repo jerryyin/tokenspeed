@@ -439,6 +439,10 @@ class MegaMoeConfig:
         # launches a stage-1 kernel of its own.
         if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
             tile += "/f12"
+        # A call whose dispatch splits hot experts (SplitHotExperts) launches
+        # a stage-1 kernel of its own.
+        if ops.mega_moe_split_hot_experts(solution_id, num_tokens):
+            tile += "/sh"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

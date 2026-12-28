@@ -57,7 +57,10 @@ and padded intermediate width) with the rows a rank, `first..last`, where the
 mode was measured faster, and the measurement that placed them (`evidence`).
 A geometry without a row keeps the old path. `kFusedStage2Regions` places the
 fused stage two (stage two's tickets inside the stage-1 launch,
-`MegaMoEStage12`). Tests force a mode through `kDecodeModesForced` (mode name
+`MegaMoEStage12`); `kSplitHotExpertsRegions` the dispatch's hot-expert split
+at 192 producers (an expert's list of 64 rows or more from one rank goes from
+all of its destination's producers, an even slice each, as with 56
+producers). Tests force a mode through `kDecodeModesForced` (mode name
 to a row bound, `0` off), which no environment variable sets. Startup's
 warm-up (`MegaMoeConfig.compile_variants`) compiles the kernels the same
 predicates select; `MegaMoeConfig.variant_key` names each mode that splits a
@@ -124,9 +127,10 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 Triton's compile hooks serialize each launch specialization as JSON. Each
 kernel takes the solution ID and a digest of the vendored device helpers as
 named compile-time arguments. Both projection stages take the external input
-flag. Only Stage 1 takes the tile flags, and only Combine takes the route
-reduction flag. The launcher and Gluon compiler use the same builders to
-construct the device helpers from these values. Changing the Stage 1 tile
+flag. Only Stage 1 takes the tile flags and the hot-expert split flag
+(`SPLIT_HOT_EXPERTS`), and only Combine takes the route reduction flag. The
+launcher and Gluon compiler use the same builders to construct the device
+helpers from these values. Changing the Stage 1 tile
 leaves Stage 2 and Combine specializations unchanged for the same solution.
 The fused launch `MegaMoEStage12` takes Stage 1's arguments and builds Stage
 1's device helpers with stage two fused in.
