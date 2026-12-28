@@ -442,6 +442,9 @@ class MegaMoeConfig:
         # TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS: its own stage-1 kernel.
         if ops.mega_moe_split_hot_experts(solution_id, num_tokens):
             tile += "/sh"
+        # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
+        if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
+            tile += "/pd"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

@@ -103,6 +103,26 @@ def _split_hot_experts_max_tokens() -> int:
 kSplitHotExpertsMaxTokens = _split_hot_experts_max_tokens()
 
 
+def _pipelined_dispatch_max_tokens() -> int:
+    """``TOKENSPEED_PETIT_PIPELINED_DISPATCH=N`` (read once at import): calls of
+    at most N rows a rank launch a stage-1 kernel (MegaMoEStage1 or
+    MegaMoEStage12) whose dispatch producer blocks
+    copy one payload row a wave and load each row whole one row ahead (its
+    route two rows ahead) of the previous row's stores, so no wave waits for
+    a store to a peer to complete before its next load. Outputs are
+    bit-identical (the same bytes to the same pool rows, the same arrival
+    bits). Unset or 0 (the default) launches exactly the old kernels."""
+    value = int(os.environ.get("TOKENSPEED_PETIT_PIPELINED_DISPATCH", "0") or 0)
+    if value < 0:
+        raise ValueError(
+            f"TOKENSPEED_PETIT_PIPELINED_DISPATCH must be >= 0; got {value}"
+        )
+    return value
+
+
+kPipelinedDispatchMaxTokens = _pipelined_dispatch_max_tokens()
+
+
 _live_rows_pairs: dict[torch.device, torch.Tensor] = {}
 
 
@@ -231,10 +251,25 @@ class MegaMoESolutionAdapter:
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
-    def Kernels(self, external, m64, w8, reduce_routes, fuse_stage2, split_hot_experts):
+    def Kernels(
+        self,
+        external,
+        m64,
+        w8,
+        reduce_routes,
+        fuse_stage2,
+        split_hot_experts,
+        pipelined_dispatch,
+    ):
         return (
             stage1_kernel(
-                self.solution_id, external, m64, w8, fuse_stage2, split_hot_experts
+                self.solution_id,
+                external,
+                m64,
+                w8,
+                fuse_stage2,
+                split_hot_experts,
+                pipelined_dispatch,
             ),
             stage2_kernel(self.solution_id, external),
             combine_kernel(self.solution_id, reduce_routes),
@@ -279,6 +314,12 @@ class MegaMoESolutionAdapter:
         ``TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS`` set to at least that count."""
         return 0 < num_tokens <= kSplitHotExpertsMaxTokens
 
+    def PipelinedDispatch(self, num_tokens):
+        """Whether a call of ``num_tokens`` rows a rank pushes its dispatch
+        rows pipelined: ``TOKENSPEED_PETIT_PIPELINED_DISPATCH`` set to at least
+        that count."""
+        return 0 < num_tokens <= kPipelinedDispatchMaxTokens
+
     def Invoke(self, params, compile_only):
         """Launch the three kernels (two with TOKENSPEED_PETIT_FUSED_STAGE2's
         fused stage two), or with ``compile_only`` only compile them.
@@ -308,8 +349,15 @@ class MegaMoESolutionAdapter:
         m64, w8 = self.Stage1Tile(p.num_tokens)
         fuse_stage2 = self.FusedStage2(p.num_tokens)
         split_hot_experts = self.SplitHotExperts(p.num_tokens)
+        pipelined_dispatch = self.PipelinedDispatch(p.num_tokens)
         stage1, stage2, combine = self.Kernels(
-            external, m64, w8, p.reduce_routes, fuse_stage2, split_hot_experts
+            external,
+            m64,
+            w8,
+            p.reduce_routes,
+            fuse_stage2,
+            split_hot_experts,
+            pipelined_dispatch,
         )
         # Include the plain Python device helpers that Triton's JIT does not hash.
         sources = source_key()
@@ -348,6 +396,7 @@ class MegaMoESolutionAdapter:
                     M64=m64,
                     W8=w8,
                     SPLIT_HOT_EXPERTS=split_hot_experts,
+                    PIPELINED_DISPATCH=pipelined_dispatch,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -371,6 +420,7 @@ class MegaMoESolutionAdapter:
                     M64=m64,
                     W8=w8,
                     SPLIT_HOT_EXPERTS=split_hot_experts,
+                    PIPELINED_DISPATCH=pipelined_dispatch,
                     num_warps=stage1.kNumWarps,
                     enable_fp_fusion=False,
                     llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -460,6 +510,15 @@ def MegaMoESplitHotExperts(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.SplitHotExperts(int(num_tokens))
+
+
+def MegaMoEPipelinedDispatch(solution_id, num_tokens):
+    """Whether one rank's call of ``num_tokens`` rows pushes its dispatch rows
+    pipelined (TOKENSPEED_PETIT_PIPELINED_DISPATCH)."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    return adapter.PipelinedDispatch(int(num_tokens))
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

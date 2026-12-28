@@ -688,11 +688,15 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
     launch = _petit_launch_module()
-    if launch.kFusedStage2MaxTokens or launch.kSplitHotExpertsMaxTokens:
+    if (
+        launch.kFusedStage2MaxTokens
+        or launch.kSplitHotExpertsMaxTokens
+        or launch.kPipelinedDispatchMaxTokens
+    ):
         # A decode switch that names its own calls' variants (the fused stage
-        # two, the hot-expert split) splits the count classes at its bound and
-        # between 0 rows and its rows (16 is the first such count in 0's
-        # Triton class).
+        # two, the hot-expert split, the pipelined dispatch) splits the count
+        # classes at its bound and between 0 rows and its rows (16 is the
+        # first such count in 0's Triton class).
         assert set(expected[profile_name]) <= set(counts)
     else:
         assert counts == expected[profile_name]
@@ -1240,6 +1244,7 @@ def _petit_launch_module():
 _PETIT_SWITCHES = {
     "fused12": "kFusedStage2MaxTokens",  # FUSED_STAGE2 row bound
     "split": "kSplitHotExpertsMaxTokens",  # SPLIT_HOT_EXPERTS row bound
+    "pipelined": "kPipelinedDispatchMaxTokens",  # PIPELINED_DISPATCH row bound
 }
 
 
@@ -1262,11 +1267,13 @@ def _decode_variants(capacity: int) -> dict:
     every field of _PETIT_SWITCHES ("default" every switch off, each other
     variant its fields on top). Row bounds take ``capacity`` (every call)."""
     c = capacity
-    off = dict(fused12=0, split=0)
+    off = dict(fused12=0, split=0, pipelined=0)
     on = {
         "default": {},
         "fused_stage2": dict(fused12=c),
         "split_hot_experts": dict(split=c),
+        "pipelined_dispatch": dict(pipelined=c),
+        "pipelined_fused_stage2": dict(fused12=c, pipelined=c),
     }
     return {name: {**off, **fields} for name, fields in on.items()}
 
@@ -1281,16 +1288,18 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
 
     TOKENSPEED_PETIT_FUSED_STAGE2 (stage two's tickets in the stage-1 launch,
     each behind its own block's stage-1 tiles; eight-wave stage-1 tiles take
-    one block by two W2 tiles a ticket) and TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS
-    (an expert's list of 64 rows or more from one rank goes from all of its
-    destination's producers, also with 192 of them) must equal the default
-    path bit for bit: eager, deferred routes, a captured graph replayed at
-    (1, 1) and as a padded decode replay with the live pair. Served decode
-    shapes (466 and 582 rows a rank, a served decode step's mean live and
-    DP-maximum rows) are drawn from the recorded decode load, whose hot
-    experts take lists of 64 rows or more, with dense random weights (every
-    product nonzero) and with the sparse weights of the exact reference, which
-    the default and the variants must also pass.
+    one block by two W2 tiles a ticket), TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS (an
+    expert's list of 64 rows or more from one rank goes from all of its
+    destination's producers, also with 192 of them) and
+    TOKENSPEED_PETIT_PIPELINED_DISPATCH (the dispatch's producer blocks push one
+    row a wave, each row loaded ahead of the previous row's stores), alone and
+    together, must equal the default path bit for bit: eager, deferred routes,
+    a captured graph replayed at (1, 1) and as a padded decode replay with the
+    live pair. Served decode shapes (466 and 582 rows a rank, a served decode
+    step's mean live and DP-maximum rows) are drawn from the recorded decode
+    load, whose hot experts take lists of 64 rows or more, with dense random
+    weights (every product nonzero) and with the sparse weights of the exact
+    reference, which the default and the variants must also pass.
     """
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -1365,6 +1374,9 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                         )
                         assert module.MegaMoESplitHotExperts(solution, count) == bool(
                             switches["split"]
+                        )
+                        assert module.MegaMoEPipelinedDispatch(solution, count) == bool(
+                            switches["pipelined"]
                         )
 
                     def call(rows, ids_now, weights_now, do_finalize=True):

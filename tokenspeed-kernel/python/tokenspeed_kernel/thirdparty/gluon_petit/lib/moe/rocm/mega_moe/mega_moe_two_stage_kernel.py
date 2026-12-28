@@ -60,15 +60,20 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     the same stream and workspace on every rank, including ranks with no tokens.
     """
 
-    def __init__(self, Config, kExternalInputs, kFuseStage2, kSplitHotExperts):
+    def __init__(
+        self, Config, kExternalInputs, kFuseStage2, kSplitHotExperts, kPipelinedDispatch
+    ):
         # kFuseStage2 (opt-in): the stage-1 launch (MegaMoEStage12) runs
         # stage two's tickets too, each behind its own block's stage-1 tiles.
         # kSplitHotExperts (opt-in): the dispatch splits a hot expert's list
         # over its destination's producers at every producer count.
+        # kPipelinedDispatch (opt-in): the dispatch's producer blocks push one
+        # row a wave, each row loaded ahead of the previous row's stores.
         self._key = (
             (Config.cache_key, kExternalInputs)
             + (("fuse_stage2",) if kFuseStage2 else ())
             + (("split_hot_experts",) if kSplitHotExperts else ())
+            + (("pipelined_dispatch",) if kPipelinedDispatch else ())
         )
         self.Config = Config
         for field in (
@@ -89,7 +94,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             Config
         ), MegaMoETwoStageScheduler(Config)
         self.TokenDispatch = DirectPushTokenShuffle(
-            Config, kExternalInputs, kSplitHotExperts
+            Config, kExternalInputs, kSplitHotExperts, kPipelinedDispatch
         )
         for field in (
             "kNumWarps",
@@ -920,21 +925,23 @@ def _config(solution_id):
 
 
 @g.constexpr_function
-def stage1_kernel(solution_id, external, m64, w8, fuse_stage2, split_hot_experts):
+def stage1_kernel(
+    solution_id, external, m64, w8, fuse_stage2, split_hot_experts, pipelined_dispatch
+):
     config = _config(solution_id)
     if w8:
         config = MegaMoEStage1M64W8Config(config)
     elif m64:
         config = MegaMoEStage1M64W4Config(config)
     return MegaMoETwoStageCommComputeKernel(
-        config, external, fuse_stage2, split_hot_experts
+        config, external, fuse_stage2, split_hot_experts, pipelined_dispatch
     )
 
 
 @g.constexpr_function
 def stage2_kernel(solution_id, external):
     return MegaMoETwoStageCommComputeKernel(
-        _config(solution_id), external, False, False
+        _config(solution_id), external, False, False, False
     )
 
 
@@ -973,6 +980,7 @@ def MegaMoEStage1(
     M64: l.constexpr,
     W8: l.constexpr,
     SPLIT_HOT_EXPERTS: l.constexpr,
+    PIPELINED_DISPATCH: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
 
@@ -986,7 +994,7 @@ def MegaMoEStage1(
     (live, padded) the int32 pair at live_rows.
     """
     stage: l.constexpr = stage1_kernel(
-        SOLUTION_ID, EXTERNAL, M64, W8, False, SPLIT_HOT_EXPERTS
+        SOLUTION_ID, EXTERNAL, M64, W8, False, SPLIT_HOT_EXPERTS, PIPELINED_DISPATCH
     )
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
@@ -1036,6 +1044,7 @@ def MegaMoEStage12(
     M64: l.constexpr,
     W8: l.constexpr,
     SPLIT_HOT_EXPERTS: l.constexpr,
+    PIPELINED_DISPATCH: l.constexpr,
 ):
     """MegaMoEStage1 and MegaMoEStage2 in one launch (opt-in,
     TOKENSPEED_PETIT_FUSED_STAGE2): dispatch, W13 and activation, then stage
@@ -1047,7 +1056,7 @@ def MegaMoEStage12(
     stage.kNumSMs CTAs on every rank, then MegaMoECombine as after stage two.
     """
     stage: l.constexpr = stage1_kernel(
-        SOLUTION_ID, EXTERNAL, M64, W8, True, SPLIT_HOT_EXPERTS
+        SOLUTION_ID, EXTERNAL, M64, W8, True, SPLIT_HOT_EXPERTS, PIPELINED_DISPATCH
     )
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])

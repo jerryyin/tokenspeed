@@ -345,7 +345,7 @@ def test_kernels_specialize_for_one_expert_receiving_every_rank_step() -> None:
     mega_moe = importlib.import_module("lib.moe.rocm.mega_moe")
     adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(32768))
     for m64, w8 in ((False, False), (True, False), (True, True)):
-        adapter.Kernels(True, m64, w8, True, False, False)
+        adapter.Kernels(True, m64, w8, True, False, False, False)
 
 
 def test_megamoe_config_rejects_a_partial_token_block() -> None:
