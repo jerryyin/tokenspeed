@@ -34,13 +34,23 @@ def _petit_switches_off(monkeypatch):
     # The enumerations below are main's path's: pin Petit's forcing switches
     # off whatever the environment sets; a test that needs a table or a mode
     # sets it.
-    monkeypatch.setattr(_launch_module(), "kDecodeModesForced", False)
-    monkeypatch.setattr(_launch_module(), "kShareW2Forced", False)
-    monkeypatch.setattr(_launch_module(), "kPromptLogicalWidthForced", False)
-    monkeypatch.setattr(_launch_module(), "kPromptStage2Forced", False)
-    monkeypatch.setattr(_launch_module(), "kPromptRouteI8Forced", False)
-    monkeypatch.setattr(_launch_module(), "kDecodeCombineForced", False)
-    monkeypatch.setattr(_launch_module(), "kDecodeReturnsForced", False)
+    module = _launch_module()
+    for switch in (
+        "kDecodeModesForced",
+        "kShareW2Forced",
+        "kDecodeCombineForced",
+        "kDecodeReturnsForced",
+        "kPromptLogicalWidthForced",
+        "kPromptStage2Forced",
+        "kPromptRouteI8Forced",
+        "kPromptCombineForced",
+        "kPromptStage1M128Forced",
+        "kPromptEarlyStage2Forced",
+    ):
+        monkeypatch.setattr(module, switch, False)
+    monkeypatch.setattr(
+        module, "kPromptEarlyStage2Set", module.kPromptEarlyStage2DefaultSet
+    )
 
 
 def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
@@ -320,6 +330,57 @@ class _RecordedLaunch:
         return self.warmup
 
 
+def _record_grid_launches(module, monkeypatch, *, live_rows, include_early):
+    """Record each launch's name, grid, positional arguments and keywords."""
+    import contextlib
+
+    import lib.streams
+    import torch
+
+    launches = []
+
+    class _GridLaunch(_RecordedLaunch):
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.launches.append((self.name, grid, args, kwargs))
+
+            return launch
+
+    names = ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine")
+    if include_early:
+        names += ("MegaMoEStage1Early",)
+    for name in names:
+        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: live_rows)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    return launches
+
+
+def _launch_params(module, C, num_tokens, *, reduce_routes, round_rows):
+    rows = object()
+    return module.MegaMoEParams(
+        out=rows,
+        output_row_stride=C.kHiddenSize,
+        w13=rows,
+        w2=rows,
+        scales_w13=rows,
+        scales_w2=rows,
+        input_tokens=rows,
+        input_topk_ids=rows,
+        input_topk_weights=rows,
+        num_tokens=num_tokens,
+        hidden_size=C.kComputeHiddenSize,
+        inter_dim=C.kInterDim,
+        w13_bias=None,
+        w2_bias=None,
+        workspace=SimpleNamespace(device=None),
+        rank=0,
+        reduce_routes=reduce_routes,
+        round_rows=round_rows,
+    )
+
+
 @pytest.mark.parametrize("ranks", (4, 8))
 @pytest.mark.parametrize("num_tokens", (1, 466, 600, 1024))
 @pytest.mark.parametrize("fused", (False, True))
@@ -346,26 +407,7 @@ def test_every_stage_launch_reserves_its_lds(
     config = _config(ranks, 384, 6, 4096)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-    )
+    params = _launch_params(module, C, num_tokens, reduce_routes=True, round_rows=None)
     assert adapter.Invoke(params, compile_only=True) == 0
     stage1, stage2, _ = adapter.Kernels(
         True,
@@ -476,12 +518,8 @@ def test_logical_inter_kernels_compute_the_logical_columns() -> None:
                     )
 
 
-def _prompt_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_LOGICAL_WIDTH_REGIONS' rows cover an EP``ranks``
-    # call of ``n`` rows a rank at this geometry (hidden 5120, padded
-    # intermediate 2560): the table's data, read independently of the
-    # adapter's RegionKey and resolve.
-    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+def _prompt_region(table, ranks, experts, top_k, n) -> bool:
+    # Read the data independently of the adapter's RegionKey and resolve.
     return any(
         row.layout == f"ep{ranks}"
         and tuple(row.shape) == (experts, top_k, 5120, 2560)
@@ -490,19 +528,9 @@ def _prompt_region(module, ranks, experts, top_k, n) -> bool:
     )
 
 
-def test_petit_prompt_logical_width_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_LOGICAL_WIDTH_REGIONS: gfx950, EP8, the target's two Petit
-    # geometries at most (not the DSpark draft's), rows a rank above the
-    # decode modes' (1,025-32,768 proposed by r2-n1; none until the EP8
-    # screen times them faster: off by default); every row cites its
-    # evidence, and the boundary probes reach one past each edge and another
-    # platform. The switch's "1" forces the logical width with or without
-    # rows.
-    module = _launch_module()
-    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
-    assert table.switch == "TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"
-    assert table.forced_impl == "logical_width"
-    assert table.implementations == (("logical_width",) if table.rows else ())
+def _assert_prompt_regions(module, table, implementation):
+    assert table.forced_impl == implementation
+    assert table.implementations == ((implementation,) if table.rows else ())
     assert {row.shape for row in table.rows} <= {
         (384, 6, 5120, 2560),
         (416, 6, 5120, 2560),
@@ -526,23 +554,47 @@ def test_petit_prompt_logical_width_regions_rows_and_probes() -> None:
     expected = {}
     for row in table.rows:
         lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"logical_width"}
+        expected[("gfx950", shape, lo)] = {implementation}
         expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"logical_width"}
+        expected[("gfx950", shape, hi)] = {implementation}
         expected[("gfx950", shape, hi + 1)] = {module.MAIN}
         expected[("not-gfx950", shape, lo)] = {module.MAIN}
     assert probes == expected
 
 
-@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
-def test_petit_prompt_logical_width_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+def _assert_prompt_switch(table, value, forced, invalid_number, switch):
     assert table.forced({table.switch: value}) is forced
     assert table.forced({}) is None
-    for bad in ("2304", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"):
+    for bad in (invalid_number, "on", "-1"):
+        with pytest.raises(ValueError, match=switch):
             table.forced({table.switch: bad})
+
+
+def _prompt_probes(module, monkeypatch, table):
+    # Exercise the real adapter with each boundary key, including the three
+    # main-path probes per row (below, above and on another platform).
+    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
+    probes = list(table.boundary_probes())
+    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
+    for key, impl in probes:
+        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+        yield adapter, key, impl
+
+
+def test_petit_prompt_logical_width_regions_rows_and_probes() -> None:
+    module = _launch_module()
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"
+    _assert_prompt_regions(module, table, "logical_width")
+
+
+@pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
+def test_petit_prompt_logical_width_switch_values(value, forced) -> None:
+    table = _launch_module().PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
+    _assert_prompt_switch(
+        table, value, forced, "2304", "TOKENSPEED_PETIT_PROMPT_LOGICAL_WIDTH"
+    )
 
 
 _PROMPT_ROWS = (1025, 1164, 4096, 8192, 25568, 32768)
@@ -577,7 +629,9 @@ def test_petit_prompt_logical_width_follows_the_region(
         decoding = (
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
-        in_region = _prompt_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS, ranks, experts, top_k, n
+        )
         prompt = (
             not decoding and n > 0 and (in_region if forced is None else bool(forced))
         )
@@ -605,20 +659,11 @@ def test_petit_prompt_logical_width_follows_the_region(
 def test_petit_prompt_logical_width_keeps_main_at_every_main_probe(
     monkeypatch,
 ) -> None:
-    # The off-region check from the table: every boundary probe whose verdict
-    # is main computes every column with the switches unset (an adapter keyed
-    # at the probe; the decode modes' own table answers at 1,024 rows), and
-    # every probe inside computes the logical width.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptLogicalWidthForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         decoding = adapter.DecodeModes(key.rows)
         assert adapter.PromptLogicalWidth(key.rows) is (
             impl != module.MAIN and not decoding
@@ -641,13 +686,14 @@ def test_petit_prompt_logical_width_variants_are_compiled(monkeypatch) -> None:
     main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
     main_counts = config.variant_token_counts(reduce_routes=True)
     monkeypatch.setattr(module, "kPromptLogicalWidthForced", None)
+    table = module.PETIT_PROMPT_LOGICAL_WIDTH_REGIONS
     counts = config.variant_token_counts(reduce_routes=True)
     keys = {config.variant_key(n, reduce_routes=True) for n in counts}
     for n, key in main_keys.items():
         assert config.variant_key(n, reduce_routes=True) == key
     for n in _PROMPT_ROWS:
         key = config.variant_key(n, reduce_routes=True)
-        narrow = _prompt_region(module, 8, 384, 6, n)
+        narrow = _prompt_region(table, 8, 384, 6, n)
         assert key in keys and key[1].endswith("/li") is narrow, n
         assert "/f12" not in key[1], n
     # Every prompt-row variant is its main variant, with /li where the table
@@ -658,77 +704,22 @@ def test_petit_prompt_logical_width_variants_are_compiled(monkeypatch) -> None:
         key = config.variant_key(n, reduce_routes=True)
         if n > 1024:
             tile = module.MegaMoEStage1Tile(solution, n)
-            suffix = "/li" if _prompt_region(module, 8, 384, 6, n) else ""
+            suffix = "/li" if _prompt_region(table, 8, 384, 6, n) else ""
             assert key[1] == tile + suffix, (n, key)
     assert counts == main_counts
 
 
-def _prompt_stage2_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_STAGE2_REGIONS' rows cover an EP``ranks`` call of
-    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
-    # 2560): the table's data, read independently of the adapter's RegionKey
-    # and resolve.
-    table = module.PETIT_PROMPT_STAGE2_REGIONS
-    return any(
-        row.layout == f"ep{ranks}"
-        and tuple(row.shape) == (experts, top_k, 5120, 2560)
-        and n in row.rows
-        for row in table.rows
-    )
-
-
 def test_petit_prompt_stage2_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_STAGE2_REGIONS: gfx950, EP8, the target's two Petit
-    # geometries at most (not the DSpark draft's), rows a rank above the
-    # decode modes' (1,025-32,768 proposed by r2-pmoe; none until the EP8
-    # screen times them faster: off by default); every row cites its
-    # evidence, and the boundary probes reach one past each edge and another
-    # platform. The switch's "1" forces it with or without rows.
     module = _launch_module()
     table = module.PETIT_PROMPT_STAGE2_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_PROMPT_STAGE2"
-    assert table.forced_impl == "batched_returns"
-    assert table.implementations == (("batched_returns",) if table.rows else ())
-    assert {row.shape for row in table.rows} <= {
-        (384, 6, 5120, 2560),
-        (416, 6, 5120, 2560),
-    }
-    assert all(
-        row.evidence
-        and row.layout == "ep8"
-        and row.platform == "gfx950"
-        and row.rows.lo >= 1025
-        and row.rows.hi is not None
-        and row.rows.hi <= 32768
-        for row in table.rows
-    )
-    decode = module.PETIT_DECODE_REGIONS
-    assert all(
-        not a.overlaps(b) for a in table.rows for b in decode.rows
-    ), "the prompt rows' table starts above the decode modes' rows"
-    probes = {}
-    for key, impl in table.boundary_probes():
-        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
-    expected = {}
-    for row in table.rows:
-        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"batched_returns"}
-        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"batched_returns"}
-        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
-        expected[("not-gfx950", shape, lo)] = {module.MAIN}
-    assert probes == expected
+    _assert_prompt_regions(module, table, "batched_returns")
 
 
 @pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
 def test_petit_prompt_stage2_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_STAGE2_REGIONS
-    assert table.forced({table.switch: value}) is forced
-    assert table.forced({}) is None
-    for bad in ("4", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_STAGE2"):
-            table.forced({table.switch: bad})
+    table = _launch_module().PETIT_PROMPT_STAGE2_REGIONS
+    _assert_prompt_switch(table, value, forced, "4", "TOKENSPEED_PETIT_PROMPT_STAGE2")
 
 
 @pytest.mark.parametrize(
@@ -740,11 +731,9 @@ def test_petit_prompt_stage2_follows_the_region(
     monkeypatch, ranks, experts, top_k, decode, forced
 ) -> None:
     # With the switches unset, a call above the decode modes' 1,024 rows runs
-    # the prompt rows' stage two exactly where this table holds its rows
-    # (none until the EP8 screen); "1" runs it on every call of at least one
-    # row the decode modes leave (their fused stage two has no stage-2
-    # launch), "0" on none. Stage one, the dispatch and the logical width
-    # are untouched; only the stage-2 kernel is its own (/ps2).
+    # the prompt rows' stage two exactly where this table holds its rows.
+    # "1" selects every nonempty call left by decode, "0" selects none.
+    # Only the stage-2 kernel changes (/ps2).
     module = _launch_module()
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
@@ -757,7 +746,9 @@ def test_petit_prompt_stage2_follows_the_region(
         decoding = (
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
-        in_region = _prompt_stage2_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_STAGE2_REGIONS, ranks, experts, top_k, n
+        )
         prompt = (
             not decoding and n > 0 and (in_region if forced is None else bool(forced))
         )
@@ -776,19 +767,11 @@ def test_petit_prompt_stage2_follows_the_region(
 
 
 def test_petit_prompt_stage2_keeps_main_at_every_main_probe(monkeypatch) -> None:
-    # The off-region check from the table: every boundary probe whose verdict
-    # is main runs main's stage two with the switches unset (an adapter keyed
-    # at the probe), and every probe inside runs the prompt rows' stage two.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptStage2Forced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_STAGE2_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         decoding = adapter.DecodeModes(key.rows)
         assert adapter.PromptStage2(key.rows) is (
             impl != module.MAIN and not decoding
@@ -846,68 +829,33 @@ def test_prompt_stage2_launch_grid_and_attributes(
     # only on a call the table or the switch covers; main's stage two keeps
     # its 5 CTAs a CU and the LDS request alone; the decode modes' fused
     # launch has no stage-2 launch.
-    import contextlib
-
-    import lib.streams
-    import torch
-
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptStage2Forced", forced)
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, kwargs))
-
-            return launch
-
-    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows=None, include_early=False
+    )
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-    )
+    params = _launch_params(module, C, num_tokens, reduce_routes=True, round_rows=None)
     assert adapter.Invoke(params, compile_only=False) == 0
     decoding = num_tokens <= 1024
     prompt = adapter.PromptStage2(num_tokens)
     assert prompt is (
         not decoding
         and (
-            _prompt_stage2_region(module, 8, 384, 6, num_tokens)
+            _prompt_region(module.PETIT_PROMPT_STAGE2_REGIONS, 8, 384, 6, num_tokens)
             if forced is None
             else bool(forced)
         )
     )
-    names = [n for n, _, _ in launches]
+    names = [n for n, _, _, _ in launches]
     if decoding:
         assert names == ["MegaMoEStage12", "MegaMoECombine"]
         return
     assert names == ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"]
-    _, grid, kwargs = launches[1]
+    _, grid, _, kwargs = launches[1]
     lds = tuple(a for a in kwargs["llvm_fn_attrs"] if a[0] == "amdgpu-lds-size")
     assert len(lds) == 1
     if prompt:
@@ -920,104 +868,48 @@ def test_prompt_stage2_launch_grid_and_attributes(
     assert launches[0][1] == (C.kNumSMs,)
 
 
-def test_petit_prompt_stage2_variants_are_compiled(monkeypatch) -> None:
-    # Startup compiles every variant a rank can launch (variant_token_counts):
-    # with the table, the prompt rows' stage-2 kernels (/ps2) are among them
-    # where the table holds the row (main's elsewhere), each prompt row's key
-    # is one of them, and the decode modes' keys and the counts are unchanged.
-    module = _launch_module()
+def _prompt_variant_keys(module, monkeypatch, switch, table):
+    # Startup must cover each prompt key both by table and when forced.
+    # Neither setting changes the decode keys or the token counts.
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    monkeypatch.setattr(module, "kPromptStage2Forced", False)
+    monkeypatch.setattr(module, switch, False)
     main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
     main_counts = config.variant_token_counts(reduce_routes=True)
     for forced in (None, True):
-        monkeypatch.setattr(module, "kPromptStage2Forced", forced)
+        monkeypatch.setattr(module, switch, forced)
         counts = config.variant_token_counts(reduce_routes=True)
         keys = {config.variant_key(n, reduce_routes=True) for n in counts}
         for n, key in main_keys.items():
             assert config.variant_key(n, reduce_routes=True) == key
         for n in _PROMPT_ROWS:
             key = config.variant_key(n, reduce_routes=True)
-            on = forced or _prompt_stage2_region(module, 8, 384, 6, n)
-            assert key in keys and key[1].endswith("/ps2") is bool(on), n
-            assert "/f12" not in key[1], n
+            on = forced or _prompt_region(table, 8, 384, 6, n)
+            assert key in keys, n
+            yield n, key[1], bool(on)
         assert counts == main_counts
 
 
-@pytest.fixture(autouse=True)
-def _petit_prompt_combine_off(monkeypatch):
-    # The prompt rows' combine is off in every enumeration of main's path; a
-    # test that needs its table or switch sets it.
-    monkeypatch.setattr(_launch_module(), "kPromptCombineForced", False)
-
-
-def _prompt_combine_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_COMBINE_REGIONS' rows cover an EP``ranks`` call of
-    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
-    # 2560): the table's data, read independently of the adapter's RegionKey
-    # and resolve.
-    table = module.PETIT_PROMPT_COMBINE_REGIONS
-    return any(
-        row.layout == f"ep{ranks}"
-        and tuple(row.shape) == (experts, top_k, 5120, 2560)
-        and n in row.rows
-        for row in table.rows
-    )
+def test_petit_prompt_stage2_variants_are_compiled(monkeypatch) -> None:
+    module = _launch_module()
+    for n, key, on in _prompt_variant_keys(
+        module, monkeypatch, "kPromptStage2Forced", module.PETIT_PROMPT_STAGE2_REGIONS
+    ):
+        assert key.endswith("/ps2") is on, n
+        assert "/f12" not in key, n
 
 
 def test_petit_prompt_combine_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_COMBINE_REGIONS: gfx950, EP8, the target's two Petit
-    # geometries at most (not the DSpark draft's), rows a rank above the
-    # decode modes' (1,025-32,768 proposed by r3-p6f; none until the EP8
-    # screen times them faster: off by default); every row cites its
-    # evidence, and the boundary probes reach one past each edge and another
-    # platform. The switch's "1" forces it with or without rows.
     module = _launch_module()
     table = module.PETIT_PROMPT_COMBINE_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_PROMPT_COMBINE"
-    assert table.forced_impl == "wide_combine"
-    assert table.implementations == (("wide_combine",) if table.rows else ())
-    assert {row.shape for row in table.rows} <= {
-        (384, 6, 5120, 2560),
-        (416, 6, 5120, 2560),
-    }
-    assert all(
-        row.evidence
-        and row.layout == "ep8"
-        and row.platform == "gfx950"
-        and row.rows.lo >= 1025
-        and row.rows.hi is not None
-        and row.rows.hi <= 32768
-        for row in table.rows
-    )
-    decode = module.PETIT_DECODE_REGIONS
-    assert all(
-        not a.overlaps(b) for a in table.rows for b in decode.rows
-    ), "the prompt rows' table starts above the decode modes' rows"
-    probes = {}
-    for key, impl in table.boundary_probes():
-        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
-    expected = {}
-    for row in table.rows:
-        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"wide_combine"}
-        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"wide_combine"}
-        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
-        expected[("not-gfx950", shape, lo)] = {module.MAIN}
-    assert probes == expected
+    _assert_prompt_regions(module, table, "wide_combine")
 
 
 @pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
 def test_petit_prompt_combine_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_COMBINE_REGIONS
-    assert table.forced({table.switch: value}) is forced
-    assert table.forced({}) is None
-    for bad in ("4", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_COMBINE"):
-            table.forced({table.switch: bad})
+    table = _launch_module().PETIT_PROMPT_COMBINE_REGIONS
+    _assert_prompt_switch(table, value, forced, "4", "TOKENSPEED_PETIT_PROMPT_COMBINE")
 
 
 @pytest.mark.parametrize(
@@ -1030,12 +922,9 @@ def test_petit_prompt_combine_follows_the_region(
     monkeypatch, ranks, experts, top_k, decode, forced, stage2
 ) -> None:
     # With the switches unset, a call above the decode modes' 1,024 rows runs
-    # the prompt rows' combine exactly where this table holds its rows (none
-    # until the EP8 screen); "1" runs it on every call of at least one row the
-    # decode modes leave (their fused launch keeps main's combine), "0" on
-    # none. Stage one, stage two (P6s2's where its table or switch selects
-    # it), the dispatch and the logical width are untouched; only the combine
-    # is its own (/pc).
+    # the prompt rows' combine exactly where this table holds its rows.
+    # "1" selects every nonempty call left by decode, "0" selects none.
+    # Only the combine changes (/pc), even with prompt stage two enabled.
     module = _launch_module()
     from tokenspeed_kernel.thirdparty.gluon_petit.petit_kernel import ops
 
@@ -1049,7 +938,9 @@ def test_petit_prompt_combine_follows_the_region(
         decoding = (
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
-        in_region = _prompt_combine_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_COMBINE_REGIONS, ranks, experts, top_k, n
+        )
         prompt = (
             not decoding and n > 0 and (in_region if forced is None else bool(forced))
         )
@@ -1057,7 +948,9 @@ def test_petit_prompt_combine_follows_the_region(
             not decoding
             and n > 0
             and (
-                _prompt_stage2_region(module, ranks, experts, top_k, n)
+                _prompt_region(
+                    module.PETIT_PROMPT_STAGE2_REGIONS, ranks, experts, top_k, n
+                )
                 if stage2 is None
                 else stage2
             )
@@ -1077,19 +970,11 @@ def test_petit_prompt_combine_follows_the_region(
 
 
 def test_petit_prompt_combine_keeps_main_at_every_main_probe(monkeypatch) -> None:
-    # The off-region check from the table: every boundary probe whose verdict
-    # is main runs main's combine with the switches unset (an adapter keyed
-    # at the probe), and every probe inside runs the prompt rows' combine.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptCombineForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_COMBINE_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         decoding = adapter.DecodeModes(key.rows)
         assert adapter.PromptCombine(key.rows) is (
             impl != module.MAIN and not decoding
@@ -1213,11 +1098,6 @@ def test_prompt_combine_launch_grid(
     # or switch selects them; main's combine keeps its 128 CTAs and its own
     # kernel object; stage one and stage two (main's or P6s2's) are launched
     # as without it, and the decode modes' fused launch keeps main's combine.
-    import contextlib
-
-    import lib.streams
-    import torch
-
     module = _launch_module()
     from lib.moe.rocm.mega_moe.prompt_combine import MegaMoEPromptCombineKernel
 
@@ -1225,47 +1105,19 @@ def test_prompt_combine_launch_grid(
     monkeypatch.setattr(module, "kPromptCombineForced", forced)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", route_i8)
     monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, args, kwargs))
-
-            return launch
-
-    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows=None, include_early=False
+    )
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=reduce,
+    params = _launch_params(
+        module, C, num_tokens, reduce_routes=reduce, round_rows=None
     )
     assert adapter.Invoke(params, compile_only=False) == 0
     decoding = 0 < num_tokens <= 1024
     prompt = num_tokens > 1024 and (
-        _prompt_combine_region(module, 8, 384, 6, num_tokens)
+        _prompt_region(module.PETIT_PROMPT_COMBINE_REGIONS, 8, 384, 6, num_tokens)
         if forced is None
         else bool(forced)
     )
@@ -1297,28 +1149,12 @@ def test_prompt_combine_launch_grid(
 
 
 def test_petit_prompt_combine_variants_are_compiled(monkeypatch) -> None:
-    # Startup compiles every variant a rank can launch (variant_token_counts):
-    # with the table, the prompt rows' combines (/pc) are among them where
-    # the table holds the row (main's elsewhere), each prompt row's key is
-    # one of them, and the decode modes' keys and the counts are unchanged.
     module = _launch_module()
-    monkeypatch.setattr(module, "kDecodeModesForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    monkeypatch.setattr(module, "kPromptCombineForced", False)
-    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
-    main_counts = config.variant_token_counts(reduce_routes=True)
-    for forced in (None, True):
-        monkeypatch.setattr(module, "kPromptCombineForced", forced)
-        counts = config.variant_token_counts(reduce_routes=True)
-        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-        for n, key in main_keys.items():
-            assert config.variant_key(n, reduce_routes=True) == key
-        for n in _PROMPT_ROWS:
-            key = config.variant_key(n, reduce_routes=True)
-            on = forced or _prompt_combine_region(module, 8, 384, 6, n)
-            assert key in keys and key[1].endswith("/pc") is bool(on), n
-            assert "/f12" not in key[1], n
-        assert counts == main_counts
+    for n, key, on in _prompt_variant_keys(
+        module, monkeypatch, "kPromptCombineForced", module.PETIT_PROMPT_COMBINE_REGIONS
+    ):
+        assert key.endswith("/pc") is on, n
+        assert "/f12" not in key, n
 
 
 def test_petit_share_w2_regions_rows_and_probes() -> None:
@@ -1557,18 +1393,6 @@ def test_weight_policy_switch(monkeypatch) -> None:
         )
 
 
-def _prompt_route_i8_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_ROUTE_I8_REGIONS' rows cover an EP``ranks`` call of
-    # ``n`` rows a rank at this geometry (hidden 5120, padded intermediate
-    # 2560): the table's data, read independently of the adapter.
-    return any(
-        row.layout == f"ep{ranks}"
-        and tuple(row.shape) == (experts, top_k, 5120, 2560)
-        and n in row.rows
-        for row in module.PETIT_PROMPT_ROUTE_I8_REGIONS.rows
-    )
-
-
 def _prompt_route_i8_capable(module, ranks, experts, top_k, forced) -> bool:
     # Whether a process's stage twos must return flagged rows in 8 bits: the
     # switch's "1", or (unset) a row of the table at this geometry and EP.
@@ -1608,60 +1432,19 @@ def _round_capable(fewest, round_rows) -> bool:
 
 
 def test_petit_prompt_route_i8_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_ROUTE_I8_REGIONS: gfx950, EP8, the target's two Petit
-    # geometries at most (not the DSpark draft's), rows a rank above the
-    # decode modes' (1,025-32,768 proposed by r2-p6r; none until the EP8
-    # screen and the hour's GSM8K start: off by default); every row cites its
-    # evidence, and the boundary probes reach one past each edge and another
-    # platform.
     module = _launch_module()
     table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_PROMPT_ROUTE_I8"
-    assert table.forced_impl == "route_i8"
-    assert table.implementations == (("route_i8",) if table.rows else ())
-    assert {row.shape for row in table.rows} <= {
-        (384, 6, 5120, 2560),
-        (416, 6, 5120, 2560),
-    }
-    assert all(
-        row.evidence
-        and row.layout == "ep8"
-        and row.platform == "gfx950"
-        and row.rows.lo >= 1025
-        # Every row ends at the served capacity, 32,768 rows a rank: the
-        # round's capability is decided from its busiest rank's rows
-        # (RoundRouteI8, P6r-d), which then reach a row exactly when some
-        # rank's call is in it.
-        and row.rows.hi == 32768
-        for row in table.rows
-    )
-    decode = module.PETIT_DECODE_REGIONS
-    assert all(
-        not a.overlaps(b) for a in table.rows for b in decode.rows
-    ), "the prompt rows' table starts above the decode modes' rows"
-    probes = {}
-    for key, impl in table.boundary_probes():
-        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
-    expected = {}
-    for row in table.rows:
-        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"route_i8"}
-        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"route_i8"}
-        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
-        expected[("not-gfx950", shape, lo)] = {module.MAIN}
-    assert probes == expected
+    _assert_prompt_regions(module, table, "route_i8")
+    # The busiest rank decides capability for every rank, so a selected
+    # interval must extend all the way to the served capacity.
+    assert all(row.rows.hi == 32768 for row in table.rows)
 
 
 @pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
 def test_petit_prompt_route_i8_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
-    assert table.forced({table.switch: value}) is forced
-    assert table.forced({}) is None
-    for bad in ("4", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_ROUTE_I8"):
-            table.forced({table.switch: bad})
+    table = _launch_module().PETIT_PROMPT_ROUTE_I8_REGIONS
+    _assert_prompt_switch(table, value, forced, "4", "TOKENSPEED_PETIT_PROMPT_ROUTE_I8")
 
 
 @pytest.mark.parametrize(
@@ -1674,9 +1457,9 @@ def test_petit_prompt_route_i8_follows_the_region(
     monkeypatch, ranks, experts, top_k, decode, forced, stage2
 ) -> None:
     # With the switch unset, a call above the decode modes' 1,024 rows gets
-    # its routes back in 8 bits exactly where this table holds its rows (none
-    # until the EP8 screen); "1" on every call of at least one row the decode
-    # modes leave, "0" on none. The decision composes with the prompt rows'
+    # its routes back in 8 bits exactly where this table holds its rows.
+    # "1" selects every nonempty call left by decode, "0" selects none.
+    # The decision composes with the prompt rows'
     # stage two (P6s2) and changes no other: the decode modes, the dispatch,
     # the logical width and the stage-2 tile stay theirs; only the stage-1
     # kernel and the combine are its own (/r8).
@@ -1694,7 +1477,9 @@ def test_petit_prompt_route_i8_follows_the_region(
         decoding = (
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
-        in_region = _prompt_route_i8_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_ROUTE_I8_REGIONS, ranks, experts, top_k, n
+        )
         route_i8 = (
             not decoding and n > 0 and (in_region if forced is None else bool(forced))
         )
@@ -1769,19 +1554,11 @@ def test_petit_prompt_route_i8_needs_value_columns(monkeypatch) -> None:
 
 
 def test_petit_prompt_route_i8_keeps_main_at_every_main_probe(monkeypatch) -> None:
-    # The off-region check from the table: every boundary probe whose verdict
-    # is main gets main's BF16 returns with the switch unset (an adapter keyed
-    # at the probe), and every probe inside gets 8-bit returns.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_ROUTE_I8_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         decoding = adapter.DecodeModes(key.rows)
         assert adapter.PromptRouteI8(key.rows) is (
             impl != module.MAIN and not decoding
@@ -1901,52 +1678,18 @@ def test_route_i8_launch_kernels(
     # stage two (the fused one at decode rows), and flags stage one and reads
     # 8-bit rows in the combine only on a call the table or switch selects;
     # grids and attributes are as without it.
-    import contextlib
-
-    import lib.streams
-    import torch
-
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", forced)
     monkeypatch.setattr(module, "kPromptStage2Forced", stage2)
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, args, kwargs))
-
-            return launch
-
-    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows=None, include_early=False
+    )
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-        round_rows=round_rows,
+    params = _launch_params(
+        module, C, num_tokens, reduce_routes=True, round_rows=round_rows
     )
     assert adapter.Invoke(params, compile_only=False) == 0
     fewest = _prompt_route_i8_round_rows(module, 8, 384, 6, forced)
@@ -1957,7 +1700,7 @@ def test_route_i8_launch_kernels(
         num_tokens > 1024
         and capable
         and (
-            _prompt_route_i8_region(module, 8, 384, 6, num_tokens)
+            _prompt_region(module.PETIT_PROMPT_ROUTE_I8_REGIONS, 8, 384, 6, num_tokens)
             if forced is None
             else bool(forced)
         )
@@ -1994,27 +1737,7 @@ def test_route_i8_round_rows_below_the_call_are_refused(monkeypatch) -> None:
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=4096,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-        round_rows=4095,
-    )
+    params = _launch_params(module, C, 4096, reduce_routes=True, round_rows=4095)
     assert adapter.Invoke(params, compile_only=True) == (
         module.kFusedMoEErrorInvalidArgument
     )
@@ -2118,7 +1841,9 @@ def test_petit_prompt_route_i8_variants_are_compiled(
             if fewest >= 0:
                 key = config.variant_key(n, reduce_routes=True, round_capable=True)
                 assert key in compiled, n
-                on = forced or _prompt_route_i8_region(module, 8, experts, 6, n)
+                on = forced or _prompt_region(
+                    module.PETIT_PROMPT_ROUTE_I8_REGIONS, 8, experts, 6, n
+                )
                 assert key[1].endswith("/r8/c8") is bool(on and n > 1024), n
         if fewest < 0:
             # The tree's table empty: no round is capable; main's launches.
@@ -2133,25 +1858,9 @@ def _invoke_launches(module, monkeypatch, config, num_tokens, round_rows, rank):
     # The launches one rank's Invoke makes for a call of num_tokens rows in a
     # round whose busiest rank carries round_rows rows: (name, grid, the
     # arguments but the kernel, the keywords, the kernel's cache key).
-    import contextlib
-
-    import lib.streams
-    import torch
-
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, args, kwargs))
-
-            return launch
-
-    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: "live")
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows="live", include_early=False
+    )
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
     params = module.MegaMoEParams(
@@ -2349,75 +2058,19 @@ def test_route_i8_reference_combine_tolerance(seed) -> None:
 # PETIT_PROMPT_STAGE1_M128_REGIONS) ------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _petit_stage1_m128_off(monkeypatch):
-    # Every other test runs main's stage one whatever the environment sets;
-    # the tests below set the switch they need.
-    monkeypatch.setattr(_launch_module(), "kPromptStage1M128Forced", False)
-
-
-def _prompt_stage1_m128_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_STAGE1_M128_REGIONS' rows cover an EP``ranks``
-    # call of ``n`` rows a rank at this geometry (hidden 5120, padded
-    # intermediate 2560), read from the table's data.
-    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
-    return any(
-        row.layout == f"ep{ranks}"
-        and tuple(row.shape) == (experts, top_k, 5120, 2560)
-        and n in row.rows
-        for row in table.rows
-    )
-
-
 def test_petit_prompt_stage1_m128_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_STAGE1_M128_REGIONS: gfx950, EP8, the target's two
-    # geometries at most, rows a rank above the decode modes' and at most the
-    # served 32,768; every row cites its evidence; the boundary probes reach
-    # one past each edge and another platform. Empty until the EP8 screen
-    # times rows faster (off by default).
     module = _launch_module()
     table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_PROMPT_STAGE1_M128"
-    assert table.forced_impl == "m128_tiles"
-    assert table.implementations == (("m128_tiles",) if table.rows else ())
-    assert {row.shape for row in table.rows} <= {
-        (384, 6, 5120, 2560),
-        (416, 6, 5120, 2560),
-    }
-    assert all(
-        row.evidence
-        and row.layout == "ep8"
-        and row.platform == "gfx950"
-        and row.rows.lo >= 1025
-        and row.rows.hi is not None
-        and row.rows.hi <= 32768
-        for row in table.rows
-    )
-    decode = module.PETIT_DECODE_REGIONS
-    assert all(not a.overlaps(b) for a in table.rows for b in decode.rows)
-    probes = {}
-    for key, impl in table.boundary_probes():
-        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
-    expected = {}
-    for row in table.rows:
-        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"m128_tiles"}
-        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"m128_tiles"}
-        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
-        expected[("not-gfx950", shape, lo)] = {module.MAIN}
-    assert probes == expected
+    _assert_prompt_regions(module, table, "m128_tiles")
 
 
 @pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
 def test_petit_prompt_stage1_m128_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
-    assert table.forced({table.switch: value}) is forced
-    assert table.forced({}) is None
-    for bad in ("4", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_STAGE1_M128"):
-            table.forced({table.switch: bad})
+    table = _launch_module().PETIT_PROMPT_STAGE1_M128_REGIONS
+    _assert_prompt_switch(
+        table, value, forced, "4", "TOKENSPEED_PETIT_PROMPT_STAGE1_M128"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2458,7 +2111,9 @@ def test_petit_prompt_stage1_m128_follows_the_region(
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
         w8 = adapter.Stage1Tile(n)[1]
-        in_region = _prompt_stage1_m128_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_STAGE1_M128_REGIONS, ranks, experts, top_k, n
+        )
         m128 = (
             not decoding
             and n > 0
@@ -2486,19 +2141,11 @@ def test_petit_prompt_stage1_m128_follows_the_region(
 def test_petit_prompt_stage1_m128_keeps_main_at_every_main_probe(
     monkeypatch,
 ) -> None:
-    # The off-region check from the table: every boundary probe whose
-    # verdict is main runs main's stage one with the switch unset, every
-    # probe inside the 128-row tile.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptStage1M128Forced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_STAGE1_M128_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         assert adapter.PromptStage1M128(key.rows) is (
             impl != module.MAIN and not adapter.DecodeModes(key.rows)
         ), key
@@ -2717,51 +2364,16 @@ def test_prompt_stage1_m128_launches(monkeypatch, num_tokens, forced) -> None:
     # on a call the table or the switch covers, on main's grids and with
     # main's attributes (the same LDS request); main's kernels elsewhere and
     # beside the decode modes' fused launch.
-    import contextlib
-
-    import lib.streams
-    import torch
-
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, args, kwargs))
-
-            return launch
-
-    for name in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2", "MegaMoECombine"):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows=None, include_early=False
+    )
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows = object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=rows,
-        scales_w13=rows,
-        scales_w2=rows,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-    )
+    params = _launch_params(module, C, num_tokens, reduce_routes=True, round_rows=None)
     assert adapter.Invoke(params, compile_only=False) == 0
     switched = list(launches)
     launches.clear()
@@ -2774,7 +2386,9 @@ def test_prompt_stage1_m128_launches(monkeypatch, num_tokens, forced) -> None:
     assert m128 is (
         not decoding
         and (
-            _prompt_stage1_m128_region(module, 8, 384, 6, num_tokens)
+            _prompt_region(
+                module.PETIT_PROMPT_STAGE1_M128_REGIONS, 8, 384, 6, num_tokens
+            )
             if forced is None
             else bool(forced)
         )
@@ -2806,37 +2420,24 @@ def test_prompt_stage1_m128_launches(monkeypatch, num_tokens, forced) -> None:
 
 
 def test_petit_prompt_stage1_m128_variants_are_compiled(monkeypatch) -> None:
-    # Startup compiles every variant a rank can launch: with the switch, the
-    # 128-row kernels (/m128) are among the keys at the prompt rows, the
-    # decode modes' keys and the counts are unchanged (the tile flips with
-    # the eight-wave tile, which the counts already split).
     module = _launch_module()
-    monkeypatch.setattr(module, "kDecodeModesForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
-    main_counts = config.variant_token_counts(reduce_routes=True)
-    for forced in (None, True):
-        monkeypatch.setattr(module, "kPromptStage1M128Forced", forced)
-        counts = config.variant_token_counts(reduce_routes=True)
-        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-        for n, key in main_keys.items():
-            assert config.variant_key(n, reduce_routes=True) == key
-        for n in _PROMPT_ROWS:
-            key = config.variant_key(n, reduce_routes=True)
-            on = forced or _prompt_stage1_m128_region(module, 8, 384, 6, n)
-            assert key in keys and ("/m128" in key[1]) is bool(on), n
-        assert counts == main_counts
+    for n, key, on in _prompt_variant_keys(
+        module,
+        monkeypatch,
+        "kPromptStage1M128Forced",
+        module.PETIT_PROMPT_STAGE1_M128_REGIONS,
+    ):
+        assert ("/m128" in key) is on, n
 
 
-def _proposed_stage1_m128_table(module):
-    # The rows r3-p6f3 proposes for a data-only commit once the EP8 screen
-    # times them lower: the target's two geometries at 4,096-32,768 rows a rank.
+def _proposed_prompt_table(module, name, implementation):
+    # Both candidate schedules use the same two geometries and row range.
     return module.RegionTable(
-        name="petit_prompt_stage1_m128",
-        switch="TOKENSPEED_PETIT_PROMPT_STAGE1_M128",
+        name=name,
+        switch=f"TOKENSPEED_{name.upper()}",
         rows=tuple(
             module.RegionRow(
-                impl="m128_tiles",
+                impl=implementation,
                 platform="gfx950",
                 model="*",
                 layout="ep8",
@@ -2846,7 +2447,7 @@ def _proposed_stage1_m128_table(module):
             )
             for shape in ((384, 6, 5120, 2560), (416, 6, 5120, 2560))
         ),
-        forced_impl="m128_tiles",
+        forced_impl=implementation,
     )
 
 
@@ -2863,7 +2464,9 @@ def test_petit_prompt_stage1_m128_proposed_rows(monkeypatch, experts) -> None:
     config = _config(8, experts, 6, 32768, logical_inter_dim=2304)
     main_counts = config.variant_token_counts(reduce_routes=True)
     monkeypatch.setattr(
-        module, "PETIT_PROMPT_STAGE1_M128_REGIONS", _proposed_stage1_m128_table(module)
+        module,
+        "PETIT_PROMPT_STAGE1_M128_REGIONS",
+        _proposed_prompt_table(module, "petit_prompt_stage1_m128", "m128_tiles"),
     )
     for n in (1024, 1025, 4095, 4096, 4097, 26934, 32768):
         adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
@@ -2885,79 +2488,19 @@ def test_petit_prompt_stage1_m128_proposed_rows(monkeypatch, experts) -> None:
 # PETIT_PROMPT_EARLY_STAGE2_REGIONS) -----------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _petit_early_stage2_off(monkeypatch):
-    # Every other test runs main's stage two whatever the environment sets;
-    # the tests below set the switch and the early set they need.
-    monkeypatch.setattr(_launch_module(), "kPromptEarlyStage2Forced", False)
-    monkeypatch.setattr(
-        _launch_module(),
-        "kPromptEarlyStage2Set",
-        _launch_module().kPromptEarlyStage2DefaultSet,
-    )
-
-
-def _prompt_early_stage2_region(module, ranks, experts, top_k, n) -> bool:
-    # Whether PETIT_PROMPT_EARLY_STAGE2_REGIONS' rows cover an EP``ranks``
-    # call of ``n`` rows a rank at this geometry, read from the table's data.
-    table = module.PETIT_PROMPT_EARLY_STAGE2_REGIONS
-    return any(
-        row.layout == f"ep{ranks}"
-        and tuple(row.shape) == (experts, top_k, 5120, 2560)
-        and n in row.rows
-        for row in table.rows
-    )
-
-
 def test_petit_prompt_early_stage2_regions_rows_and_probes() -> None:
-    # PETIT_PROMPT_EARLY_STAGE2_REGIONS: gfx950, EP8, the target's two
-    # geometries at most, rows a rank above the decode modes' and at most the
-    # served 32,768; every row cites its evidence; the boundary probes reach
-    # one past each edge and another platform. Empty until the EP8 screen
-    # times rows faster (off by default).
     module = _launch_module()
     table = module.PETIT_PROMPT_EARLY_STAGE2_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2"
-    assert table.forced_impl == "early_stage2"
-    assert table.implementations == (("early_stage2",) if table.rows else ())
-    assert {row.shape for row in table.rows} <= {
-        (384, 6, 5120, 2560),
-        (416, 6, 5120, 2560),
-    }
-    assert all(
-        row.evidence
-        and row.layout == "ep8"
-        and row.platform == "gfx950"
-        and row.rows.lo >= 1025
-        and row.rows.hi is not None
-        and row.rows.hi <= 32768
-        for row in table.rows
-    )
-    decode = module.PETIT_DECODE_REGIONS
-    assert all(not a.overlaps(b) for a in table.rows for b in decode.rows)
-    probes = {}
-    for key, impl in table.boundary_probes():
-        probes.setdefault((key.platform, key.shape, key.rows), set()).add(impl)
-    expected = {}
-    for row in table.rows:
-        lo, hi, shape = row.rows.lo, row.rows.hi, tuple(row.shape)
-        expected[("gfx950", shape, lo)] = {"early_stage2"}
-        expected[("gfx950", shape, lo - 1)] = {module.MAIN}
-        expected[("gfx950", shape, hi)] = {"early_stage2"}
-        expected[("gfx950", shape, hi + 1)] = {module.MAIN}
-        expected[("not-gfx950", shape, lo)] = {module.MAIN}
-    assert probes == expected
+    _assert_prompt_regions(module, table, "early_stage2")
 
 
 @pytest.mark.parametrize("value,forced", [("", None), ("1", True), ("0", False)])
 def test_petit_prompt_early_stage2_switch_values(value, forced) -> None:
-    module = _launch_module()
-    table = module.PETIT_PROMPT_EARLY_STAGE2_REGIONS
-    assert table.forced({table.switch: value}) is forced
-    assert table.forced({}) is None
-    for bad in ("4", "on", "-1"):
-        with pytest.raises(ValueError, match="TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2"):
-            table.forced({table.switch: bad})
+    table = _launch_module().PETIT_PROMPT_EARLY_STAGE2_REGIONS
+    _assert_prompt_switch(
+        table, value, forced, "4", "TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3038,7 +2581,9 @@ def test_petit_prompt_early_stage2_follows_the_region(
             ranks == 8 and 0 < n <= 1024 if decode is None else bool(decode) and n > 0
         )
         w8 = adapter.Stage1Tile(n)[1]
-        in_region = _prompt_early_stage2_region(module, ranks, experts, top_k, n)
+        in_region = _prompt_region(
+            module.PETIT_PROMPT_EARLY_STAGE2_REGIONS, ranks, experts, top_k, n
+        )
         early = (
             not decoding
             and n > 0
@@ -3069,19 +2614,11 @@ def test_petit_prompt_early_stage2_follows_the_region(
 def test_petit_prompt_early_stage2_keeps_main_at_every_main_probe(
     monkeypatch,
 ) -> None:
-    # The off-region check from the table: every boundary probe whose
-    # verdict is main runs main's stage two with the switch unset, every
-    # probe inside the early stage two.
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptEarlyStage2Forced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    adapter = module._MegaMoESolution(config._solution_id_for_tokens(4096))
     table = module.PETIT_PROMPT_EARLY_STAGE2_REGIONS
-    probes = list(table.boundary_probes())
-    assert sum(impl == module.MAIN for _, impl in probes) == 3 * len(table.rows)
-    for key, impl in probes:
-        monkeypatch.setattr(adapter, "RegionKey", lambda n, key=key: key)
+    for adapter, key, impl in _prompt_probes(module, monkeypatch, table):
         assert adapter.PromptEarlyStage2(key.rows) is (
             impl != module.MAIN and not adapter.DecodeModes(key.rows)
         ), key
@@ -3367,11 +2904,6 @@ def test_prompt_early_stage2_launches(monkeypatch, num_tokens, forced, others) -
     # attributes (the same LDS request); main's kernels elsewhere and beside
     # the decode modes' fused launch; with P6s2, P6r, P6f-1 and P6f-3 on as
     # well ("others"), theirs.
-    import contextlib
-
-    import lib.streams
-    import torch
-
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
     monkeypatch.setattr(module, "kPromptEarlyStage2Forced", forced)
@@ -3382,49 +2914,15 @@ def test_prompt_early_stage2_launches(monkeypatch, num_tokens, forced, others) -
         "kPromptStage1M128Forced",
     ):
         monkeypatch.setattr(module, name, True if others else False)
-    launches = []
-
-    class _GridLaunch(_RecordedLaunch):
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append((self.name, grid, args, kwargs))
-
-            return launch
-
-    for name in (
-        "MegaMoEStage1",
-        "MegaMoEStage1Early",
-        "MegaMoEStage12",
-        "MegaMoEStage2",
-        "MegaMoECombine",
-    ):
-        monkeypatch.setattr(module, name, _GridLaunch(name, launches))
-    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: None)
-    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    launches = _record_grid_launches(
+        module, monkeypatch, live_rows=None, include_early=True
+    )
     config = _config(8, 384, 6, 32768)
     adapter = module._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
     C = adapter.Config
-    rows, w2, scales_w2 = object(), object(), object()
-    params = module.MegaMoEParams(
-        out=rows,
-        output_row_stride=C.kHiddenSize,
-        w13=rows,
-        w2=w2,
-        scales_w13=rows,
-        scales_w2=scales_w2,
-        input_tokens=rows,
-        input_topk_ids=rows,
-        input_topk_weights=rows,
-        num_tokens=num_tokens,
-        hidden_size=C.kComputeHiddenSize,
-        inter_dim=C.kInterDim,
-        w13_bias=None,
-        w2_bias=None,
-        workspace=SimpleNamespace(device=None),
-        rank=0,
-        reduce_routes=True,
-    )
+    params = _launch_params(module, C, num_tokens, reduce_routes=True, round_rows=None)
+    w2, scales_w2 = object(), object()
+    params.w2, params.scales_w2 = w2, scales_w2
     assert adapter.Invoke(params, compile_only=False) == 0
     switched = list(launches)
     launches.clear()
@@ -3437,7 +2935,9 @@ def test_prompt_early_stage2_launches(monkeypatch, num_tokens, forced, others) -
     assert early is (
         not decoding
         and (
-            _prompt_early_stage2_region(module, 8, 384, 6, num_tokens)
+            _prompt_region(
+                module.PETIT_PROMPT_EARLY_STAGE2_REGIONS, 8, 384, 6, num_tokens
+            )
             if forced is None
             else bool(forced)
         )
@@ -3496,48 +2996,14 @@ def test_prompt_early_stage2_launches(monkeypatch, num_tokens, forced, others) -
 
 
 def test_petit_prompt_early_stage2_variants_are_compiled(monkeypatch) -> None:
-    # Startup compiles every variant a rank can launch: with the switch, the
-    # early kernels (/es2) are among the keys at the prompt rows, the decode
-    # modes' keys and the counts are unchanged (the variant flips with the
-    # eight-wave tile, which the counts already split).
     module = _launch_module()
-    monkeypatch.setattr(module, "kDecodeModesForced", None)
-    config = _config(8, 384, 6, 32768, logical_inter_dim=2304)
-    main_keys = {n: config.variant_key(n, reduce_routes=True) for n in (1, 466, 1024)}
-    main_counts = config.variant_token_counts(reduce_routes=True)
-    for forced in (None, True):
-        monkeypatch.setattr(module, "kPromptEarlyStage2Forced", forced)
-        counts = config.variant_token_counts(reduce_routes=True)
-        keys = {config.variant_key(n, reduce_routes=True) for n in counts}
-        for n, key in main_keys.items():
-            assert config.variant_key(n, reduce_routes=True) == key
-        for n in _PROMPT_ROWS:
-            key = config.variant_key(n, reduce_routes=True)
-            on = forced or _prompt_early_stage2_region(module, 8, 384, 6, n)
-            assert key in keys and ("/es2" in key[1]) is bool(on), n
-        assert counts == main_counts
-
-
-def _proposed_early_stage2_table(module):
-    # The rows r3-p6f4 proposes for a data-only commit once the EP8 screen
-    # times them lower: the target's two geometries at 4,096-32,768 rows a rank.
-    return module.RegionTable(
-        name="petit_prompt_early_stage2",
-        switch="TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2",
-        rows=tuple(
-            module.RegionRow(
-                impl="early_stage2",
-                platform="gfx950",
-                model="*",
-                layout="ep8",
-                rows=module.Span(4096, 32768),
-                shape=shape,
-                evidence="proposed",
-            )
-            for shape in ((384, 6, 5120, 2560), (416, 6, 5120, 2560))
-        ),
-        forced_impl="early_stage2",
-    )
+    for n, key, on in _prompt_variant_keys(
+        module,
+        monkeypatch,
+        "kPromptEarlyStage2Forced",
+        module.PETIT_PROMPT_EARLY_STAGE2_REGIONS,
+    ):
+        assert ("/es2" in key) is on, n
 
 
 @pytest.mark.parametrize("experts", (384, 416))
@@ -3555,7 +3021,7 @@ def test_petit_prompt_early_stage2_proposed_rows(monkeypatch, experts) -> None:
     monkeypatch.setattr(
         module,
         "PETIT_PROMPT_EARLY_STAGE2_REGIONS",
-        _proposed_early_stage2_table(module),
+        _proposed_prompt_table(module, "petit_prompt_early_stage2", "early_stage2"),
     )
     for n in (1024, 1025, 4095, 4096, 4097, 26934, 32768):
         adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
