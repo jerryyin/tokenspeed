@@ -251,6 +251,7 @@ def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
         "MHC_DECODE_M": [468],
         "WO_A_DECODE_M": [120, 558],
         "EDGE_DENSE_M": [120, 240],
+        "DENSE_MIX_M": [16384, 22408, 32767],
     }
     path = tmp_path / "shapes.json"
     path.write_text(json.dumps(shapes))
@@ -264,6 +265,19 @@ def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
     dense = load_suite(amd / "gfx950-dsv41-dep8-main-dense-gemm.json")
     rows = {c.request.parameters["M"] for c in dense.cases if c.request.mode == "mm"}
     assert {468, 558, 32768} <= rows and not rows & {426, 492, 570}
+    # DENSE_MIX_M: further prompt rows, eager, at the projections timed at
+    # MIX_M only (beside main's graph-timed 22,408-row twin)
+    eager = {
+        (c.id.split("/")[-1].split("-m")[0], c.request.parameters["M"])
+        for c in dense.cases
+        if c.request.mode == "mm" and c.id.endswith("-eager")
+    }
+    mixed = {name for name, _n, _k, mix in maker.PROJECTIONS if mix}
+    assert eager == {(n, m) for n in mixed for m in (16384, 22408, 32767, 32768)}
+    tree_dense = load_suite(_AMD / "gfx950-dsv41-dep8-main-dense-gemm.json")
+    assert not {
+        c.request.parameters["M"] for c in tree_dense.cases if c.request.mode == "mm"
+    } & {16384, 32767}
     edge = load_suite(amd / "gfx950-dsv41-dep8-edge-dense-gemm.json")
     assert {c.request.parameters["M"] for c in edge.cases} == {120, 240}
     woa = load_suite(amd / "gfx950-dsv41-dep8-main-wo-a.json")
@@ -288,6 +302,7 @@ def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
     for bad in (
         {**shapes, "NOT_A_SHAPE": [1]},
         {**shapes, "DECODE_M": [0]},
+        {**shapes, "DENSE_MIX_M": []},
         {**shapes, "DECODE_ROWS": [["p50", 6, 5]]},
         {**shapes, "SERVED_CONTEXTS": {"5": [1, 2]}},
         {k: v for k, v in shapes.items() if k != "name"},

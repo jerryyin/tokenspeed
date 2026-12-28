@@ -90,7 +90,9 @@ bound); ``--out DIR`` writes the files under ``DIR`` (its
 (with ``--out``) writes every case without its ``validation``, for timing
 repetitions after a validated one; ``--shapes FILE`` (with ``--out``) writes
 them at another hour's served shapes (``SHAPES_RULE``: rows, graph rows,
-contexts, GEMM rows, edge rows), each suite's description naming FILE.
+contexts, GEMM rows, edge rows; ``DENSE_MIX_M`` adds the dense GEMMs' further
+prompt rows, eager, for a band screen of a prompt-row region table), each
+suite's description naming FILE.
 
 The ports of the final build's kernels onto main time the final-* suite of
 their area on the port's tree with the area's forcing switches on
@@ -160,6 +162,10 @@ PREFILL_CHUNK = 8192
 # largest rank: the 32,768-token budget.
 DECODE_M = (426, 492, 570)
 MIX_M = 32768
+# The dense GEMMs' further prompt rows (eager, beside MIX_M, for the
+# projections timed at prompt rows): none here; a --shapes file's DENSE_MIX_M
+# times a band of prompt-carrying calls (a region table's band screen).
+DENSE_MIX_M = ()
 # The final build's dep8_dense.json rows (reused there; main times the same).
 F_DENSE_DECODE_M = (320, 375, 384, 420, 450, 500, 504, 576, 600, 672, 768)
 F_DENSE_MIX_M = (22408, 31083)
@@ -300,6 +306,7 @@ SHAPE_KEYS = {
     "PREFILL_WINDOWS": "windows",
     "DECODE_M": "ints",
     "MIX_M": "int",
+    "DENSE_MIX_M": "ints",
     "MHC_DECODE_M": "ints",
     "WO_A_DECODE_M": "ints",
     "ROUTER_M": "ints",
@@ -618,10 +625,11 @@ def dense_gemm(side: str) -> Cases:
     main = side == "main"
     for name, n, k, mix in PROJECTIONS:
         rows = [(m, None) for m in DECODE_M] + ([(MIX_M, "eager")] if mix else [])
+        rows += [(m, "eager") for m in DENSE_MIX_M if mix and m != MIX_M]
         if main:
             rows = [(m, None) for m in F_DENSE_DECODE_M] + rows
             rows += [(m, None) for m in F_DENSE_MIX_M] if mix else []
-        for m, timing in sorted(rows):
+        for m, timing in sorted(rows, key=lambda r: (r[0], r[1] or "")):
             parameters = {
                 "M": m, "N": n, "K": k, "quant": "mxfp8",
                 "block_size": [[1, 32]], "out_dtype": "bfloat16",
