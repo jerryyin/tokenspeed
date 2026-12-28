@@ -93,26 +93,34 @@ SWA_WIDTH = 128
 # The rows a single-GPU screen times the overlapped prologue faster than the
 # served one at, by layer kind: r3-scr6's window (inputs/r3-p1/areas.json, one
 # GPU, TokenSpeed 1b048dd2) timed every P1-P3 case lower in both stores, 64
-# heads, at 8,192 (P3) and 32,400 (P1, P2) rows a call, so each kind's row is
-# 64 heads at 8,192-32,400 rows (the counts between were not timed); main runs
-# everywhere else.
+# heads, at 8,192 (P3) and 32,400 (P1, P2) rows a call; r3-scr7's band screen
+# (inputs/r3-scr7/areas.json, one GPU, TokenSpeed 5d27de8b) timed every case
+# lower in both stores at 32,401, 32,584 and 32,768 rows a call (the busiest
+# rank's four chunks with the last 7,825 / 8,008 / 8,192 tokens), so each
+# kind's row is 64 heads at 8,192-32,768 rows (the step budget; the counts
+# between the timed ones were not timed); main runs everywhere else.
 _OVERLAP_EVIDENCE = (
-    "dsv41-mi355-dep8-catch-up-vllm r3-scr6 p1-prefill-attention window "
-    "(ts-p1 / ts-served, range_compare.py ratio of medians [bounds], BF16 "
-    "store; group-32 store alike)"
+    "dsv41-mi355-dep8-catch-up-vllm r3-scr6 p1-prefill-attention window and "
+    "r3-scr7 band screen (ts-p1 / ts-served, range_compare.py ratio of medians "
+    "[bounds], BF16 store; group-32 store alike)"
 )
-# (layer kind, the verdicts at 32,400 and 8,192 rows)
+# (layer kind, the verdicts at 32,400 and 8,192 rows (r3-scr6) and at 32,768,
+# 32,401 and 32,584 rows (r3-scr7))
 _OVERLAP_ROWS: tuple[tuple[str, str], ...] = (
     (
         SWA,
         "p1-swa 0.726 [0.725, 0.727], p2-swa 0.724 [0.721, 0.727], p3-swa "
-        "0.769 [0.768, 0.771], all lower",
+        "0.769 [0.768, 0.771]; r3-scr7 32,768 0.730 [0.727, 0.735], 32,401 "
+        "0.728 [0.725, 0.736], 32,584 0.729 [0.725, 0.731]; all lower",
     ),
     (
         CSA,
         "p1-csa1 0.872 [0.858, 0.886], p1-csa2 0.877 [0.872, 0.881], p2-csa1 "
         "0.865 [0.864, 0.866], p2-csa2 0.860 [0.858, 0.863], p3-csa1 0.860 "
-        "[0.859, 0.860], p3-csa2 0.859 [0.859, 0.860], all lower",
+        "[0.859, 0.860], p3-csa2 0.859 [0.859, 0.860]; r3-scr7 csa1 / csa2 "
+        "32,768 0.881 [0.878, 0.896] / 0.891 [0.872, 0.897], 32,401 0.888 "
+        "[0.869, 0.898] / 0.887 [0.876, 0.898], 32,584 0.883 [0.856, 0.905] / "
+        "0.883 [0.850, 0.901]; all lower",
     ),
 )
 PREFILL_FP8_OVERLAP_REGIONS = RegionTable(
@@ -125,7 +133,7 @@ PREFILL_FP8_OVERLAP_REGIONS = RegionTable(
             model=_MODEL,
             layout=f"kvp1/{kind}",
             heads=Span(64, 64),
-            rows=Span(8192, 32400),
+            rows=Span(8192, 32768),
             evidence=f"{_OVERLAP_EVIDENCE}: {verdicts}",
         )
         for kind, verdicts in _OVERLAP_ROWS

@@ -1098,9 +1098,9 @@ def test_overlap_q_quotient_is_the_division() -> None:
 
 def test_prefill_fp8_overlap_table_is_keyed_by_layer_kind() -> None:
     """CPU: the overlapped prologue's region table has one row a layer kind
-    (r3-scr6's screen: 64 heads, 8,192-32,400 rows a call), so with the
-    switch unset it runs there (the prompt-carrying rounds' P1-P3 calls) and
-    the served prologue at every other key; ``1`` forces it everywhere,
+    (r3-scr6's and r3-scr7's screens: 64 heads, 8,192-32,768 rows a call), so
+    with the switch unset it runs there (the prompt-carrying rounds' P1-P3
+    calls) and the served prologue at every other key; ``1`` forces it everywhere,
     ``0`` keeps main's; the key's layout is ``kvp1/swa`` for window-only rows
     (128 keys or fewer) and ``kvp1/csa`` above; the module read the switch
     once, at import, as ``read_force_switch`` reads the environment."""
@@ -1112,8 +1112,8 @@ def test_prefill_fp8_overlap_table_is_keyed_by_layer_kind() -> None:
     route = prefill_fp8_route
     table = route.PREFILL_FP8_OVERLAP_REGIONS
     assert {(row.layout, row.heads, row.rows) for row in table.rows} == {
-        ("kvp1/swa", Span(64, 64), Span(8192, 32400)),
-        ("kvp1/csa", Span(64, 64), Span(8192, 32400)),
+        ("kvp1/swa", Span(64, 64), Span(8192, 32768)),
+        ("kvp1/csa", Span(64, 64), Span(8192, 32768)),
     }
     assert table.switch == "TOKENSPEED_DSV41_PREFILL_FP8_OVERLAP"
     assert table.forced_impl == route.PREFILL_FP8_OVERLAP
@@ -1125,7 +1125,7 @@ def test_prefill_fp8_overlap_table_is_keyed_by_layer_kind() -> None:
         for rows in (1, 1024, 8191, 8192, 16384, 32400, 32401, 32768, 32769):
             for width in (128, 640):
                 key = route.prefill_fp8_overlap_key(heads, rows, width)
-                row = heads == 64 and 8192 <= rows <= 32400
+                row = heads == 64 and 8192 <= rows <= 32768
                 assert table.lookup(key) == (route.PREFILL_FP8_OVERLAP if row else MAIN)
                 assert route.prefill_fp8_overlap(heads, rows, width, None) is row
                 assert route.prefill_fp8_overlap(heads, rows, width, True) is True
