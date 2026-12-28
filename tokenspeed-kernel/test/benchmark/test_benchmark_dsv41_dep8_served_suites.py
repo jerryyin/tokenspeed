@@ -18,17 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The DeepSeek V4.1 DEP8 served-shape suites (main-* and final-*): each is
-what dep8_served_cases.py writes, loads with load_suite, has a generator for
-every case and names registrations that resolve (the final build's own
-kernels on its tree only).
+"""Check the DeepSeek V4.1 DEP8 suites against their maker and generators.
 
-The final-* tests also run on the final build's tree (a ``git archive`` of
-it with these suites, their case files, the maker and this file added): its
-loader, generators and registry then resolve every final case but the
-ported areas' (``PORT_AREAS``, the attention's, and ``PORTED_AREAS``, the
-indexer's: their cases carry the ports' parameters and run on a tree that
-carries the ports)."""
+The original final build can resolve its own registrations, but the suites
+for ports onto main need a tree with those ports. Keep the two sets of
+registration and generator checks in sync.
+"""
 
 from __future__ import annotations
 
@@ -152,6 +147,7 @@ def _has_walk32() -> bool:
 
 
 def _maker():
+    """Load a fresh maker because --shapes and tolerance options change its globals."""
     path = _AMD / "gfx950" / "dsv41_flash" / "dep8_served_cases.py"
     spec = importlib.util.spec_from_file_location("dep8_served_cases", path)
     module = importlib.util.module_from_spec(spec)
@@ -185,7 +181,6 @@ def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
     others = [c for c in suite.cases if c.request.mode != "dsv41_selected_attention"]
     for case in others:
         assert case.request.parameters.get("validation") in (None, {"runs": 1})
-    maker = _maker()
     maker._SERVED["on"] = False
     old = maker.decode_attention("main").cases
     assert all(
@@ -314,11 +309,17 @@ def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
         _maker().main(["--shapes", str(path)])
 
 
+def _suite_registry():
+    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+
+    _load_builtin_generators()
+    load_builtin_kernels()
+    return KernelRegistry.get()
+
+
 @pytest.mark.parametrize("side", ["main", "final"])
 @pytest.mark.parametrize("area", _AREAS)
 def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
-    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
-
     if side == "main" and _final_build_tree():
         pytest.skip("main's suites name main's registrations")
     if side == "final" and _final_build_tree() and _ported(area):
@@ -326,9 +327,8 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
     suite = load_suite(_AMD / f"gfx950-dsv41-dep8-{side}-{area}.json")
     assert suite.suite_id == f"amd-gfx950-dsv41-dep8-{side}-{area}"
     assert len(suite.cases) == _CASES[(side, area)]
-    _load_builtin_generators()
-    load_builtin_kernels()
-    registry = KernelRegistry.get()
+    maker = _maker()
+    registry = _suite_registry()
     for case in suite.cases:
         request = case.request
         assert (request.family, request.mode) in _BENCHMARK_GENERATORS, case.id
@@ -339,7 +339,7 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
                 assert resolved == _tree_has(_FINAL_BUILD_KERNELS[name]), name
             else:
                 assert registry.get_by_name(name) is not None, (case.id, name)
-        if side == "final" and area in _maker().PORTED_AREAS:
+        if side == "final" and area in maker.PORTED_AREAS:
             # The port's cases: main's reference, and decode's request
             # metadata (the runtime's call).
             assert request.parameters.get("validation") is not None, case.id
@@ -350,7 +350,7 @@ def test_dep8_served_suite_loads_and_resolves(side: str, area: str) -> None:
         if side == "main":
             assert has_reference != (kind in _UNCHECKED_MAIN), case.id
             assert name is None or "walk32" not in name and "qo_rope" not in name
-        elif area in _maker().PORT_AREAS:
+        elif area in maker.PORT_AREAS:
             # Every port case is checked but the cache gathers and the q
             # norm's share, as main's twins.
             assert has_reference != (kind in _UNCHECKED_MAIN), case.id
@@ -376,32 +376,33 @@ def test_dep8_main_and_final_suites_pair_their_served_shapes() -> None:
     wo-a port's MXFP8-output attentions and their BF16-output twins over
     E4M3 rows pair with main's BF16 decode attentions by shape (the two
     port cases' difference is the epilogue's cost)."""
+    maker = _maker()
+    attention = load_suite(_AMD / "gfx950-dsv41-dep8-main-decode-attention.json")
+    attention_names = {c.id.split("/", 1)[1] for c in attention.cases}
     for area in _AREAS:
         key = area.replace("-", "_")
         main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
-        names = {case.id.split("/", 1)[1] for case in main.cases}
         seeds = {case.id.split("/", 1)[1]: case.request.seed for case in main.cases}
-        final = _maker().AREAS[area][0]("final")
+        final = maker.AREAS[area][0]("final")
         for case in final.cases:
             name = case["id"].split("/", 1)[1]
             for suffix in _VARIANT_SUFFIXES:
                 name = name.removesuffix(suffix)
-            twins = names
+            twins = seeds.keys()
             if area == "wo-a" and case["definition"]["mode"] == (
                 "dsv41_selected_attention"
             ):
                 # The MXFP8-output attentions (-mxfp8) and their BF16-output
                 # twins over E4M3 rows (-e4m3, stripped above).
                 name = name.removesuffix("-mxfp8")
-                attention = _AMD / "gfx950-dsv41-dep8-main-decode-attention.json"
-                twins = {c.id.split("/", 1)[1] for c in load_suite(attention).cases}
+                twins = attention_names
             assert name in twins, (key, name)
-            if area in _maker().PORTED_AREAS:
+            if area in maker.PORTED_AREAS:
                 # A port case times its main twin's inputs.
                 assert case["definition"]["seed"] == seeds[name], (key, name)
     # The ports' attention suites pair one to one with main's (each variant
     # beside its twin).
-    for area in _maker().PORT_AREAS:
+    for area in maker.PORT_AREAS:
         main = load_suite(_AMD / f"gfx950-dsv41-dep8-main-{area}.json")
         final = load_suite(_AMD / f"gfx950-dsv41-dep8-final-{area}.json")
         twins = {
@@ -457,6 +458,37 @@ class _Selected(Exception):
     generator makes before it selects."""
 
 
+def _stop_at_selection(monkeypatch, *, include_moe_and_residual):
+    from tokenspeed_kernel.benchmark.generators import dsv41, gemm, quantization
+
+    def selected(*_args, **_kwargs):
+        raise _Selected
+
+    selectors = {
+        dsv41: "_select",
+        gemm: "_select_registration",
+        quantization: "select_kernel",
+    }
+    if include_moe_and_residual:
+        from tokenspeed_kernel.benchmark.generators import moe, residual
+
+        selectors.update({moe: "_selected_spec", residual: "select_kernel"})
+    for module, selector in selectors.items():
+        monkeypatch.setattr(module, "load_builtin_kernels", lambda: None, raising=False)
+        monkeypatch.setattr(module, selector, selected)
+    _load_builtin_generators()
+
+
+def _check_generator_parameters(case):
+    """Reject a case error and return the exception for the suite-specific check."""
+    request = case.request
+    generator = _BENCHMARK_GENERATORS[(request.family, request.mode)]
+    with pytest.raises((_Selected, RuntimeError)) as caught:
+        generator(request, None)
+    assert not isinstance(caught.value, BenchmarkCaseError), (case.id, caught.value)
+    return caught.value
+
+
 @pytest.mark.parametrize("side", ["main", "final"])
 @pytest.mark.parametrize("area", _AREAS)
 def test_dep8_served_cases_pass_their_generators_checks(
@@ -469,42 +501,13 @@ def test_dep8_served_cases_pass_their_generators_checks(
         pytest.skip("main's suites run main's generators")
     if side == "final" and _final_build_tree() and _ported(area):
         pytest.skip("the ported areas' final suites are for the ports onto main")
-    from tokenspeed_kernel.benchmark import harness
-    from tokenspeed_kernel.benchmark.generators import (
-        dsv41,
-        gemm,
-        moe,
-        quantization,
-        residual,
-    )
-
-    def selected(*_args, **_kwargs):
-        raise _Selected
-
-    for module in (dsv41, gemm, moe, quantization, residual):
-        monkeypatch.setattr(module, "load_builtin_kernels", lambda: None, raising=False)
-    monkeypatch.setattr(dsv41, "_select", selected)
-    monkeypatch.setattr(gemm, "_select_registration", selected)
-    monkeypatch.setattr(moe, "_selected_spec", selected)
-    monkeypatch.setattr(quantization, "select_kernel", selected)
-    monkeypatch.setattr(residual, "select_kernel", selected)
-    harness._load_builtin_generators()
+    _stop_at_selection(monkeypatch, include_moe_and_residual=True)
     suite = load_suite(_AMD / f"gfx950-dsv41-dep8-{side}-{area}.json")
     for case in suite.cases:
-        request = case.request
-        generator = harness._BENCHMARK_GENERATORS[(request.family, request.mode)]
-        with pytest.raises((_Selected, RuntimeError)) as caught:
-            generator(request, None)
-        assert not isinstance(caught.value, BenchmarkCaseError), (
-            case.id,
-            caught.value,
-        )
-        if not isinstance(caught.value, _Selected):
+        error = _check_generator_parameters(case)
+        if not isinstance(error, _Selected):
             # A generator that allocates before it selects reached the device.
-            assert "GPU" in str(caught.value) or "CUDA" in str(caught.value), (
-                case.id,
-                caught.value,
-            )
+            assert "GPU" in str(error) or "CUDA" in str(error), (case.id, error)
 
 
 def test_main_served_calls_match_this_trees_kernel_signatures() -> None:
@@ -594,16 +597,12 @@ _EDGE_CASES = {"prefill-indexer": 36, "decode-indexer": 18, "dense-gemm": 54}
 
 @pytest.mark.parametrize("area", tuple(_EDGE_CASES))
 def test_dep8_edge_suite_loads_and_resolves(area: str) -> None:
-    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
-
     if _final_build_tree():
         pytest.skip("the edge suites name main's registrations")
     suite = load_suite(_AMD / f"gfx950-dsv41-dep8-edge-{area}.json")
     assert suite.suite_id == f"amd-gfx950-dsv41-dep8-edge-{area}"
     assert len(suite.cases) == _EDGE_CASES[area]
-    _load_builtin_generators()
-    load_builtin_kernels()
-    registry = KernelRegistry.get()
+    registry = _suite_registry()
     for case in suite.cases:
         request = case.request
         assert (request.family, request.mode) in _BENCHMARK_GENERATORS, case.id
@@ -671,16 +670,12 @@ _N4B_CASES = 62
 
 
 def test_dep8_n4b_suite_loads_and_resolves() -> None:
-    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
-
     if _final_build_tree():
         pytest.skip("the N4b suite names main's registrations")
     suite = load_suite(_AMD / "gfx950-dsv41-dep8-n4b-prefill-indexer.json")
     assert suite.suite_id == "amd-gfx950-dsv41-dep8-n4b-prefill-indexer"
     assert len(suite.cases) == _N4B_CASES
-    _load_builtin_generators()
-    load_builtin_kernels()
-    registry = KernelRegistry.get()
+    registry = _suite_registry()
     for case in suite.cases:
         request = case.request
         assert (request.family, request.mode) == ("attention", "dsv41_index_topk")
@@ -777,10 +772,6 @@ def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
     kind's served FP8 op (both RoPEs, validated) paired by seed with its
     group-32 epilogue (no reference). Every registration resolves and every
     case passes its generator's checks."""
-    from tokenspeed_kernel.benchmark import harness
-    from tokenspeed_kernel.benchmark.generators import dsv41, gemm, quantization
-    from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
-
     if _final_build_tree():
         pytest.skip("the D1r suite names this branch's registrations")
     maker = _maker()
@@ -822,25 +813,11 @@ def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
         assert mxfp8["qo_rope"] == "op" and mxfp8["kv_dtype"] == "fp8"
         pairs += 1
     assert pairs == windows
-    _load_builtin_generators()
-    load_builtin_kernels()
-    registry = KernelRegistry.get()
+    registry = _suite_registry()
     for case in suite.cases:
         if case.request.registration is not None:
             assert registry.get_by_name(case.request.registration), case.id
 
-    def selected(*_args, **_kwargs):
-        raise _Selected
-
-    for module in (dsv41, gemm, quantization):
-        monkeypatch.setattr(module, "load_builtin_kernels", lambda: None, raising=False)
-    monkeypatch.setattr(dsv41, "_select", selected)
-    monkeypatch.setattr(gemm, "_select_registration", selected)
-    monkeypatch.setattr(quantization, "select_kernel", selected)
-    harness._load_builtin_generators()
+    _stop_at_selection(monkeypatch, include_moe_and_residual=False)
     for case in suite.cases:
-        request = case.request
-        generator = harness._BENCHMARK_GENERATORS[(request.family, request.mode)]
-        with pytest.raises((_Selected, RuntimeError)) as caught:
-            generator(request, None)
-        assert not isinstance(caught.value, BenchmarkCaseError), (case.id, caught)
+        _check_generator_parameters(case)
