@@ -983,7 +983,22 @@ kReadyTilesForced = PETIT_READY_TILES_REGIONS.forced()
 PETIT_FUSED_PROMPT_REGIONS = RegionTable(
     name="petit_fused_prompt",
     switch="TOKENSPEED_PETIT_FUSED_PROMPT",
-    rows=(),
+    rows=(
+        RegionRow(
+            impl="fused_prompt",
+            platform="gfx950",
+            model="*",
+            layout="ep8",
+            shape=(DSV41_FLASH_REPLICATED_SLOTS, 6, 5120, 2560),
+            rows=Span(26934, 32768),
+            evidence=(
+                "EP8 Flash, 32 replicas, fixed layer-9 placement experiment "
+                "(c56474da989d07275562389f918ec46392e744c4), eager median ms "
+                "through shared add, off to on: 26934 rows 12.03137 to 11.43256, "
+                "32768 rows 14.41260 to 13.88693. Interior rows interpolated."
+            ),
+        ),
+    ),
     forced_impl="fused_prompt",
 )
 kFusedPromptForced = PETIT_FUSED_PROMPT_REGIONS.forced()
@@ -1191,12 +1206,14 @@ class MegaMoESolutionAdapter:
         key = self.RegionKey(self.Config.kMaxTokensPerRank)
         return PETIT_SHARE_INPUT_REGIONS.resolve(key, kShareInputForced) != MAIN
 
-    def FusedPrompt(self, num_tokens):
-        if not kFusedPromptForced and not PETIT_FUSED_PROMPT_REGIONS.rows:
-            return False
+    def FusedPrompt(self, num_tokens, logical_inter_dim, reduce_routes):
+        # Only the clamped, bias-free native MXFP4 solution is registered
+        # for this shape. Force-on also exercises full-width and route output.
         if not (
-            self.IsReplicatedFlash()
-            and 16384 <= num_tokens <= self.Config.kMaxTokensPerRank
+            16384 <= num_tokens <= self.Config.kMaxTokensPerRank
+            and self.IsReplicatedFlash()
+            and self.Config.kProducerBlocks == 56
+            and (kFusedPromptForced or (logical_inter_dim == 2304 and reduce_routes))
         ):
             return False
         return (
@@ -1495,16 +1512,22 @@ class MegaMoESolutionAdapter:
         key = self.RegionKey(num_tokens)
         return PETIT_PROMPT_COMBINE_REGIONS.resolve(key, kPromptCombineForced) != MAIN
 
-    def ComputeInterDim(self, num_tokens, logical_inter_dim, *, input_bf16=False):
+    def ComputeInterDim(
+        self, num_tokens, logical_inter_dim, *, input_bf16=False, reduce_routes=True
+    ):
         """Return the intermediate columns to compute, or 0 for physical width.
 
         Decode and logical-width prompt modes round up to whole tiles.
         Fused prompts require prequantized input and exact Flash padding.
         """
+        fused = not input_bf16 and self.FusedPrompt(
+            num_tokens, logical_inter_dim, reduce_routes
+        )
+        return self._ComputeWidth(num_tokens, logical_inter_dim, fused)
+
+    def _ComputeWidth(self, num_tokens, logical_inter_dim, fused_prompt):
         C = self.Config
-        # The same physical solution also accepts unpadded weights. Only
-        # the declared Flash padding permits dropping the last K step.
-        if not input_bf16 and self.FusedPrompt(num_tokens):
+        if fused_prompt:
             return 2304 if logical_inter_dim == 2304 else 0
         if logical_inter_dim <= 0 or not (
             self.DecodeModes(num_tokens) or self.PromptLogicalWidth(num_tokens)
@@ -1596,8 +1619,17 @@ class MegaMoESolutionAdapter:
             stage2_kw["route_i8_capable"] = True
             if self.PromptRouteI8(p.num_tokens):
                 stage2_kw["route_i8"] = True
-        compute_inter = self.ComputeInterDim(
-            p.num_tokens, p.logical_inter_dim, input_bf16=p.input_bf16
+        packed_prompt = (
+            not p.input_bf16
+            and external_input_count == 3
+            and p.w13_bias is None
+            and p.w2_bias is None
+        )
+        fused_prompt = packed_prompt and self.FusedPrompt(
+            p.num_tokens, p.logical_inter_dim, p.reduce_routes
+        )
+        compute_inter = self._ComputeWidth(
+            p.num_tokens, p.logical_inter_dim, fused_prompt
         )
         if compute_inter:
             stage2_kw["compute_inter"] = compute_inter
@@ -1605,7 +1637,6 @@ class MegaMoESolutionAdapter:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
             stage2_kw["input_bf16"] = True
-        fused_prompt = not p.input_bf16 and self.FusedPrompt(p.num_tokens)
         if fused_prompt:
             stage2_kw["fused_prompt"] = True
         ready_tiles = self.ReadyTiles(p.num_tokens)
@@ -1806,32 +1837,40 @@ def MegaMoECompute(params, solution_id, compile_only):
     return adapter.Invoke(params, compile_only)
 
 
-def MegaMoEStage1Tile(solution_id, num_tokens):
+def MegaMoEStage1Tile(
+    solution_id, num_tokens, logical_inter_dim=2304, reduce_routes=True
+):
     """Name the stage-1 tile one rank launches for ``num_tokens`` rows."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
-    if adapter.FusedPrompt(int(num_tokens)):
+    if adapter.FusedPrompt(int(num_tokens), logical_inter_dim, reduce_routes):
         return "m128_w8_fused_prompt"
     m64, w8 = adapter.Stage1Tile(int(num_tokens))
     return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
 
 
-def MegaMoEStage2Tile(solution_id, num_tokens):
+def MegaMoEStage2Tile(
+    solution_id, num_tokens, logical_inter_dim=2304, reduce_routes=True
+):
     """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
     ``fused`` (both projections in one launch) or ``m32``."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     rows = int(num_tokens)
-    if adapter.FusedPrompt(rows):
+    if adapter.FusedPrompt(rows, logical_inter_dim, reduce_routes):
         return "fused"
     return "fused" if adapter.FusedStage2(rows) or adapter.ReadyTiles(rows) else "m32"
 
 
-def MegaMoEFusedPrompt(solution_id, num_tokens):
-    """Whether the prompt experiment uses a single persistent routed launch."""
-    return _MegaMoESolution(int(solution_id)).FusedPrompt(int(num_tokens))
+def MegaMoEFusedPrompt(
+    solution_id, num_tokens, logical_inter_dim=2304, reduce_routes=True
+):
+    """Whether a packed Flash call uses one grid. Two arguments query the served profile."""
+    return _MegaMoESolution(int(solution_id)).FusedPrompt(
+        int(num_tokens), logical_inter_dim, reduce_routes
+    )
 
 
 def MegaMoEReadyTiles(solution_id, num_tokens):
@@ -1981,14 +2020,18 @@ def MegaMoEPipelinedDispatch(solution_id, num_tokens):
     return adapter.PipelinedDispatch(int(num_tokens))
 
 
-def MegaMoEComputeInterDim(solution_id, num_tokens, logical_inter_dim):
+def MegaMoEComputeInterDim(
+    solution_id, num_tokens, logical_inter_dim, reduce_routes=True
+):
     """The intermediate columns one rank's call of ``num_tokens`` rows
     computes with weights of logical width ``logical_inter_dim`` (a decode
     mode), or 0 when it computes all of them."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
-    return adapter.ComputeInterDim(int(num_tokens), int(logical_inter_dim))
+    return adapter.ComputeInterDim(
+        int(num_tokens), int(logical_inter_dim), reduce_routes=reduce_routes
+    )
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):

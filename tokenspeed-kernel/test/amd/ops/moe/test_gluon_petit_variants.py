@@ -3166,13 +3166,18 @@ def test_share_input_scope_and_agreement(monkeypatch):
         assert not module.MegaMoEShareInput(config._solution_id)
 
     config = _config(8, 416, 6, 32768)
-    for other in ((32768, True), (32768, False), (1024, False)):
+    for other in (
+        (32768, True, -1),
+        (32768, False, -1),
+        (1024, True, -1),
+        (32768, True, 4096),
+    ):
 
         def gather(peers, local):
             peers[:] = [local] * 7 + [other]
 
         monkeypatch.setattr(dist, "all_gather_object", gather)
-        if other == (32768, True):
+        if other == (32768, True, -1):
             config.check_input_protocol()
         else:
             with pytest.raises(
@@ -3372,10 +3377,14 @@ def test_ready_tiles_publication_and_drain(width):
 
 
 @pytest.mark.parametrize("reduce", [True, False])
-def test_fused_prompt_experiment_launches(monkeypatch, reduce):
+def test_fused_prompt_launches(monkeypatch, reduce):
     module = _launch_module()
     table = module.PETIT_FUSED_PROMPT_REGIONS
-    assert table.switch == "TOKENSPEED_PETIT_FUSED_PROMPT" and not table.rows
+    assert table.switch == "TOKENSPEED_PETIT_FUSED_PROMPT"
+    (region,) = table.rows
+    assert (region.rows.lo, region.rows.hi) == (26934, 32768)
+    assert region.shape == (416, 6, 5120, 2560)
+    assert (region.platform, region.layout) == ("gfx950", "ep8")
     for switch in (
         "kDecodeModesForced",
         "kPromptRouteI8Forced",
@@ -3388,7 +3397,7 @@ def test_fused_prompt_experiment_launches(monkeypatch, reduce):
         module, monkeypatch, live_rows="pair", include_early=False
     )
     baseline = {}
-    for value, forced in ((None, None), ("0", False), ("1", True)):
+    for value, forced in (("0", False), (None, None), ("1", True)):
         assert table.forced({table.switch: value} if value else {}) is forced
         monkeypatch.setattr(module, "kFusedPromptForced", forced)
         compiled = {
@@ -3397,11 +3406,36 @@ def test_fused_prompt_experiment_launches(monkeypatch, reduce):
             )
             for n, r in config.variant_launches(reduce_routes=reduce)
         }
-        for n in (0, 468, 1024, 4096, 16383, 16384, 26934, 32768):
+        for n in (
+            0,
+            1,
+            255,
+            256,
+            468,
+            511,
+            512,
+            1024,
+            1025,
+            4095,
+            4096,
+            16383,
+            16384,
+            26933,
+            26934,
+            26935,
+            30705,
+            32767,
+            32768,
+        ):
             solution = config._solution_id_for_tokens(n)
             adapter = module._MegaMoESolution(solution)
-            enabled = bool(forced) and n >= 16384
-            assert module.MegaMoEFusedPrompt(solution, n) is enabled
+            assert region.covers(adapter.RegionKey(n)) is (26934 <= n <= 32768)
+            enabled = (
+                (reduce and n in region.rows)
+                if forced is None
+                else forced and n >= 16384
+            )
+            assert module.MegaMoEFusedPrompt(solution, n, 2304, reduce) is enabled
             for r in (n, -1, 32768):
                 key = config.variant_key(
                     n, reduce_routes=reduce, round_capable=config.round_capable(r)
@@ -3418,7 +3452,14 @@ def test_fused_prompt_experiment_launches(monkeypatch, reduce):
                     (name, grid, args[-1].cache_key, kw)
                     for name, grid, args, kw in calls
                 ]
-                if value is None:
+                launched = calls.copy()
+                calls.clear()
+                assert adapter.Invoke(params, compile_only=True) == 0
+                assert calls == [
+                    (name, dict(kw, grid=grid)) for name, grid, _, kw in launched
+                ]
+                calls[:] = launched
+                if forced is False:
                     baseline[n, r] = signature
                 if not enabled:
                     assert signature == baseline[n, r]
@@ -3446,9 +3487,10 @@ def test_fused_prompt_experiment_launches(monkeypatch, reduce):
                 assert not kernel.kReadyTiles and not kernel.kShareInput
 
 
-def test_fused_prompt_experiment_scope(monkeypatch):
+@pytest.mark.parametrize("forced", [None, True])
+def test_fused_prompt_scope(monkeypatch, forced):
     module = _launch_module()
-    monkeypatch.setattr(module, "kFusedPromptForced", True)
+    monkeypatch.setattr(module, "kFusedPromptForced", forced)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
     for args in (
         (4, 384, 6, 32768),
@@ -3457,13 +3499,16 @@ def test_fused_prompt_experiment_scope(monkeypatch):
         (8, 416, 6, 16384),
     ):
         config = _config(*args)
-        assert not module.MegaMoEFusedPrompt(
-            config._solution_id_for_tokens(16384), 16384
-        )
+        n = config.max_tokens_per_rank
+        assert not module.MegaMoEFusedPrompt(config._solution_id_for_tokens(n), n)
     config = _config(8, 416, 6, 32768)
     solution = config._solution_id_for_tokens(32768)
     assert module.MegaMoEFusedPrompt(solution, 32768)
+    assert not module.MegaMoEFusedPrompt(solution, 32769)
+    small = config._solution_id_for_tokens(468)
+    assert not module.MegaMoEFusedPrompt(small, 32768)
     for switch, value in (
+        ("kDecodeModesForced", True),
         ("kShareInputForced", True),
         ("kReadyTilesForced", True),
         ("kPromptEarlyStage2Forced", True),
@@ -3474,6 +3519,66 @@ def test_fused_prompt_experiment_scope(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(module, switch, value)
             assert not module.MegaMoEFusedPrompt(solution, 32768)
+
+
+def test_fused_prompt_default_requires_served_inputs(monkeypatch):
+    module = _launch_module()
+    monkeypatch.setattr(module, "kFusedPromptForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    calls = _record_grid_launches(
+        module, monkeypatch, live_rows="pair", include_early=False
+    )
+    for logical in (0, 2304, 2305, 2560):
+        config = _config(8, 416, 6, 32768, logical_inter_dim=logical)
+        adapter = module._MegaMoESolution(config._solution_id)
+        key = config.variant_key(32768, reduce_routes=True, round_capable=True)
+        assert ("fused_prompt" in key[1]) is (logical == 2304)
+        for mode in ("packed", "bf16", "internal", "bias"):
+            p = _launch_params(
+                module, adapter.Config, 32768, reduce_routes=True, round_rows=32768
+            )
+            p.logical_inter_dim = logical
+            p.input_bf16 = mode == "bf16"
+            if mode == "internal":
+                p.input_tokens = p.input_topk_ids = p.input_topk_weights = None
+            if mode == "bias":
+                p.w13_bias = object()
+            calls.clear()
+            assert adapter.Invoke(p, False) == 0
+            fused = logical == 2304 and mode == "packed"
+            assert calls[0][0] == (
+                "MegaMoEStage12Combine" if fused else "MegaMoEStage1"
+            )
+            assert calls[0][2][-1].kStage1TileCount == (9 if fused else 10)
+
+
+def test_fused_prompt_mixed_return_capability(monkeypatch):
+    module = _launch_module()
+    for name in (
+        "kFusedPromptForced",
+        "kDecodeModesForced",
+        "kPromptRouteI8Forced",
+        "kPromptStage2Forced",
+        "kPromptCombineForced",
+    ):
+        monkeypatch.setattr(module, name, None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    counts = (30705, 656, 0, 1, 4095, 4096, 26933, 26934)
+    assert config.route_i8_round_rows() == 4096
+    # Supplying the small peer's own rows as the common maximum would
+    # compile a writer unable to decode the high bit in a peer's source ID.
+    assert not config.round_capable(656)
+    assert config.round_capable(-1)
+    local = _invoke_launches(module, monkeypatch, config, 656, 656, 1)
+    assert not local[0][-1].kRouteI8Capable
+    for rank, n in enumerate(counts):
+        launches = _invoke_launches(module, monkeypatch, config, n, max(counts), rank)
+        first = launches[0][-1]
+        assert isinstance(first, module.FusedPrompt) is (n >= 26934)
+        writer = first if first.kFuseStage2 else launches[1][-1]
+        assert writer.kRouteI8Capable
+        assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
+        assert launches[-1][-1].Reducer.kRouteI8 is (n >= 4096)
 
 
 def test_fused_prompt_experiment_padding():

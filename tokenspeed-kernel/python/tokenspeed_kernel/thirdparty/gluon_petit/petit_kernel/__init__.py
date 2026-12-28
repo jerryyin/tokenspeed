@@ -452,10 +452,11 @@ class MegaMoeConfig:
             self.num_experts, self.activation_function, num_tokens
         )
         solution_id = self._solution_id_for_tokens(num_tokens)
-        tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
+        tile_args = (solution_id, num_tokens, self.logical_inter_dim, reduce_routes)
+        tile = ops.mega_moe_stage1_tile(*tile_args)
         # The decode modes run stage two in the stage-1 launch: its own
         # stage-1 kernel.
-        if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
+        if ops.mega_moe_stage2_tile(*tile_args) == "fused":
             tile += "/f12"
             # PR 6's shared W2 tickets: the fused launch's own stage-1
             # kernel, whose stage-two tickets share W2 across two blocks.
@@ -488,9 +489,7 @@ class MegaMoeConfig:
         # The logical width (a decode mode, or the prompt rows' table):
         # stage-1 and stage-2 kernels of their own, computing only the
         # logical intermediate columns.
-        if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(
-            solution_id, num_tokens, self.logical_inter_dim
-        ):
+        if self.logical_inter_dim and ops.mega_moe_compute_inter_dim(*tile_args):
             tile += "/li"
         # The prompt rows' stage two (its table): a stage-2 kernel of its
         # own, with batched route-output stores and a resident grid.
@@ -675,9 +674,13 @@ class MegaMoeConfig:
         )
 
     def check_input_protocol(self) -> None:
-        """Agree on the 416-slot receive layout collectively before heap setup."""
+        """Agree on the 416-slot input layout and return capability before heap setup."""
         if self.num_experts == 416:
-            local = (self.max_tokens_per_rank, MegaMoEShareInput(self._solution_id))
+            local = (
+                self.max_tokens_per_rank,
+                MegaMoEShareInput(self._solution_id),
+                self.route_i8_round_rows(),
+            )
             protocols = [None] * self.world_size
             torch.distributed.all_gather_object(protocols, local)
             if any(peer != local for peer in protocols):

@@ -267,7 +267,7 @@ def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
     ).max_tokens_per_rank
 
 
-def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
+def _make_plan(profile: _BenchmarkProfile, ep_size: int, *, capacity=None) -> dict:
     return kernel_moe_plan(
         "mxfp4",
         input_dtype=torch.bfloat16,
@@ -294,7 +294,9 @@ def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
         features=frozenset(),
         deepep_mode=None,
         deepep_low_latency_max_num_tokens_per_gpu=None,
-        persistent_max_num_tokens_per_gpu=_capacity(profile, ep_size),
+        persistent_max_num_tokens_per_gpu=(
+            _capacity(profile, ep_size) if capacity is None else capacity
+        ),
         solution="gluon",
     )
 
@@ -2215,7 +2217,9 @@ class _PetitExperts(torch.nn.Module):
         )
 
 
-def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, rows):
+def _placed_petit_layer(
+    rt, profile, routed, slot_experts, rank, ws, device, rows, *, capacity=None
+):
     """A DeepSeek V4.1 MoE layer on Gluon Petit under online EPLB.
 
     Petit's weights fill each slot with its placement's expert, and the
@@ -2241,7 +2245,7 @@ def _placed_petit_layer(rt, profile, routed, slot_experts, rank, ws, device, row
     placement.reserve_load_rows(max(rows, 1))
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws, slot_experts=slot_experts)
-    plan = _make_plan(profile, ws)
+    plan = _make_plan(profile, ws, capacity=capacity)
     kernel_moe_process_weights(plan, layer)
     moe = rt.v4.DeepseekV4MoE.__new__(rt.v4.DeepseekV4MoE)
     torch.nn.Module.__init__(moe)
@@ -4950,6 +4954,8 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
     kernel_moe_process_weights(plan, layer)
     workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
     config = workspace.config
+    if not fused:
+        monkeypatch.setattr(module, "kFusedPromptForced", False)
     switch = "kFusedPromptForced" if fused else "kReadyTilesForced"
     assert module.kFusedPromptForced if fused else module.kReadyTilesForced
     assert not module.MegaMoEShareInput(config._solution_id)
@@ -5046,20 +5052,7 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
             deferred_wire = wire.clone()
             torch.bitwise_not(weighted_wire, out=wire)
         wait("control")
-        if n:
-            products = _route_reference(x, ids, profile)
-            for start in range(0, n, 256):
-                rows = slice(start, start + 256)
-                weighted = (products[rows] * weights[rows, :, None]).to(torch.bfloat16)
-                if flagged:
-                    reference = _route_output_module().RouteI8CombineReference(weighted)
-                else:
-                    total = torch.zeros_like(weighted[:, 0], dtype=torch.float32)
-                    for slot in range(profile.top_k):
-                        total.add_(weighted[:, slot])
-                    reference = total.to(torch.bfloat16)
-                torch.testing.assert_close(expected[rows], reference, atol=0, rtol=0)
-            del products
+        _check_weighted_prompt(x, ids, weights, profile, expected, flagged)
         if not prompt:
             x.neg_()
             opposite = call().clone()
@@ -5160,3 +5153,307 @@ def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
             assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
             del graph
         dist.barrier()
+
+
+def _check_weighted_prompt(x, ids, weights, profile, expected, flagged):
+    if not len(x):
+        return
+    products = _route_reference(x, ids, profile)
+    for start in range(0, len(x), 256):
+        rows = slice(start, start + 256)
+        weighted = (products[rows] * weights[rows, :, None]).to(torch.bfloat16)
+        if flagged:
+            reference = _route_output_module().RouteI8CombineReference(weighted)
+        else:
+            total = torch.zeros_like(weighted[:, 0], dtype=torch.float32)
+            for slot in range(profile.top_k):
+                total.add_(weighted[:, slot])
+            reference = total.to(torch.bfloat16)
+        torch.testing.assert_close(expected[rows], reference, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or any(name.startswith("TOKENSPEED_PETIT_") for name in os.environ),
+    reason="requires eight gfx950 GPUs with Petit defaults",
+)
+def test_distributed_petit_production_prompt_ep8(monkeypatch):
+    """Mixed prompt, decoder and idle ranks on one live, rebalanced heap."""
+    rt = _rebalance_runtime()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    profile = _PROFILES["dsv41_flash_r32"]
+    logical = _PROFILES["dsv41_flash"]
+    first = _slot_experts(384, 416, 8, seed=20261223)
+    moe, placement = _placed_petit_layer(
+        rt, profile, 384, first, rank, 8, device, 32768, capacity=32768
+    )
+    layer = moe.experts.layer
+    state = layer._moe_backend_state
+    workspace = petit._get_workspace(device, state.profile)
+    config = workspace.config
+    assert (config.max_tokens_per_rank, config.logical_inter_dim) == (32768, 2304)
+    module = _petit_launch_module()
+    assert module.kFusedPromptForced is None
+    assert not module.MegaMoEShareInput(config._solution_id)
+    assert config.route_i8_round_rows() == 4096
+    layout = module._MegaMoESolution(config._solution_id).Workspace
+    raw = workspace.heap.local_tensor().view(torch.uint8)
+    slot = layout.kRankSymBufferBase + rank * layout.kSlotStride
+    offset = slot + layout.kRouteOutputSlotOffset
+    returned = raw[offset : offset + layout.kRouteOutputBytes].view(32768, 6, 10240)
+    pair = petit.gluon_petit_live_requests(device)
+
+    def words(start, count):
+        return raw[start : start + count * 4].view(torch.int32)
+
+    entries = words(layout.DirectPushEntryCountOffset(rank, 0), 256)
+    counters = words(layout.kLocalOffsetBase + module.FusedPrompt.kEntry, 7)
+    epoch = entries[0].item()
+    entry = counters[0].item()
+
+    def check_dispatch(slots, fused):
+        nonlocal epoch, entry
+        epoch += 1
+        parity = epoch & 1
+        expected = (epoch + 1) // 2 * 8
+        sent = _expert_counts(slots, 416)
+        assert torch.equal(placement.physical_load[0], sent)
+        assert torch.equal(_send_counts(layer, device, len(slots))[:, parity], sent)
+        dist.all_reduce(sent)
+        assert entries.tolist() == [epoch] * 256
+        assert words(layout.DirectPushEpochGateOffset(rank), 1).item() == epoch
+        assert (
+            words(layout.DirectPushLaunchReadyOffset(rank, 0), 8).tolist()
+            == [epoch] * 8
+        )
+        assert words(layout.XGpuEpochSignalOffset(rank, 0), 8).tolist() == [epoch] * 8
+        for start in (
+            layout.DirectPushCountDoneOffset(rank, parity, 0),
+            layout.DirectPushPlanReadyOffset(rank, parity, 0),
+        ):
+            assert words(start, 8).tolist() == [expected] * 8
+        if fused:
+            entry += 256
+            batches = max(1, (len(slots) * 6 + 2047) // 2048)
+            tiles = ((sent.view(8, 52)[rank] + 127) // 128).sum().item()
+            assert counters.tolist() == [
+                entry,
+                entry // 256,
+                batches + 256,
+                batches,
+                352,
+                tiles,
+                (10 * tiles << 9) + 256,
+            ]
+        else:
+            assert counters[0].item() == entry
+        # Finish reading peer words before any rank can publish the next epoch.
+        dist.barrier()
+
+    def prepare(counts, step, *, hot=False, packed=False):
+        n = counts[rank]
+        solution = config._solution_id_for_tokens(n)
+        fused = 26934 <= n <= 32768
+        flagged = n >= 4096
+        assert module.MegaMoEFusedPrompt(solution, n) is fused
+        assert module.MegaMoEPromptRouteI8(solution, n) is flagged
+        assert not module.MegaMoEReadyTiles(solution, n)
+        assert config.round_capable(max(counts)) is (max(counts) >= 4096)
+        ids, weights = _routing(n, rank + step, logical, 8, device)
+        if hot:
+            # Only rank seven receives, even though it contributes zero rows.
+            singles = torch.bincount(first)[first] == 1
+            targets = first[364:][singles[364:]].to(device)
+            ids[:] = targets[:6]
+            if rank == 0:
+                for k, size in enumerate((31, 32, 33, 127, 128, 129)):
+                    ids[-size:, k] = targets[6 + k]
+        if packed:
+            ids = ids.long()
+        x = torch.arange(n * profile.hidden, dtype=torch.int32, device=device).view(
+            n, profile.hidden
+        )
+        x = (((x * 13 + rank * 7 + step) % 127 - 63) * 4).to(torch.bfloat16)
+        x[:1].zero_()
+
+        def forward():
+            result = moe._forward_routed_experts(
+                x,
+                rt.StandardTopKOutput(weights, ids, None),
+                sum(counts),
+                max(counts),
+                True,
+                low_latency=None,
+                x_quantized=None,
+                routing_staged=False,
+            )
+            return result, moe.experts.slot_ids
+
+        def compare(replay=None, live=n):
+            wire = returned[:live, :, : 5280 if flagged else 10240]
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "kFusedPromptForced", False)
+                assert not module.MegaMoEFusedPrompt(solution, n)
+                placement.physical_load.zero_()
+                control, control_ids = forward()
+                expected = control[:live].clone()
+                control_ids = control_ids[:live].clone()
+                _wait_or_hang(
+                    torch.cuda.current_stream().record_event(), 180, "prompt control"
+                )
+                check_dispatch(control_ids, False)
+                weighted = wire.clone()
+                torch.bitwise_not(weighted, out=wire)
+            placement.physical_load.zero_()
+            actual, slots = (forward if replay is None else replay)()
+            _wait_or_hang(
+                torch.cuda.current_stream().record_event(), 180, "prompt default"
+            )
+            check_dispatch(slots[:live], fused)
+            assert torch.equal(slots[:live], control_ids)
+            assert torch.equal(
+                placement.physical_to_logical_map[0][control_ids.long()], ids[:live]
+            )
+            assert torch.equal(wire, weighted)
+            assert torch.equal(
+                actual[:live].view(torch.uint8), expected.view(torch.uint8)
+            )
+            assert torch.count_nonzero(actual[live:]) == 0
+            assert torch.isfinite(actual).all()
+            # Use a deterministic BF16 addend in place of the shared MLP.
+            assert torch.equal(
+                (actual[:live] + x[:live]).view(torch.uint8),
+                (expected + x[:live]).view(torch.uint8),
+            )
+            _check_weighted_prompt(
+                x[:live], ids[:live], weights[:live], profile, expected, flagged
+            )
+            dist.barrier()
+            return control_ids, expected
+
+        compare()
+
+        def capture():
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = forward()
+
+            def replay():
+                graph.replay()
+                return result
+
+            def check(live):
+                pair[0].fill_(live)
+                pair[1].fill_(n)
+                try:
+                    with placement.load_rows.local_replay(n, live):
+                        return compare(replay, live)
+                finally:
+                    pair.fill_(1)
+
+            for tensor in (x, ids, weights):
+                tensor.copy_(tensor.flip(0))
+            return check, replay
+
+        return compare, capture
+
+    mixed = (30549, 30585, 30705, 30609, 30633, 656, 15141, 12964)
+    for shift in range(8):
+        prepare(mixed[shift:] + mixed[:shift], shift)
+    prepare((32768, 26934, 26933, 4096, 4095, 656, 1, 0), 8, hot=True)
+    prepare((0, 1, 255, 256, 511, 512, 1024, 1025), 9, packed=True)
+    _, capture = prepare((456,) * 8, 10)
+    decoder, replay_decoder = capture()
+    decoder((0, 1, 31, 32, 33, 127, 128, 129)[rank])
+    decoder(0)
+    counts = (656, 26934, 32768, 1024, 4096, 16383, 16384, 30705)
+    eager, capture = prepare(counts, 11)
+    prompt, replay_prompt = capture()
+    n = counts[rank]
+    before, _ = prompt(n)
+    decoder(6 * (40, 46, 70, 51, 56, 73, 74, 76)[rank])
+
+    # Move every slot to its next rank. Check actual packed W2 bytes at
+    # nonzero locations without constructing another layer or weight layout.
+    target = first.roll(52)
+    tensors = state.slot_tensors()
+    assert len(tensors) == 4
+    assert layer.w13_weight is None and layer.w2_weight is None
+    assert layer.w13_weight_scale is None and layer.w2_weight_scale is None
+    pointers = [
+        t.data_ptr()
+        for t in (
+            *tensors,
+            placement.logical_to_all_physical_map,
+            placement.logical_to_all_physical_map_num_valid,
+        )
+    ]
+
+    def weight_sample():
+        row = state.w2_weight.view(52, -1)[0]
+        indices = row.nonzero().flatten()[:32]
+        return torch.stack((indices, row[indices].long()))
+
+    sample = weight_sample()
+    samples = [torch.empty_like(sample) for _ in range(8)]
+    dist.all_gather(samples, sample)
+    updater = rt.ExpertLocationUpdater(
+        placement,
+        {0: tensors},
+        process_group=dist.new_group(list(range(8))),
+        peer_ranks=tuple(range(8)),
+        ep_rank=rank,
+        all_to_all_ep=True,
+        num_groups=None,
+        num_nodes=1,
+    )
+    updater.prewarm()
+    moves = rt.plan_slot_moves(
+        first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
+    )
+    assert moves.recv
+    updater.apply((0,), target[None, :], {0: moves})
+    _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt move")
+    assert torch.equal(placement.physical_to_logical_map_cpu[0], target)
+    assert pointers == [
+        t.data_ptr()
+        for t in (
+            *state.slot_tensors(),
+            placement.logical_to_all_physical_map,
+            placement.logical_to_all_physical_map_num_valid,
+        )
+    ]
+    assert torch.equal(weight_sample(), samples[(rank - 1) % 8])
+    assert not torch.equal(samples[rank], samples[(rank - 1) % 8])
+    after, _ = prompt(n)
+    assert not torch.equal(before, after)
+    assert torch.equal(eager()[0], after)
+    decoder((0, 1, 31, 32, 33, 127, 128, 129)[rank])
+    prompt((0, 1, 31, 32, 33, 127, 128, 129)[rank])
+    prompt(0)
+    _, expected_prompt = prompt(n)
+    _, expected_decoder = decoder(456)
+
+    # Repeat both graphs without any inter-launch host or rank barrier.
+    # Two consecutive prompts must also work on opposite epoch parities.
+    mismatch = torch.zeros((), device=device, dtype=torch.bool)
+    for _ in range(3):
+        for replay, expected in (
+            (replay_prompt, expected_prompt),
+            (replay_prompt, expected_prompt),
+            (replay_decoder, expected_decoder),
+        ):
+            result, _ = replay()
+            mismatch.logical_or_(
+                (result.view(torch.uint8) != expected.view(torch.uint8)).any()
+            )
+    _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt transitions")
+    assert not mismatch.item()
+    assert entries.tolist() == [epoch + 9] * 256
+    assert counters[0].item() == entry + (6 * 256 if n >= 26934 else 0)

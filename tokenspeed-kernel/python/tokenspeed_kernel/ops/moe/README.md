@@ -1287,13 +1287,13 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
-## Gluon Petit fused prompt experiment (gfx950)
+## Gluon Petit fused prompt (gfx950)
 
-Set `TOKENSPEED_PETIT_FUSED_PROMPT=1` before importing Petit on all eight ranks to test the persistent routed launch. Leave `TOKENSPEED_PETIT_READY_TILES` unset and set `TOKENSPEED_PETIT_SHARE_INPUT=0`. The default and `0` keep the ordinary path. The experiment covers 16,384 through 32,768 rows per rank on the 32,768-row DeepSeek V4.1 Flash workspace (416 physical slots, six routes, hidden width 5,120 and padded intermediate width 2,560). It requires 8-bit route returns, separate input quantization and the ordinary padded weight layout. Keep other Petit overrides unset.
+On DeepSeek V4.1 Flash with EP8 and 32 spare experts, Petit fuses dispatch, both projections and combine for finalized calls with 26,934–32,768 local rows. The fixed-placement experiment measured both endpoints through the shared addition. The interior is interpolated. `PETIT_FUSED_PROMPT_REGIONS` records the measurements. Only the 32,768-row workspace with 416 native MXFP4 slots, six routes, 5,120 hidden columns and zero padding from 2,304 to 2,560 intermediate columns qualifies. Input quantization stays separate. Nine gate/up tiles feed ten 512-column down-projection tiles. The shared expert still runs on its own stream.
 
-The experiment keeps the physical strides and skips the last 256 intermediate columns only for weights declared zero-padded from 2,304. Each group computes 128 rows and carries the next weights and scales across matrix steps. Nine gate/up tiles publish the intermediate rows. Ten 512-column down-projection tiles return each result after weighted BF16 rounding. For a route requesting INT8, each lane writes eight values and the wave writes their 16 group scales together.
+Pass the same maximum row count on every rank, including idle ranks. It determines whether every writer can honor a route's INT8 flag. Local rows determine the flag and whether the rank fuses. Live rebalancing moves the same packed weights and scales in place. The distributed test selected by `-k production_prompt_ep8` checks mixed calls and graph replay across a move with all Petit switches unset.
 
-After quantization one grid buckets and sends routes, computes both projections and combines the returned rows. The shared expert still runs on its own stream. Check `MegaMoEFusedPrompt(solution_id, num_tokens)` for selection. The distributed test selected by `-k fused_prompt_ep8` checks the executing grid's counters, previous Petit outputs and an independent sparse-weight reference. This is a fixed-placement experiment. Live placement changes and serving require separate validation.
+`TOKENSPEED_PETIT_FUSED_PROMPT=0` disables fusion. For tests, `1` also enables supported calls from 16,384 rows, including deferred routes and full-width weights. BF16 input to the producer, disabled INT8 returns, input sharing, ready tiles, early stage two, alternate 128-row stage one and prompt logical-width mode keep their own paths. The forced test uses `-k fused_prompt_ep8`. Set switches before import on every rank.
 
 ## Gluon Petit MegaMoE filler rows (`gluon.py`)
 
