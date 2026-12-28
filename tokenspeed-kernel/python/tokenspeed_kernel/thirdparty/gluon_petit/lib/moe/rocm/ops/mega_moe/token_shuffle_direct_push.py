@@ -15,6 +15,7 @@ from lib.moe.rocm.comm.barrier import (
     compiler_memory_barrier,
     complete_scoped_vmem,
     system_fence_acquire,
+    system_fence_release,
     wait_tensor_signal,
     wait_xgpu_signal_relaxed,
 )
@@ -110,11 +111,14 @@ class DirectPushTokenShuffle(DeviceTemplate):
         kInputBf16=False,
         kPipelinedDispatch=False,
         kRouteI8=False,
+        kShareInput=False,
     ):
         # kRouteI8 (opt-in, PETIT_PROMPT_ROUTE_I8_REGIONS): every pool row this
         # rank pushes carries kRouteI8Flag in its source-rank metadata word,
         # asking the expert rank's stage two (built kRouteI8Capable) to return
         # the row in 8 bits.
+        # kShareInput: both owner loops assign per-route ordinals. The
+        # producer copies by token instead of traversing expert lists.
         # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
         # every case and loads each row whole, one row ahead (its route two
         # ahead), before storing the previous one (PushRowsPipelined); the
@@ -125,7 +129,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
             + (("input_bf16",) if kInputBf16 else ())
             + (("pipelined_dispatch",) if kPipelinedDispatch else ())
             + (("route_i8",) if kRouteI8 else ())
+            + (("share_input",) if kShareInput else ())
         )
+        self.kShareInput = kShareInput
         self.kPipelinedDispatch = kPipelinedDispatch
         # The bits the pool rows' source-rank word carries beside the rank.
         self.kSourceRankFlags = kRouteI8Flag if kRouteI8 else 0
@@ -158,6 +164,13 @@ class DirectPushTokenShuffle(DeviceTemplate):
             8,
             Config.kProducerBlocks,
         )
+        if kShareInput:
+            # One buffer descriptor spans all sources for stage one. Keep
+            # every byte displacement in its signed 32-bit range.
+            rows = self.kNumRanks * self.kMaxTokens
+            assert rows <= self.Workspace.kMaxPoolTokens
+            assert rows * self.kInputTokenBytes < 1 << 31
+            assert self.kTopK <= self.kNumExperts
         self.kRowPasses = (self.kRowVecs + 63) // 64
         # kPipelinedDispatch: routes a thread loads ahead in the owner's loops.
         self.kRouteLoadsAhead = 4
@@ -866,20 +879,10 @@ class DirectPushTokenShuffle(DeviceTemplate):
                         (state.shm_.expert_count + expert, 1, valid),
                         False,
                     )
-                    store_words(
-                        state.workspace_.local_,
-                        self.Workspace.RouteIndexOffset(
-                            expert // self.kExpertsPerRank,
-                            expert % self.kExpertsPerRank,
-                            ordinal,
-                        ),
-                        0,
-                        route,
-                        1,
-                        self.kDeviceStore,
-                        valid,
-                    )
+                    self.StoreRouteIndex(state, route, expert, ordinal, valid)
         complete_scoped_vmem()
+        if self.kShareInput:
+            system_fence_release()
         l.barrier()
         store_words(
             state.workspace_.control_,
@@ -926,6 +929,12 @@ class DirectPushTokenShuffle(DeviceTemplate):
         l.barrier()
         if self.kInputBf16:
             self.WaitForQuantizedRows(state)
+        if self.kShareInput:
+            # Both publications precede the acquire: our owner's route
+            # ordinals (epoch gate) and the destination's plan bases.
+            system_fence_acquire()
+            self.PushSharedInputs(state, producer_slot, destination, parity, wtid)
+            return
         # kPipelinedDispatch: every producer geometry splits an expert of 64
         # rows or more over its destination's producers, as 56 producers do
         # (with 192 producers at EP8 a hot expert's rows otherwise go from
@@ -1013,6 +1022,115 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 tid,
                 wid,
                 wtid,
+            )
+
+    @device_method
+    def StoreRouteIndex(self, state, route, expert, ordinal, valid):
+        if self.kShareInput:
+            store_words(
+                state.workspace_.local_,
+                self.Workspace.RouteOrdinalOffset(route),
+                0,
+                ordinal,
+                1,
+                self.kSystemStore,
+                valid,
+            )
+        else:
+            store_words(
+                state.workspace_.local_,
+                self.Workspace.RouteIndexOffset(
+                    expert // self.kExpertsPerRank,
+                    expert % self.kExpertsPerRank,
+                    ordinal,
+                ),
+                0,
+                route,
+                1,
+                self.kDeviceStore,
+                valid,
+            )
+
+    @device_method
+    def PushSharedInputs(self, state, producer_slot, destination, parity, wtid):
+        """One wave per token, one header lane per matching route."""
+        waves: l.constexpr = self.kThreads // 64
+        stride: l.constexpr = waves * (self.kProducerBlocks // self.kNumRanks)
+        first_token = (producer_slot // self.kNumRanks) * waves
+        rank = state.workspace_.rank_id_
+        masks = self.Workspace.L1PayloadArrivalMasks(state.workspace_, destination)
+        metadata = self.Workspace.TokenMetadata(state.workspace_, destination)
+        weights = self.Workspace.L1TokenWeights(state.workspace_, destination)
+        payload = self.Workspace.L1TokenRows(
+            state.workspace_, destination, rank * self.kMaxTokens, self.kMaxTokens
+        )
+        for base in tl.range(
+            first_token, state.num_tokens_, stride, loop_unroll_factor=1
+        ):
+            token = base + wave_id()
+            route = token * self.kTopK + wtid
+            active = (token < state.num_tokens_) & (wtid < self.kTopK)
+            expert = self.LoadInputExpert(state, l.where(active, route, 0))
+            match = (
+                active
+                & (expert < self.kNumExperts)
+                & (expert // self.kExpertsPerRank == destination)
+            )
+            send = amdgcn_ballot(match) != 0
+            ordinal = load_words(
+                state.workspace_.local_,
+                self.Workspace.RouteOrdinalOffset(route),
+                0,
+                1,
+                self.kPeerCoherent,
+                match,
+            )
+            plan = load_words(
+                state.workspace_.control_,
+                self.Workspace.DirectPushPlanBaseOffset(
+                    rank, destination, expert % self.kExpertsPerRank
+                ),
+                parity * 4,
+                1,
+                self.kPeerCoherent,
+                match,
+            )
+            pieces = self.LoadPayloadPieces(state, token, wtid, send)
+            weight = self.LoadPayloadWeight(state, route, match)
+            pool = plan + ordinal
+            for p in l.static_range(self.kRowPasses):
+                vec = p * 64 + wtid
+                store_words(
+                    payload,
+                    token * self.kInputTokenBytes + vec * 16,
+                    0,
+                    pieces[p],
+                    4,
+                    self.kSystemStore,
+                    send & (vec < self.kRowVecs),
+                )
+            store_words(weights, pool * 4, 0, weight, 1, self.kSystemStore, match)
+            store_words(
+                metadata,
+                pool * 8,
+                0,
+                (route, (rank | self.kSourceRankFlags) + route * 0),
+                2,
+                self.kSystemStore,
+                match,
+            )
+            # Empty waves participate too. No sibling can publish before
+            # every lane's pieces and every header have reached the peer.
+            complete_scoped_vmem()
+            l.barrier()
+            system_fence_release()
+            atomic_or(
+                masks,
+                (pool // 32) * 4,
+                0,
+                1 << (pool % 32),
+                BufferResource.kAtomicScopeSystem,
+                match,
             )
 
     @device_method
@@ -1164,19 +1282,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     (state.shm_.expert_count + expert, 1, valid),
                     False,
                 )
-                store_words(
-                    state.workspace_.local_,
-                    self.Workspace.RouteIndexOffset(
-                        expert // self.kExpertsPerRank,
-                        expert % self.kExpertsPerRank,
-                        ordinal,
-                    ),
-                    0,
-                    route,
-                    1,
-                    self.kDeviceStore,
-                    valid,
-                )
+                self.StoreRouteIndex(state, route, expert, ordinal, valid)
 
     @device_method
     def LoadRouteIndex(self, state, destination, local_expert, ordinal, valid):
@@ -1196,7 +1302,12 @@ class DirectPushTokenShuffle(DeviceTemplate):
         """``route``'s token row as CopyPayloadRow reads it, whole: lane
         ``vec_lane`` holds pieces ``vec_lane + 64 p`` (kRowPasses of them),
         lane 0 also the route weight. Nothing is read where not ``valid``."""
-        source_token = route // self.kTopK
+        pieces = self.LoadPayloadPieces(state, route // self.kTopK, vec_lane, valid)
+        weight = self.LoadPayloadWeight(state, route, valid & (vec_lane == 0))
+        return pieces, weight
+
+    @device_method
+    def LoadPayloadPieces(self, state, source_token, vec_lane, valid):
         source_row = (
             self.Workspace.InputTokensOffset() + source_token * self.kInputTokenBytes
         )
@@ -1232,7 +1343,10 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     piece_valid,
                 )
             pieces += (value,)
-        header_valid = valid & (vec_lane == 0)
+        return pieces
+
+    @device_method
+    def LoadPayloadWeight(self, state, route, header_valid):
         if self.kExternalInputs:
             weight = load_words(
                 state.input_topk_weights_,
@@ -1251,7 +1365,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 BufferResource.kNone,
                 header_valid,
             )
-        return pieces, weight
+        return weight
 
     @device_method
     def StorePayloadRow(self, state, destination, pool_index, route, row, vec_lane):

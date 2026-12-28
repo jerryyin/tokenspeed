@@ -38,6 +38,7 @@ def _petit_switches_off(monkeypatch):
     for switch in (
         "kDecodeModesForced",
         "kShareW2Forced",
+        "kShareInputForced",
         "kDecodeCombineForced",
         "kDecodeReturnsForced",
         "kPromptLogicalWidthForced",
@@ -3037,3 +3038,136 @@ def test_petit_prompt_early_stage2_proposed_rows(monkeypatch, experts) -> None:
     assert set(main_counts) <= set(counts)
     for n in (4096, 4097):
         assert "/es2" in config.variant_key(n, reduce_routes=True)[1]
+
+
+def test_share_input_bounds_and_route_identity():
+    config = _config(8, 416, 6, 32768)
+    adapter = _launch_module()._MegaMoESolution(config._solution_id)
+    w = adapter.Workspace
+    start = w.RouteIndexOffset(0, 0, 0)
+    end = w.InputTokenTopKExpertWeightOffset()
+    assert start > w.InputTokenTopKExpertIDOffset() + 192 * 4
+    assert w.RouteOrdinalOffset(0) == start
+    assert w.RouteOrdinalOffset(196607) + 4 == start + 786432 <= end
+    for source in range(8):
+        for flag in (0, 1 << 31):
+            for token in (0, 17, 32767):
+                assert {
+                    w.SharedInputRow(source | flag, token * 6 + slot)
+                    for slot in range(6)
+                } == {source * 32768 + token}
+    last = w.SharedInputRow(0x80000007, 196607)
+    assert last == 262143
+    assert (last + 1) * 2720 == 713031680 < min(2**31, w.kL1TokenBufferBytes)
+    assert w.kSlotStride > 2**32
+    assert w.kMaxPoolTokens == 1574496
+    assert w.kL1PayloadArrivalMaskBytes * 8 == w.kMaxPoolTokens
+    assert w.kTokenMetadataBytes == w.kMaxPoolTokens * 8
+
+
+@pytest.mark.parametrize("reduce", [True, False])
+def test_share_input_launches(monkeypatch, reduce):
+    module = _launch_module()
+    table = module.PETIT_SHARE_INPUT_REGIONS
+    assert not table.rows
+    for value, forced in ((None, None), ("0", False), ("1", True)):
+        assert table.forced({table.switch: value} if value else {}) is forced
+    for name in (
+        "kDecodeModesForced",
+        "kShareW2Forced",
+        "kPromptRouteI8Forced",
+        "kPromptCombineForced",
+        "kPromptStage2Forced",
+    ):
+        monkeypatch.setattr(module, name, None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    counts = (32768, 4096, 1025, 468, 64, 1, 0, 0)
+    probes = (*counts, 255, 256, 511, 512, 1024, 4095, 16383, 16384)
+    monkeypatch.setattr(module, "kShareInputForced", None)
+    launches = config.variant_launches(reduce_routes=reduce)
+    keys = [config.variant_key(n, reduce_routes=reduce) for n in probes]
+    assert all("/si" not in key[1] for key in keys)
+    calls = _record_grid_launches(
+        module, monkeypatch, live_rows="pair", include_early=False
+    )
+    baseline = {}
+    for forced in (None, False, True):
+        monkeypatch.setattr(module, "kShareInputForced", forced)
+        assert config.variant_launches(reduce_routes=reduce) == launches
+        compiled = {
+            config.variant_key(
+                n, reduce_routes=reduce, round_capable=config.round_capable(r)
+            )
+            for n, r in launches
+        }
+        for n, key in zip(probes, keys):
+            current = config.variant_key(n, reduce_routes=reduce)
+            assert current == (key[0], key[1] + ("/si" if forced else ""), *key[2:])
+            for r in (n, -1, max(counts)):
+                capable = config.round_capable(r)
+                assert (
+                    config.variant_key(n, reduce_routes=reduce, round_capable=capable)
+                    in compiled
+                )
+                adapter = module._MegaMoESolution(config._solution_id_for_tokens(n))
+                params = _launch_params(
+                    module, adapter.Config, n, reduce_routes=reduce, round_rows=r
+                )
+                params.logical_inter_dim = 2304
+                params.input_bf16 = reduce and 0 < n <= 1024
+                calls.clear()
+                assert adapter.Invoke(params, False) == 0
+                first, *rest = (args[-1] for _, _, args, _ in calls)
+                keys_now = tuple(args[-1].cache_key for _, _, args, _ in calls)
+                grids = [(name, grid, kwargs) for name, grid, args, kwargs in calls]
+                if forced is None:
+                    baseline[n, r] = grids, keys_now
+                else:
+                    old_grids, old_keys = baseline[n, r]
+                    assert old_grids == grids
+                    assert (old_keys[0] != keys_now[0]) is forced
+                    assert old_keys[1:] == keys_now[1:]
+                assert first.kShareInput is bool(forced)
+                assert first.TokenDispatch.kShareInput is bool(forced)
+                assert first.kFuseStage2 is (0 < n <= 1024)
+                assert first.TokenDispatch.kInputBf16 is params.input_bf16
+                assert first.TokenDispatch.kSourceRankFlags == (
+                    1 << 31 if n >= 4096 else 0
+                )
+                assert (
+                    first if first.kFuseStage2 else rest[0]
+                ).kRouteI8Capable is capable
+                assert len(rest) == (1 if first.kFuseStage2 else 2)
+                if not first.kFuseStage2:
+                    assert not rest[0].kShareInput
+
+
+def test_share_input_scope_and_agreement(monkeypatch):
+    import torch.distributed as dist
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kShareInputForced", True)
+    for args in (
+        (4, 384, 6, 32768),
+        (8, 384, 6, 32768),
+        (8, 128, 3, 32768),
+        (8, 416, 6, 1024),
+    ):
+        config = _config(*args)
+        assert "/si" not in config.variant_key(468, reduce_routes=True)[1]
+        assert not module.MegaMoEShareInput(config._solution_id)
+
+    config = _config(8, 416, 6, 32768)
+    for other in ((32768, True), (32768, False), (1024, False)):
+
+        def gather(peers, local):
+            peers[:] = [local] * 7 + [other]
+
+        monkeypatch.setattr(dist, "all_gather_object", gather)
+        if other == (32768, True):
+            config.check_input_protocol()
+        else:
+            with pytest.raises(
+                RuntimeError, match="Inconsistent Petit input protocols"
+            ):
+                config.check_input_protocol()

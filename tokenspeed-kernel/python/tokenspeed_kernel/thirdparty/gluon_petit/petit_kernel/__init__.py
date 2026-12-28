@@ -4,6 +4,7 @@ import enum
 from dataclasses import dataclass, field
 
 import torch
+from lib.moe.rocm.mega_moe import MegaMoEShareInput
 from petit_kernel import ops
 from petit_kernel.moe_mxfp4 import (
     MoeKernelLayout,
@@ -518,6 +519,8 @@ class MegaMoeConfig:
         # on every CU with unrolled route reads.
         if ops.mega_moe_prompt_combine(solution_id, num_tokens):
             tile += "/pc"
+        if MegaMoEShareInput(solution_id):
+            tile += "/si"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
@@ -668,6 +671,15 @@ class MegaMoeConfig:
                 self.num_experts, self.activation_function, num_tokens
             ),
         )
+
+    def check_input_protocol(self) -> None:
+        """Agree on the 416-slot receive layout collectively before heap setup."""
+        if self.num_experts == 416:
+            local = (self.max_tokens_per_rank, MegaMoEShareInput(self._solution_id))
+            protocols = [None] * self.world_size
+            torch.distributed.all_gather_object(protocols, local)
+            if any(peer != local for peer in protocols):
+                raise RuntimeError(f"Inconsistent Petit input protocols: {protocols}")
 
     def input_views(self, heap: object, max_tokens: int) -> MegaMoeInputViews:
         max_tokens = int(max_tokens)

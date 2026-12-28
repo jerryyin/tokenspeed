@@ -3864,6 +3864,7 @@ def _build_workspace(
             "the server's --chunked-prefill-size to at most that)"
         )
     config = _megamoe_config(profile, world_size, max_tokens_per_rank)
+    config.check_input_protocol()
     heap = _import_petit_kernel().create_vmm_symmetric_heap(world_size)
     inputs = config.input_views(heap, max_tokens_per_rank)
     # Every launch reads the device's (live, padded) pair. Create it here,

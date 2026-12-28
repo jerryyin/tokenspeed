@@ -16,11 +16,12 @@ from tokenspeed_kernel._triton import gl as l
 
 
 class PackedInputState(NamedTuple):
-    # A buffer resource over the tile's kGroupM token rows.
+    # A resource over the tile, or all source rows with shared_rows_.
     rows_: object
     m_: object
     values_offset_vec_: object
     scale_tile_: object
+    shared_rows_: object
 
 
 class MxFp4InputPacked(DeviceTemplate):
@@ -101,6 +102,21 @@ class MxFp4InputPacked(DeviceTemplate):
             m,
             l.full((), 0, l.uint32),
             l.full((), 0, l.uint32),
+            (),
+        )
+
+    @device_method
+    def InitializeShared(self, rows, m, shm, wid, wtid):
+        l.static_assert(self.kGroupM <= self.kShmActWords)
+        l.static_assert(self.kLoadIterations * 64 == self.kAsyncVecsPerWarp)
+        # Each lane keeps its one or two row numbers across all K steps.
+        # The scales also use the map in shm before the first value load.
+        shared_rows = ()
+        for load in l.static_range(self.kLoadIterations):
+            row = wid * self.kTokenBatch + (load * 64 + wtid) // self.kRowVecsPerTile
+            shared_rows += (lds_load(shm + row),)
+        return PackedInputState(
+            rows, m, l.full((), 0, l.uint32), l.full((), 0, l.uint32), shared_rows
         )
 
     @device_method
@@ -115,8 +131,10 @@ class MxFp4InputPacked(DeviceTemplate):
             first_element = (
                 state.values_offset_vec_ + source_row_vec
             ) * self.kScaleBlockSize
+            src_row = state.shared_rows_[load] if len(state.shared_rows_) else row
             actual = (
-                row * self.kRowStride + (state.values_offset_vec_ + source_row_vec) * 16
+                src_row * self.kRowStride
+                + (state.values_offset_vec_ + source_row_vec) * 16
             )
             offset = l.where(
                 (row < state.m_) & (first_element < self.kHiddenSize),
@@ -138,6 +156,7 @@ class MxFp4InputPacked(DeviceTemplate):
             state.m_,
             state.values_offset_vec_ + self.kGroupDim // self.kScaleBlockSize,
             state.scale_tile_,
+            state.shared_rows_,
         )
 
     @device_method
@@ -204,6 +223,7 @@ class MxFp4InputPacked(DeviceTemplate):
             state.m_,
             state.values_offset_vec_,
             state.scale_tile_ + 1,
+            state.shared_rows_,
         )
 
     @device_method
@@ -223,7 +243,15 @@ class MxFp4InputPacked(DeviceTemplate):
             vector = stage * self.kScaleVectorsPerStage + local_vector
             row = vector // self.kScaleVectorsPerRow
             row_vector = vector - row * self.kScaleVectorsPerRow
-            src = self.kValueBytes + row * self.kRowStride + row_vector * 16
+            if len(state.shared_rows_):
+                shared = lds_load(shm + row % self.kGroupM)
+                src = l.where(
+                    row < state.m_,
+                    self.kValueBytes + shared * self.kRowStride + row_vector * 16,
+                    0xFFFFFFFF,
+                )
+            else:
+                src = self.kValueBytes + row * self.kRowStride + row_vector * 16
             if (load + 1) * kVectorsPerIteration <= self.kScaleVectorsPerStage:
                 active = True
             else:

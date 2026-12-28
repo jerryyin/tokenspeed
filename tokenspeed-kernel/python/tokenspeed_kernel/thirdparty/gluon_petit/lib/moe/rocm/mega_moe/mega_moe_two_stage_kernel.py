@@ -115,6 +115,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kPromptStage1M128=False,
         kEarlyStage2=(),
         kStage2Claimed=False,
+        kShareInput=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -212,6 +213,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("prompt_stage1_m128",) if kPromptStage1M128 else ())
             + (("early_stage2",) + tuple(kEarlyStage2) if kEarlyStage2 else ())
             + (("stage2_claimed",) if kStage2Claimed else ())
+            + (("share_input",) if kShareInput else ())
         )
         self.Config = Config
         for field in (
@@ -244,12 +246,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
+        self.kShareInput = kShareInput
         self.TokenDispatch = DirectPushTokenShuffle(
             Config,
             kExternalInputs,
             kInputBf16,
             kPipelinedDispatch,
             **({"kRouteI8": True} if kRouteI8 else {}),
+            **({"kShareInput": True} if kShareInput else {}),
         )
         for field in (
             "kNumWarps",
@@ -521,12 +525,34 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     ):
         self.WaitForPayloadBlocks(workspace, work, tid)
         pool_base = work.pool_row
-        input_state = self.Input.Initialize(
-            self.Workspace.L1TokenRows(
-                workspace, workspace.rank_id_, pool_base, self.Input.kGroupM
-            ),
-            work.work_m,
-        )
+        if self.kShareInput:
+            system_fence_acquire()
+            route, source = load_words(
+                self.Workspace.TokenMetadata(workspace, workspace.rank_id_),
+                (pool_base + tid) * 8,
+                0,
+                2,
+                BufferResource.kSC1Bit,
+                tid < work.work_m,
+            )
+            # Borrow the first activation tile until PrepareScales finishes.
+            row = self.Workspace.SharedInputRow(source, route)
+            lds_store_masked(shm + tid, row, tid < self.Input.kGroupM)
+            l.barrier()
+            rows = self.Workspace.L1TokenRows(
+                workspace,
+                workspace.rank_id_,
+                0,
+                self.Workspace.kNumRanks * self.Workspace.kMaxTokensPerRank,
+            )
+            input_state = self.Input.InitializeShared(rows, work.work_m, shm, wid, wtid)
+        else:
+            input_state = self.Input.Initialize(
+                self.Workspace.L1TokenRows(
+                    workspace, workspace.rank_id_, pool_base, self.Input.kGroupM
+                ),
+                work.work_m,
+            )
         self.Input.PrepareScales(input_state, shm, wid, wtid, self.Stage1Op.kStage)
         weights = self.W13Weights.Initialize(
             w13,

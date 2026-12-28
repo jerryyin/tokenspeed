@@ -251,6 +251,10 @@ class _TestMoeLayer(torch.nn.Module):
 
 def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
     """The per-rank token capacity a server sizes this profile's workspace to."""
+    # Exercise the shared-input protocol at its supported heap size,
+    # including the live placement and padded graph tests.
+    if profile.name == "dsv41_flash_r32" and _petit_launch_module().kShareInputForced:
+        return 32768
     return gluon_petit_capacity(
         profile.experts,
         profile.top_k,
@@ -972,7 +976,9 @@ _DECODE_ROWS_PER_REQUEST = 6
     _WORLD_SIZE not in (4, 8) or not is_cdna4(),
     reason="requires torchrun with four or eight gfx950 GPUs",
 )
-@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+@pytest.mark.parametrize(
+    "profile_name", ("dsv41_flash", "dsv41_flash_dspark", "dsv41_flash_r32")
+)
 def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_name):
     """A padded decode-graph replay dispatches its live rows only.
 
@@ -2334,6 +2340,12 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         num_nodes=1,
     )
     updater.prewarm()
+    state = moving.experts.layer._moe_backend_state
+    slot_ptrs = [tensor.data_ptr() for tensor in state.slot_tensors()]
+    module = _petit_launch_module()
+    config = petit._get_workspace(device, state.profile).config
+    if profile_name == "dsv41_flash_r32" and module.kShareInputForced:
+        assert module.MegaMoEShareInput(config._solution_id)
     pair = petit.gluon_petit_live_requests(device)
     routing = SimpleNamespace(experts=routed, top_k=profile.top_k)
     routed_per_rank = routed // ws
@@ -2425,6 +2437,7 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         if slots > routed and target == 1:
             # Rank 0 receives two experts into two slots each.
             assert int(moved[2]) >= 2, "the replicated plan has no free-rider"
+        assert slot_ptrs == [tensor.data_ptr() for tensor in state.slot_tensors()]
         assert torch.equal(placed.physical_to_logical_map_cpu[0], maps[target])
         reference_moe, reference_placement = fixed[target]
         for step in (0, 1, 2):
@@ -2434,7 +2447,13 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             graph.replay()
             replayed = captured.clone()
             replayed_slots = captured_slots.clone()
-            expected = run(reference_moe).clone()
+            # A graph captured with shared inputs must still match the
+            # original protocol after both moves, including replicas.
+            with pytest.MonkeyPatch.context() as patch:
+                if module.MegaMoEShareInput(config._solution_id):
+                    patch.setattr(module, "kShareInputForced", False)
+                    config.check_input_protocol()
+                expected = run(reference_moe).clone()
             expected_slots = reference_moe.experts.slot_ids.clone()
             torch.cuda.synchronize()
             diff = (
@@ -4677,3 +4696,181 @@ def test_distributed_petit_prompt_early_stage2_many_launches(profile_name):
         dist.barrier()
     finally:
         _set_early_stage2_switches(module, initial)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "1",
+    reason="requires eight gfx950 GPUs with TOKENSPEED_PETIT_SHARE_INPUT=1",
+)
+def test_distributed_petit_share_input(monkeypatch):
+    """Check the receive arena, wire bytes, routes and reduced rows across epochs."""
+    module = _petit_launch_module()
+    route_output = _route_output_module()
+    profile = _PROFILES["dsv41_flash_r32"]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    plan = _make_plan(profile, 8)
+    kernel_moe_process_weights(plan, layer)
+    workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
+    config = workspace.config
+    assert module.MegaMoEShareInput(config._solution_id)
+    layout = module._MegaMoESolution(config._solution_id).Workspace
+    raw = workspace.heap.local_tensor().view(torch.uint8)
+    slot = layout.kRankSymBufferBase + rank * layout.kSlotStride
+    arena = slot + layout.kL1TokenBufferSlotOffset
+    guard = raw[arena + 8 * 32768 * 2720 :][:2720]
+    done = torch.cuda.Event()
+
+    def select(enabled):
+        monkeypatch.setattr(module, "kShareInputForced", enabled)
+        config.check_input_protocol()
+        assert module.MegaMoEShareInput(config._solution_id) is enabled
+
+    def wait(label):
+        done.record()
+        _wait_or_hang(done, 180, label)
+
+    # An unequal setting is rejected on every rank, before a kernel runs.
+    with pytest.raises(RuntimeError, match="Inconsistent Petit"):
+        select(rank != 7)
+
+    for counts in (
+        [0, 1, 31, 32, 33, 255, 256, 468],
+        [511, 512, 1024, 1025, 4095, 4096, 16383, 16384],
+        [32768, 4096, 1025, 468, 64, 1, 0, 0],
+        [32768] * 8,
+        [33] * 8,
+    ):
+        count = counts[rank]
+        x = torch.arange(count * 5120, device=device, dtype=torch.int32).view(
+            count, 5120
+        )
+        x = (((x * 13 + rank * 7) % 127 - 63) * 4).to(torch.bfloat16)
+        x[:1].zero_()
+        x[:, 96:128].zero_()
+        token = torch.arange(count, device=device, dtype=torch.int32)[:, None]
+        route = torch.arange(6, device=device, dtype=torch.int32)[None, :]
+        if counts == [32768] * 8:
+            # Maximum destination load and last shared row on rank seven.
+            ids = 364 + (token * 6 + route) % 52
+        elif counts == [33] * 8:
+            ids, _ = _routing(count, rank, profile, 8, device)
+        else:
+            destinations = torch.tensor(
+                [0, 0, 1, 2, 2, 4], device=device, dtype=torch.int32
+            )
+            ids = ((destinations + token + rank) % 8) * 52 + (token * 6 + route) % 52
+        weights = torch.exp2(-(1 + (token + 2 * route) % 3).float())
+        flagged = count >= 4096
+        width = 5280 if flagged else 10240
+        offset = slot + layout.kRouteOutputSlotOffset
+        wire = raw[offset : offset + count * 6 * 10240].view(count, 6, 10240)[
+            :, :, :width
+        ]
+
+        def call(finalize):
+            out = kernel_moe_apply(
+                plan,
+                x,
+                layer,
+                x.new_empty((count, 0)),
+                topk_weights=weights,
+                topk_ids=ids,
+                num_tokens_global=sum(counts),
+                max_num_tokens_per_gpu=max(counts),
+                do_finalize=finalize,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+                routing_staged=False,
+            )
+            return out if finalize else out[0]
+
+        select(False)
+        if max(counts) <= 468:
+            x.neg_()
+            opposite = call(True).clone()
+            x.neg_()
+        expected = call(True).clone()
+        routes = call(False).clone()
+        wait("control")
+        original = wire.clone()
+        counters = _send_counts(layer, device, count)
+        expected_counts = _expert_counts(ids, 416)
+        assert torch.equal(counters, expected_counts[:, None].expand(-1, 2))
+        if max(counts) >= 4096:
+            # Obtain the unweighted BF16 rows before the existing I8 codec.
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "kPromptRouteI8Forced", False)
+                bf16 = call(False).clone().view(count, 6, 5120)
+                wait("BF16 reference")
+            if flagged:
+                for start in range(0, count, 256):
+                    rows = slice(start, start + 256)
+                    q, e = route_output.RouteI8QuantizeReference(bf16[rows])
+                    assert torch.equal(original[rows], torch.cat((q, e), dim=-1))
+                    weighted = (bf16[rows].float() * weights[rows, :, None]).to(
+                        torch.bfloat16
+                    )
+                    assert torch.equal(
+                        expected[rows], route_output.RouteI8CombineReference(weighted)
+                    )
+        elif count:
+            torch.testing.assert_close(
+                expected, _reference(x, ids, weights, profile), atol=2e-6, rtol=8e-3
+            )
+
+        select(True)
+        guard.fill_(0xA5)
+        if counts == [32768] * 8:
+            raw[arena : arena + 8 * 32768 * 2720].fill_(0xA5)
+        dist.barrier()
+        actual = call(True).clone()
+        got_routes = call(False).clone()
+        wait("shared")
+        assert torch.equal(wire, original)
+        assert torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
+        assert torch.equal(routes.view(torch.uint8), got_routes.view(torch.uint8))
+        assert torch.equal(counters, _send_counts(layer, device, count))
+        assert bool((guard == 0xA5).all())
+        if counts == [32768] * 8:
+            # All eight sources sent their last token to rank seven.
+            packed = torch.cat(
+                (workspace.inputs.tokens[-1], workspace.inputs.scales[-1])
+            )
+            peers = [torch.empty_like(packed) for _ in range(8)]
+            dist.all_gather(peers, packed)
+            if rank == 7:
+                for source, row in enumerate(peers):
+                    end = arena + (source + 1) * 32768 * 2720
+                    assert torch.equal(raw[end - 2720 : end], row)
+            else:
+                assert bool((raw[arena : arena + 8 * 32768 * 2720] == 0xA5).all())
+        if max(counts) <= 468:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = call(True)
+            # Alternate short eager launches with graph replay. Check every
+            # result without a host synchronization between generations.
+            bad = torch.zeros((), device=device, dtype=torch.bool)
+            for i in range(1500 if counts == [33] * 8 else 2):
+                graph.replay()
+                bad.logical_or_((captured != expected).any())
+                x.neg_()
+                bad.logical_or_((call(True) != opposite).any())
+                x.neg_()
+                if i % 100 == 99:
+                    wait(f"replay {i}")
+            wait("replay")
+            assert not bad.item()
+        dist.barrier()

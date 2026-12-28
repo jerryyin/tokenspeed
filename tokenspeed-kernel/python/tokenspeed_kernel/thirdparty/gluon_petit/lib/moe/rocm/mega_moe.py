@@ -960,6 +960,17 @@ def _MegaMoESolutions():
     return frozenset(entries)
 
 
+# The wire format belongs to the whole workspace, even for an idle rank.
+# A future region must select by capacity, never by a rank's live rows.
+PETIT_SHARE_INPUT_REGIONS = RegionTable(
+    name="petit_share_input",
+    switch="TOKENSPEED_PETIT_SHARE_INPUT",
+    rows=(),
+    forced_impl="share_input",
+)
+kShareInputForced = PETIT_SHARE_INPUT_REGIONS.forced()
+
+
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
         self.Config = MegaMoEConfigSelector(solution)
@@ -987,6 +998,7 @@ class MegaMoESolutionAdapter:
         decode_returns=False,
         prompt_stage1_m128=False,
         early_stage2=(),
+        share_input=False,
     ):
         # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
         # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
@@ -1026,6 +1038,9 @@ class MegaMoESolutionAdapter:
         if prompt_stage1_m128:
             SelectedStage1 = MegaMoEStage1M128W8Config(Config)
         stage1_kw = {"kInputBf16": True} if input_bf16 else {}
+        if share_input:
+            assert self.SupportsSharedInput()
+            stage1_kw["kShareInput"] = True
         if fuse_stage2:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
             # stage-2 kernel returned is not launched.
@@ -1112,6 +1127,23 @@ class MegaMoESolutionAdapter:
             rows=int(num_tokens),
             shape=(C.kNumExperts, C.kTopK, C.kHiddenSize, C.kInterDim),
         )
+
+    def SupportsSharedInput(self):
+        C = self.Config
+        return (
+            C.kNumRanks,
+            C.kNumExperts,
+            C.kTopK,
+            C.kHiddenSize,
+            C.kInterDim,
+            C.kMaxTokensPerRank,
+        ) == (8, DSV41_FLASH_REPLICATED_SLOTS, 6, 5120, 2560, 32768)
+
+    def ShareInput(self):
+        if not self.SupportsSharedInput():
+            return False
+        key = self.RegionKey(self.Config.kMaxTokensPerRank)
+        return PETIT_SHARE_INPUT_REGIONS.resolve(key, kShareInputForced) != MAIN
 
     def DecodeModes(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank runs Petit's decode
@@ -1419,6 +1451,8 @@ class MegaMoESolutionAdapter:
         # Only a call a switch takes names its keyword, so off keeps the old
         # Kernels cache entries and kernels.
         stage2_kw = {}
+        if self.ShareInput():
+            stage2_kw["share_input"] = True
         fuse_stage2 = self.FusedStage2(p.num_tokens)
         round_rows = p.num_tokens if p.round_rows is None else p.round_rows
         # Only a call the decode combine covers names decode_combine, so off
@@ -1664,6 +1698,11 @@ def MegaMoEStage2Tile(solution_id, num_tokens):
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+
+
+def MegaMoEShareInput(solution_id):
+    """Whether all calls on this workspace use one input row per destination."""
+    return _MegaMoESolution(int(solution_id)).ShareInput()
 
 
 def MegaMoEPromptStage2(solution_id, num_tokens):

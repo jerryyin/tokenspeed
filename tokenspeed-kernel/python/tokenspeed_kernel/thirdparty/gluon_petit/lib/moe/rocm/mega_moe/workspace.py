@@ -399,6 +399,15 @@ class MegaMoEWorkspace(DeviceTemplate):
         )
 
     @host_device
+    def RouteOrdinalOffset(self, route):
+        # Invert the usual [expert, ordinal] -> route table in the same space.
+        return self.RouteIndexOffset(0, 0, 0) + route * 4
+
+    @host_device
+    def SharedInputRow(self, source_word, route):
+        return (source_word & 0x7FFFFFFF) * self.kMaxTokensPerRank + route // self.kTopK
+
+    @host_device
     def InputTokenTopKExpertWeightOffset(self):
         return (
             self.RouteIndexOffset(
