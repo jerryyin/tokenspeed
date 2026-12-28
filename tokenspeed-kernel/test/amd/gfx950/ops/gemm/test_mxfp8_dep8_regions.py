@@ -268,24 +268,9 @@ def test_cli_lists_the_rows_and_probes(capsys):
 # D2x and P2n (dsv41-mi355-dep8-catch-up-vllm r3-gemm): the decode kernel's
 # buckets extended (on main's preshuffled weight above 512 rows; wo_b at
 # 257-512) and the large tile's non-temporal output stores, each its own table
-# and switch, with no rows until a single-GPU screen times them faster. P2n's
-# rows (r3-scr7's band screen): each projection's runs of consecutive timed
-# rows (16,384-32,768) it timed lower.
+# and switch, with no rows until a single-GPU screen times them faster.
 EXT_TABLE = dep8_regions.DEP8_MXFP8_DECODE_EXT_REGIONS
 NT_TABLE = dep8_regions.DEP8_MXFP8_NT_STORE_REGIONS
-NT_ROWS = {
-    (1792, 5120): (Span(18432, 18432), Span(30720, 32400)),
-    (32768, 1280): (Span(16384, 32768),),
-    (5120, 8192): (Span(16384, 20480), Span(32767, 32768)),
-    (4608, 5120): (
-        Span(16384, 16384),
-        Span(24576, 28672),
-        Span(32400, 32400),
-        Span(32768, 32768),
-    ),
-    (5120, 2304): (Span(18432, 18432), Span(24576, 24576), Span(32768, 32768)),
-}
-# the band screen's timed rows and the edges of the rows above
 NT_PROBES = (1, 300, 600, 1025, 8192, 16383, 16384, 18432, 20480, 20481, 22528)
 NT_PROBES += (24575, 24576, 26624, 28672, 28673, 30719, 30720, 32400, 32401)
 NT_PROBES += (32766, 32767, 32768)
@@ -297,10 +282,7 @@ EXT_ROWS = {(1792, 5120): Span(513, 768), (4096, 1280): Span(513, 768)} | {
 
 
 def test_new_tables_are_empty_with_their_own_switches():
-    assert EXT_TABLE.rows == ()
-    assert sorted((row.shape, row.rows.lo, row.rows.hi) for row in NT_TABLE.rows) == (
-        sorted((shape, s.lo, s.hi) for shape, spans in NT_ROWS.items() for s in spans)
-    )
+    assert EXT_TABLE.rows == () and NT_TABLE.rows == ()
     assert EXT_TABLE.switch == dep8_regions.DECODE_EXT_SWITCH
     assert dep8_regions.DECODE_EXT_SWITCH == "TOKENSPEED_DSV41_MXFP8_DECODE_EXT"
     assert NT_TABLE.switch == dep8_regions.NT_STORE_SWITCH
@@ -379,18 +361,13 @@ def test_decode_ext_switch_values(monkeypatch, environ, forced):
     + [({dep8_regions.NT_STORE_SWITCH: "0"}, False)],
 )
 def test_nt_store_switch_values(monkeypatch, environ, forced):
-    """Unset: the rows (five projections at their lower 16,384-32,768-row
-    spans), cached stores everywhere else; "1": non-temporal stores at every
-    shape and row; "0": cached stores. The DEP8 tables do not move."""
+    """Unset: no row, cached stores everywhere; "1": non-temporal stores at
+    every shape and row; "0": cached stores. The DEP8 tables do not move."""
     assert NT_TABLE.forced(environ) is forced
     monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", forced)
     for shape in list(MAIN_SPANS) + [(1152, 5120)]:
         for rows in NT_PROBES:
-            in_rows = forced is None and any(
-                rows in span for span in NT_ROWS.get(shape, ())
-            )
-            on = forced is True or in_rows
-            assert dep8_regions.uses_nt_store(*shape, rows) is on, (shape, rows)
+            assert dep8_regions.uses_nt_store(*shape, rows) is (forced is True)
             assert dep8_regions.resolve(*shape, rows) == TABLE.lookup(
                 dep8_regions.key(*shape, rows)
             )
@@ -406,8 +383,6 @@ def test_new_switches_refuse_other_values(switch, value):
 
 def test_new_tables_cli_lists_no_rows(capsys):
     name = "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions"
-    assert _main([f"{name}:DEP8_MXFP8_DECODE_EXT_REGIONS"]) == 0
-    assert capsys.readouterr().out.strip() == ""
-    assert _main([f"{name}:DEP8_MXFP8_NT_STORE_REGIONS"]) == 0
-    listed = capsys.readouterr().out.strip().splitlines()
-    assert len(listed) == sum(len(spans) for spans in NT_ROWS.values())
+    for table in ("DEP8_MXFP8_DECODE_EXT_REGIONS", "DEP8_MXFP8_NT_STORE_REGIONS"):
+        assert _main([f"{name}:{table}"]) == 0
+        assert capsys.readouterr().out.strip() == ""
