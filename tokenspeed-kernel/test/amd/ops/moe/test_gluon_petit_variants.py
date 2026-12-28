@@ -39,6 +39,7 @@ def _petit_switches_off(monkeypatch):
         "kDecodeModesForced",
         "kShareW2Forced",
         "kShareInputForced",
+        "kReadyTilesForced",
         "kDecodeCombineForced",
         "kDecodeReturnsForced",
         "kPromptLogicalWidthForced",
@@ -3171,3 +3172,193 @@ def test_share_input_scope_and_agreement(monkeypatch):
                 RuntimeError, match="Inconsistent Petit input protocols"
             ):
                 config.check_input_protocol()
+
+
+@pytest.mark.parametrize("reduce", [True, False])
+def test_ready_tiles_launches_and_startup(monkeypatch, reduce):
+    module = _launch_module()
+    table = module.PETIT_READY_TILES_REGIONS
+    assert table.switch == "TOKENSPEED_PETIT_READY_TILES" and not table.rows
+    for switch in (
+        "kDecodeModesForced",
+        "kShareW2Forced",
+        "kPromptRouteI8Forced",
+        "kPromptStage2Forced",
+        "kPromptCombineForced",
+    ):
+        monkeypatch.setattr(module, switch, None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    calls = _record_grid_launches(
+        module, monkeypatch, live_rows="pair", include_early=False
+    )
+    cases = (
+        0,
+        1,
+        255,
+        256,
+        426,
+        468,
+        486,
+        510,
+        511,
+        512,
+        522,
+        558,
+        594,
+        636,
+        1024,
+        1025,
+        4095,
+        4096,
+        16383,
+        16384,
+        26934,
+        32768,
+    )
+    baseline = {}
+    for value, forced in ((None, None), ("0", False), ("1", True)):
+        assert table.forced({table.switch: value} if value else {}) is forced
+        monkeypatch.setattr(module, "kReadyTilesForced", forced)
+        compiled = {
+            config.variant_key(
+                n, reduce_routes=reduce, round_capable=config.round_capable(r)
+            )
+            for n, r in config.variant_launches(reduce_routes=reduce)
+        }
+        for n in cases:
+            solution = config._solution_id_for_tokens(n)
+            adapter = module._MegaMoESolution(solution)
+            enabled = bool(forced) and n >= 256
+            assert module.MegaMoEReadyTiles(solution, n) is enabled
+            for r in (n, -1, 32768):
+                capable = config.round_capable(r)
+                key = config.variant_key(n, reduce_routes=reduce, round_capable=capable)
+                assert key in compiled and ("/ready" in key[1]) is enabled
+                params = _launch_params(
+                    module, adapter.Config, n, reduce_routes=reduce, round_rows=r
+                )
+                params.input_bf16 = reduce and 0 < n <= 1024
+                params.logical_inter_dim = 2304
+                calls.clear()
+                assert adapter.Invoke(params, False) == 0
+                signature = [
+                    (name, grid, args[-1].cache_key, kw)
+                    for name, grid, args, kw in calls
+                ]
+                if value is None:
+                    baseline[n, r] = signature
+                if not enabled:
+                    assert signature == baseline[n, r]
+                    continue
+                assert module.MegaMoEStage2Tile(solution, n) == "fused"
+                assert module.MegaMoEStage2ShareW2(solution, n)
+                assert signature[-1] == baseline[n, r][-1]
+                assert [(name, grid[0]) for name, grid, _, _ in calls[:-1]] == [
+                    ("MegaMoEStage1", 256),
+                    ("MegaMoEStage1", 192 if n < 512 else 56),
+                    ("MegaMoEStage12", 224),
+                ]
+                assert [kw["PushOnly"] for _, _, _, kw in calls[:2]] == [False, True]
+                kernel = calls[2][2][-1]
+                assert kernel.kReadyTiles and kernel.kShareW2 and kernel.kFuseStage2
+                assert kernel.kStage1TileCount == (9 if n <= 1024 else 10)
+                assert kernel.kWeightPolicy is (n <= 1024)
+                assert kernel.kRouteI8Capable is capable
+                if capable:
+                    assert kernel.Stage2Epilogue.kBatchedMetadata is (n >= 16384)
+                assert kernel.TokenDispatch.kInputBf16 is params.input_bf16
+                assert kernel.TokenDispatch.kSourceRankFlags == (
+                    1 << 31 if n >= 4096 else 0
+                )
+                assert not kernel.TokenDispatch.kShareInput
+                assert (
+                    kernel.Workspace.kWorkspaceBytes
+                    == adapter.Workspace.kWorkspaceBytes
+                )
+
+
+def test_ready_tiles_scope(monkeypatch):
+    module = _launch_module()
+    monkeypatch.setattr(module, "kReadyTilesForced", True)
+    for args in (
+        (4, 384, 6, 32768),
+        (8, 384, 6, 32768),
+        (8, 128, 3, 32768),
+        (8, 416, 6, 1024),
+    ):
+        config = _config(*args)
+        assert "/ready" not in config.variant_key(468, reduce_routes=True)[1]
+    config = _config(8, 416, 6, 32768)
+    for switch in (
+        "kShareInputForced",
+        "kPromptEarlyStage2Forced",
+        "kPromptStage1M128Forced",
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, switch, True)
+            assert "/ready" not in config.variant_key(32768, reduce_routes=True)[1]
+
+
+@pytest.mark.parametrize("width", [2304, 2560])
+def test_ready_tiles_publication_and_drain(width):
+    # Interleave last arrivals, replacement, delayed claims on an old
+    # hint, saturation by helpers and an entirely unaided drain.
+    config = _config(8, 416, 6, 32768)
+    adapter = _launch_module()._MegaMoESolution(config._solution_id)
+    kernel, _, _ = adapter.Kernels(
+        True,
+        True,
+        True,
+        True,
+        ready_tiles=True,
+        compute_inter=2304 if width == 2304 else 0,
+    )
+    w, scheduler = kernel.Workspace, kernel.Scheduler
+    assert w.kMaxPoolBlocks == 49203
+    assert (
+        w.ReadyCounterOffset(w.kMaxPoolBlocks - 1) + 4
+        == w.L2TokenBufferOffset(0)
+        < 2**31
+    )
+    assert [w.ReadyHintOffset(i) for i in range(8)] == [
+        w.DirectPushWorkHeadOffset(i, 1) for i in range(8)
+    ]
+    for n in (1, 31, 32, 33, 63, 64):
+        for expert, block in ((0, 0), (51, w.kMaxPoolBlocks - 2)):
+            word = scheduler.ReadyBlock(expert, block, n)
+            assert 0 < word < 2**32
+            assert (
+                scheduler.ReadyExpert(word),
+                scheduler.ReadyPoolBlock(word),
+                scheduler.ReadyRows(word),
+            ) == (expert, block, n)
+    counts = {}
+    for generation in ([(0, 0, 64), (51, 2, 1), (51, 3, 33)], [], [(12, 0, 31)]):
+        hint = 0
+        owners = []
+        returned = []
+        for expert, block, rows in generation:
+            addr = w.ReadyCounterOffset(block)
+            counts[addr] = 0
+            for _ in range(width // 256):
+                old = counts[addr]
+                counts[addr] += 1
+                if old == kernel.kStage1TileCount - 1:
+                    hint = scheduler.ReadyBlock(expert, block, rows)
+                    owners.append(hint)
+                else:
+                    assert hint == 0 or scheduler.ReadyPoolBlock(hint) != block
+        for word, helpers in zip(owners, (3, 223, 0)):
+            block = scheduler.ReadyPoolBlock(word)
+            addr = w.ReadyCounterOffset(block)
+            for attempt in range(helpers + 10):
+                tile = scheduler.ReadyTile(counts[addr])
+                counts[addr] += 1
+                if tile < scheduler.kLinear2Tiles:
+                    returned.extend((block, col) for col in (tile, tile + 1))
+                if attempt >= helpers and tile + 2 >= scheduler.kLinear2Tiles:
+                    break
+            assert scheduler.ReadyTile(counts[addr]) >= 20
+        assert returned == [
+            (block, col) for _, block, _ in generation for col in range(20)
+        ]

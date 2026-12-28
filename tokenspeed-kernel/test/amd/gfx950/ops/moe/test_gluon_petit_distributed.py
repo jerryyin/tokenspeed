@@ -251,9 +251,11 @@ class _TestMoeLayer(torch.nn.Module):
 
 def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
     """The per-rank token capacity a server sizes this profile's workspace to."""
-    # Exercise the shared-input protocol at its supported heap size,
-    # including the live placement and padded graph tests.
-    if profile.name == "dsv41_flash_r32" and _petit_launch_module().kShareInputForced:
+    # Exercise the forced protocols at their supported heap size.
+    if profile.name == "dsv41_flash_r32" and (
+        _petit_launch_module().kShareInputForced
+        or _petit_launch_module().kReadyTilesForced
+    ):
         return 32768
     return gluon_petit_capacity(
         profile.experts,
@@ -2289,6 +2291,10 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     spreads their routes over both copies and the plan A -> B has
     free-riders. The in-place switch must reach the captured hash launch.
     """
+    _check_rebalance_replay(profile_name, ready_tiles=False)
+
+
+def _check_rebalance_replay(profile_name, *, ready_tiles):
     rt = _rebalance_runtime()
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -2321,6 +2327,8 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         "uneven": {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws],
         "stage1_m64_w4": [640] * ws,
     }
+    if ready_tiles:
+        counts_by_case = {"below_512": [468] * ws, "above_512": [636] * ws}
     rows = max(max(counts) for counts in counts_by_case.values())
     moving, placed = _placed_petit_layer(
         rt, profile, routed, maps[0], rank, ws, device, rows
@@ -2350,6 +2358,12 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     routing = SimpleNamespace(experts=routed, top_k=profile.top_k)
     routed_per_rank = routed // ws
 
+    def wait_for_move():
+        if ready_tiles:
+            _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "live move")
+        else:
+            torch.cuda.synchronize()
+
     def all_ranks(check):
         error = None
         try:
@@ -2365,6 +2379,10 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     for case_index, (case, counts) in enumerate(counts_by_case.items()):
         current, target = case_index % 2, 1 - case_index % 2
         count = counts[rank]
+        if ready_tiles:
+            assert module.MegaMoEReadyTiles(
+                config._solution_id_for_tokens(count), count
+            )
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
         ids, weights = _routing(count, rank, routing, ws, device)
 
@@ -2393,7 +2411,7 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             )
 
         refresh(0)
-        torch.cuda.synchronize()
+        wait_for_move()
         dist.barrier()
         eager = run(moving).clone()
         graph = torch.cuda.CUDAGraph()
@@ -2403,7 +2421,7 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         graph.replay()
         before = captured.clone()
         at_current = run(fixed[current][0]).clone()
-        torch.cuda.synchronize()
+        wait_for_move()
 
         def check_before():
             torch.testing.assert_close(before, eager, atol=0, rtol=0)
@@ -2421,7 +2439,7 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             num_local=local_experts,
         )
         updater.apply((0,), maps[target][None, :], {0: moves})
-        torch.cuda.synchronize()
+        wait_for_move()
         moved = torch.tensor(
             [len(moves.recv), len(moves.local_copy), len(moves.free_rider)],
             device=device,
@@ -2447,15 +2465,16 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
             graph.replay()
             replayed = captured.clone()
             replayed_slots = captured_slots.clone()
-            # A graph captured with shared inputs must still match the
-            # original protocol after both moves, including replicas.
+            # Compare the captured variant with the original after both moves.
             with pytest.MonkeyPatch.context() as patch:
                 if module.MegaMoEShareInput(config._solution_id):
                     patch.setattr(module, "kShareInputForced", False)
                     config.check_input_protocol()
+                if ready_tiles:
+                    patch.setattr(module, "kReadyTilesForced", False)
                 expected = run(reference_moe).clone()
             expected_slots = reference_moe.experts.slot_ids.clone()
-            torch.cuda.synchronize()
+            wait_for_move()
             diff = (
                 (replayed.float() - expected.float()).abs().max().item()
                 if count
@@ -2505,14 +2524,17 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
         try:
             with placed.load_rows.local_replay(count, live):
                 graph.replay()
-                torch.cuda.synchronize()
+                wait_for_move()
         finally:
             pair.fill_(1)
         padded = captured.clone()
         padded_slots = captured_slots.clone()
         persistent = _writes_persistent_rows(captured, device)
-        unpadded = run(reference_moe, live).clone()
-        torch.cuda.synchronize()
+        with pytest.MonkeyPatch.context() as patch:
+            if ready_tiles:
+                patch.setattr(module, "kReadyTilesForced", False)
+            unpadded = run(reference_moe, live).clone()
+        wait_for_move()
 
         def check_padded():
             torch.testing.assert_close(padded[:live], unpadded, atol=0, rtol=0)
@@ -2534,7 +2556,7 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
 
         all_ranks(check_padded)
         del graph
-        torch.cuda.synchronize()
+        wait_for_move()
         dist.barrier()
 
 
@@ -4873,4 +4895,171 @@ def test_distributed_petit_share_input(monkeypatch):
                     wait(f"replay {i}")
             wait("replay")
             assert not bad.item()
+        dist.barrier()
+
+
+_ready_tiles_devices = pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_PETIT_READY_TILES") != "1"
+    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT", "0") != "0",
+    reason="requires eight gfx950 GPUs with ready tiles and ordinary input dispatch",
+)
+
+
+@_ready_tiles_devices
+def test_distributed_petit_ready_tiles_prompt(monkeypatch):
+    _check_ready_tiles(monkeypatch, prompt=True)
+
+
+@_ready_tiles_devices
+def test_distributed_petit_ready_tiles_decode(monkeypatch):
+    _check_ready_tiles(monkeypatch, prompt=False)
+
+
+@_ready_tiles_devices
+def test_distributed_petit_ready_tiles_movement():
+    _check_rebalance_replay("dsv41_flash_r32", ready_tiles=True)
+
+
+def _check_ready_tiles(monkeypatch, *, prompt):
+    module = _petit_launch_module()
+    profile = _PROFILES["dsv41_flash_r32"]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    plan = _make_plan(profile, 8)
+    kernel_moe_process_weights(plan, layer)
+    workspace = petit._get_workspace(device, layer._moe_backend_state.profile)
+    config = workspace.config
+    assert module.kReadyTilesForced and not module.MegaMoEShareInput(
+        config._solution_id
+    )
+    pair = petit.gluon_petit_live_requests(device)
+    done = torch.cuda.Event()
+
+    def wait(label):
+        done.record()
+        _wait_or_hang(done, 180, label)
+
+    if prompt:
+        cases = [[32768] * 8, [26934] * 8, [32768, 4096, 1025, 468, 33, 1, 0, 0]]
+    else:
+        cases = [[n] * 8 for n in (426, 468, 486, 510, 522, 558, 594, 636)]
+    for counts in cases:
+        n = counts[rank]
+        solution = config._solution_id_for_tokens(n)
+        x = torch.arange(n * profile.hidden, dtype=torch.int32, device=device).view(
+            n, profile.hidden
+        )
+        x = (((x * 13 + rank * 7) % 127 - 63) * 4).to(torch.bfloat16)
+        ids, weights = _routing(n, rank, profile, 8, device)
+        if counts == [32768] * 8 or counts == [468] * 8:
+            # All six destinations on rank seven, seven empty receive pools.
+            ids = 364 + ids % 52
+        flagged = n >= 4096
+        assert module.MegaMoEPromptRouteI8(solution, n) is flagged
+
+        def call(finalize=True):
+            result = kernel_moe_apply(
+                plan,
+                x,
+                layer,
+                x.new_empty((n, 0)),
+                topk_weights=weights,
+                topk_ids=ids,
+                num_tokens_global=sum(counts),
+                max_num_tokens_per_gpu=max(counts),
+                do_finalize=finalize,
+                low_latency=None,
+                overlap_fn=None,
+                shared_input=None,
+                shared_weight=None,
+                shared_out=None,
+                routing_staged=False,
+            )
+            return result if finalize else result[0]
+
+        monkeypatch.setattr(module, "kReadyTilesForced", False)
+        assert not module.MegaMoEReadyTiles(solution, n)
+        expected = call().clone()
+        routes = call(False).clone()
+        wait("control")
+        if n:
+            products = _route_reference(x, ids, profile)
+            for start in range(0, n, 256):
+                rows = slice(start, start + 256)
+                weighted = (products[rows] * weights[rows, :, None]).to(torch.bfloat16)
+                if flagged:
+                    reference = _route_output_module().RouteI8CombineReference(weighted)
+                else:
+                    total = torch.zeros_like(weighted[:, 0], dtype=torch.float32)
+                    for slot in range(profile.top_k):
+                        total.add_(weighted[:, slot])
+                    reference = total.to(torch.bfloat16)
+                torch.testing.assert_close(expected[rows], reference, atol=0, rtol=0)
+            del products
+        if not prompt:
+            x.neg_()
+            opposite = call().clone()
+            x.neg_()
+            wait("refreshed control")
+        monkeypatch.setattr(module, "kReadyTilesForced", True)
+        assert module.MegaMoEReadyTiles(solution, n) is (n >= 256)
+        dist.barrier()
+        if rank == 7:
+            time.sleep(0.1)
+        actual = call().clone()
+        wait("ready reduced")
+        got_routes = call(False).clone()
+        wait("ready tiles")
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(got_routes.view(torch.uint8), routes.view(torch.uint8))
+        counters = _send_counts(layer, device, n)
+        assert torch.equal(counters, _expert_counts(ids, 416)[:, None].expand(-1, 2))
+        if not prompt:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = call()
+            bad = torch.zeros((), device=device, dtype=torch.bool)
+            for i in range(128):
+                x.neg_()
+                graph.replay()
+                target = opposite if i % 2 == 0 else expected
+                bad.logical_or_(
+                    (captured.view(torch.uint8) != target.view(torch.uint8)).any()
+                )
+            wait("repeated replay")
+            assert not bad.item()
+            # Reuse the graph with an empty source and uneven live requests,
+            # then grow back to the full pool without recapturing.
+            live = (0, 1, 2, 5, 7, 31, n // 6 - 1, n // 6)[rank]
+            pair[0].fill_(live)
+            pair[1].fill_(n // 6)
+            try:
+                graph.replay()
+                graph.replay()
+                wait("padded replay")
+                torch.testing.assert_close(
+                    captured[: 6 * live], expected[: 6 * live], atol=0, rtol=0
+                )
+                assert torch.isfinite(captured).all()
+                if not _writes_persistent_rows(captured, device):
+                    assert torch.count_nonzero(captured[6 * live :]) == 0
+                counters = _send_counts(layer, device, n)
+                assert torch.equal(
+                    counters,
+                    _expert_counts(ids[: 6 * live], 416)[:, None].expand(-1, 2),
+                )
+            finally:
+                pair.fill_(1)
+            graph.replay()
+            wait("full replay")
+            assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
+            del graph
         dist.barrier()

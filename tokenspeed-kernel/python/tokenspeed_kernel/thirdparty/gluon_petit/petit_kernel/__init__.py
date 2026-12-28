@@ -4,7 +4,7 @@ import enum
 from dataclasses import dataclass, field
 
 import torch
-from lib.moe.rocm.mega_moe import MegaMoEShareInput
+from lib.moe.rocm.mega_moe import MegaMoEReadyTiles, MegaMoEShareInput
 from petit_kernel import ops
 from petit_kernel.moe_mxfp4 import (
     MoeKernelLayout,
@@ -521,6 +521,8 @@ class MegaMoeConfig:
             tile += "/pc"
         if MegaMoEShareInput(solution_id):
             tile += "/si"
+        if MegaMoEReadyTiles(solution_id, num_tokens):
+            tile += "/ready"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,

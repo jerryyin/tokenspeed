@@ -365,6 +365,16 @@ class MegaMoEWorkspace(DeviceTemplate):
             + (head_set * self.kDirectWorkShards + shard) * self.kDirectWorkShardStride
         )
 
+    # The plan clears both areas before the ready launch. Only its first
+    # 32-row block needs a counter, even when a ticket also covers the next.
+    @host_device
+    def ReadyCounterOffset(self, pool_block):
+        return self.L2ArrivalMaskOffset(pool_block)
+
+    @host_device
+    def ReadyHintOffset(self, shard):
+        return self.DirectPushWorkHeadOffset(shard, 1)
+
     @host_device
     def InputTokenTopKExpertIDOffset(self):
         return (

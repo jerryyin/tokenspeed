@@ -662,9 +662,9 @@ class MegaMoETwoStage2WideRouteI8Epilogue(
 ):
     """The eight-wave (fused stage two) epilogue built kRouteI8Capable."""
 
-    def __init__(self, TileSchedule):
+    def __init__(self, TileSchedule, kBatchedMetadata=False):
         super().__init__(TileSchedule)
-        self._InitRouteI8(False)
+        self._InitRouteI8(kBatchedMetadata)
 
 
 class SourceRouteReducer(DeviceTemplate):

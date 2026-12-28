@@ -226,7 +226,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         )
 
     @device_method
-    def Run(self, state, block, tid, wid, wtid):
+    def Run(self, state, block, tid, wid, wtid, plan_only: l.constexpr = False):
         generation = atomic_add(
             state.workspace_.control_,
             self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, block),
@@ -260,18 +260,49 @@ class DirectPushTokenShuffle(DeviceTemplate):
         elif block <= self.kProducerBlocks:
             if self.kInputBf16:
                 self.QuantizeLocalRows(state, block - 1, tid)
-            self.WaitForOwnerAdmission(state, epoch, tid)
-            self.PushPayload(
-                state,
-                block - 1,
-                tid,
-                wid,
-                wtid,
-                parity,
-                expected,
-                self.kProducerBlocks,
-            )
+            if not plan_only:
+                self.WaitForOwnerAdmission(state, epoch, tid)
+                self.PushPayload(
+                    state,
+                    block - 1,
+                    tid,
+                    wid,
+                    wtid,
+                    parity,
+                    expected,
+                    self.kProducerBlocks,
+                )
         return state, epoch
+
+    @device_method
+    def PushAfterPlan(self, state, slot, tid, wid, wtid):
+        # The preceding launch advanced every entry exactly once and
+        # finished both route indexing and local BF16 quantization.
+        epoch = BufferResource.LoadU32(
+            state.workspace_.control_,
+            self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, 0),
+            0,
+            self.kSystemStore,
+        )
+        state = DirectPushState(
+            state.num_tokens_,
+            state.workspace_,
+            state.shm_,
+            epoch,
+            state.input_tokens_,
+            state.input_topk_ids_,
+            state.input_topk_weights_,
+        )
+        self.PushPayload(
+            state,
+            slot,
+            tid,
+            wid,
+            wtid,
+            epoch & 1,
+            self.Expected(epoch),
+            self.kProducerBlocks,
+        )
 
     @device_method
     def LoadLocalNumTokens(self, state, lane):

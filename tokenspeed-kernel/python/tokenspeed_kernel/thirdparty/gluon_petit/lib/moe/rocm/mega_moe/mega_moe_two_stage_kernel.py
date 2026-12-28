@@ -5,6 +5,7 @@ import copy
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
+    _resource_content,
     amdgcn_readfirstlane,
     amdgcn_s_waitcnt,
     lds_load,
@@ -116,6 +117,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         kEarlyStage2=(),
         kStage2Claimed=False,
         kShareInput=False,
+        kReadyTiles=False,
     ):
         # kInputBf16 (opt-in): the external token rows are BF16 and the
         # producer blocks quantize them (DirectPushTokenShuffle).
@@ -140,7 +142,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         # route-output stores back to back (MegaMoETwoStage2BatchedEpilogue)
         # and the launch runs kPromptStage2CtasPerCu CTAs a CU at 4 waves an
         # EU (kLaunchAttrs), all resident, instead of 5 a CU of which 3 fit.
-        assert not (kPromptStage2 and kFuseStage2)
+        assert not (kPromptStage2 and kFuseStage2) or kReadyTiles
         # Petit's 8-bit route returns (PETIT_PROMPT_ROUTE_I8_REGIONS):
         # kRouteI8 (opt-in, a stage-1 launch of a call in the table): the
         # dispatch flags every pool row it pushes (kRouteI8Flag), asking for
@@ -214,6 +216,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             + (("early_stage2",) + tuple(kEarlyStage2) if kEarlyStage2 else ())
             + (("stage2_claimed",) if kStage2Claimed else ())
             + (("share_input",) if kShareInput else ())
+            + (("ready_tiles",) if kReadyTiles else ())
         )
         self.Config = Config
         for field in (
@@ -246,6 +249,14 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
+        self.kReadyTiles = kReadyTiles
+        if kReadyTiles:
+            assert kFuseStage2 and kShareW2 and not (kShareInput or kDecodeCombine)
+            assert Config.kGroupM == 64 and Config.kNumWarps == 8
+            # The largest packed index and its 32-bit counter offset.
+            assert self.Workspace.kMaxPoolBlocks <= 1 << 16
+            assert self.Workspace.L2TokenBufferOffset(0) < 1 << 31
+            assert self.Scheduler.kNumExpertsPerRank <= 64
         self.kShareInput = kShareInput
         self.TokenDispatch = DirectPushTokenShuffle(
             Config,
@@ -290,6 +301,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             self.kNumSMs * (kPromptStage2CtasPerCu if kPromptStage2 else 5),
             8,
         )
+        # Try a smaller grid to limit contention with concurrent shared work.
+        # All shards still have workers, even if they run in separate waves.
+        self.kStage12GridBlocks = self.kNumSMs
+        if kReadyTiles:
+            self.kStage12GridBlocks -= self.kNumSMs // 8
+            assert self.kStage12GridBlocks % self.kWorkShards == 0
         self.kOverlapStage1WorkId = getattr(Config, "kOverlapStage1WorkId", False)
         # Fused stage 2 in an eight-wave stage-1 launch: a ticket is one
         # 32-row block by two adjacent W2 tiles, one per four waves.
@@ -314,7 +331,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             assert isinstance(Config.Stage2Bias, NoopBiasLayout)
         if self.kStage2Wide:
             self.Stage2Epilogue = (
-                MegaMoETwoStage2WideRouteI8Epilogue(self.Stage2Tiles)
+                MegaMoETwoStage2WideRouteI8Epilogue(
+                    self.Stage2Tiles, kBatchedMetadata=kPromptStage2
+                )
                 if kRouteI8Capable
                 else (
                     # The early stage two's returns: the rows' destinations
@@ -620,29 +639,35 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 )
         complete_scoped_vmem()
         l.barrier()
-        for subblock in tl.range((work.work_m + 31) // 32, loop_unroll_factor=1):
-            prevent_loop_unroll()
-            atomic_or(
-                workspace.local_,
-                self.Workspace.L2ArrivalMaskOffset(work.pool_block + subblock),
-                0,
-                1 << work.tile,
-                kMaskScope,
-                is_first_thread(tid),
-            )
-        if self.kEarlyStage2:
-            # One more finished stage-1 ticket (after its masks): while the
-            # count is below the rank's tickets, a CTA past stage one claims
-            # stage-two tickets (NextEarlyStage2Work).
-            atomic_add(
-                workspace.local_,
-                self.EarlyStage2DoneOffset(),
-                0,
-                1,
-                BufferResource.kAtomicScopeAgent,
-                is_first_thread(tid),
-            )
-        l.barrier()
+        if self.kReadyTiles:
+            # All waves release both halves before the one arrival in
+            # OfferReadyBlock, even for the non-temporal weight variant.
+            system_fence_release()
+            l.barrier()
+        else:
+            for subblock in tl.range((work.work_m + 31) // 32, loop_unroll_factor=1):
+                prevent_loop_unroll()
+                atomic_or(
+                    workspace.local_,
+                    self.Workspace.L2ArrivalMaskOffset(work.pool_block + subblock),
+                    0,
+                    1 << work.tile,
+                    kMaskScope,
+                    is_first_thread(tid),
+                )
+            if self.kEarlyStage2:
+                # One more finished stage-1 ticket (after its masks): while the
+                # count is below the rank's tickets, a CTA past stage one claims
+                # stage-two tickets (NextEarlyStage2Work).
+                atomic_add(
+                    workspace.local_,
+                    self.EarlyStage2DoneOffset(),
+                    0,
+                    1,
+                    BufferResource.kAtomicScopeAgent,
+                    is_first_thread(tid),
+                )
+            l.barrier()
 
     @device_method
     def WaitL2Block(self, workspace, pool_block, tid):
@@ -756,7 +781,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             tiles, w2_bias, work.expert_idx, work.tile
         )
         accum = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
-        self.WaitL2Block(workspace, work.pool_block, tid)
+        if not self.kReadyTiles:
+            self.WaitL2Block(workspace, work.pool_block, tid)
         stage_tid = tid % (4 * 64)
         row, vector = (
             stage_tid // self.Stage2Input.kVectorsPerRow,
@@ -856,8 +882,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         )
         accum0 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
         accum1 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
-        self.WaitL2Block(workspace, work.pool_block, tid)
-        self.WaitL2Block(workspace, work.pool_block + 1, tid)
+        if not self.kReadyTiles:
+            self.WaitL2Block(workspace, work.pool_block, tid)
+            self.WaitL2Block(workspace, work.pool_block + 1, tid)
         stage_tid = tid % (4 * 64)
         half = tid // (4 * 64)
         row, vector = (
@@ -1082,6 +1109,106 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         return done
 
     @device_method
+    def ReadyIncrement(self, workspace, shm, tid, offset, delta):
+        leader = is_first_thread(tid)
+        old = atomic_add(
+            workspace.local_,
+            offset,
+            0,
+            delta,
+            BufferResource.kAtomicScopeSystem,
+            leader,
+        )
+        word = self.WorkId(shm)
+        lds_store_masked(
+            word + l.full(tid.shape, 0, l.uint32, tid.type.layout), old, leader
+        )
+        l.barrier()
+        result = lds_load(word).to(l.uint32)
+        l.barrier()
+        return result
+
+    @device_method
+    def OfferReadyBlock(self, workspace, shm, tid, sm_id, work):
+        # The same atomic sequence counts W13 arrivals first, then W2
+        # claims. Only the last arrival publishes. Losing the hint to a
+        # concurrent exchange cannot lose work: that producer drains it.
+        hint = self.Workspace.ReadyHintOffset(sm_id % self.kWorkShards)
+        previous = self.ReadyIncrement(
+            workspace, shm, tid, self.Workspace.ReadyCounterOffset(work.pool_block), 1
+        )
+        owner = previous == self.kStage1TileCount - 1
+        if owner:
+            word = self.Scheduler.ReadyBlock(
+                work.expert_idx, work.pool_block, work.work_m
+            )
+            _native_call(
+                "when:llvm.amdgcn.raw.buffer.atomic.swap.i32",
+                "i32",
+                ("i32", "v4i32", "i32", "i32", "#i32", "i1"),
+                (
+                    word,
+                    _resource_content(workspace.local_),
+                    hint,
+                    0,
+                    BufferResource.kAtomicScopeSystem,
+                    is_first_thread(tid),
+                ),
+                False,
+            )
+        else:
+            word = self.ReadyIncrement(workspace, shm, tid, hint, 0)
+        return owner, word
+
+    @device_method
+    def RunReadyTiles(
+        self,
+        workspace,
+        scheduler,
+        shm,
+        w2,
+        scales_w2,
+        w2_bias,
+        sm_id,
+        tid,
+        wid,
+        wtid,
+        produced,
+    ):
+        owner, word = self.OfferReadyBlock(workspace, shm, tid, sm_id, produced)
+        block = self.Scheduler.ReadyPoolBlock(word)
+        expert = self.Scheduler.ReadyExpert(word)
+        rows = self.Scheduler.ReadyRows(word)
+        active = word != 0
+        while active:
+            previous = self.ReadyIncrement(
+                workspace, shm, tid, self.Workspace.ReadyCounterOffset(block), 1
+            )
+            tile = self.Scheduler.ReadyTile(previous)
+            active = tile < self.Scheduler.kLinear2Tiles
+            if active:
+                system_fence_acquire()
+                l.barrier()
+                work = Work(
+                    l.full((), 1, l.uint32), expert, block, block * 32, rows, tile
+                )
+                if (
+                    self.kWeightPolicy
+                    and self.Scheduler.ExpertTokens(scheduler, expert) <= 64
+                ):
+                    self.Streamed.RunStage2FusedTicket(
+                        workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                    )
+                else:
+                    self.RunStage2FusedTicket(
+                        workspace, shm, w2, scales_w2, w2_bias, work, tid, wid, wtid
+                    )
+                l.barrier()
+                # A helper takes only one pair. The owner stops after the
+                # final pair or the first exhausted claim, whichever it sees.
+                active = owner & (tile + 2 < self.Scheduler.kLinear2Tiles)
+
+    @device_method
     def ComputeStage1Only(
         self,
         workspace,
@@ -1096,6 +1223,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         tid,
         wid,
         wtid,
+        w2=None,
+        scales_w2=None,
+        w2_bias=None,
     ):
         valid = l.full((), True, l.int1)
         while valid:
@@ -1165,6 +1295,20 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                             tid,
                             wid,
                             wtid,
+                        )
+                    if self.kReadyTiles:
+                        self.RunReadyTiles(
+                            workspace,
+                            scheduler,
+                            shm,
+                            w2,
+                            scales_w2,
+                            w2_bias,
+                            sm_id,
+                            tid,
+                            wid,
+                            wtid,
+                            work,
                         )
                     if self.kEarlyStage2:
                         # One CTA in K of each claim shard (sm_id // 8, its
@@ -1459,13 +1603,21 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         block's stage-1 tiles instead of behind the whole stage-1 launch."""
         wid, wtid = tid // 64, tid % 64
         workspace = self.Workspace.Initialize(base, rank)
-        dispatch = self.TokenDispatch.Construct(
-            num_tokens, workspace, shm, input_tokens, input_topk_ids, input_topk_weights
-        )
-        dispatch, dispatch_epoch = self.TokenDispatch.Run(
-            dispatch, sm_id, tid, wid, wtid
-        )
-        self.TokenDispatch.WaitForLocalPlan(dispatch, dispatch_epoch, tid)
+        if self.kReadyTiles:
+            dispatch, dispatch_epoch = None, None
+        else:
+            dispatch = self.TokenDispatch.Construct(
+                num_tokens,
+                workspace,
+                shm,
+                input_tokens,
+                input_topk_ids,
+                input_topk_weights,
+            )
+            dispatch, dispatch_epoch = self.TokenDispatch.Run(
+                dispatch, sm_id, tid, wid, wtid
+            )
+            self.TokenDispatch.WaitForLocalPlan(dispatch, dispatch_epoch, tid)
         scheduler = self.Scheduler.Construct(workspace)
         scheduler = self.Scheduler.FetchRecvSumPerExpert(scheduler, wtid)
         self.ComputeStage1Only(
@@ -1481,19 +1633,23 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             tid,
             wid,
             wtid,
-        )
-        self.ComputeStage2Fused(
-            workspace,
-            scheduler,
-            shm,
             w2,
             scales_w2,
             w2_bias,
-            sm_id,
-            tid,
-            wid,
-            wtid,
         )
+        if not self.kReadyTiles:
+            self.ComputeStage2Fused(
+                workspace,
+                scheduler,
+                shm,
+                w2,
+                scales_w2,
+                w2_bias,
+                sm_id,
+                tid,
+                wid,
+                wtid,
+            )
 
     @device_method
     def RunStage1EarlyKernel(
@@ -1995,6 +2151,7 @@ def MegaMoEStage1(
     input_topk_weights,
     live_rows,
     Kernel: l.constexpr,
+    PushOnly: l.constexpr = False,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
 
@@ -2006,31 +2163,55 @@ def MegaMoEStage1(
     Results remain in the workspace; stage two must follow on the same stream.
     Only the first num_tokens * live // padded rows are dispatched, with
     (live, padded) the int32 pair at live_rows.
+
+    With kReadyTiles, this entry runs twice for dispatch only. First
+    launch kNumSMs blocks to plan and quantize, then kProducerBlocks with
+    PushOnly to send the rows. MegaMoEStage12 runs both projections.
     """
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
     ).to(l.uint32)
+    words: l.constexpr = (
+        Kernel.TokenDispatch.kShmWords if Kernel.kReadyTiles else Kernel.kShmWords
+    )
     storage = l.allocate_shared_memory(
         l.uint32,
-        [(Kernel.kShmWords + 3) // 4, 4],
+        [(words + 3) // 4, 4],
         l.SwizzledSharedLayout(1, 1, 1, [0]),
     )
     shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
-    _stage1(
-        Kernel,
-        w13,
-        scales_w13,
-        _live_rows(num_tokens, live_rows),
-        w13_bias,
-        base,
-        rank,
-        input_tokens,
-        input_topk_ids,
-        input_topk_weights,
-        shm,
-        l.program_id(0).to(l.uint32),
-        tid,
-    )
+    if Kernel.kReadyTiles:
+        dispatch = Kernel.TokenDispatch.Construct(
+            _live_rows(num_tokens, live_rows),
+            Kernel.Workspace.Initialize(base, rank),
+            shm,
+            input_tokens,
+            input_topk_ids,
+            input_topk_weights,
+        )
+        block = l.program_id(0).to(l.uint32)
+        if PushOnly:
+            Kernel.TokenDispatch.PushAfterPlan(
+                dispatch, block, tid, tid // 64, tid % 64
+            )
+        else:
+            Kernel.TokenDispatch.Run(dispatch, block, tid, tid // 64, tid % 64, True)
+    else:
+        _stage1(
+            Kernel,
+            w13,
+            scales_w13,
+            _live_rows(num_tokens, live_rows),
+            w13_bias,
+            base,
+            rank,
+            input_tokens,
+            input_topk_ids,
+            input_topk_weights,
+            shm,
+            l.program_id(0).to(l.uint32),
+            tid,
+        )
     storage._keep_alive()
 
 
@@ -2057,7 +2238,8 @@ def MegaMoEStage12(
     their returns to the source ranks run beside the last stage-1 tiles.
 
     Arguments are MegaMoEStage1's with MegaMoEStage2's weights; launch
-    Kernel.kNumSMs CTAs on every rank, then MegaMoECombine as after stage two.
+    Kernel.kStage12GridBlocks CTAs per rank, then MegaMoECombine.
+    With kReadyTiles, dispatch must already have run on the same stream.
     """
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])

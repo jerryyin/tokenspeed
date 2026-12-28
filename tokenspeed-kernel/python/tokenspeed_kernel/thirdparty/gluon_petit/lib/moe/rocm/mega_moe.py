@@ -970,6 +970,14 @@ PETIT_SHARE_INPUT_REGIONS = RegionTable(
 )
 kShareInputForced = PETIT_SHARE_INPUT_REGIONS.forced()
 
+PETIT_READY_TILES_REGIONS = RegionTable(
+    name="petit_ready_tiles",
+    switch="TOKENSPEED_PETIT_READY_TILES",
+    rows=(),
+    forced_impl="ready_tiles",
+)
+kReadyTilesForced = PETIT_READY_TILES_REGIONS.forced()
+
 
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
@@ -999,6 +1007,7 @@ class MegaMoESolutionAdapter:
         prompt_stage1_m128=False,
         early_stage2=(),
         share_input=False,
+        ready_tiles=False,
     ):
         # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
         # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
@@ -1041,6 +1050,16 @@ class MegaMoESolutionAdapter:
         if share_input:
             assert self.SupportsSharedInput()
             stage1_kw["kShareInput"] = True
+        if ready_tiles:
+            assert w8 and not (
+                share_input or early_stage2 or prompt_stage1_m128 or decode_combine
+            )
+            stage1_kw.update(
+                kReadyTiles=True,
+                kFuseStage2=True,
+                kShareW2=True,
+                kPromptStage2=prompt_stage2,
+            )
         if fuse_stage2:
             # The stage-1 kernel runs stage two too (MegaMoEStage12); the
             # stage-2 kernel returned is not launched.
@@ -1073,7 +1092,7 @@ class MegaMoESolutionAdapter:
             stage2_kw["kStage2Claimed"] = True
         if route_i8_capable:
             stage2_kw["kRouteI8Capable"] = True
-            if fuse_stage2 or early_stage2:
+            if fuse_stage2 or early_stage2 or ready_tiles:
                 # The stage-1 launch runs (some of) the stage two
                 # (MegaMoEStage12, MegaMoEStage1Early).
                 stage1_kw["kRouteI8Capable"] = True
@@ -1128,7 +1147,7 @@ class MegaMoESolutionAdapter:
             shape=(C.kNumExperts, C.kTopK, C.kHiddenSize, C.kInterDim),
         )
 
-    def SupportsSharedInput(self):
+    def IsReplicatedFlash(self):
         C = self.Config
         return (
             C.kNumRanks,
@@ -1139,11 +1158,36 @@ class MegaMoESolutionAdapter:
             C.kMaxTokensPerRank,
         ) == (8, DSV41_FLASH_REPLICATED_SLOTS, 6, 5120, 2560, 32768)
 
+    def SupportsSharedInput(self):
+        return self.IsReplicatedFlash()
+
     def ShareInput(self):
         if not self.SupportsSharedInput():
             return False
         key = self.RegionKey(self.Config.kMaxTokensPerRank)
         return PETIT_SHARE_INPUT_REGIONS.resolve(key, kShareInputForced) != MAIN
+
+    def ReadyTiles(self, num_tokens):
+        if not kReadyTilesForced and not PETIT_READY_TILES_REGIONS.rows:
+            return False
+        # Only the replicated M64W8 path can use the paired W2 schedule.
+        if not (self.IsReplicatedFlash() and self.Stage1Tile(num_tokens)[1]):
+            return False
+        if (
+            PETIT_READY_TILES_REGIONS.resolve(
+                self.RegionKey(num_tokens), kReadyTilesForced
+            )
+            == MAIN
+        ):
+            return False
+        if (
+            self.ShareInput()
+            or self.PromptStage1M128(num_tokens)
+            or self.PromptEarlyStage2(num_tokens)
+            or self.DecodeCombine(num_tokens)
+        ):
+            return False
+        return not self.FusedStage2(num_tokens) or self.ShareW2(num_tokens)
 
     def DecodeModes(self, num_tokens):
         """Whether a call of ``num_tokens`` rows a rank runs Petit's decode
@@ -1422,8 +1466,9 @@ class MegaMoESolutionAdapter:
         return compute if compute < C.kInterDim else 0
 
     def Invoke(self, params, compile_only):
-        """Launch the three kernels (two with the decode modes' fused stage
-        two), or with ``compile_only`` only compile them.
+        """Launch or compile the selected dispatch, projections and combine.
+
+        Ready tiles use four launches, ordinary decode two and prompt three.
 
         ``compile_only`` builds exactly the specializations a launch with the
         same params would (tile, producer geometry, rank, Triton's integer
@@ -1509,6 +1554,9 @@ class MegaMoESolutionAdapter:
             if external_input_count != 3:
                 return kFusedMoEErrorInvalidArgument
             stage2_kw["input_bf16"] = True
+        ready_tiles = self.ReadyTiles(p.num_tokens)
+        if ready_tiles:
+            stage2_kw["ready_tiles"] = True
         stage1, stage2, combine = self.Kernels(
             external_input_count == 3,
             *self.Stage1Tile(p.num_tokens),
@@ -1559,8 +1607,31 @@ class MegaMoESolutionAdapter:
                     **Grid((C.kNumSMs,)),
                 )
                 return 0
-            if fuse_stage2:
-                Launch(MegaMoEStage12, (C.kNumSMs,))(
+            if ready_tiles:
+                # No compute CTA may occupy a producer's place. Plan and
+                # quantize first, then push in a grid with no local waits
+                # on unscheduled peers. Only then admit the fused workers.
+                for push, blocks in ((False, C.kNumSMs), (True, C.kProducerBlocks)):
+                    Launch(MegaMoEStage1, (blocks,))(
+                        p.w13,
+                        p.scales_w13,
+                        p.num_tokens,
+                        p.w13_bias,
+                        p.workspace,
+                        p.rank,
+                        p.input_tokens,
+                        p.input_topk_ids,
+                        p.input_topk_weights,
+                        live_rows,
+                        stage1,
+                        PushOnly=push,
+                        num_warps=stage1.kNumWarps,
+                        enable_fp_fusion=False,
+                        llvm_fn_attrs=raw_lds_attrs(stage1.TokenDispatch),
+                        **Grid((blocks,)),
+                    )
+            if fuse_stage2 or ready_tiles:
+                Launch(MegaMoEStage12, (stage1.kStage12GridBlocks,))(
                     p.w13,
                     p.scales_w13,
                     p.num_tokens,
@@ -1580,7 +1651,7 @@ class MegaMoESolutionAdapter:
                     # Stage one's code and stage two's tickets share the
                     # launch's LDS: reserve the larger of the two storages.
                     llvm_fn_attrs=raw_lds_attrs(stage1, stage2),
-                    **Grid((C.kNumSMs,)),
+                    **Grid((stage1.kStage12GridBlocks,)),
                 )
             elif early_stage2:
                 # The early stage two: stage-two tickets inside the stage-1
@@ -1623,7 +1694,7 @@ class MegaMoESolutionAdapter:
                     llvm_fn_attrs=raw_lds_attrs(stage1),
                     **Grid((C.kNumSMs,)),
                 )
-            if not fuse_stage2:
+            if not (fuse_stage2 or ready_tiles):
                 # With the early stage two, this launch claims the tickets
                 # the stage-1 launch left (stage2.kStage2Claimed).
                 Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
@@ -1692,12 +1763,17 @@ def MegaMoEStage1Tile(solution_id, num_tokens):
 
 def MegaMoEStage2Tile(solution_id, num_tokens):
     """Name the stage-2 tile one rank launches for ``num_tokens`` rows:
-    ``fused`` (stage two inside the stage-1 launch, a decode mode) or
-    ``m32``."""
+    ``fused`` (both projections in one launch) or ``m32``."""
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
-    return "fused" if adapter.FusedStage2(int(num_tokens)) else "m32"
+    rows = int(num_tokens)
+    return "fused" if adapter.FusedStage2(rows) or adapter.ReadyTiles(rows) else "m32"
+
+
+def MegaMoEReadyTiles(solution_id, num_tokens):
+    """Whether this rank runs both projections from completed M64 blocks."""
+    return _MegaMoESolution(int(solution_id)).ReadyTiles(int(num_tokens))
 
 
 def MegaMoEShareInput(solution_id):
@@ -1820,7 +1896,7 @@ def MegaMoEStage2ShareW2(solution_id, num_tokens):
     adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
-    return adapter.ShareW2(int(num_tokens))
+    return adapter.ShareW2(int(num_tokens)) or adapter.ReadyTiles(int(num_tokens))
 
 
 def MegaMoEWeightPolicy(solution_id, num_tokens):

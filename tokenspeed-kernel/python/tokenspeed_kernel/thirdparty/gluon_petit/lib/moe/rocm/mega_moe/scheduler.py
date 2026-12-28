@@ -18,6 +18,7 @@ from lib.gemm.rocm.intrinsics import (
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.tal.device import DeviceTemplate, device_method
+from lib.tal.host_device import host_device
 from lib.tal.tensor_ops import first, group_gather, load_words, wave_inclusive_sum
 from tokenspeed_kernel._triton import gl as l
 
@@ -77,6 +78,29 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         # the count is bounded by the pool the capacity sizes, not a bit field:
         # every token of every rank may route to one expert.
         self.kExpertLaneMask = (1 << min(64, self.kNumExpertsPerRank)) - 1
+
+    # One atomic word advertises a ready 64-row W13 block to helpers.
+    # Live rows are nonzero, so even block zero of expert zero is distinct
+    # from the cleared word. The owner retains its own copy until drained.
+    @host_device
+    def ReadyBlock(self, expert, pool_block, rows):
+        return pool_block | (expert << 16) | (rows << 22)
+
+    @host_device
+    def ReadyPoolBlock(self, word):
+        return word & 65535
+
+    @host_device
+    def ReadyExpert(self, word):
+        return (word >> 16) & 63
+
+    @host_device
+    def ReadyRows(self, word):
+        return word >> 22
+
+    @host_device
+    def ReadyTile(self, previous):
+        return (previous - self.kLinear1Tiles) * 2
 
     @device_method
     def Construct(self, workspace):
