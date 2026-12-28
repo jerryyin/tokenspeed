@@ -95,7 +95,7 @@ Lanes keep 32-bit offsets inside the row. The receive counters, arrival masks,
 token metadata and route weights take one resource per destination slot, the
 control records one at the heap base, and the private area one at its base.
 Every resource's destination is wave-uniform: the dispatch copies one row per
-wave (or per CTA), its producers serve one destination each, and the stage-two
+wave, its producers serve one destination each, and the stage-two
 write-back reads each row's source rank with `readfirstlane`. Only the
 dispatch's receive-count publication, whose lanes hold experts of up to several
 destination ranks, is split: it stores once per destination rank among a wave's
@@ -113,6 +113,23 @@ at 32,768 tokens per rank, 5.4 GB per GPU at EP4 and 8.6 GB at EP8. Each
 expert's receive count is a 32-bit word beside its first pool block, bounded
 by the receive pool the capacity sizes: every token of every rank may route to
 one expert.
+
+## Dispatch
+
+Each producer block copies its (source, destination, expert) lists of payload
+rows one row a wave. With 56 producers, and in the calls
+`kSplitHotExpertsRegions` selects at other producer counts, an expert's list
+of 64 rows or more is cut into even slices, one per producer of its
+destination; otherwise each list goes whole to one producer. A wave loads a whole row (three 16-byte pieces a lane for
+DeepSeek V4.1 Flash, and the route weight) one row ahead of the previous row's
+stores, and its route index two rows ahead, and stores without exec-masked
+branches (`store_words_in_range`), so the one wait a row that retires its
+stores to the peer comes after the next row's loads are in flight. The owner
+block loads four routes' experts a thread before counting or listing them,
+and every source rank's count of its experts at once for the plan. The same
+bytes reach the same pool rows with the same scopes; a route's ordinal within
+its (source, expert) span depends on the waves' timing, which no output
+depends on.
 
 ## Route outputs
 

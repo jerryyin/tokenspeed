@@ -168,6 +168,43 @@ def store_words(
 
 
 @g.jit
+def store_words_in_range(
+    resource, voffset, values, width: l.constexpr, aux: l.constexpr, mask
+):
+    """store_words without a branch: a lane outside ``mask`` stores at offset
+    0xFFFFFFFF, past the resource's range, which the buffer store drops (as
+    load_words reads there). No exec-masked block, so the compiler's wait
+    counts stay exact across it. Needs a resource of fewer than 0xFFFFFFFF
+    bytes, which every MegaMoE workspace area is (MegaMoEWorkspaceTooLarge
+    refuses an area of 2^32 bytes or more)."""
+    offset = l.where(mask, (l.full((), 0, l.uint32) + voffset).to(l.uint32), 0xFFFFFFFF)
+    if width == 4:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.v4i32",
+            "void",
+            ("v4i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
+    elif width == 2:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.v2i32",
+            "void",
+            ("v2i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
+    else:
+        _native_call(
+            "llvm.amdgcn.raw.buffer.store.i32",
+            "void",
+            ("i32", "v4i32", "i32", "i32", "#i32"),
+            (values, _resource_content(resource), offset, 0, aux),
+            False,
+        )
+
+
+@g.jit
 def atomic_add(resource, voffset, soffset, value, aux: l.constexpr, mask):
     return _native_call(
         "when:llvm.amdgcn.raw.buffer.atomic.add.i32",
