@@ -166,6 +166,7 @@ def MegaMoe(
     input_topk_weights=None,
     *,
     compile_only,
+    logical_inter_dim,
 ):
     """Launch MegaMoE; return reduced rows or, without reduction, the routes.
 
@@ -173,6 +174,9 @@ def MegaMoe(
     routes, each scaled by its expert weight. With ``compile_only`` the same
     checks run and the kernels this launch needs are compiled, but nothing is
     launched (no collective) and ``out`` is left unwritten.
+    ``logical_inter_dim`` (0: the weights' width) is the model's intermediate
+    width when the weights are zero-padded past it; calls that
+    TOKENSPEED_PETIT_LOGICAL_INTER covers compute only that width.
     """
     info = LookupSolution(heap, solution_id)
     device = heap.device_index
@@ -194,6 +198,10 @@ def MegaMoe(
     )
     inter_dim = w2.shape[2] * 2
     _check(inter_dim % 512 == 0, "intermediate dimension must be 512-aligned")
+    _check(
+        0 <= logical_inter_dim <= inter_dim,
+        "logical intermediate dimension must be at most the weights' width",
+    )
     _check(
         w2.shape[1] == info.compute_hidden_size
         and w13.shape[1:] == (2 * inter_dim, info.compute_hidden_size // 2),
@@ -280,6 +288,7 @@ def MegaMoe(
             heap.local_tensor().view(torch.uint8),
             heap.rank,
             reduce_routes,
+            int(logical_inter_dim),
             torch.cuda.current_stream(device),
         )
         CheckKernelStatus(MegaMoECompute(params, solution_id, compile_only), "MegaMoE")

@@ -227,3 +227,32 @@ class MegaMoEStage1M64W8Config(DeviceTemplate):
             if Base.kSolution.stage1_buffering == FusedMoEStage1Buffering.kDoubleBuffer
             else OnestageFusedMoEStage1SingleBufferOp
         )(self.Stage1Tiles)
+
+
+class MegaMoEComputeInterConfig(DeviceTemplate):
+    """Stage one and two computing only an expert's first kComputeInterDim
+    intermediate columns (opt-in, decode: TOKENSPEED_PETIT_LOGICAL_INTER).
+
+    A model whose logical intermediate width is below the registered
+    kInterDim (DeepSeek V4.1 Flash: 2,304 of 2,560) has its weights padded
+    with zero rows of W13 and zero columns of W2 (both scales zero too), so
+    the padded stage-1 tiles produce zero activations and the padded
+    stage-2 K steps add exact zeros. This config keeps every layout of the
+    base (weight, scale and pool strides at kInterDim, so prefill's kernels
+    share the weights) and bounds only the work: kComputeInterDim //
+    kStage1GroupN stage-1 tiles a block (9 instead of 10) and as many
+    256-column K steps in stage two (each block's arrival mask waits for
+    those tiles only). The tiles and K steps it keeps run exactly the base's
+    code in the base's order, so every output equals the base path's bit
+    for bit; the padded weight bytes are no longer streamed.
+    """
+
+    def __init__(self, Base, kComputeInterDim):
+        self.__dict__.update(Base.__dict__)
+        self._key = (Base.cache_key, kComputeInterDim)
+        assert kComputeInterDim % Base.kGroupDim == 0
+        assert kComputeInterDim % Base.kStage1GroupN == 0
+        assert 2 * Base.kGroupDim <= kComputeInterDim < Base.kInterDim
+        self.kComputeInterDim = kComputeInterDim
+        # Stage-1 and stage-2 tile fields are the base's objects, not rebuilt.
+        assert self.W13 is Base.W13 and self.Stage2Tiles is Base.Stage2Tiles

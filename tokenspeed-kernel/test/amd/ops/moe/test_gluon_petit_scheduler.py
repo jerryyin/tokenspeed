@@ -73,7 +73,7 @@ def test_stage2_schedule_covers_each_tile_once(profile, world_size, empty):
     config = _megamoe_config(profile, world_size, 1024)
     solution = _MegaMoESolution(config._solution_id_for_tokens(224))
     _, stage2, _ = solution.Kernels(
-        True, *solution.Stage1Tile(224), True, False, False, False
+        True, *solution.Stage1Tile(224), True, False, False, False, 0
     )
     scheduler = stage2.Scheduler
     block_size = scheduler.kSortedTokenBlock
@@ -151,7 +151,7 @@ def test_stage2_wide_schedule_covers_each_tile_pair_once(profile, world_size, em
     # m64/w8 stage-1 tile) takes one block by two adjacent W2 tiles a ticket.
     config = _megamoe_config(profile, world_size, 1024)
     solution = _MegaMoESolution(config._solution_id_for_tokens(1024))
-    stage1, _, _ = solution.Kernels(True, True, True, True, True, False, False)
+    stage1, _, _ = solution.Kernels(True, True, True, True, True, False, False, 0)
     assert stage1.kStage2Wide
     scheduler = stage1.Scheduler
     block_size = scheduler.kSortedTokenBlock

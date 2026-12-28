@@ -108,15 +108,16 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 Triton's compile hooks serialize each launch specialization as JSON. Each
 kernel takes the solution ID and a digest of the vendored device helpers as
 named compile-time arguments. Both projection stages take the external input
-flag. Only Stage 1 takes the tile flags, the hot-expert split flag
-(`TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS`) and the pipelined dispatch flag
-(`TOKENSPEED_PETIT_PIPELINED_DISPATCH`), and only Combine takes the route
-reduction flag. The launcher and Gluon compiler use the same builders to
-construct the device helpers from these values. Changing the Stage 1 tile
-leaves Stage 2 and Combine specializations unchanged for the same solution.
-The fused launch `MegaMoEStage12` (`TOKENSPEED_PETIT_FUSED_STAGE2`) takes
-Stage 1's arguments and builds Stage 1's device helpers with stage two fused
-in.
+flag and the intermediate columns they compute
+(`TOKENSPEED_PETIT_LOGICAL_INTER`, 0 for all of them). Only Stage 1 takes the
+tile flags, the hot-expert split flag (`TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS`)
+and the pipelined dispatch flag (`TOKENSPEED_PETIT_PIPELINED_DISPATCH`), and
+only Combine takes the route reduction flag. The launcher and Gluon compiler
+use the same builders to construct the device helpers from these values.
+Changing the Stage 1 tile leaves Stage 2 and Combine specializations unchanged
+for the same solution. The fused launch `MegaMoEStage12`
+(`TOKENSPEED_PETIT_FUSED_STAGE2`) takes Stage 1's arguments and builds Stage
+1's device helpers with stage two fused in.
 
 ## Tensor execution
 

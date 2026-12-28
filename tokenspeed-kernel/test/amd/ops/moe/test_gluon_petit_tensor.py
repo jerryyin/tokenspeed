@@ -264,7 +264,7 @@ def test_partial_scale_load_preserves_lds(num_tokens):
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
     stage1, _, _ = mega._MegaMoESolution(
         config._solution_id_for_tokens(num_tokens)
-    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True, False, False, False)
+    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True, False, False, False, 0)
     policy = stage1.Input
     source = torch.arange(
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
@@ -373,6 +373,7 @@ def test_petit_compile_monitor(mode):
             workspace=buf,
             rank=0,
             reduce_routes=reduce,
+            logical_inter_dim=0,
         )
         assert adapter.Invoke(params, compile_only=True) == 0
         return compile_monitor.compile_stats().startup_compiles
@@ -415,7 +416,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
     solution_id = config._solution_id_for_tokens(1)
     adapter = mega_moe._MegaMoESolution(solution_id)
     stage1, _, combine = adapter.Kernels(
-        True, False, False, reduce_routes, False, False, False
+        True, False, False, reduce_routes, False, False, False, 0
     )
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
@@ -443,6 +444,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             W8=False,
             SPLIT_HOT_EXPERTS=False,
             PIPELINED_DISPATCH=False,
+            COMPUTE_INTER=0,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
