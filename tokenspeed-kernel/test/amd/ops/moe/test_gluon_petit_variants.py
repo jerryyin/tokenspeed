@@ -29,7 +29,7 @@ from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
 # Every decode mode forced off (the launch module's kDecodeModesForced): the
 # old kernels. A test that forces one mode keeps the others off.
-_DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0}
+_DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0, "logical_inter": 0}
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +39,7 @@ def _decode_modes_off(monkeypatch):
     monkeypatch.setattr(_launch_module(), "kDecodeModesForced", dict(_DECODE_MODES_OFF))
 
 
-def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
+def _config(world_size: int, num_experts: int, top_k: int, capacity: int, **kwargs):
     # DSv4.1 Flash (384 experts, top 6) and its DSpark draft (128, top 3).
     return pk.MegaMoeConfig(
         world_size=world_size,
@@ -52,6 +52,7 @@ def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
         inter_dim=2560,
         has_bias=False,
         max_tokens_per_rank=capacity,
+        **kwargs,
     )
 
 
@@ -194,7 +195,141 @@ def test_fused_stage2_keeps_the_stage2_launch_for_biased_eight_wave_tiles(
         adapter.Kernels(True, True, True, True, fuse_stage2=True)
 
 
-@pytest.mark.parametrize("mode", ["fused_stage2", "split_hot_experts"])
+def test_logical_inter_names_its_variants(monkeypatch) -> None:
+    # kDecodeModesForced["logical_inter"] = N: calls of 1..N rows a rank of a
+    # model whose weights are padded past its logical width (DSv4.1: 2,304 of
+    # 2,560) launch stage-1 and stage-2 kernels computing only the logical
+    # columns, variants of their own that startup must compile ("/li", as do
+    # the calls kLogicalInterRegions selects); the empty call (in 16 rows'
+    # Triton class) computes every column. A config without a narrower
+    # logical width keeps its keys.
+    module = _launch_module()
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "logical_inter": 4096}
+    )
+    config = _config(8, 384, 6, 4096, logical_inter_dim=2304)
+    padded = _config(8, 384, 6, 4096)
+    for n in (0, 1, 16, 466, 582, 1024, 1025, 4096):
+        key = padded.variant_key(n, reduce_routes=True)
+        suffix = "/li" if n else ""
+        assert config.variant_key(n, reduce_routes=True) == (
+            key[0],
+            key[1] + suffix,
+            *key[2:],
+        )
+    counts = config.variant_token_counts(reduce_routes=True)
+    assert set(padded.variant_token_counts(reduce_routes=True)) <= set(counts)
+    assert 16 in counts
+    keys = {config.variant_key(n, reduce_routes=True) for n in counts}
+    assert {
+        config.variant_key(n, reduce_routes=True) for n in range(0, 4097, 13)
+    } <= keys
+    # The logical width rounds up to the 256-column K step; one at the padded
+    # width, or past it, computes every column or is refused.
+    solution = config._solution_id_for_tokens(466)
+    for logical, expected in ((2304, 2304), (2200, 2304), (2305, 0), (2560, 0)):
+        assert module.MegaMoEComputeInterDim(solution, 466, logical) == expected
+    assert module.MegaMoEComputeInterDim(solution, 0, 2304) == 0
+    assert module.MegaMoEComputeInterDim(solution, 4096, 2304) == 2304
+    with pytest.raises(ValueError):
+        _config(8, 384, 6, 4096, logical_inter_dim=2561)
+    # kDecodeModesForced["logical_inter"] bounds the calls (0: every column).
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "logical_inter": 1024}
+    )
+    assert module.MegaMoEComputeInterDim(solution, 1024, 2304) == 2304
+    assert module.MegaMoEComputeInterDim(solution, 1025, 2304) == 0
+    monkeypatch.setattr(module, "kDecodeModesForced", dict(_DECODE_MODES_OFF))
+    assert module.MegaMoEComputeInterDim(solution, 466, 2304) == 0
+
+
+def test_compute_inter_dim_needs_two_k_steps(monkeypatch) -> None:
+    # MegaMoEComputeInterConfig computes at least two 256-column K steps: a
+    # narrower logical width computes every column instead, forced on or not.
+    module = _launch_module()
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "logical_inter": 4096}
+    )
+    config = _config(8, 384, 6, 4096)
+    solution = config._solution_id_for_tokens(466)
+    for logical, expected in ((1, 0), (256, 0), (257, 512), (512, 512), (2304, 2304)):
+        assert module.MegaMoEComputeInterDim(solution, 466, logical) == expected
+
+
+def test_logical_inter_is_a_no_op_for_unpadded_models(monkeypatch) -> None:
+    # gpt-oss-120b (2,880 rounds to its 3,072), DeepSeek V4, Kimi K3 and
+    # Muse Spark (weights at their logical width) compute every column, also
+    # with the logical width forced on.
+    from tokenspeed_kernel.ops.moe import gluon
+
+    module = _launch_module()
+    monkeypatch.setattr(
+        module, "kDecodeModesForced", {**_DECODE_MODES_OFF, "logical_inter": 4096}
+    )
+    for profile in (
+        gluon._GPT_OSS_120B_PROFILE,
+        gluon._DSV4_PROFILE,
+        gluon._KIMI_K3_PROFILE,
+        gluon._MUSE_SPARK_PROFILE,
+    ):
+        config = gluon._megamoe_config(profile, 8, 4096)
+        assert config.logical_inter_dim == profile.logical_intermediate
+        for n in (1, 466, 1024, 4096):
+            solution = config._solution_id_for_tokens(n)
+            assert (
+                module.MegaMoEComputeInterDim(solution, n, config.logical_inter_dim)
+                == 0
+            ), (profile.name, n)
+            assert "/li" not in config.variant_key(n, reduce_routes=True)[1]
+
+
+def test_logical_inter_kernels_compute_the_logical_columns() -> None:
+    module = _launch_module()
+    for ranks, experts, top_k in ((8, 384, 6), (4, 384, 6), (8, 128, 3)):
+        config = _config(ranks, experts, top_k, 32768, logical_inter_dim=2304)
+        for tokens in (466, 1164):
+            adapter = module._MegaMoESolution(config._solution_id_for_tokens(tokens))
+            for m64, w8 in ((False, False), (True, False), (True, True)):
+                for fused in (False, True):
+                    b1, b2, bc = adapter.Kernels(True, m64, w8, True, fuse_stage2=fused)
+                    l1, l2, lc = adapter.Kernels(
+                        True, m64, w8, True, fuse_stage2=fused, compute_inter=2304
+                    )
+                    assert l1.cache_key != b1.cache_key
+                    assert l2.cache_key != b2.cache_key
+                    assert lc.cache_key == bc.cache_key
+                    for base, narrow in ((b1, l1), (b2, l2)):
+                        # 9 stage-1 tiles a block and 9 stage-2 K steps of
+                        # 256 columns instead of 10, over the same layouts.
+                        assert (base.kStage1TileCount, narrow.kStage1TileCount) == (
+                            10,
+                            9,
+                        )
+                        assert (base.kK256Tiles, narrow.kK256Tiles) == (10, 9)
+                        assert narrow.Scheduler.kLinear1Tiles == 9
+                        assert base.Scheduler.kLinear1Tiles == 10
+                        assert narrow.kInterDim == base.kInterDim == 2560
+                        assert narrow.Config.kComputeInterDim == 2304
+                        assert not hasattr(base.Config, "kComputeInterDim")
+                        assert (
+                            narrow.Scheduler.kLinear2Tiles
+                            == base.Scheduler.kLinear2Tiles
+                        )
+                        assert narrow.kShmWords == base.kShmWords
+                        assert (
+                            narrow.Stage2Tiles.cache_key == base.Stage2Tiles.cache_key
+                        )
+                        assert (
+                            narrow.Workspace.kL2ScaleCols == base.Workspace.kL2ScaleCols
+                        )
+                    # Stage two waits for the tiles stage one computes.
+                    assert l2.kStage1TileCount == l1.kStage1TileCount
+                    for flag in ("kFuseStage2", "kStage2Wide"):
+                        assert getattr(l1, flag) == getattr(b1, flag)
+                        assert getattr(l2, flag) == getattr(b2, flag)
+
+
+@pytest.mark.parametrize("mode", ["fused_stage2", "split_hot_experts", "logical_inter"])
 def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
     # Each region row turns its mode on exactly at its first and last rows a
     # rank for its geometry, where the variant key changes class too (so
@@ -215,7 +350,15 @@ def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
             lambda adapter, n: adapter.SplitHotExperts(n),
             "/sh",
         ),
+        # A logical width of 2,304 columns, narrower than every registered
+        # padded width: only the region data decide.
+        "logical_inter": (
+            module.kLogicalInterRegions,
+            lambda adapter, n: adapter.ComputeInterDim(n, 2304) != 0,
+            "/li",
+        ),
     }[mode]
+    kwargs = {"logical_inter_dim": 2304} if mode == "logical_inter" else {}
     assert table
     for region in table:
         assert "dsv41-mi355-petit-decode-modes r" in region.evidence
@@ -227,7 +370,9 @@ def test_decode_mode_regions_are_their_measured_rows(monkeypatch, mode) -> None:
             region.hidden_size,
             region.inter_dim,
         )
-        config = _config(region.num_ranks, region.num_experts, region.top_k, 4096)
+        config = _config(
+            region.num_ranks, region.num_experts, region.top_k, 4096, **kwargs
+        )
         for n, expected in (
             (region.first - 1, False),
             (region.first, True),

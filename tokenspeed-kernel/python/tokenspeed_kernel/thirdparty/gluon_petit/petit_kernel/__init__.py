@@ -294,6 +294,10 @@ class MegaMoeConfig:
     has_bias: bool = True
     # Rows one rank may send per call; sizes the symmetric heap.
     max_tokens_per_rank: int = field(kw_only=True)
+    # The model's intermediate width when the weights are zero-padded to
+    # inter_dim (0: inter_dim). Calls with rows compute only it, rounded up to
+    # 256 columns.
+    logical_inter_dim: int = field(default=0, kw_only=True)
     _solution_id: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -381,6 +385,8 @@ class MegaMoeConfig:
         )
         if not supported:
             raise ValueError("unsupported registered MegaMoE configuration")
+        if not 0 <= self.logical_inter_dim <= self.inter_dim:
+            raise ValueError("MegaMoE logical_inter_dim must be in [0, inter_dim]")
         object.__setattr__(
             self,
             "_solution_id",
@@ -443,6 +449,13 @@ class MegaMoeConfig:
         # a stage-1 kernel of its own.
         if ops.mega_moe_split_hot_experts(solution_id, num_tokens):
             tile += "/sh"
+        # Calls with rows of padded weights compute only the logical columns:
+        # stage-1 and stage-2 kernels of their own (the empty call, in the
+        # same Triton class as 16 rows, computes every column).
+        if ops.mega_moe_compute_inter_dim(
+            solution_id, num_tokens, self.logical_inter_dim
+        ):
+            tile += "/li"
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
@@ -693,4 +706,5 @@ class MegaMoeConfig:
             input_topk_ids,
             input_topk_weights,
             compile_only=compile_only,
+            logical_inter_dim=self.logical_inter_dim,
         )
