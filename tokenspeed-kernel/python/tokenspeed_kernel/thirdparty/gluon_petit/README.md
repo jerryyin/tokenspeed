@@ -47,6 +47,20 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Logical intermediate width
+
+A model whose experts are narrower than the registered solution has its
+weights zero-padded to the solution's intermediate width (DeepSeek V4.1 Flash:
+2,304 columns padded to 2,560; `MegaMoeConfig.logical_inter_dim` carries the
+2,304). The calls `kLogicalInterRegions` selects (a decode mode, below)
+compute only the logical width, rounded up to the 256-column K step
+(`MegaMoEComputeInterConfig`): 9 stage-1 tiles a block and 9 stage-2 K steps
+instead of 10. Layouts keep the padded width, so prefill and decode share the
+weights, and outputs are bit-identical (the padding added exact zeros last).
+A width that rounds to the padded width, or to less than two K steps,
+computes every column, as do the calls outside the region (at prefill sizes
+the narrower K loop was measured slower).
+
 ## Decode modes
 
 A decode mode is a kernel choice that is bit-exact against the path it
@@ -60,7 +74,8 @@ fused stage two (stage two's tickets inside the stage-1 launch,
 `MegaMoEStage12`); `kSplitHotExpertsRegions` the dispatch's hot-expert split
 at 192 producers (an expert's list of 64 rows or more from one rank goes from
 all of its destination's producers, an even slice each, as with 56
-producers). Tests force a mode through `kDecodeModesForced` (mode name
+producers); `kLogicalInterRegions` the logical intermediate width. Tests
+force a mode through `kDecodeModesForced` (mode name
 to a row bound, `0` off), which no environment variable sets. Startup's
 warm-up (`MegaMoeConfig.compile_variants`) compiles the kernels the same
 predicates select; `MegaMoeConfig.variant_key` names each mode that splits a
@@ -127,7 +142,8 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 Triton's compile hooks serialize each launch specialization as JSON. Each
 kernel takes the solution ID and a digest of the vendored device helpers as
 named compile-time arguments. Both projection stages take the external input
-flag. Only Stage 1 takes the tile flags and the hot-expert split flag
+flag and the intermediate columns they compute (`COMPUTE_INTER`, 0 for all of
+them). Only Stage 1 takes the tile flags and the hot-expert split flag
 (`SPLIT_HOT_EXPERTS`), and only Combine takes the route reduction flag. The
 launcher and Gluon compiler use the same builders to construct the device
 helpers from these values. Changing the Stage 1 tile
