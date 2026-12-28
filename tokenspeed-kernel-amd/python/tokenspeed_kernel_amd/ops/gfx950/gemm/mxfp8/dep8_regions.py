@@ -497,13 +497,83 @@ _EXT_BUCKETS = (128, 256, 512, 768, 1024)
 # r2-kwin's raw records), so a 32,768-row output (335 MB for wo_b) streams
 # past the caches the next tiles' operands use. Only launches whose output is
 # the result (one K split; FP32 partials are read back by the reduce) and only
-# with UE8M0 scales. Rows the screen times faster get region rows.
+# with UE8M0 scales. Rows the screen times faster get region rows: r3-scr7's
+# band screen (inputs/r3-scr7/areas.json, one GPU, TokenSpeed 5d27de8b; ts-nt
+# against ts-dense, 5 repetitions round-robin) timed the five projections
+# r3-scr6 found lower at 32,768 rows (idx_wq_b overlapped there, no row) at
+# 16,384 / 18,432 / 20,480 / 22,528 / 24,576 / 26,624 / 28,672 / 30,720 /
+# 32,400 / 32,767 / 32,768 rows; each row spans a run of consecutive timed rows
+# whose verdict is lower (bridged only between them), a lone lower row is that
+# one row count, and every other row count keeps cached stores.
 NT_STORE_SWITCH = "TOKENSPEED_DSV41_MXFP8_NT_STORE"
 NT_STORE = "dep8_nt_store"
+_NT_STORE_EVIDENCE = (
+    "dsv41-mi355-dep8-catch-up-vllm r3-scr7 k1-dense-gemm band screen "
+    "(inputs/r3-scr7/areas.json, one GPU, 5 repetitions round-robin, "
+    "TokenSpeed 5d27de8b): TOKENSPEED_DSV41_MXFP8_NT_STORE=1 against =0, "
+    "range_compare.py ratio of medians [bounds], every timed row in the span "
+    "lower"
+)
+# (N, K) -> [(the rows, the verdicts at the timed rows inside them)].
+_NT_STORE_ROWS: tuple[tuple[tuple[int, int], int, int, str], ...] = (
+    ((1792, 5120), 18432, 18432, "wq_a_wkv 18,432 0.970 [0.902, 1.000]"),
+    (
+        (1792, 5120),
+        30720,
+        32400,
+        "wq_a_wkv 30,720 0.925 [0.917, 0.958], 32,400 0.940 [0.915, 0.976]",
+    ),
+    (
+        (32768, 1280),
+        16384,
+        32768,
+        "wq_b 16,384 0.814 [0.800, 0.834], 18,432 0.928 [0.895, 0.952], "
+        "20,480 0.869 [0.861, 0.893], 22,528 0.919 [0.905, 0.955], 24,576 "
+        "0.818 [0.810, 0.842], 26,624 0.890 [0.878, 0.946], 28,672 0.867 "
+        "[0.854, 0.876], 30,720 0.917 [0.906, 0.935], 32,400 0.871 [0.852, "
+        "0.886], 32,767 0.856 [0.848, 0.863], 32,768 0.849 [0.840, 0.852]",
+    ),
+    (
+        (5120, 8192),
+        16384,
+        20480,
+        "wo_b 16,384 0.956 [0.935, 0.980], 18,432 0.972 [0.939, 0.997], "
+        "20,480 0.972 [0.957, 0.994]",
+    ),
+    (
+        (5120, 8192),
+        32767,
+        32768,
+        "wo_b 32,767 0.979 [0.965, 0.997], 32,768 0.986 [0.963, 0.994]",
+    ),
+    ((4608, 5120), 16384, 16384, "shared_gate_up 16,384 0.955 [0.936, 0.981]"),
+    (
+        (4608, 5120),
+        24576,
+        28672,
+        "shared_gate_up 24,576 0.953 [0.930, 0.969], 26,624 0.970 [0.945, "
+        "0.991], 28,672 0.955 [0.937, 0.972]",
+    ),
+    ((4608, 5120), 32400, 32400, "shared_gate_up 32,400 0.976 [0.964, 0.992]"),
+    ((4608, 5120), 32768, 32768, "shared_gate_up 32,768 0.979 [0.970, 1.000]"),
+    ((5120, 2304), 18432, 18432, "shared_down 18,432 0.969 [0.952, 0.999]"),
+    ((5120, 2304), 24576, 24576, "shared_down 24,576 0.937 [0.918, 0.957]"),
+    ((5120, 2304), 32768, 32768, "shared_down 32,768 0.957 [0.935, 0.989]"),
+)
 DEP8_MXFP8_NT_STORE_REGIONS = RegionTable(
     name="mxfp8_dep8_nt_store",
     switch=NT_STORE_SWITCH,
-    rows=(),
+    rows=tuple(
+        RegionRow(
+            NT_STORE,
+            platform="gfx950",
+            model="*",
+            rows=Span(lo, hi),
+            shape=shape,
+            evidence=f"{_NT_STORE_EVIDENCE}: {verdict}",
+        )
+        for shape, lo, hi, verdict in _NT_STORE_ROWS
+    ),
     forced_impl=NT_STORE,
 )
 NT_STORE_FORCED = DEP8_MXFP8_NT_STORE_REGIONS.forced()
