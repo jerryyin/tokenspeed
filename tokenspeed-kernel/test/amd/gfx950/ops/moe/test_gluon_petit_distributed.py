@@ -690,8 +690,9 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
         "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
     }
     # The decode modes' region data name their calls' variants too (the fused
-    # stage two's stage-1 kernel): with every mode forced off the count
-    # classes are the old kernels', and each stays a class of its own.
+    # stage two's and the split's stage-1 kernels): with every mode forced off
+    # the count classes are the old kernels', and each stays a class of its
+    # own.
     launch = _petit_launch_module()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(launch, "kDecodeModesForced", _DECODE_MODES_OFF)
@@ -1238,7 +1239,7 @@ def _petit_launch_module():
 
 # Every decode mode forced off (the launch module's kDecodeModesForced): the
 # old kernels.
-_DECODE_MODES_OFF = {"fused_stage2": 0}
+_DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0}
 
 
 def _decode_variants(capacity: int) -> dict:
@@ -1249,6 +1250,7 @@ def _decode_variants(capacity: int) -> dict:
     on = {
         "default": {},
         "fused_stage2": dict(fused_stage2=c),
+        "split_hot_experts": dict(split_hot_experts=c),
     }
     return {name: {**_DECODE_MODES_OFF, **modes} for name, modes in on.items()}
 
@@ -1267,9 +1269,11 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name, monkeypatch):
     equal its eager call, its padded replay the live rows' eager call with zero
     filler rows, and every variant the default's outputs. Served decode shapes
     (466 and 582 rows a rank, a served decode step's mean live and DP-maximum
-    rows) are drawn from the recorded decode load, with dense random weights
-    (every product nonzero) and with the sparse weights of the exact reference,
-    which every variant must also pass.
+    rows) are drawn from the recorded decode load, whose hot experts take
+    lists of 64 rows or more from one rank (which the split_hot_experts
+    variant cuts over their destination's producers), with dense random
+    weights (every product nonzero) and with the sparse weights of the exact
+    reference, which every variant must also pass.
     """
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -1337,6 +1341,14 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name, monkeypatch):
                     solution = workspace.config._solution_id_for_tokens(count)
                     assert module.MegaMoEStage2Tile(solution, count) == (
                         "fused" if forced["fused_stage2"] else "m32"
+                    )
+                    # The split acts from 64 rows a rank at a producer count
+                    # other than 56 (192 at EP8 below 512 rows a rank).
+                    producers = module._MegaMoESolution(solution).Config
+                    assert module.MegaMoESplitHotExperts(solution, count) == (
+                        bool(forced["split_hot_experts"])
+                        and count >= 64
+                        and producers.kProducerBlocks != 56
                     )
 
                 def call(rows, ids_now, weights_now, do_finalize=True):
