@@ -630,6 +630,7 @@ class MegaMoeConfig:
                     compile_only=True,
                     input_bf16=input_bf16,
                     round_rows=round_rows,
+                    min_round_rows=num_tokens,
                 )
 
     @property
@@ -733,11 +734,13 @@ class MegaMoeConfig:
         inputs: MegaMoeInputViews | None = None,
         input_bf16: bool = False,
         round_rows: int | None = None,
+        min_round_rows: int | None = None,
     ) -> torch.Tensor:
         """Run the reduced MegaMoE. ``round_rows``: the most rows any rank's
         call of this round carries, the same on every rank (None:
         ``num_tokens``, every rank's call this size; -1: unknown), which
         decides whether the round's stage twos return 8-bit rows (P6r-d).
+        ``min_round_rows`` is the smallest current extent, if known.
         ``input_bf16``: ``inputs.tokens`` holds the
         BF16 ``[num_tokens, model_dim]`` rows themselves (no scales), which
         stage 1's producer blocks quantize as ``quantize`` would, so the
@@ -759,6 +762,7 @@ class MegaMoeConfig:
             compile_only=False,
             input_bf16=input_bf16,
             round_rows=round_rows,
+            min_round_rows=min_round_rows,
         )
 
     def run_routes(
@@ -814,6 +818,7 @@ class MegaMoeConfig:
         compile_only: bool,
         input_bf16: bool = False,
         round_rows: int | None = None,
+        min_round_rows: int | None = None,
     ) -> torch.Tensor:
         num_tokens = int(num_tokens)
         if num_tokens < 0 or num_tokens > self.max_tokens_per_rank:
@@ -885,4 +890,9 @@ class MegaMoeConfig:
                 else {}
             ),
             **({} if round_rows is None else {"round_rows": int(round_rows)}),
+            **(
+                {}
+                if min_round_rows is None
+                else {"min_round_rows": int(min_round_rows)}
+            ),
         )

@@ -4154,6 +4154,8 @@ def gluon_petit_mxfp4_megamoe_apply(
     enable_pdl: bool,
     low_latency: bool | None,
     overlap_fn: Callable[[], None] | None,
+    *,
+    min_num_tokens_per_gpu: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the fused Gluon Petit dispatch, experts, return, and combine path.
 
@@ -4165,6 +4167,7 @@ def gluon_petit_mxfp4_megamoe_apply(
         topk_weights: Precomputed route weights for every local token.
         topk_ids: Precomputed global expert ids for every local token.
         num_tokens_global: Unused global token-count hint.
+        min_num_tokens_per_gpu: Fewest rows in this round, if known.
         max_num_tokens_per_gpu: The most rows any rank's call of this round
             carries (the per-rank counts every rank holds for the dispatch,
             the same on every rank): whether the round's stage twos return
@@ -4275,6 +4278,7 @@ def gluon_petit_mxfp4_megamoe_apply(
         out=output,
         inputs=inputs,
         round_rows=round_rows,
+        min_round_rows=min_num_tokens_per_gpu,
         **({"input_bf16": True} if input_bf16 else {}),
     )
 

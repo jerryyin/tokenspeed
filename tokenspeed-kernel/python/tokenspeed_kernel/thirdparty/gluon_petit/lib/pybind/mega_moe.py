@@ -169,6 +169,7 @@ def MegaMoe(
     input_bf16=False,
     logical_inter_dim=0,
     round_rows=None,
+    min_round_rows=None,
 ):
     """Launch MegaMoE; return reduced rows or, without reduction, the routes.
 
@@ -309,6 +310,7 @@ def MegaMoe(
             bool(input_bf16),
             int(logical_inter_dim),
             None if round_rows is None else int(round_rows),
+            None if min_round_rows is None else int(min_round_rows),
         )
         CheckKernelStatus(MegaMoECompute(params, solution_id, compile_only), "MegaMoE")
     return out

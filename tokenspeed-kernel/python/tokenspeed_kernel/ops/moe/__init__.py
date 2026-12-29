@@ -3279,6 +3279,7 @@ def moe_apply(
     out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     *,
     routing_staged: bool,
+    min_num_tokens_per_gpu: int | None = None,
 ):
     """Apply a planned MoE kernel.
 
@@ -3298,6 +3299,7 @@ def moe_apply(
             Required when plan support_routing is false.
         num_tokens_global: Optional global token count for distributed MoE.
         max_num_tokens_per_gpu: Optional per-GPU token capacity hint.
+        min_num_tokens_per_gpu: Current minimum over Petit peers, if known.
         do_finalize: Whether the kernel must produce the finalized output.
         low_latency: Only forwarded to all-to-all EP plans, and only meaningful
             when the plan mode is "auto": True selects the latency-optimized
@@ -3378,6 +3380,10 @@ def moe_apply(
         if _uses_all_to_all_ep(plan.get("a2a_backend"))
         else {}
     )
+    if min_num_tokens_per_gpu is not None:
+        if plan.get("a2a_backend") != "gluon_petit":
+            raise ValueError("Only Gluon Petit accepts a per-GPU token minimum")
+        a2a_kwargs["min_num_tokens_per_gpu"] = min_num_tokens_per_gpu
     if plan.get("decode_low_latency_rows") is not None:
         a2a_kwargs["low_latency"] = low_latency
     shared_tensors = (shared_input, shared_weight, shared_out)

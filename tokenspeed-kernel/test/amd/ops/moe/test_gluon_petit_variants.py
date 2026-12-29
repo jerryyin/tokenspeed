@@ -1863,7 +1863,9 @@ def test_petit_prompt_route_i8_variants_are_compiled(
             assert fewest == 4096
 
 
-def _invoke_launches(module, monkeypatch, config, num_tokens, round_rows, rank):
+def _invoke_launches(
+    module, monkeypatch, config, num_tokens, round_rows, rank, *, min_round_rows=None
+):
     # The launches one rank's Invoke makes for a call of num_tokens rows in a
     # round whose busiest rank carries round_rows rows: (name, grid, the
     # arguments but the kernel, the keywords, the kernel's cache key).
@@ -1891,6 +1893,7 @@ def _invoke_launches(module, monkeypatch, config, num_tokens, round_rows, rank):
         rank=rank,
         reduce_routes=True,
         logical_inter_dim=2304,
+        min_round_rows=min_round_rows,
         round_rows=round_rows,
     )
     assert adapter.Invoke(params, compile_only=False) == 0
@@ -3579,6 +3582,53 @@ def test_fused_prompt_mixed_return_capability(monkeypatch):
         assert writer.kRouteI8Capable
         assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
         assert launches[-1][-1].Reducer.kRouteI8 is (n >= 4096)
+
+
+def test_fused_prompt_common_experiment(monkeypatch):
+    module = _launch_module()
+    assert module.kCommonPrompt is False
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+
+    def launch(n, minimum, maximum, rank, *, forced, common):
+        monkeypatch.setattr(module, "kFusedPromptForced", forced)
+        monkeypatch.setattr(module, "kCommonPrompt", common)
+        calls = _invoke_launches(
+            module, monkeypatch, config, n, maximum, rank, min_round_rows=minimum
+        )
+        first = calls[0][-1]
+        writer = first if first.kFuseStage2 else calls[1][-1]
+        assert writer.kRouteI8Capable
+        assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
+        assert calls[-1][-1].Reducer.kRouteI8 is (n >= 4096)
+        return isinstance(first, module.FusedPrompt), [item[:-1] for item in calls]
+
+    for counts in (
+        (0, 1, 456, 4095, 4096, 26933, 26934, 32768),
+        (26933,) + (32768,) * 7,
+        (26934,) + (32768,) * 7,
+        (32768,) * 8,
+    ):
+        for rank, n in enumerate(counts):
+            args = n, min(counts), max(counts), rank
+            off = launch(*args, forced=False, common=False)
+            local = launch(*args, forced=None, common=False)
+            assert not off[0] and local[0] is (n >= 26934)
+            assert launch(*args, forced=False, common=True) == off
+            assert launch(*args, forced=None, common=True) == (
+                local if min(counts) >= 26934 else off
+            )
+    for minimum, maximum in (
+        (None, 32768),
+        (30001, 32768),
+        (26934, -1),
+        (26934, None),
+        (26934, 32769),
+    ):
+        args = 30000, minimum, maximum, 0
+        assert launch(*args, forced=None, common=True) == launch(
+            *args, forced=False, common=False
+        )
 
 
 def test_fused_prompt_experiment_padding():

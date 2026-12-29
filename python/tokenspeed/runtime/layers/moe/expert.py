@@ -1059,6 +1059,7 @@ class MoELayer(torch.nn.Module):
         out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
         *,
         routing_staged: bool,
+        min_num_tokens_per_gpu: int | None = None,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -1071,6 +1072,7 @@ class MoELayer(torch.nn.Module):
                 routes itself.
             num_global_tokens: Token count summed over the attention DP ranks.
             max_num_tokens_per_gpu: Largest per-GPU token count this forward.
+            min_num_tokens_per_gpu: Smallest current Petit count, if known.
             do_finalize: Whether the kernel must produce the finalized output.
             low_latency: For all-to-all EP plans, whether to take the
                 latency-optimized dispatch/combine legs. Must be identical on
@@ -1133,7 +1135,7 @@ class MoELayer(torch.nn.Module):
             raise ValueError(
                 "joint shared projection requires input, weight, and output"
             )
-        shared_kwargs = (
+        optional_kwargs = (
             {
                 "shared_input": shared_input,
                 "shared_weight": shared_weight,
@@ -1142,6 +1144,9 @@ class MoELayer(torch.nn.Module):
             if all(value is not None for value in shared_tensors)
             else {}
         )
+
+        if min_num_tokens_per_gpu is not None:
+            optional_kwargs["min_num_tokens_per_gpu"] = min_num_tokens_per_gpu
 
         use_kernel_routing = topk_output.format.is_bypassed() or (
             self.support_routing and not self.supports_precomputed_topk
@@ -1161,7 +1166,7 @@ class MoELayer(torch.nn.Module):
                 do_finalize=do_finalize,
                 low_latency=low_latency,
                 overlap_fn=overlap_fn,
-                **shared_kwargs,
+                **optional_kwargs,
                 x_quantized=x_quantized,
                 routing_prepared=routing_prepared,
                 deferred_out=deferred_out,
@@ -1191,7 +1196,7 @@ class MoELayer(torch.nn.Module):
             do_finalize=do_finalize,
             low_latency=low_latency,
             overlap_fn=overlap_fn,
-            **shared_kwargs,
+            **optional_kwargs,
             x_quantized=x_quantized,
             routing_prepared=routing_prepared,
             deferred_out=deferred_out,

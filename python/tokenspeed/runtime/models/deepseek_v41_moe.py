@@ -776,6 +776,7 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         do_finalize: bool,
         *,
+        min_num_tokens_per_gpu: int | None = None,
         low_latency: bool | None,
         x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
@@ -819,6 +820,11 @@ class DeepseekV4MoE(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            **(
+                {"min_num_tokens_per_gpu": min_num_tokens_per_gpu}
+                if min_num_tokens_per_gpu is not None
+                else {}
+            ),
             do_finalize=do_finalize,
             low_latency=low_latency,
             routing_prepared=routing_prepared,
@@ -1040,6 +1046,8 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         out: torch.Tensor | None = None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        min_num_tokens_per_gpu: int | None = None,
     ) -> torch.Tensor:
         """Write the routed + shared sum into out when supplied.
 
@@ -1054,6 +1062,7 @@ class DeepseekV4MoE(nn.Module):
             False,
             out,
             shared_x_quantized,
+            min_num_tokens_per_gpu=min_num_tokens_per_gpu,
         )
         return output
 
@@ -1092,6 +1101,7 @@ class DeepseekV4MoE(nn.Module):
         split_shared: bool,
         out: torch.Tensor | None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+        min_num_tokens_per_gpu: int | None = None,
     ):
         # On ROCm, a kernel that does not overlap shared experts opens the fork
         # before the router. In a CUDA graph the shared expert then runs beside
@@ -1167,6 +1177,7 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=not deferred_finalize,
+                    min_num_tokens_per_gpu=min_num_tokens_per_gpu,
                     low_latency=None,
                     x_quantized=None,
                     routing_staged=False,
@@ -1210,6 +1221,8 @@ class DeepseekV4MoE(nn.Module):
         split_shared: bool,
         out: torch.Tensor | None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        min_num_tokens_per_gpu: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
@@ -1229,6 +1242,7 @@ class DeepseekV4MoE(nn.Module):
             split_shared=split_shared,
             out=out,
             shared_x_quantized=shared_x_quantized,
+            min_num_tokens_per_gpu=min_num_tokens_per_gpu,
         )
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
@@ -1262,6 +1276,8 @@ class DeepseekV4MoE(nn.Module):
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        min_num_tokens_per_gpu: int | None = None,
     ) -> torch.Tensor:
         """Return the MoE output.
 
@@ -1295,4 +1311,5 @@ class DeepseekV4MoE(nn.Module):
             max_num_tokens_per_gpu,
             out,
             shared_x_quantized,
+            min_num_tokens_per_gpu=min_num_tokens_per_gpu,
         )

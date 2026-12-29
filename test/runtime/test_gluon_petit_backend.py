@@ -168,6 +168,104 @@ def test_gluon_petit_gpt_oss_moe_takes_rank_local_rows() -> None:
     torch.testing.assert_close(out, hidden_states * 8 + 5, atol=0, rtol=0)
 
 
+def test_petit_prompt_bounds_follow_current_ffn_rows():
+    from tokenspeed.runtime.execution.context import (
+        ForwardContext,
+        report_collective_sizing,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
+    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41DecoderLayer
+    from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    # Stop at the GPU kernel. Keep the actual DP mapping, router handoff,
+    # MoELayer and planned apply so a dropped bound changes the result.
+    def apply(
+        *,
+        x,
+        num_tokens_global,
+        max_num_tokens_per_gpu,
+        min_num_tokens_per_gpu=None,
+        **kwargs,
+    ):
+        return x.new_tensor(
+            [
+                num_tokens_global,
+                max_num_tokens_per_gpu,
+                -1 if min_num_tokens_per_gpu is None else min_num_tokens_per_gpu,
+            ]
+        )
+
+    class Routed(DeepseekV4MoE):
+        def _compute_topk_output(self, hidden_states, input_ids):
+            return StandardTopKOutput(
+                torch.ones(len(hidden_states), 1),
+                torch.zeros(len(hidden_states), 1, dtype=torch.int32),
+                None,
+            )
+
+    layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.comm_manager = CommManager(
+        mapping=Mapping(
+            rank=1, world_size=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8
+        ),
+        layer_id=0,
+        is_moe=True,
+        prev_is_moe=True,
+        dense_batch_invariant=False,
+        query_sharded=False,
+    )
+    ffn = Routed.__new__(Routed)
+    nn.Module.__init__(ffn)
+    layer.ffn = ffn
+    ffn.owns_ep_communication = ffn.use_gluon_petit = True
+    ffn.use_mega_moe = False
+    ffn.stream_fork = StreamFork(None)
+    ffn.shared_experts = ffn.static_dispatch = ffn.eplb_routing = None
+    experts = MoELayer.__new__(MoELayer)
+    nn.Module.__init__(experts)
+    ffn.experts = experts
+    experts.peer_weights = None
+    experts.plan = dict(
+        apply_kernel=apply,
+        a2a_backend="gluon_petit",
+        features=frozenset(),
+        support_routing=False,
+        overlaps_shared_experts=True,
+    )
+    counts = [26934, 30000] + [32768] * 6
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=30000,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        global_num_tokens=counts,
+    )
+
+    def run(n):
+        return layer._forward_ffn(
+            torch.empty(n, 1), None, ctx, defer_reduce=False, staging=None
+        ).tolist()
+
+    assert run(30000) == [sum(counts), 32768, 26934]
+    assert run(28000) == [sum(counts), 32768, -1]
+    with report_collective_sizing(ctx, 30000, None):
+        assert run(30000) == [sum(counts), 32768, -1]
+    with report_collective_sizing(ctx, 4, [7, 4] + [3] * 6):
+        assert run(4) == [29, 7, 3]
+    with report_collective_sizing(ctx, 0, [7, 0] + [3] * 6):
+        assert run(0) == [25, 7, 0]
+    assert run(30000) == [sum(counts), 32768, 26934]
+    ctx.global_num_tokens = None
+    assert run(30000) == [30000, -1, -1]
+
+
 def test_gluon_petit_requires_matching_backend_pair() -> None:
     args = _validation_args(
         moe_backend="gluon_petit",

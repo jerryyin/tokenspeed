@@ -553,6 +553,7 @@ def test_distributed_petit_reference(profile_name):
                 topk_ids=ids,
                 num_tokens_global=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
+                min_num_tokens_per_gpu=min(counts),
                 do_finalize=True,
                 low_latency=None,
                 overlap_fn=None,
@@ -2194,6 +2195,7 @@ class _PetitExperts(torch.nn.Module):
         routing_prepared,
         x_quantized,
         routing_staged,
+        min_num_tokens_per_gpu=None,
     ):
         assert routing_prepared is None and x_quantized is None
         assert not routing_staged and do_finalize
@@ -2206,6 +2208,7 @@ class _PetitExperts(torch.nn.Module):
             topk_weights=topk_output.topk_weights,
             topk_ids=topk_output.topk_ids,
             num_tokens_global=num_global_tokens,
+            min_num_tokens_per_gpu=min_num_tokens_per_gpu,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=True,
             low_latency=None,
@@ -5180,6 +5183,25 @@ def _check_weighted_prompt(x, ids, weights, profile, expected, flagged):
 )
 def test_distributed_petit_production_prompt_ep8(monkeypatch):
     """Mixed prompt, decoder and idle ranks on one live, rebalanced heap."""
+    _check_prompt_placement(monkeypatch, experiment=False)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "0"
+    or any(
+        name.startswith("TOKENSPEED_PETIT_") and name != "TOKENSPEED_PETIT_SHARE_INPUT"
+        for name in os.environ
+    ),
+    reason="requires eight gfx950 GPUs with only Petit input sharing forced off",
+)
+def test_distributed_petit_common_prompt_ep8(monkeypatch):
+    """EXPERIMENT: compare off, local and common launches across a live move."""
+    _check_prompt_placement(monkeypatch, experiment=True)
+
+
+def _check_prompt_placement(monkeypatch, *, experiment):
     rt = _rebalance_runtime()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -5199,7 +5221,7 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     config = workspace.config
     assert (config.max_tokens_per_rank, config.logical_inter_dim) == (32768, 2304)
     module = _petit_launch_module()
-    assert module.kFusedPromptForced is None
+    assert module.kFusedPromptForced is None and not module.kCommonPrompt
     assert not module.MegaMoEShareInput(config._solution_id)
     assert config.route_i8_round_rows() == 4096
     layout = module._MegaMoESolution(config._solution_id).Workspace
@@ -5256,7 +5278,9 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
         # Finish reading peer words before any rank can publish the next epoch.
         dist.barrier()
 
-    def prepare(counts, step, *, hot=False, packed=False):
+    arms = ("local", "common") if experiment else ("local",)
+
+    def prepare(counts, step, *, hot=False, packed=False, stale=False):
         n = counts[rank]
         solution = config._solution_id_for_tokens(n)
         fused = 26934 <= n <= 32768
@@ -5267,7 +5291,7 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
         assert config.round_capable(max(counts)) is (max(counts) >= 4096)
         ids, weights = _routing(n, rank + step, logical, 8, device)
         if hot:
-            # Only rank seven receives, even though it contributes zero rows.
+            # Only rank seven receives, even when it contributes zero rows.
             singles = torch.bincount(first)[first] == 1
             targets = first[364:][singles[364:]].to(device)
             ids[:] = targets[:6]
@@ -5282,6 +5306,8 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
         x = (((x * 13 + rank * 7 + step) % 127 - 63) * 4).to(torch.bfloat16)
         x[:1].zero_()
 
+        minimum = None if stale else min(counts)
+
         def forward():
             result = moe._forward_routed_experts(
                 x,
@@ -5289,81 +5315,117 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
                 sum(counts),
                 max(counts),
                 True,
+                min_num_tokens_per_gpu=minimum,
                 low_latency=None,
                 x_quantized=None,
                 routing_staged=False,
             )
-            return result, moe.experts.slot_ids
+            # The placed benchmark supplies the real shared MLP. Keep the
+            # addition and its consumer inside each graph here.
+            summed = result + x
+            return (result, summed, summed.neg()), moe.experts.slot_ids
 
-        def compare(replay=None, live=n):
+        def compare(replays=None, live=n):
             wire = returned[:live, :, : 5280 if flagged else 10240]
             with monkeypatch.context() as patch:
                 patch.setattr(module, "kFusedPromptForced", False)
-                assert not module.MegaMoEFusedPrompt(solution, n)
                 placement.physical_load.zero_()
                 control, control_ids = forward()
-                expected = control[:live].clone()
+                expected = tuple(t[:live].clone() for t in control)
                 control_ids = control_ids[:live].clone()
                 _wait_or_hang(
                     torch.cuda.current_stream().record_event(), 180, "prompt control"
                 )
                 check_dispatch(control_ids, False)
                 weighted = wire.clone()
-                torch.bitwise_not(weighted, out=wire)
-            placement.physical_load.zero_()
-            actual, slots = (forward if replay is None else replay)()
-            _wait_or_hang(
-                torch.cuda.current_stream().record_event(), 180, "prompt default"
-            )
-            check_dispatch(slots[:live], fused)
-            assert torch.equal(slots[:live], control_ids)
-            assert torch.equal(
-                placement.physical_to_logical_map[0][control_ids.long()], ids[:live]
-            )
-            assert torch.equal(wire, weighted)
-            assert torch.equal(
-                actual[:live].view(torch.uint8), expected.view(torch.uint8)
-            )
-            assert torch.count_nonzero(actual[live:]) == 0
-            assert torch.isfinite(actual).all()
-            # Use a deterministic BF16 addend in place of the shared MLP.
-            assert torch.equal(
-                (actual[:live] + x[:live]).view(torch.uint8),
-                (expected + x[:live]).view(torch.uint8),
-            )
+            for arm in arms:
+                common = arm == "common"
+                with monkeypatch.context() as patch:
+                    patch.setattr(module, "kCommonPrompt", common)
+                    torch.bitwise_not(weighted, out=wire)
+                    placement.physical_load.zero_()
+                    actual, slots = (forward if replays is None else replays[arm])()
+                    _wait_or_hang(
+                        torch.cuda.current_stream().record_event(), 180, f"prompt {arm}"
+                    )
+                    selected = fused and (
+                        not common or (minimum is not None and minimum >= 26934)
+                    )
+                    check_dispatch(slots[:live], selected)
+                assert torch.equal(slots[:live], control_ids)
+                assert torch.equal(
+                    placement.physical_to_logical_map[0][control_ids.long()], ids[:live]
+                )
+                assert torch.equal(wire, weighted)
+                for got, want in zip(actual, expected, strict=True):
+                    assert torch.equal(
+                        got[:live].view(torch.uint8), want.view(torch.uint8)
+                    )
+                assert torch.isfinite(actual[0]).all()
+                if replays is not None:
+                    assert torch.count_nonzero(actual[0][live:]) == 0
+                    assert torch.equal(actual[1][live:], x[live:])
+                    assert torch.equal(actual[2][live:], -x[live:])
+                dist.barrier()
             _check_weighted_prompt(
-                x[:live], ids[:live], weights[:live], profile, expected, flagged
+                x[:live], ids[:live], weights[:live], profile, expected[0], flagged
             )
             dist.barrier()
-            return control_ids, expected
+            return control_ids, (*expected, weighted)
 
         compare()
 
-        def capture():
+        def capture_arm(arm):
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                result = forward()
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "kCommonPrompt", arm == "common")
+                with torch.cuda.graph(graph):
+                    result = forward()
 
             def replay():
+                for tensor in result[0]:
+                    tensor.fill_(float("nan"))
                 graph.replay()
                 return result
+
+            return replay
+
+        def capture():
+            replays = {arm: capture_arm(arm) for arm in arms}
 
             def check(live):
                 pair[0].fill_(live)
                 pair[1].fill_(n)
                 try:
                     with placement.load_rows.local_replay(n, live):
-                        return compare(replay, live)
+                        return compare(replays, live)
                 finally:
                     pair.fill_(1)
 
             for tensor in (x, ids, weights):
                 tensor.copy_(tensor.flip(0))
-            return check, replay
+            return check, replays
 
         return compare, capture
 
     mixed = (30549, 30585, 30705, 30609, 30633, 656, 15141, 12964)
+    if experiment:
+        # Rank-ordered full extents from uneven prompt calls, four to eight
+        # eligible peers. The short vector is a decoder stress case.
+        for step, rows in enumerate(
+            (
+                (8940, 32768, 24613, 25246, 25646, 32768, 32768, 32768),
+                (20714, 32768, 32768, 16375, 32768, 32768, 32768, 17421),
+                (32768, 32739, 32768, 11984, 25464, 32768, 32768, 32768),
+                (32768, 20527, 32768, 32768, 32768, 32768, 32768, 32768),
+                (32768, 32768, 32768, 32768, 32768, 31476, 32768, 32768),
+                (1114, 2072, 1370, 1352, 1608, 1736, 2170, 896),
+            )
+        ):
+            prepare(rows, step)
+        prepare((32768,) * 8, 6, stale=True)
+        prepare((26934,) * 8, 7)
+        mixed = (26933,) + (32768,) * 7
     for shift in range(8):
         prepare(mixed[shift:] + mixed[:shift], shift)
     prepare((32768, 26934, 26933, 4096, 4095, 656, 1, 0), 8, hot=True)
@@ -5373,10 +5435,17 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     decoder((0, 1, 31, 32, 33, 127, 128, 129)[rank])
     decoder(0)
     counts = (656, 26934, 32768, 1024, 4096, 16383, 16384, 30705)
+    if experiment:
+        counts = mixed
+        all_rows = (26934,) + counts[1:]
+        prepare(all_rows, 10, hot=True)
+        _, capture = prepare(all_rows, 11)
+        eligible, replay_eligible = capture()
+        eligible_before, full_before = eligible(all_rows[rank])
     eager, capture = prepare(counts, 11)
     prompt, replay_prompt = capture()
     n = counts[rank]
-    before, _ = prompt(n)
+    before, mixed_before = prompt(n)
     decoder(6 * (40, 46, 70, 51, 56, 73, 74, 76)[rank])
 
     # Move every slot to its next rank. Check actual packed W2 bytes at
@@ -5431,7 +5500,16 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     ]
     assert torch.equal(weight_sample(), samples[(rank - 1) % 8])
     assert not torch.equal(samples[rank], samples[(rank - 1) % 8])
-    after, _ = prompt(n)
+    after, mixed_after = prompt(n)
+    if experiment:
+        eligible_after, full_after = eligible(all_rows[rank])
+        assert not torch.equal(eligible_before, eligible_after)
+        for old, new in zip(
+            mixed_before + full_before, mixed_after + full_after, strict=True
+        ):
+            assert torch.equal(old.view(torch.uint8), new.view(torch.uint8))
+        eligible((0, 1, 31, 32, 33, 127, 128, 129)[rank])
+        eligible(0)
     assert not torch.equal(before, after)
     assert torch.equal(eager()[0], after)
     decoder((0, 1, 31, 32, 33, 127, 128, 129)[rank])
@@ -5440,20 +5518,36 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     _, expected_prompt = prompt(n)
     _, expected_decoder = decoder(456)
 
-    # Repeat both graphs without any inter-launch host or rank barrier.
-    # Two consecutive prompts must also work on opposite epoch parities.
+    # Consecutive graph launches with no host or rank barrier, including
+    # both epoch parities and both directions of the common decision.
+    sequence = [(replay_prompt, expected_prompt), (replay_prompt, expected_prompt)]
+    if experiment:
+        _, expected_full = eligible(all_rows[rank])
+        sequence.extend(
+            ((replay_eligible, expected_full), (replay_prompt, expected_prompt))
+        )
+    sequence.append((replay_decoder, expected_decoder))
     mismatch = torch.zeros((), device=device, dtype=torch.bool)
-    for _ in range(3):
-        for replay, expected in (
-            (replay_prompt, expected_prompt),
-            (replay_prompt, expected_prompt),
-            (replay_decoder, expected_decoder),
-        ):
-            result, _ = replay()
-            mismatch.logical_or_(
-                (result.view(torch.uint8) != expected.view(torch.uint8)).any()
-            )
-    _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt transitions")
-    assert not mismatch.item()
-    assert entries.tolist() == [epoch + 9] * 256
-    assert counters[0].item() == entry + (6 * 256 if n >= 26934 else 0)
+    for arm in arms:
+        for _ in range(3):
+            for replays, expected in sequence:
+                weighted = expected[-1]
+                wire = returned[: len(weighted), :, : weighted.shape[-1]]
+                torch.bitwise_not(weighted, out=wire)
+                outputs, _ = replays[arm]()
+                for got, want in zip((*outputs, wire), expected, strict=True):
+                    mismatch.logical_or_(
+                        (got.view(torch.uint8) != want.view(torch.uint8)).any()
+                    )
+        _wait_or_hang(
+            torch.cuda.current_stream().record_event(), 180, "prompt transitions"
+        )
+        epoch += 3 * len(sequence)
+        if arm == "local" and n >= 26934:
+            entry += 3 * (3 if experiment else 2) * 256
+        if experiment:
+            entry += 3 * 256
+        assert not mismatch.item()
+        assert entries.tolist() == [epoch] * 256
+        assert counters[0].item() == entry
+        dist.barrier()

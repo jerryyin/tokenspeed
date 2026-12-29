@@ -5222,11 +5222,31 @@ class DeepseekV41DecoderLayer(nn.Module):
                     "Expert-owned communication cannot defer its reduction"
                 )
             counts = self.comm_manager.moe_tp_ep_group_scattered_num_tokens(ctx)
+            maximum = max(counts)
+            bounds = {}
+            if self.ffn.use_gluon_petit:
+                mapping = self.comm_manager.mapping
+                # Without a DP table the other entries are placeholders. After
+                # CED narrows locally, the encoder table is only an upper bound
+                # for return formats, even on a rank whose own rows didn't change.
+                if (
+                    mapping.attn.has_dp
+                    and ctx.collective_global_num_tokens is None
+                    and ctx.global_num_tokens is None
+                ):
+                    maximum = -1
+                elif (
+                    ctx.collective_num_tokens is None
+                    or ctx.collective_global_num_tokens is not None
+                    or not mapping.attn.has_dp
+                ) and counts[mapping.moe.tp_ep_rank] == x.shape[0]:
+                    bounds["min_num_tokens_per_gpu"] = min(counts)
             return self.ffn(
                 x,
                 image_mask,
                 sum(counts),
-                max(counts),
+                maximum,
+                **bounds,
                 ctx=ctx if self.ffn.use_mega_moe else None,
                 comm_manager=self.comm_manager if self.ffn.use_mega_moe else None,
                 staging=staging,

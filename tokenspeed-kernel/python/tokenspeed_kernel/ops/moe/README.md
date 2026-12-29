@@ -1295,6 +1295,8 @@ Pass the same maximum row count on every rank, including idle ranks. It determin
 
 `TOKENSPEED_PETIT_FUSED_PROMPT=0` disables fusion. For tests, `1` also enables supported calls from 16,384 rows, including deferred routes and full-width weights. BF16 input to the producer, disabled INT8 returns, input sharing, ready tiles, early stage two, alternate 128-row stage one and prompt logical-width mode keep their own paths. The forced test uses `-k fused_prompt_ep8`. Set switches before import on every rank.
 
+The `common_prompt_ep8` experiment runs with only `TOKENSPEED_PETIT_SHARE_INPUT=0` set. Set `kCommonPrompt` in the loaded launch module only between synchronized test arms. It defaults to false. With it true, the reduced packed launch also requires both ends of the current per-rank interval to qualify in the same contiguous prompt region. Supply `min_num_tokens_per_gpu` alongside the maximum. Omit the minimum if only an upper bound survives narrowing. This disables common fusion and keeps the maximum for return formats. Tile queries describe local eligibility. A graph retains the choice made at capture for its padded extents.
+
 ## Gluon Petit MegaMoE filler rows (`gluon.py`)
 
 Every Petit launch reads its device's int32 `(live, padded)` pair from

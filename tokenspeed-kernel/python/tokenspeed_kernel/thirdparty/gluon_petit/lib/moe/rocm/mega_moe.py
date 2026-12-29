@@ -84,6 +84,7 @@ class MegaMoEParams:
     # a single-rank tool's call); -1: unknown (every stage two of a process
     # whose table can select 8-bit returns is built to return them).
     round_rows: int | None = None
+    min_round_rows: int | None = None
 
 
 # DeepSeek V4.1 Flash's target experts with 32 redundant slots (EP8 only):
@@ -1002,6 +1003,8 @@ PETIT_FUSED_PROMPT_REGIONS = RegionTable(
     forced_impl="fused_prompt",
 )
 kFusedPromptForced = PETIT_FUSED_PROMPT_REGIONS.forced()
+# Experiment only. The benchmark switches arms between synchronized calls.
+kCommonPrompt = False
 
 
 class MegaMoESolutionAdapter:
@@ -1628,6 +1631,18 @@ class MegaMoESolutionAdapter:
         fused_prompt = packed_prompt and self.FusedPrompt(
             p.num_tokens, p.logical_inter_dim, p.reduce_routes
         )
+        if kCommonPrompt and fused_prompt:
+            # The served region is one contiguous span. Check both ends
+            # without changing the common return capability above.
+            fused_prompt = (
+                p.min_round_rows is not None
+                and p.round_rows is not None
+                and p.min_round_rows <= p.num_tokens <= p.round_rows
+                and self.FusedPrompt(
+                    p.min_round_rows, p.logical_inter_dim, p.reduce_routes
+                )
+                and self.FusedPrompt(p.round_rows, p.logical_inter_dim, p.reduce_routes)
+            )
         compute_inter = self._ComputeWidth(
             p.num_tokens, p.logical_inter_dim, fused_prompt
         )
