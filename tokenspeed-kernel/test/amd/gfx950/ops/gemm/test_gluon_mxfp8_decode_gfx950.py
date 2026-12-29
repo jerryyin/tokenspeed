@@ -20,6 +20,9 @@
 
 from __future__ import annotations
 
+import os
+from datetime import timedelta
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.gemm import torch_mm_fp8_blockscale
@@ -32,6 +35,7 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    grouped_mxfp8_projection_quantize_fp8,
     mm_mxfp8_swiglu_quantize_fp8,
     prepare_grouped_mxfp8_projection,
     warmup_grouped_mxfp8_projection,
@@ -729,25 +733,10 @@ def test_dep8_decode_ext_rows_through_mm_take_the_decode_kernel(monkeypatch, m):
 
 
 @pytest.mark.parametrize("forced", [None, False, True])
-@pytest.mark.parametrize("candidate", [False, True])
-def test_grouped_scale_launch_contract(monkeypatch, forced, candidate):
+@pytest.mark.parametrize("graph", [False, True])
+def test_grouped_scale_launch_contract(monkeypatch, forced, graph):
     """Exercise the real launchers, stopping at the JIT boundary on CPU."""
     table = dep8_regions.GROUPED_SCALE_REGIONS
-    assert not table.rows
-    if candidate:
-        # Exercise a possible default without enabling it in the model.
-        from dataclasses import replace
-
-        table = replace(
-            table,
-            rows=tuple(
-                dep8_regions._row(
-                    "chunked", (1024, 4096), m, m, "EXPERIMENT", screen=False
-                )
-                for m in (426, 468)
-            ),
-        )
-        monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_REGIONS", table)
     env = {} if forced is None else {table.switch: str(int(forced))}
     monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", table.forced(env))
     launches = []
@@ -764,12 +753,12 @@ def test_grouped_scale_launch_contract(monkeypatch, forced, candidate):
     counters = torch.zeros(1, dtype=torch.int32)
     for m in (144, 149, 150, 420, 425, *range(426, 512), 516, 594, 636, 637, 642):
         args = a[:m], sa[:m], b, sb, counters
-        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(*args)
+        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+            *args, global_decode_graph_rows=m if graph else None
+        )
         launch = launches.pop()
         enabled = (
-            candidate and m in (426, 468)
-            if forced is None
-            else forced and m in range(426, 511, 6)
+            graph and m == 468 if forced is None else forced and m in range(426, 511, 6)
         )
         assert launch["LDS_SCALES"] is enabled
         assert launch["SCALE_CHUNK"] == (4 if enabled else 1)
@@ -783,12 +772,27 @@ def test_grouped_scale_launch_contract(monkeypatch, forced, candidate):
     monkeypatch.setattr(gluon, "zeroed_state", torch.zeros)
     warmup_grouped_mxfp8_projection(b, sb, 8, 512)
     assert [kw["SCALE_CHUNK"] for kw in launches] == [1] * 9 + (
-        [4] if forced or (candidate and forced is None) else []
+        [4] if forced else []
     ) + [1]
     launches.clear()
-    assert not dep8_regions.uses_grouped_scales(468, 2, 1024, 4096)
-    assert not dep8_regions.uses_grouped_scales(468, 8, 512, 4096)
-    assert not dep8_regions.uses_grouped_scales(468, 8, 1024, 2048)
+    for shape in ((2, 1024, 4096), (8, 512, 4096), (8, 1024, 2048)):
+        assert not dep8_regions.uses_grouped_scales(
+            468, *shape, global_decode_graph_rows=468
+        )
+    args = a[:468], sa[:468], b, sb, counters
+    launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+        *args, config=(128, 128, 128, 2, 4, 3, 1, 8), global_decode_graph_rows=468
+    )
+    assert launches.pop()["SCALE_CHUNK"] == 1
+    if forced is None:
+        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+            *args, global_decode_graph_rows=426
+        )
+        assert launches.pop()["SCALE_CHUNK"] == 1
+    monkeypatch.setattr(dep8_regions, "PLATFORM", "gfx1250")
+    assert not dep8_regions.uses_grouped_scales(
+        468, 8, 1024, 4096, global_decode_graph_rows=468
+    )
     misaligned = torch.empty((469, 1024), dtype=torch.uint8).flatten()[
         1 : 468 * 1024 + 1
     ]
@@ -797,6 +801,68 @@ def test_grouped_scale_launch_contract(monkeypatch, forced, candidate):
             a[:468], misaligned.view(468, 1024), b, sb, counters
         )
     assert not launches
+
+
+@pytest.mark.skipif(
+    os.environ.get("WORLD_SIZE") != "8",
+    reason="requires torchrun with eight gfx950 GPUs",
+)
+def test_distributed_grouped_scale_graph(monkeypatch):
+    """Replay one projection per rank with changing live rows and compare all bytes."""
+    import torch.distributed as dist
+
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    own_group = not dist.is_initialized()
+    if own_group:
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    try:
+        rank = dist.get_rank()
+        torch.manual_seed(468 + rank)
+        a, b, sa, sb = _grouped_operands(468, 8)
+        weight = preshuffle_mxfp8_decode_weight(b)
+        x = a.clone()
+        monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", None)
+        chunks = []
+        launch = decode._launch
+
+        def record(*args, **kwargs):
+            chunks.append(kwargs["grouped_chunk"])
+            return launch(*args, **kwargs)
+
+        monkeypatch.setattr(decode, "_launch", record)
+
+        def project(graph_rows):
+            return grouped_mxfp8_projection_quantize_fp8(
+                x, sa, weight, sb, global_decode_graph_rows=graph_rows
+            )
+
+        project(None)
+        project(468)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with assert_no_triton_compile(gluon_mm_mxfp8_decode_gfx950):
+            with capture_session(graph), torch.cuda.graph(graph):
+                actual = project(468)
+            assert chunks == [None, 4, 4]
+            counts = [78, 25, 77, 0, 26, 53, 78, 71]
+            for step in range(len(counts)):
+                live = counts[(rank + step) % len(counts)] * 6
+                x[:live].copy_(a[:live])
+                x[live:].zero_()
+                graph.replay()
+                expected = project(None)
+                assert chunks.pop() is None
+                matches = torch.stack(
+                    [
+                        torch.all(got.view(torch.uint8) == want.view(torch.uint8))
+                        for got, want in zip(actual, expected, strict=True)
+                    ]
+                ).int()
+                dist.all_reduce(matches, op=dist.ReduceOp.MIN)
+                assert matches.tolist() == [1, 1]
+    finally:
+        if own_group:
+            dist.destroy_process_group()
 
 
 def test_grouped_scale_replay_and_tails(monkeypatch):

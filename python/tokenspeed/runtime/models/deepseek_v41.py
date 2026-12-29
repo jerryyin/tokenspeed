@@ -187,6 +187,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends import base as attention_base
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
@@ -2943,7 +2944,15 @@ class DeepseekV41Attention(nn.Module):
             (rows, self.wo_b.output_size), like, self.mapping.attn.head_tp_group
         )
 
-    def _project_output_mxfp8(self, codes, scales, reduce_output, prompt=None):
+    def _project_output_mxfp8(
+        self,
+        codes,
+        scales,
+        reduce_output,
+        prompt=None,
+        *,
+        decode_ctx: ForwardContext | None = None,
+    ):
         """Project MXFP8 attention rows through the FP8 copy of wo_a and wo_b.
 
         ``codes`` is E4M3 [T, heads, 512] and ``scales`` its UE8M0 [T, heads
@@ -2952,6 +2961,7 @@ class DeepseekV41Attention(nn.Module):
         WO_A_MXFP8_PROMPT the quantizing grouped GEMM at any row count,
         WO_A_MXFP8_PROMPT_LARGE the large tile on the canonical copy (BF16
         out) and wo_b's group-32 quantize, as the served BF16 path runs it.
+        Only a target decode forward supplies its context for graph dispatch.
         """
         rows = codes.shape[0]
         target = self._output_target(rows, self.wo_a.weight)
@@ -2970,14 +2980,36 @@ class DeepseekV41Attention(nn.Module):
                 override=None,
                 solution=None,
             )
-        else:
-            project = (
-                grouped_mxfp8_prompt_projection_quantize_fp8
-                if prompt == WO_A_MXFP8_PROMPT
-                else grouped_mxfp8_projection_quantize_fp8
-            )
-            codes, scales = project(
+        elif prompt == WO_A_MXFP8_PROMPT:
+            codes, scales = grouped_mxfp8_prompt_projection_quantize_fp8(
                 x, x_scales, self.wo_a_decode_weight, self.wo_a_decode_scales
+            )
+        else:
+            # A local decode beside a prompt can have the same rows as a
+            # global graph. Only the runner's fixed-width target plan qualifies.
+            graph_rows = None
+            if (
+                decode_ctx is not None
+                and decode_ctx.global_decode_graph_rows is not None
+                and decode_ctx.all_decode_or_idle
+                and decode_ctx.forward_mode is ForwardMode.DECODE
+                and decode_ctx.output_layout.decode_width == 6
+                and decode_ctx.bs * 6 == rows
+                and decode_ctx.decode_query_indptr is None
+                and self.mapping.world_size
+                == self.mapping.attn.dp_size
+                == self.mapping.moe.ep_size
+                == 8
+                and isinstance(decode_ctx.attn_backend, DeepseekV41AttentionBackend)
+                and decode_ctx.attn_backend.swa_format == "swa_e4m3"
+            ):
+                graph_rows = decode_ctx.global_decode_graph_rows
+            codes, scales = grouped_mxfp8_projection_quantize_fp8(
+                x,
+                x_scales,
+                self.wo_a_decode_weight,
+                self.wo_a_decode_scales,
+                global_decode_graph_rows=graph_rows,
             )
         out, _ = self.wo_b(codes, scale=scales, out=target)
         if self.mapping.attn.head_tp_size > 1 and reduce_output:
@@ -3767,7 +3799,7 @@ class DeepseekV41Attention(nn.Module):
         if not fused_output:
             # CDNA returns per-head codes. H16 already packs the projection groups.
             if mxfp8_out and isinstance(out, tuple):
-                return self._project_output_mxfp8(*out, reduce_output)
+                return self._project_output_mxfp8(*out, reduce_output, decode_ctx=ctx)
             if mxfp8_prompt is not None and isinstance(out, tuple):
                 return self._project_output_mxfp8(
                     *out, reduce_output, prompt=mxfp8_prompt

@@ -312,7 +312,10 @@ def test_the_projection_each_choice_runs(monkeypatch, prompt):
     out_scales = torch.zeros((rows, 256), dtype=torch.uint8)
 
     def quantizing(name):
-        def run(x, x_scales, weight, weight_scales):
+        def run(x, x_scales, weight, weight_scales, **kwargs):
+            assert kwargs == (
+                {"global_decode_graph_rows": None} if name == "decode" else {}
+            )
             calls.append((name, x.shape, x_scales.shape, weight, weight_scales))
             return out_codes, out_scales
 

@@ -1833,6 +1833,8 @@ def grouped_mxfp8_projection_quantize_fp8(
     x_scales: torch.Tensor,
     weight: torch.Tensor,
     weight_scales: torch.Tensor,
+    *,
+    global_decode_graph_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A grouped MXFP8 projection flattened and quantized for an MXFP8 GEMM.
 
@@ -1845,6 +1847,8 @@ def grouped_mxfp8_projection_quantize_fp8(
         weight: E4M3 ``[groups * output_dim, input_dim]`` weight from
             ``prepare_grouped_mxfp8_projection``.
         weight_scales: uint8 UE8M0 ``[groups * output_dim, input_dim / 32]``.
+        global_decode_graph_rows: Physical rows of a qualified global decode
+            graph during its warmup or recording, otherwise None.
 
     Returns:
         E4M3 codes ``[tokens, groups * output_dim]`` and uint8 UE8M0 scales
@@ -1854,7 +1858,13 @@ def grouped_mxfp8_projection_quantize_fp8(
     kernel = _grouped_mxfp8_projection_kernel(
         x.shape[0], groups, weight.shape[0] // groups, weight.shape[1]
     )
-    return kernel(x, x_scales, weight, weight_scales)
+    return kernel(
+        x,
+        x_scales,
+        weight,
+        weight_scales,
+        global_decode_graph_rows=global_decode_graph_rows,
+    )
 
 
 def _grouped_mxfp8_prompt_projection_kernel(
@@ -1994,7 +2004,8 @@ def warmup_grouped_mxfp8_projection(
     if _platform.is_cdna4:
         from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
 
-        # Six-row graphs can select a specialization no power of two visits.
+        # Only forced eager launches need an extra bucket here. Each global
+        # graph warms its own specialization before recording on its stream.
         extra = next(
             (
                 m

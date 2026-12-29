@@ -1051,6 +1051,7 @@ class ForwardStepRunner:
         # all-gather comm layers know token counts for all DP ranks.
         # During capture, use uniform dummy counts across ranks.
         if self.dp_size > 1 and not self.dp_local_graph:
+            ctx.global_decode_graph_rows = plan.query_tokens
             ctx.global_num_tokens = [bs * self.max_tokens_per_req] * self.world_size
             # global_bs must ALSO be set at capture. The draft first step's
             # collective sizing (reported via report_collective_sizing) reads

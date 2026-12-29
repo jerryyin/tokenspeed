@@ -949,15 +949,21 @@ each K tile's scales load into registers beside its values, and the
 store layout (`DESC_WALK_ALLOWED=False`, `QUADRANT_STORE_ALLOWED=False`),
 main's launches.
 
-#### Experimental grouped decode scales
+#### Grouped decode scales
 
-`TOKENSPEED_DSV41_MXFP8_GROUPED_SCALES=1` stages four K tiles of each
-operand's scales per copy group in two alternating LDS slots. The preshuffled
-weight values still go to registers. Only quantizing decode with eight
-1024 x 4096 groups, the 64 x 128 x 256 tile and multiples of six from 426
-through 510 rows qualifies. Startup warms that specialization too. Set
-`0` for the split-wide preload. Unset follows `GROUPED_SCALE_REGIONS`,
-initially empty. The switch is read at import.
+On gfx950, the V4.1 E4M3 target at DP8 and EP8 stages both operands'
+scales in two alternating LDS slots, four K tiles at a time, for the global
+78-request decode graph with six rows per request. The preshuffled weight
+values still go to registers. The graph's own warmups and recording carry
+the planned row count. Replay uses that choice for every live prefix.
+Eager decode (including a peer of a prompt), local graphs, unrelated
+captures and prompt projections keep the split-wide preload.
+
+Unset `TOKENSPEED_DSV41_MXFP8_GROUPED_SCALES` follows
+`GROUPED_SCALE_REGIONS`. Set `0` to disable staging or `1` to force it for
+diagnostics, including eager decode. The switch is read at import. Only
+quantizing decode with eight 1024 x 4096 groups, the 64 x 128 x 256 tile
+and multiples of six from 426 through 510 rows can be forced on.
 
 For a paired MI355X check, point `TOKENSPEED_DSV41_CHECKPOINT` at the local
 Flash snapshot and run this from `tokenspeed-kernel` with the runtime and AMD

@@ -2383,6 +2383,8 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
     B_scales: torch.Tensor,
     counters: torch.Tensor,
     config: _Config | None = None,
+    *,
+    global_decode_graph_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group-32 FP8 codes of a grouped decode-sized MXFP8 projection.
 
@@ -2401,17 +2403,34 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
             ``gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950`` of
             them; the launch leaves them zeroed.
         config: Optional tile config overriding the table (sweeps).
+        global_decode_graph_rows: Physical rows of a qualified global decode
+            graph during its warmup or recording, otherwise None.
 
     Returns:
         E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
     """
     return _launch_grouped_quant(
-        A, A_scales, B_preshuffled, B_scales, counters, config, decode=True
+        A,
+        A_scales,
+        B_preshuffled,
+        B_scales,
+        counters,
+        config,
+        decode=True,
+        global_decode_graph_rows=global_decode_graph_rows,
     )
 
 
 def _launch_grouped_quant(
-    A, A_scales, B_preshuffled, B_scales, counters, config, *, decode
+    A,
+    A_scales,
+    B_preshuffled,
+    B_scales,
+    counters,
+    config,
+    *,
+    decode,
+    global_decode_graph_rows,
 ):
     if A.ndim != 3 or B_preshuffled.ndim != 2:
         raise ValueError("grouped MXFP8 decode GEMM expects [M, G, K] and [G * N, K]")
@@ -2470,7 +2489,9 @@ def _launch_grouped_quant(
             4
             if decode
             and tuple(config) == _GROUPED_SCALE_TILE
-            and dep8_regions.uses_grouped_scales(M, G, N, K)
+            and dep8_regions.uses_grouped_scales(
+                M, G, N, K, global_decode_graph_rows=global_decode_graph_rows
+            )
             else None
         ),
     )
@@ -2535,7 +2556,14 @@ def launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
                 f"grouped MXFP8 GEMM has no prompt config for M={M} G={G} N={N} K={K}"
             )
     return _launch_grouped_quant(
-        A, A_scales, B_preshuffled, B_scales, counters, config, decode=False
+        A,
+        A_scales,
+        B_preshuffled,
+        B_scales,
+        counters,
+        config,
+        decode=False,
+        global_decode_graph_rows=None,
     )
 
 

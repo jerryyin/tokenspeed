@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.forward_step import (
     get_batch_sizes_to_capture,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.types import DpForwardMetadata
 
 
 def test_drafter_refuses_an_unsupported_local_graph_scope():
@@ -174,7 +175,133 @@ def test_dep8_decode_graph_ties_and_prompt_peer(capacity, minimum):
         assert runner.can_run(local_bs, ctx)
         assert runner.padded_bs(local_bs, ctx) * 6 == capacity * 6
 
-    peer = _context(capacity, counts, verify_width=6, all_decode_or_idle=False)
-    peer.global_num_tokens[3] = 30886
-    assert peer.forward_mode.is_decode() and peer.input_num_tokens == capacity * 6
-    assert not runner.can_run(capacity, peer)
+    # Even a short prompt within the ladder must prevent replay.
+    for prompt in (48, 30886):
+        peer = _context(capacity, counts, verify_width=6)
+        sizes, tokens = counts.copy(), peer.global_num_tokens.copy()
+        sizes[3], tokens[3] = 1, prompt
+        peer.apply_dp_metadata(
+            DpForwardMetadata.from_ranks(
+                global_num_tokens=tokens,
+                global_batch_size=sizes,
+                global_num_extends=[0, 0, 0, 1, 0, 0, 0, 0],
+                need_idle_forward=False,
+                prompt_logprob_ranks=frozenset(),
+            ),
+            required=True,
+        )
+        assert peer.forward_mode.is_decode() and peer.input_num_tokens == capacity * 6
+        assert not peer.all_decode_or_idle
+        assert not runner.can_run(capacity, peer)
+    runner.disable = True
+    assert not runner.can_run(capacity, _context(capacity, counts, verify_width=6))
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_dep8_grouped_projection_capture(monkeypatch, local):
+    """Run the runner's warmups and recording through the model to the JIT boundary."""
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 grouped projection")
+
+    from tokenspeed_kernel.ops.gemm import gluon
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, dep8_regions
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution import forward_step
+    from tokenspeed.runtime.models.deepseek_v41 import (
+        DeepseekV41Attention,
+        DeepseekV41AttentionBackend,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    class Graph:
+        def pool(self):
+            return None
+
+    class Device:
+        def __getitem__(self, grid):
+            return lambda *args, **kw: chunks.append(kw["SCALE_CHUNK"])
+
+    monkeypatch.setattr(forward_step, "global_graph_memory_pool", None)
+    monkeypatch.setattr(torch.cpu, "CUDAGraph", Graph, raising=False)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(gluon, "zeroed_state", torch.zeros)
+    monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", None)
+    monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", Device())
+    runner = _runner(local=local, capture_bs=[71, 78], verify_width=6)
+    runner.dp_size = runner.world_size = 8
+    runner.device = "cpu"
+    runner.device_module = torch.cpu
+    runner.stream = torch.cpu.Stream()
+    runner.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+    runner._capture_barrier = lambda: None
+    runner._init_capture_metadata = lambda *a, **kw: None
+    runner.deepep_adapter = forward_step.DeepEPCudaGraphRunnerAdapter()
+    runner.vocab_size = 32
+    runner.grammar_backend = "none"
+    runner.capturable_grammar = runner.eager_grammar_buffers = None
+    runner.runtime_states = runner.drafter = runner.draft_overlap = None
+    runner.sampling_backend = runner.token_to_kv_pool = None
+    runner._graph_debug = False
+    runner.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=torch.zeros(78, dtype=torch.int32),
+        seq_lens_buf=torch.zeros(78, dtype=torch.int32),
+    )
+    backend = runner.attn_backend = object.__new__(DeepseekV41AttentionBackend)
+    backend.swa_format = "swa_e4m3"
+    layer = DeepseekV41Attention.__new__(DeepseekV41Attention)
+    torch.nn.Module.__init__(layer)
+    layer.mapping = Mapping(rank=0, world_size=8, attn_dp_size=8, moe_ep_size=8)
+    layer.n_local_heads, layer.n_local_groups, layer.head_dim = 64, 8, 512
+    layer.wo_a = torch.nn.Linear(1, 1)
+    layer.wo_a_decode_weight = torch.empty((8192, 4096), dtype=torch.float8_e4m3fn)
+    layer.wo_a_decode_scales = torch.empty((8192, 128), dtype=torch.uint8)
+    layer.wo_b = lambda x, scale, out: (x, None)
+    codes = torch.empty((468, 64, 512), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((468, 1024), dtype=torch.uint8)
+    chunks = []
+    contexts = []
+
+    def project(ctx):
+        m = ctx.input_num_tokens
+        return layer._project_output_mxfp8(codes[:m], scales[:m], True, decode_ctx=ctx)
+
+    def forward(*, bs, ctx, sampling_info):
+        contexts.append(ctx)
+        return (project(ctx),)
+
+    runner._forward_func = forward
+    for bs in runner.capture_bs:
+        plan = forward_step.DecodeGraphCapturePlan(bs, "default", "default", bs * 6)
+        runner._capture_one(plan, observer=nullcontext())
+        assert chunks == [4 if bs == 78 and not local else 1] * 5
+        chunks.clear()
+
+    ctx = contexts[-1]
+    for other in (
+        replace(ctx, global_decode_graph_rows=None),
+        replace(ctx, all_decode_or_idle=False),
+        replace(ctx, forward_mode=ForwardMode.MIXED),
+        replace(ctx, attn_backend=None),
+        replace(ctx, output_layout=ForwardOutputLayout(0, 0, 156, 3), bs=156),
+        replace(ctx, decode_query_indptr=torch.empty(79, dtype=torch.int32)),
+    ):
+        project(other)
+        assert chunks.pop() == 1
+    runner.warmup_decode_path((78,), graph_phase=True)
+    assert chunks.pop() == 1
+    backend.swa_format = "swa"
+    project(ctx)
+    assert chunks.pop() == 1
+    backend.swa_format = "swa_e4m3"
+    layer.mapping = Mapping(rank=0, world_size=8, attn_dp_size=8, moe_ep_size=4)
+    project(ctx)
+    assert chunks.pop() == 1

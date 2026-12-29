@@ -268,9 +268,7 @@ def test_decode_scale_chunk_rules(config, k, chunk):
     assert decode._scale_chunk(config, k, False) == 1
 
 
-def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
-    """Compile one decode launch; ``preshuffled`` passes B as the preshuffled
-    weight (B_PRESHUFFLED: B straight to registers)."""
+def _record_decode_compile(monkeypatch):
     kernel = decode.gluon_mm_mxfp8_decode_gfx950
     compiled = {}
 
@@ -283,6 +281,44 @@ def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
             return launch
 
     monkeypatch.setattr(decode, "gluon_mm_mxfp8_decode_gfx950", _Warmup())
+    return compiled
+
+
+@pytest.mark.parametrize(
+    "rows,graph_rows,prompt,forced,chunk",
+    [
+        pytest.param(468, 468, False, None, 4, id="graph"),
+        pytest.param(468, 468, False, False, 1, id="disabled"),
+        pytest.param(426, 426, False, None, 1, id="smaller"),
+        pytest.param(468, None, False, None, 1, id="eager"),
+        pytest.param(468, None, True, None, 1, id="prompt"),
+    ],
+)
+def test_grouped_scale_compile(monkeypatch, rows, graph_rows, prompt, forced, chunk):
+    monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", forced)
+    compiled = _record_decode_compile(monkeypatch)
+    args = (
+        torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn),
+        torch.empty((rows, 1024), dtype=torch.uint8),
+        torch.empty((8192, 4096), dtype=torch.float8_e4m3fn),
+        torch.empty((8192, 128), dtype=torch.uint8),
+        torch.zeros(1, dtype=torch.int32),
+    )
+    if prompt:
+        decode.launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(*args)
+    else:
+        decode.launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+            *args, global_decode_graph_rows=graph_rows
+        )
+    assert compiled["kwargs"]["SCALE_CHUNK"] == chunk
+    assert compiled["kernel"].metadata.shared <= decode._LDS_BYTES
+    assert _facts(compiled["kernel"].asm["amdgcn"])["spills"] == 0
+
+
+def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
+    """Compile one decode launch; ``preshuffled`` passes B as the preshuffled
+    weight (B_PRESHUFFLED: B straight to registers)."""
+    compiled = _record_decode_compile(monkeypatch)
     monkeypatch.setattr(
         decode,
         "_get_partial_scratch",

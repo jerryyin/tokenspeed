@@ -884,6 +884,8 @@ if platform.is_amd:
         x_scales: torch.Tensor,
         weight: torch.Tensor,
         weight_scales: torch.Tensor,
+        *,
+        global_decode_graph_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Grouped decode MXFP8 GEMM with a group-32 FP8 quantizing epilogue.
 
@@ -892,6 +894,8 @@ if platform.is_amd:
             x_scales: uint8 UE8M0 ``[M, G * K / 32]`` scales.
             weight: Preshuffled E4M3 ``[G * N, K]`` weight.
             weight_scales: uint8 UE8M0 ``[G * N, K / 32]`` scales.
+            global_decode_graph_rows: Physical rows of a qualified global decode
+                graph during its warmup or recording, otherwise None.
 
         Returns:
             E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
@@ -903,7 +907,14 @@ if platform.is_amd:
             dtype=torch.int32,
             device=x.device,
         )
-        return _grouped_mxfp8_quant_impl(x, x_scales, weight, weight_scales, counters)
+        return _grouped_mxfp8_quant_impl(
+            x,
+            x_scales,
+            weight,
+            weight_scales,
+            counters,
+            global_decode_graph_rows=global_decode_graph_rows,
+        )
 
     def _supports_grouped_mxfp8_prompt_problem(m: int, batch: int, n: int, k: int):
         return _supports_grouped_mxfp8_prompt(m, batch, n, k)

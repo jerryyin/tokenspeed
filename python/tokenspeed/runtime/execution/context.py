@@ -239,6 +239,9 @@ class ForwardContext:
 
     # Dummy prefill histories warm up kernels needed by later graph replays.
     is_prefill_graph_dummy: bool = False
+    # Physical target rows during a global DP decode graph's own warmups and
+    # recording. Eager forwards and DP-local or custom graphs have no plan here.
+    global_decode_graph_rows: int | None = None
 
     def apply_dp_metadata(
         self, metadata: DpForwardMetadata | None, *, required: bool
