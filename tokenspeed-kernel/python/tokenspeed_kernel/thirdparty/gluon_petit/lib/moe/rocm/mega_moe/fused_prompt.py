@@ -29,6 +29,7 @@ from lib.gemm.rocm.intrinsics import (
 from lib.moe.rocm.comm.barrier import (
     agent_fence_acquire,
     agent_fence_release,
+    compiler_memory_barrier,
     complete_scoped_vmem,
     system_fence_acquire,
     system_fence_release,
@@ -509,6 +510,10 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
             self.Descriptors(ws), index * 4, 0, BufferResource.kSC1Bit
         )
         packed = amdgcn_readfirstlane(packed)
+        return self.DecodeWork(packed, ticket, columns)
+
+    @device_method
+    def DecodeWork(self, packed, ticket, columns: l.constexpr):
         block = self.Scheduler.ReadyPoolBlock(packed)
         return Work(
             l.full((), 0, l.uint32),
@@ -547,28 +552,38 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         amdgcn_s_waitcnt_barrier(10)
         self.PromptInput.RepackScales(shm, self.LocalId(tid))
         gate, up = self.Pipeline(
-            shm, rows, 0, work.work_m, weights.w1_, first_b, tid, True
+            shm, rows, 0, work.work_m, weights.w1_, first_b, tid, True, 4
         )
+        self.FinishUp(ws, shm, work, tid, gate, up)
+
+    @device_method
+    def FinishUp(self, ws, shm, work, tid, gate, up):
         # Reuse the two A buffers for one 64 x 256 activation at a time.
         tid = self.LocalId(tid)
         wid, wtid = tid // 64, tid % 64
         quant = shm.to(l.pointer_type(l.float32))
-        for half in l.static_range(2):
+        groups: l.constexpr = len(gate)
+        for half in l.static_range((groups + 1) // 2):
             hidden = ()
             for n in l.static_range(2):
                 for m in l.static_range(2):
                     for r in l.static_range(2):
                         idx: l.constexpr
                         idx = n * 2 + r
-                        hidden += (
-                            self.Config.ActivationOp.Apply(
-                                gate[half * 2 + m][idx], up[half * 2 + m][idx]
-                            ),
-                        )
+                        if half * 2 + m < groups:
+                            hidden += (
+                                self.Config.ActivationOp.Apply(
+                                    gate[half * 2 + m][idx], up[half * 2 + m][idx]
+                                ),
+                            )
+                        else:
+                            # The M64 store expects two fragments, but only
+                            # the first one is read for an odd group count.
+                            hidden += (hidden[-1],)
             l.barrier()
             self.ActivationQuantizer.StoreAccumulator(quant, hidden, wid, wtid)
             l.barrier()
-            for row in range(0, 64, 8):
+            for row in range(0, 32 if half * 2 + 1 == groups else 64, 8):
                 local = row + wid
                 pool = work.pool_row + half * 64 + local
                 value = self.ActivationQuantizer.Quantize(quant, local, wtid)
@@ -691,6 +706,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
 
     @device_method
     def Step(self, acc, b, stage, scales, weight, tid, up: l.constexpr, copy):
+        groups: l.constexpr = len(acc[0])
         last: l.constexpr = len(copy) == 0
         tid = self.LocalId(tid)
         wid, wtid = tid // 64, tid % 64
@@ -699,13 +715,13 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         if not last:
             pending = (self.LoadStripe(weight, wid, wtid, up, 0),)
             amdgcn_sched_barrier(0)
-        for m in l.static_range(4):
+        for m in l.static_range(groups):
             current = a + self.ReadA(stage + m * 1024 + 512, wtid)
             scale = lds_load(scales + m * 64 + wtid)
-            if m < 3:
+            if m < groups - 1:
                 a = self.ReadA(stage + (m + 1) * 1024, wtid)
             amdgcn_sched_barrier(0)
-            if not last and m == 3:
+            if not last and m == groups - 1:
                 # Issue the DMA after the final LDS read. The compiler
                 # otherwise drains it before reading the disjoint stage.
                 rows, dst, first_row, count, k = copy
@@ -716,7 +732,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
                 self.LoadA(rows, dst, first_row, count, k, stride, base, tid)
                 amdgcn_sched_barrier(0)
             for i in l.static_range(2):
-                if not last and m == 3 and i == 1:
+                if not last and m == groups - 1 and i == 1:
                     pending += (self.LoadStripe(weight, wid, wtid, up, 1),)
                 values, exponents = b[i]
                 result = scaled_mfma_tile(
@@ -741,10 +757,21 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
         return acc, pending
 
     @device_method
-    def Pipeline(self, shm, rows, first_row, count, weight, b, tid, up: l.constexpr):
+    def Pipeline(
+        self,
+        shm,
+        rows,
+        first_row,
+        count,
+        weight,
+        b,
+        tid,
+        up: l.constexpr,
+        groups: l.constexpr,
+    ):
         steps: l.constexpr = self.Config.kDim // 256 if up else self.kK256Tiles
         size: l.constexpr = self.PromptInput.kShmStageWords if up else 4096
-        acc = ((ClearMat(tid, 4),) * 4,) * 2
+        acc = ((ClearMat(tid, 4),) * groups,) * 2
         # Alternate B register sets so a loop backedge need not move
         # in-flight loads to the preceding iteration's registers.
         for pair in tl.range((steps - 1) // 2, loop_unroll_factor=1):
@@ -812,7 +839,7 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
                 lds_store(shm + 8192 + i * self.kThreads + tid, scale)
         amdgcn_s_waitcnt_barrier(0)
         left, right = self.Pipeline(
-            shm, ws.local_, work.pool_row, work.work_m, weight, b, tid, False
+            shm, ws.local_, work.pool_row, work.work_m, weight, b, tid, False, 4
         )
         tid = self.LocalId(tid)
         wid, wtid = tid // 64, tid % 64
@@ -962,3 +989,180 @@ class FusedPrompt(MegaMoETwoStageCommComputeKernel):
             self.Combine(
                 ws, epoch, out, num_tokens, output_row_stride, arrival - skip, tid
             )
+
+
+class JointPrompt(FusedPrompt):
+    """EXPERIMENT. Adapt FlyDSL's large EP8 prologue to the packed Petit pool."""
+
+    kClaimBatch = 2
+
+    @host_device
+    def HasSecond(self, shard, claim, total):
+        return (claim + 1) * self.kWorkShards + shard < total
+
+    @device_method
+    def PlanWords(self, ws):
+        # The immutable plan and live arrival masks are consecutive.
+        l.static_assert(
+            self.Workspace.kL1PayloadArrivalMaskSlotOffset
+            == self.Workspace.kRouteOutputReadySlotOffset
+            + self.Workspace.kRouteOutputReadyBytes
+        )
+        rank = l.inline_asm_elementwise(
+            "", "=s,0", [ws.rank_id_], l.uint32, is_pure=False, pack=1
+        )
+        return self.Workspace.RankSlotResource(
+            ws,
+            rank,
+            self.Workspace.kRouteOutputReadySlotOffset,
+            self.Workspace.kRouteOutputReadyBytes
+            + self.Workspace.kL1PayloadArrivalMaskBytes,
+        )
+
+    @device_method
+    def WaitForPayloadBlocks(self, ws, work, tid):
+        # The last incomplete block belongs to just this expert. Its mask
+        # starts at zero and senders set only the low work_m % 32 bits.
+        if wave_id() == 0:
+            lane = l.arange(
+                0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+            ).to(l.uint32)
+            lane = self.LocalId(lane)
+            start = lane * 32
+            count = l.minimum(32, l.maximum(work.work_m, start + 1) - start)
+            expected = l.full_like(lane, 0xFFFFFFFF) >> (32 - count)
+            wait_tensor_signal(
+                self.PlanWords(ws),
+                self.Workspace.kRouteOutputReadyBytes + (work.pool_block + lane) * 4,
+                expected,
+                start < work.work_m,
+                False,
+            )
+        l.barrier()
+        compiler_memory_barrier()
+        l.barrier()
+
+    @device_method
+    def Project(self, ws, shm, w13, scales, tiles, worker, block, home, tid):
+        early = (worker != 0) & ((block // 8) % 2 == 0)
+        columns: l.constexpr = self.kStage1TileCount
+        total = tiles * columns
+        distance = l.full((), 0, l.uint32)
+        while distance < self.kWorkShards:
+            shard = (home + distance) % self.kWorkShards
+            head = self.Workspace.DirectPushWorkHeadOffset(shard)
+            claim = self.ReadyIncrement(ws, shm, tid, head, self.kClaimBatch)
+            while claim * self.kWorkShards + shard < total:
+                second = self.HasSecond(shard, claim, total)
+                first_ticket = self.UpTicket(shard, claim, tiles)
+                next_ticket = self.UpTicket(shard, claim + second.to(l.uint32), tiles)
+                # Both descriptors are immutable after plan admission. Keep the
+                # second packed across the first projection, even at a shard tail.
+                desc = self.PlanWords(ws)
+                a = BufferResource.LoadU32(
+                    desc, first_ticket // columns * 4, 0, BufferResource.kSC1Bit
+                )
+                b = BufferResource.LoadU32(
+                    desc, next_ticket // columns * 4, 0, BufferResource.kSC1Bit
+                )
+                packed = amdgcn_readfirstlane(a)
+                following = amdgcn_readfirstlane(b)
+                ticket = first_ticket
+                remaining = 1 + second.to(l.uint32)
+                while remaining > 0:
+                    work = self.DecodeWork(packed, ticket, columns)
+                    self.Up(ws, shm, w13, scales, work, tid)
+                    packed = following
+                    ticket = next_ticket
+                    remaining -= 1
+                # Never relinquish a reserved second ticket at the early exit.
+                if (
+                    early
+                    and (claim + self.kClaimBatch) * self.kWorkShards * 16 >= total * 7
+                ):
+                    distance = l.full((), self.kWorkShards, l.uint32)
+                    claim = total.to(l.uint32)
+                else:
+                    claim = self.ReadyIncrement(ws, shm, tid, head, self.kClaimBatch)
+            distance += 1
+
+    @device_method
+    def LoadFirstPair(self, rows, count, shm, tid):
+        # Each half of the group copies the scales for 64 rows. Pair its
+        # first two scale vectors with the two A row addresses. No dependent
+        # address reads are needed in Petit's contiguous (not deduped) pool.
+        l.static_assert(
+            self.PromptInput.kScaleVectorsPerStage == 640
+            and self.PromptInput.kRowStride == 2720
+        )
+        stage = tid // 256
+        scale_dst = (
+            shm
+            + stage * self.PromptInput.kShmStageWords
+            + self.PromptInput.kShmActWords
+        )
+        for i in l.static_range(3):
+            vector = tid % 256 + i * 256
+            start = stage * 640 + vector
+            scale = (
+                self.PromptInput.kValueBytes
+                + (start // 10) * self.PromptInput.kRowStride
+                + start % 10 * 16
+            )
+            if i < 2:
+                row = tid // 8 + i * 64
+                vec = (tid % 8) ^ (row % 8)
+                offset = row * self.PromptInput.kRowStride + vec * 16
+                BufferResource.LoadLds(
+                    rows,
+                    shm + i * 2048 + wave_id() * 256,
+                    l.where(row < count, offset, 0xFFFFFFFF),
+                    0,
+                    BufferResource.kSC1Bit,
+                    16,
+                    0,
+                )
+            BufferResource.LoadLds(
+                rows,
+                scale_dst + vector * 4,
+                scale,
+                0,
+                self.PromptInput.kPayloadLoadAux,
+                16,
+                0,
+                predicate=vector < 640,
+            )
+
+    @device_method
+    def Up(self, ws, shm, w13, scales, work, tid):
+        weights = self.W13Weights.Initialize(
+            w13, scales, work.expert_idx, work.tile, self.Config.kDim, self.kInterDim
+        )
+        lane = self.LocalId(tid)
+        first_b = self.LoadB(weights.w1_, lane // 64, lane % 64, True)
+        amdgcn_sched_barrier(0)
+        self.WaitForPayloadBlocks(ws, work, tid)
+        system_fence_acquire()
+        rows = self.Workspace.L1TokenRows(ws, ws.rank_id_, work.pool_row, work.work_m)
+        self.LoadFirstPair(rows, work.work_m, shm, self.LocalId(tid))
+        amdgcn_s_waitcnt_barrier(0)
+        self.PromptInput.RepackScales(shm, self.LocalId(tid))
+        # Each body reads and multiplies only live 32-row groups. Keep the
+        # same publication unit for W2, including a one-row expert tail.
+        if work.work_m > 96:
+            self.ProjectGroups(ws, shm, work, rows, weights.w1_, first_b, tid, 4)
+        elif work.work_m > 64:
+            self.ProjectGroups(ws, shm, work, rows, weights.w1_, first_b, tid, 3)
+        elif work.work_m > 32:
+            self.ProjectGroups(ws, shm, work, rows, weights.w1_, first_b, tid, 2)
+        else:
+            self.ProjectGroups(ws, shm, work, rows, weights.w1_, first_b, tid, 1)
+
+    @device_method
+    def ProjectGroups(
+        self, ws, shm, work, rows, weight, first_b, tid, groups: l.constexpr
+    ):
+        gate, up = self.Pipeline(
+            shm, rows, 0, work.work_m, weight, first_b, tid, True, groups
+        )
+        self.FinishUp(ws, shm, work, tid, gate, up)

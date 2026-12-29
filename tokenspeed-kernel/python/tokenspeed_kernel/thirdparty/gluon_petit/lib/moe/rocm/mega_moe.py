@@ -15,7 +15,7 @@ from lib.moe.rocm.fused_moe import (
     kFusedMoEErrorInvalidSolution,
     kFusedMoEErrorUnsupported,
 )
-from lib.moe.rocm.mega_moe.fused_prompt import FusedPrompt
+from lib.moe.rocm.mega_moe.fused_prompt import FusedPrompt, JointPrompt
 from lib.moe.rocm.mega_moe.joint_decode import JointDecode
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
@@ -44,7 +44,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
-from tokenspeed_kernel.ops.moe import joint_decode
+from tokenspeed_kernel.ops.moe import joint_decode, joint_prompt
 from tokenspeed_kernel.regions import MAIN, RegionKey, RegionRow, RegionTable, Span
 
 
@@ -1039,6 +1039,7 @@ class MegaMoESolutionAdapter:
         share_input=False,
         ready_tiles=False,
         fused_prompt=False,
+        prompt_prologue=False,
     ):
         # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
         # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
@@ -1080,7 +1081,8 @@ class MegaMoESolutionAdapter:
                 or prompt_stage1_m128
             ):
                 raise ValueError("incompatible fused prompt configuration")
-            kernel = FusedPrompt(Config, external, reduce_routes)
+            cls = JointPrompt if prompt_prologue else FusedPrompt
+            kernel = cls(Config, external, reduce_routes)
             return kernel, kernel, kernel
         SelectedStage1 = (
             MegaMoEStage1M64W8Config(Config)
@@ -1215,6 +1217,19 @@ class MegaMoESolutionAdapter:
             return False
         key = self.RegionKey(self.Config.kMaxTokensPerRank)
         return PETIT_SHARE_INPUT_REGIONS.resolve(key, kShareInputForced) != MAIN
+
+    def PromptForRound(self, rows, width, reduce_routes, minimum, maximum, common):
+        if not self.FusedPrompt(rows, width, reduce_routes):
+            return False
+        # One contiguous region. The common guard checks both ends without
+        # changing any rank's return capability.
+        return not common or (
+            minimum is not None
+            and maximum is not None
+            and minimum <= rows <= maximum
+            and self.FusedPrompt(minimum, width, reduce_routes)
+            and self.FusedPrompt(maximum, width, reduce_routes)
+        )
 
     def FusedPrompt(self, num_tokens, logical_inter_dim, reduce_routes):
         # Only the clamped, bias-free native MXFP4 solution is registered
@@ -1635,21 +1650,15 @@ class MegaMoESolutionAdapter:
             and p.w13_bias is None
             and p.w2_bias is None
         )
-        fused_prompt = packed_prompt and self.FusedPrompt(
-            p.num_tokens, p.logical_inter_dim, p.reduce_routes
+        common, prologue = joint_prompt.policy(p.num_tokens, kCommonPrompt)
+        fused_prompt = packed_prompt and self.PromptForRound(
+            p.num_tokens,
+            p.logical_inter_dim,
+            p.reduce_routes,
+            p.min_round_rows,
+            p.round_rows,
+            common,
         )
-        if kCommonPrompt and fused_prompt:
-            # The served region is one contiguous span. Check both ends
-            # without changing the common return capability above.
-            fused_prompt = (
-                p.min_round_rows is not None
-                and p.round_rows is not None
-                and p.min_round_rows <= p.num_tokens <= p.round_rows
-                and self.FusedPrompt(
-                    p.min_round_rows, p.logical_inter_dim, p.reduce_routes
-                )
-                and self.FusedPrompt(p.round_rows, p.logical_inter_dim, p.reduce_routes)
-            )
         compute_inter = self._ComputeWidth(
             p.num_tokens, p.logical_inter_dim, fused_prompt
         )
@@ -1661,6 +1670,8 @@ class MegaMoESolutionAdapter:
             stage2_kw["input_bf16"] = True
         if fused_prompt:
             stage2_kw["fused_prompt"] = True
+            if prologue and p.reduce_routes and p.logical_inter_dim == 2304:
+                stage2_kw["prompt_prologue"] = True
         ready_tiles = self.ReadyTiles(p.num_tokens)
         if ready_tiles:
             stage2_kw["ready_tiles"] = True

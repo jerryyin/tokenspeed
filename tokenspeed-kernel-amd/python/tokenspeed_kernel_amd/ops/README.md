@@ -841,6 +841,16 @@ loop passes constant zero scale operands, so the compiler emits the unscaled
 `v_mfma_f32_32x32x64_f8f6f4` and no scale is loaded or staged, and the
 epilogue loads the 256 row and 256 column scales of its tile once.
 
+#### Joint prompt EXPERIMENT
+
+The Flash TP1 fixture in `gfx950/gemm/mxfp8/joint_prompt.py` uses four waves
+per 128 by 128 tile. It reads 16-byte K vectors in groups of 32 gate/up or
+16 down columns, with row-major UE8M0 scales. A single writer accumulates
+K in order with 32 by 32 by 64 scaled instructions. The last tile masks
+rows past M. Down rounds to BF16 before adding routed BF16 rows in FP32
+and storing BF16. Only the diagnostic specialization also stores the
+rounded down result. The ordinary projection registry does not select it.
+
 ### gfx950 MXFP8 decode projection
 
 The gfx950 package provides the weight-bandwidth-bound MXFP8 projection used

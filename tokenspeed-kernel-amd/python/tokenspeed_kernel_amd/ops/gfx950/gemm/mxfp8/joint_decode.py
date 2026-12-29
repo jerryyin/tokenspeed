@@ -156,8 +156,7 @@ def joint_decode_projection(
         )
 
 
-def project(codes, scales, packed, weight_scales):
-    """Apply an already packed shared projection to group-32 E4M3 rows."""
+def _validate_projection(codes, scales, packed, weight_scales):
     m, k = codes.shape
     n, width = packed.shape
     if (n, k) not in ((4608, 5120), (5120, 2304)) or width != k:
@@ -178,6 +177,12 @@ def project(codes, scales, packed, weight_scales):
             raise ValueError("Expected colocated group-32 UE8M0 scales")
     if packed.device != codes.device:
         raise ValueError("Expected colocated weights")
+    return m, n, k
+
+
+def project(codes, scales, packed, weight_scales):
+    """Apply an already packed shared projection to group-32 E4M3 rows."""
+    m, n, k = _validate_projection(codes, scales, packed, weight_scales)
     out = torch.empty((m, n), device=codes.device, dtype=torch.bfloat16)
     grid = (triton.cdiv(m, 64 if n == 4608 else 96) * (n // 128),)
     joint_decode_projection[grid](

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
 import os
 import sys
 import time
@@ -5201,7 +5202,62 @@ def test_distributed_petit_common_prompt_ep8(monkeypatch):
     _check_prompt_placement(monkeypatch, experiment=True)
 
 
-def _check_prompt_placement(monkeypatch, *, experiment):
+def _move_prompt_slots(rt, first, state, layer, placement, rank):
+    # Move every slot to its next rank. Check actual packed W2 bytes at
+    # nonzero locations without constructing another layer or weight layout.
+    target = first.roll(52)
+    tensors = state.slot_tensors()
+    assert len(tensors) == 4
+    assert layer.w13_weight is None and layer.w2_weight is None
+    assert layer.w13_weight_scale is None and layer.w2_weight_scale is None
+    pointers = [
+        t.data_ptr()
+        for t in (
+            *tensors,
+            placement.logical_to_all_physical_map,
+            placement.logical_to_all_physical_map_num_valid,
+        )
+    ]
+
+    def weight_sample():
+        row = state.w2_weight.view(52, -1)[0]
+        indices = row.nonzero().flatten()[:32]
+        return torch.stack((indices, row[indices].long()))
+
+    sample = weight_sample()
+    samples = [torch.empty_like(sample) for _ in range(8)]
+    dist.all_gather(samples, sample)
+    updater = rt.ExpertLocationUpdater(
+        placement,
+        {0: tensors},
+        process_group=dist.new_group(list(range(8))),
+        peer_ranks=tuple(range(8)),
+        ep_rank=rank,
+        all_to_all_ep=True,
+        num_groups=None,
+        num_nodes=1,
+    )
+    updater.prewarm()
+    moves = rt.plan_slot_moves(
+        first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
+    )
+    assert moves.recv
+    updater.apply((0,), target[None, :], {0: moves})
+    _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt move")
+    assert torch.equal(placement.physical_to_logical_map_cpu[0], target)
+    assert pointers == [
+        t.data_ptr()
+        for t in (
+            *state.slot_tensors(),
+            placement.logical_to_all_physical_map,
+            placement.logical_to_all_physical_map_num_valid,
+        )
+    ]
+    assert torch.equal(weight_sample(), samples[(rank - 1) % 8])
+    assert not torch.equal(samples[rank], samples[(rank - 1) % 8])
+
+
+def _check_prompt_placement(monkeypatch, *, experiment, joint_runtime=None):
     rt = _rebalance_runtime()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -5239,13 +5295,13 @@ def _check_prompt_placement(monkeypatch, *, experiment):
     epoch = entries[0].item()
     entry = counters[0].item()
 
-    def check_dispatch(slots, fused):
+    def check_dispatch(slots, fused, repeats=1):
         nonlocal epoch, entry
-        epoch += 1
+        epoch += repeats
         parity = epoch & 1
         expected = (epoch + 1) // 2 * 8
         sent = _expert_counts(slots, 416)
-        assert torch.equal(placement.physical_load[0], sent)
+        assert torch.equal(placement.physical_load[0], sent * repeats)
         assert torch.equal(_send_counts(layer, device, len(slots))[:, parity], sent)
         dist.all_reduce(sent)
         assert entries.tolist() == [epoch] * 256
@@ -5261,7 +5317,7 @@ def _check_prompt_placement(monkeypatch, *, experiment):
         ):
             assert words(start, 8).tolist() == [expected] * 8
         if fused:
-            entry += 256
+            entry += 256 * repeats
             batches = max(1, (len(slots) * 6 + 2047) // 2048)
             tiles = ((sent.view(8, 52)[rank] + 127) // 128).sum().item()
             assert counters.tolist() == [
@@ -5277,6 +5333,23 @@ def _check_prompt_placement(monkeypatch, *, experiment):
             assert counters[0].item() == entry
         # Finish reading peer words before any rank can publish the next epoch.
         dist.barrier()
+
+        return sent.view(8, 52)[rank]
+
+    if joint_runtime is not None:
+        return _joint_prompt_rounds(
+            monkeypatch,
+            joint_runtime,
+            moe,
+            placement,
+            first,
+            workspace,
+            layout,
+            raw,
+            slot,
+            returned,
+            check_dispatch,
+        )
 
     arms = ("local", "common") if experiment else ("local",)
 
@@ -5448,58 +5521,7 @@ def _check_prompt_placement(monkeypatch, *, experiment):
     before, mixed_before = prompt(n)
     decoder(6 * (40, 46, 70, 51, 56, 73, 74, 76)[rank])
 
-    # Move every slot to its next rank. Check actual packed W2 bytes at
-    # nonzero locations without constructing another layer or weight layout.
-    target = first.roll(52)
-    tensors = state.slot_tensors()
-    assert len(tensors) == 4
-    assert layer.w13_weight is None and layer.w2_weight is None
-    assert layer.w13_weight_scale is None and layer.w2_weight_scale is None
-    pointers = [
-        t.data_ptr()
-        for t in (
-            *tensors,
-            placement.logical_to_all_physical_map,
-            placement.logical_to_all_physical_map_num_valid,
-        )
-    ]
-
-    def weight_sample():
-        row = state.w2_weight.view(52, -1)[0]
-        indices = row.nonzero().flatten()[:32]
-        return torch.stack((indices, row[indices].long()))
-
-    sample = weight_sample()
-    samples = [torch.empty_like(sample) for _ in range(8)]
-    dist.all_gather(samples, sample)
-    updater = rt.ExpertLocationUpdater(
-        placement,
-        {0: tensors},
-        process_group=dist.new_group(list(range(8))),
-        peer_ranks=tuple(range(8)),
-        ep_rank=rank,
-        all_to_all_ep=True,
-        num_groups=None,
-        num_nodes=1,
-    )
-    updater.prewarm()
-    moves = rt.plan_slot_moves(
-        first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
-    )
-    assert moves.recv
-    updater.apply((0,), target[None, :], {0: moves})
-    _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt move")
-    assert torch.equal(placement.physical_to_logical_map_cpu[0], target)
-    assert pointers == [
-        t.data_ptr()
-        for t in (
-            *state.slot_tensors(),
-            placement.logical_to_all_physical_map,
-            placement.logical_to_all_physical_map_num_valid,
-        )
-    ]
-    assert torch.equal(weight_sample(), samples[(rank - 1) % 8])
-    assert not torch.equal(samples[rank], samples[(rank - 1) % 8])
+    _move_prompt_slots(rt, first, state, layer, placement, rank)
     after, mixed_after = prompt(n)
     if experiment:
         eligible_after, full_after = eligible(all_rows[rank])
@@ -5618,7 +5640,7 @@ def _joint_received(raw, layout, slot, counts):
     route, source = (
         raw[meta : meta + start * 8].view(torch.int32).view(start, 2)[rows].unbind(1)
     )
-    key = source * 32768 * 6 + route
+    key = source.long() * 32768 * 6 + route
     order = key.argsort()
     rows = rows[order]
     assert key.unique().numel() == len(index)
@@ -6043,3 +6065,437 @@ def test_joint_decode_experiment_model_scope(monkeypatch, joint_runtime):
         )
     with rt.v4.joint_decode_experiment("joint", 469, [mlp]) as mode:
         assert mode == "off" and torch.equal(weight, original)
+
+
+def test_joint_prompt_model_scope(monkeypatch, joint_runtime):
+    """EXPERIMENT. Run the model with CPU substitutes for the device operations."""
+    from tokenspeed_kernel.platform import Platform
+
+    rt, model = joint_runtime
+    moe = rt.v4.DeepseekV4MoE.__new__(rt.v4.DeepseekV4MoE)
+    torch.nn.Module.__init__(moe)
+    mlp = moe.shared_experts = _joint_fixture(rt, model, torch.device("cpu"), 0)
+    moe.use_gluon_petit = True
+    moe.experts = SimpleNamespace(
+        overlaps_shared_experts=True, supports_deferred_cuda_finalize=False
+    )
+    moe.stream_fork = rt.v4.StreamFork(None)
+    monkeypatch.setattr(Platform, "get", lambda: SimpleNamespace(is_cdna4=True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    module = _petit_launch_module()
+    monkeypatch.setattr(module, "kFusedPromptForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    monkeypatch.setattr(module, "kShareInputForced", False)
+    config = petit._megamoe_config(petit._DSV41_FLASH_R32_PROFILE, 8, 32768)
+    original = [
+        p.weight.view(torch.uint8).clone() for p in (mlp.gate_up_proj, mlp.down_proj)
+    ]
+    calls = []
+    x = torch.full((26934, 1), 1.0, dtype=torch.bfloat16)
+    out = torch.empty_like(x)
+
+    def router(*_):
+        calls.append("router")
+
+    def routed(*args, **kwargs):
+        calls.append("routed")
+        return x
+
+    def shared(*args):
+        calls.append("shared")
+        return x
+
+    def fused(layer, hidden, codes, rows, dst):
+        calls.append("down+add")
+        assert rows is x and dst is out
+        return torch.add(x, rows, out=dst), ()
+
+    monkeypatch.setattr(moe, "_compute_topk_output", router)
+    monkeypatch.setattr(moe, "_forward_routed_experts", routed)
+    monkeypatch.setattr(rt.v4, "joint_prompt_shared", fused)
+    monkeypatch.setattr(mlp, "forward", shared)
+    for common, low in ((True, 26933), (True, 26934), (False, 26933)):
+        for arm in ("unchanged", "prologue", "shared", "joint"):
+            calls.clear()
+            enabled = low >= 26934 or not common
+            ordered = enabled and arm in ("shared", "joint")
+            with rt.v4.joint_prompt_experiment(
+                arm, config, len(x), low, 32768, [mlp], common=common
+            ) as mode:
+                assert mode == (arm if enabled else "unchanged")
+                result, other = moe._forward_normal(
+                    x, None, 230000, 32768, False, out, None, min_num_tokens_per_gpu=low
+                )
+                assert result is out and other is None and torch.equal(result, x + x)
+                assert calls == (
+                    ["router", "routed", "down+add"]
+                    if ordered
+                    else ["router", "shared", "routed"]
+                )
+                if ordered:
+                    with pytest.raises(
+                        RuntimeError, match="Cannot nest"
+                    ), rt.v4.joint_decode_experiment("joint", 468, [mlp]):
+                        pass
+                    with pytest.raises(ValueError, match="prompt round"):
+                        moe._forward_normal(
+                            x,
+                            None,
+                            230000,
+                            32768,
+                            False,
+                            out,
+                            None,
+                            min_num_tokens_per_gpu=low - 1,
+                        )
+            for p, before in zip(
+                (mlp.gate_up_proj, mlp.down_proj), original, strict=True
+            ):
+                assert torch.equal(p.weight.view(torch.uint8), before)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "0"
+    or any(
+        name.startswith("TOKENSPEED_PETIT_") and name != "TOKENSPEED_PETIT_SHARE_INPUT"
+        for name in os.environ
+    ),
+    reason="requires eight gfx950 GPUs with only Petit input sharing forced off",
+)
+@torch.no_grad()
+def test_distributed_petit_joint_prompt_ep8(monkeypatch, joint_runtime):
+    """EXPERIMENT. Qualify the four prompt arms under both selection policies."""
+    _check_prompt_placement(monkeypatch, experiment=True, joint_runtime=joint_runtime)
+
+
+def _joint_prompt_rounds(
+    monkeypatch,
+    runtime,
+    moe,
+    placement,
+    first,
+    workspace,
+    layout,
+    raw,
+    slot,
+    returned,
+    check_dispatch,
+):
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import joint_prompt as dense
+
+    rt, model = runtime
+    rank, device = dist.get_rank(), raw.device
+    module = _petit_launch_module()
+    logical = _PROFILES["dsv41_flash"]
+    pair = petit.gluon_petit_live_requests(device)
+    layer = moe.experts.layer
+    mlp = moe.shared_experts = _joint_fixture(rt, model, device, rank)
+    moe.stream_fork = rt.v4.StreamFork(torch.cuda.Stream(device))
+    monkeypatch.setattr(_PetitExperts, "overlaps_shared_experts", True, raising=False)
+    monkeypatch.setattr(
+        _PetitExperts, "supports_deferred_cuda_finalize", False, raising=False
+    )
+    launches, values = [], {}
+    arms = ("unchanged", "prologue", "shared", "joint")
+
+    class Observe:
+        def __init__(self, owner, name):
+            self.name, self.kernel = name, getattr(owner, name)
+
+        def __getitem__(self, grid):
+            def call(*args, **kwargs):
+                name = self.name
+                stream = torch.cuda.current_stream().cuda_stream
+                if name == "joint_prompt_projection":
+                    assert kwargs["num_warps"] == 4 and not kwargs["enable_fp_fusion"]
+                    if args[4] is not None:
+                        assert args[4] is values["routed"]
+                        if diagnostic:
+                            # Also run the ordinary specialization without this store.
+                            values["down"] = torch.empty_like(args[4])
+                            args = (*args[:6], values["down"], *args[7:])
+                    launches.append((name, grid, stream, None))
+                else:
+                    kernel = args[-1]
+                    assert kwargs["num_warps"] == kernel.kNumWarps
+                    launches.append((name, grid, stream, kernel))
+                return self.kernel[grid](*args, **kwargs)
+
+            return call
+
+    for name in ("Stage1", "Stage2", "Stage12", "Stage12Combine", "Combine"):
+        monkeypatch.setattr(module, "MegaMoE" + name, Observe(module, "MegaMoE" + name))
+    monkeypatch.setattr(
+        dense, "joint_prompt_projection", Observe(dense, "joint_prompt_projection")
+    )
+
+    def observe(owner, name, key):
+        original = getattr(owner, name)
+
+        def record(*args, **kwargs):
+            if key == "down":
+                assert not launches
+                assert torch.cuda.current_stream() == moe.stream_fork.aux_stream
+            result = original(*args, **kwargs)
+            if key == "projection":
+                values["codec"] = result[1]
+            elif key == "input":
+                values["input"] = result
+            elif key == "activation":
+                values["codec"] = (*values["input"], args[0], *result)
+            else:
+                values[key] = result
+            return result
+
+        monkeypatch.setattr(owner, name, record)
+
+    observe(moe, "_forward_routed_experts", "routed")
+    observe(moe, "_forward_shared_experts", "down")
+    observe(model, "v41_quantize_fp8", "input")
+    observe(model, "silu_and_mul_quantize_fp8_group32", "activation")
+    observe(rt.v4, "joint_prompt_shared", "projection")
+
+    def wait(label):
+        _wait_or_hang(
+            torch.cuda.current_stream().record_event(), 180, f"EXPERIMENT {label}"
+        )
+
+    def case(name, extents, counts, common, *, hot=False, move=False):
+        nonlocal diagnostic
+        n = extents[rank]
+        minimum = min(counts) if extents == counts else None
+        maximum = max(counts)
+        fused = n >= 26934 and (
+            not common or (minimum is not None and minimum >= 26934)
+        )
+        flagged = n >= 4096
+        ids, weights = _routing(n, rank, logical, 8, device)
+        if hot:
+            # Make the idle rank receive everything, leaving other destinations empty.
+            single = first[364:][torch.bincount(first)[first[364:]] == 1]
+            ids[:] = single[:6].to(device)
+            if rank == 0:
+                for i, length in enumerate((1, 32, 33, 65, 97, 129)):
+                    ids[-length:, i] = single[6 + i].item()
+        x = torch.arange(n * 5120, device=device, dtype=torch.int32).view(n, 5120)
+        x = (((x * 13 + rank * 7) % 127 - 63) * 4).bfloat16()
+        x[:1].zero_()
+        residual = x[:, None].repeat(1, 4, 1)
+        post = torch.tensor([1.0, -0.5, 0.25, 0.125], device=device).repeat(n, 1)
+        comb = torch.eye(4, device=device).repeat(n, 1, 1)
+        out = torch.empty_like(x)
+        monkeypatch.setattr(
+            moe,
+            "_compute_topk_output",
+            lambda *_: rt.StandardTopKOutput(weights, ids, None),
+        )
+        graphs = {}
+
+        def scope(arm):
+            return rt.v4.joint_prompt_experiment(
+                arm, workspace.config, n, minimum, maximum, [mlp], common=common
+            )
+
+        def forward(mode):
+            launches.clear()
+            values.clear()
+            added, other = moe._forward_normal(
+                x,
+                None,
+                sum(counts),
+                maximum,
+                False,
+                out,
+                None,
+                min_num_tokens_per_gpu=minimum,
+            )
+            assert other is None and added is out
+            ordered = mode in ("shared", "joint")
+            first_kernel = launches[0][-1]
+            assert isinstance(first_kernel, module.JointPrompt) == (
+                mode in ("prologue", "joint")
+            )
+            assert isinstance(first_kernel, module.FusedPrompt) == fused
+            assert first_kernel.TokenDispatch.kSourceRankFlags == (int(flagged) << 31)
+            if fused:
+                expected = [("MegaMoEStage12Combine", (256,))]
+                assert first_kernel.kStage1TileCount == first_kernel.kK256Tiles == 9
+            else:
+                if 0 < n <= 1024:
+                    expected = [("MegaMoEStage12", (256,))]
+                else:
+                    expected = [
+                        ("MegaMoEStage1", (256,)),
+                        ("MegaMoEStage2", (1024 if n >= 16384 else 1280,)),
+                    ]
+                expected.append(("MegaMoECombine", (256 if n > 1024 else 128,)))
+            writer = first_kernel if first_kernel.kFuseStage2 else launches[1][-1]
+            assert writer.kRouteI8Capable == (maximum >= 4096)
+            if ordered:
+                expected.extend(
+                    ("joint_prompt_projection", (((n + 127) // 128) * cols,))
+                    for cols in (36, 40)
+                )
+            assert [(op, grid) for op, grid, _, _ in launches] == expected
+            assert {stream for _, _, stream, _ in launches} == {
+                torch.cuda.current_stream().cuda_stream
+            }
+            mixed = model.v41_hc_post(added, residual, post, comb) if n else residual
+            codec = values.get("codec", ())
+            assert len(codec) == (5 if n else 0)
+            return (
+                moe.experts.slot_ids,
+                values["routed"],
+                added,
+                mixed,
+                *codec,
+                values.get("down"),
+            )
+
+        def run(arm, live, replay, repeats=1):
+            with scope(arm) as mode:
+                assert mode == (arm if fused else "unchanged")
+                placement.physical_load.zero_()
+                if replay and n:
+                    pair[0].fill_(live)
+                    pair[1].fill_(n)
+                with placement.load_rows.local_replay(n, live):
+                    if replay:
+                        graph, outputs = graphs[arm]
+                        for t in outputs:
+                            if t is not None:
+                                t.view(torch.uint8).fill_(255)
+                        if rank == (live + 3) % 8:
+                            time.sleep(0.05)
+                        # Across the move switch prologues without changing
+                        # the shared layout or inserting a rank barrier.
+                        if repeats == 3:
+                            alternate, middle = graphs[arms[arms.index(arm) ^ 1]]
+                            graph.replay()
+                            first_sum = outputs[2].clone()
+                            first_mix = outputs[3].clone()
+                            alternate.replay()
+                            middle_sum = middle[2].clone()
+                            middle_mix = middle[3].clone()
+                        graph.replay()
+                    else:
+                        outputs = forward(mode)
+                    wait((name, common, arm, live, replay))
+                pair.fill_(1)
+                slots, routed, added, mixed = outputs[:4]
+                if repeats == 3:
+                    for result in (first_sum, middle_sum):
+                        assert torch.equal(added, result)
+                    for result in (first_mix, middle_mix):
+                        assert torch.equal(mixed, result)
+                counts_here = check_dispatch(slots[:live], fused, repeats)
+                assert torch.equal(
+                    placement.physical_to_logical_map[0][slots[:live].long()],
+                    ids[:live],
+                )
+                assert torch.count_nonzero(routed[live:].view(torch.uint8)) == 0
+                assert all(torch.isfinite(t).all() for t in (routed, added, mixed))
+                down = outputs[-1]
+                if down is not None:
+                    assert torch.equal(added, routed + down)
+                assert torch.equal(
+                    mixed,
+                    (
+                        residual.float() + post[:, :, None] * added[:, None].float()
+                    ).bfloat16(),
+                )
+                if arm == "unchanged" and (diagnostic or live < n):
+                    _check_weighted_prompt(
+                        x[:live],
+                        ids[:live],
+                        weights[:live],
+                        logical,
+                        routed[:live],
+                        flagged,
+                    )
+                incoming = _joint_received(raw, layout, slot, counts_here)
+                wire = returned[:live, :, : 5280 if flagged else 10240]
+                result = tuple(
+                    None if t is None else t.contiguous().view(torch.uint8).clone()
+                    for t in (*outputs, wire, *incoming)
+                )
+                wait("snapshot")
+                dist.barrier()
+                return result
+
+        def compare(live, replay, repeats=1):
+            frozen = [t.clone() for t in (x, ids, weights, residual, post, comb)]
+            expected = run("unchanged", live, replay, repeats)
+            for arm in arms[1:]:
+                wire = returned[:live, :, : 5280 if flagged else 10240]
+                torch.bitwise_not(expected[-5], out=wire)
+                dist.barrier()
+                actual = run(arm, live, replay, repeats)
+                for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+                    if i == len(actual) - 6 and a is None:
+                        assert not n or (
+                            not diagnostic and fused and arm in ("shared", "joint")
+                        )
+                    else:
+                        assert torch.equal(a, b), (name, rank, common, arm, live, i)
+                for t, before in zip(
+                    (x, ids, weights, residual, post, comb), frozen, strict=True
+                ):
+                    assert torch.equal(t, before)
+            return expected
+
+        diagnostic = True
+        compare(n, False)
+        diagnostic = False
+        # Warm the exact (no snapshot) down kernel before capture.
+        compare(n, False)
+        for arm in arms:
+            with scope(arm) as mode:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    outputs = forward(mode)
+                graphs[arm] = graph, outputs
+        for t in (x, ids, weights):
+            t.copy_(t.flip(0))
+        diagnostic = True
+        eager = compare(n, False)
+        diagnostic = False
+        full = compare(n, True)
+        for a, b in zip(eager, full, strict=True):
+            assert (a is None and b is None) or torch.equal(a, b)
+        short = min(n, (0, 1, 31, 32, 33, 65, 97, 129)[rank])
+        compare(short, True)
+        if hot:
+            compare(0, True)
+        if move:
+            _move_prompt_slots(
+                rt, first, layer._moe_backend_state, layer, placement, rank
+            )
+            moved = compare(n, True, repeats=3)
+            assert not torch.equal(full[0], moved[0])
+            for a, b in zip(full[1:-4], moved[1:-4], strict=True):
+                assert torch.equal(a, b)
+            compare(n, False)
+            compare(short, True)
+            compare(0, True)
+        print(f"EXPERIMENT {name=} {rank=} {common=} {n=} {fused=} {move=}", flush=True)
+
+    diagnostic = False
+    vectors = json.loads(os.environ.get("EXPERIMENT_PROMPT_VECTORS", "[]"))
+    try:
+        for common in (False, True):
+            for name, extents, counts in vectors:
+                case(name, extents, counts, common, hot=name == "idle")
+            for n in (26933, 26934, 26935, 32767, 32768):
+                case(str(n), [n] * 8, [n] * 8, common, hot=n == 32767)
+            if not vectors:
+                mixed = [32768, 26934, 26933, 4096, 4095, 656, 1, 0]
+                case("idle", mixed, mixed, common, hot=True)
+        eligible = [26934, 26935, 32767, 32768] * 2
+        case("move", eligible, eligible, True, move=True)
+        case("decode", [468] * 8, [468] * 8, True)
+        case("return", eligible, eligible, True)
+    finally:
+        pair.fill_(1)

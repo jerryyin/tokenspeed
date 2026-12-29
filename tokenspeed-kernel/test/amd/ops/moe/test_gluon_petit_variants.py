@@ -3887,3 +3887,98 @@ def test_joint_decode_experiment_rounding_boundaries():
 
     for m in ROWS:
         assert tuple(_native_launch_config(m, 4608, 5120)) == (128, 256, 3)
+
+
+@pytest.mark.parametrize("common", [False, True])
+def test_joint_prompt_launches(monkeypatch, common):
+    from tokenspeed_kernel.ops.moe import joint_prompt
+
+    module = _launch_module()
+    for key in (
+        "kDecodeModesForced",
+        "kPromptRouteI8Forced",
+        "kFusedPromptForced",
+        "kPromptStage2Forced",
+        "kPromptCombineForced",
+    ):
+        monkeypatch.setattr(module, key, None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    for counts in (
+        (0, 468, 4095, 4096, 26933, 26934, 26935, 32768),
+        (26933,) + (32768,) * 7,
+        (26934,) + (32767,) * 7,
+        (32768,) * 8,
+    ):
+        for rank, n in enumerate(counts):
+            low, high = min(counts), max(counts)
+            expected = n >= 26934 and (not common or low >= 26934)
+            assert joint_prompt.eligible(config, n, low, high, common) is expected
+
+            def launch():
+                return _invoke_launches(
+                    module, monkeypatch, config, n, high, rank, min_round_rows=low
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "kCommonPrompt", common)
+                control = launch()
+            grids = [256]
+            if not expected:
+                if n == 0 or n > 1024:
+                    grids.append(1024 if n >= 16384 else 1280)
+                grids.append(256 if n > 1024 else 128)
+            assert [grid for _, grid, *_ in control] == [(g,) for g in grids]
+            for arm in ("unchanged", "prologue", "shared", "joint"):
+                with joint_prompt.force(arm, n, common=common):
+                    got = launch()
+                assert joint_prompt.policy(n, False) == (False, False)
+                if not expected or arm in ("unchanged", "shared"):
+                    assert got == control
+                    continue
+                ((name, grid, args, kwargs, key, kernel),) = got
+                assert isinstance(kernel, module.JointPrompt)
+                assert (name, grid, args, kwargs) == control[0][:4]
+                assert key != control[0][4]
+                assert grid == (256,) and kwargs["num_warps"] == 8
+                assert kernel.kStage1TileCount == kernel.kK256Tiles == 9
+                assert kernel.kColumns == 10 and kernel.kGroup == 16
+                assert kernel.TokenDispatch.kSourceRankFlags == 1 << 31
+                assert kernel.kRouteI8Capable and kernel.Reducer.kRouteI8
+    for low, high in ((None, 32768), (31000, 32768), (26934, -1)):
+        assert joint_prompt.eligible(config, 30000, low, high, common) is (not common)
+    for experts, topk in ((384, 6), (128, 3)):
+        other = _config(8, experts, topk, 32768, logical_inter_dim=2304)
+        assert not joint_prompt.eligible(other, 32768, 32768, 32768, common)
+
+
+def test_joint_prompt_claim_tail(monkeypatch):
+    from tokenspeed_kernel.ops.moe import joint_prompt
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kFusedPromptForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    with joint_prompt.force("joint", 32768, common=True):
+        kernel = _invoke_launches(
+            module, monkeypatch, config, 32768, 32768, 0, min_round_rows=32768
+        )[0][-1]
+    assert kernel.kClaimBatch == 2
+    for tiles in (*range(34), 8 * 32768 * 6 // 128 + 51):
+        total = tiles * 9
+        seen = []
+        for shard in range(8):
+            claim = 0
+            while claim * 8 + shard < total:
+                seen.append(kernel.UpTicket(shard, claim, tiles))
+                if kernel.HasSecond(shard, claim, total):
+                    seen.append(kernel.UpTicket(shard, claim + 1, tiles))
+                claim += kernel.kClaimBatch
+        assert sorted(seen) == list(range(total))
+
+
+def test_joint_prompt_dense_boundaries():
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import _native_launch_config
+
+    for rows in (26934, 26935, 32767, 32768):
+        for n, k in ((4608, 5120), (5120, 2304)):
+            assert tuple(_native_launch_config(rows, n, k)) == (256, 256, 1)

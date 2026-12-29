@@ -1297,6 +1297,17 @@ Pass the same maximum row count on every rank, including idle ranks. It determin
 
 The `common_prompt_ep8` experiment runs with only `TOKENSPEED_PETIT_SHARE_INPUT=0` set. Set `kCommonPrompt` in the loaded launch module only between synchronized test arms. It defaults to false. With it true, the reduced packed launch also requires both ends of the current per-rank interval to qualify in the same contiguous prompt region. Supply `min_num_tokens_per_gpu` alongside the maximum. Omit the minimum if only an upper bound survives narrowing. This disables common fusion and keeps the maximum for return formats. Tile queries describe local eligibility. A graph retains the choice made at capture for its padded extents.
 
+### Joint prompt EXPERIMENT
+
+Use `deepseek_v41_moe.joint_prompt_experiment(arm, config, rows, minimum, maximum, shared_experts, common=policy)` on all eight ranks with the same policy and arm. Use Petit's workspace config, this caller's padded extent and the exact bounds supplied to the model. Pass `None` for a missing minimum. False uses local eligibility and true applies the common check above. It yields the effective arm. Unselected ranks keep the unchanged path. No context is active in serving.
+
+- `unchanged` retains the fork and the selected ordinary kernel.
+- `prologue` retains the fork. Each selected worker reserves adjacent gate/up tickets in pairs, reads both descriptors, starts both weight stripes before polling the live 32-row masks together, and omits the matrix work of whole padding groups. It finishes its pair before any early exit.
+- `shared` retains ordinary Petit. The preshuffled shared expert follows it on the main stream and adds the routed rows after rounding down to BF16.
+- `joint` combines the two changes.
+
+Use exclusive TP1 shared modules once each. Enter before graph capture or eager use and re-enter with matching inputs for replay. Synchronize before leaving. Packing and restoration permute shared weights in place. Never access them concurrently or replay a graph with the wrong layout. Routing, live expert movement, the INT8 format, peer epochs and W2 work units are common to the four arms. The distributed test `joint_prompt_ep8` accepts additional JSON triples of name, local extents and gathered counts in `EXPERIMENT_PROMPT_VECTORS`.
+
 ## Gluon Petit MegaMoE filler rows (`gluon.py`)
 
 Every Petit launch reads its device's int32 `(live, padded)` pair from

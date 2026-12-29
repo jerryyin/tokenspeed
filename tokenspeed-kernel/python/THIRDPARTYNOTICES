@@ -19,6 +19,10 @@ The fused prompt experiment in Gluon Petit adapts the persistent kernel design
 of aiter/ops/flydsl/kernels/mega_moe/mega_moe_large_m.py for Gluon and the
 Petit peer heap. Original file SHA-256:
 9bc95e8b2389f9ea9e5cc81dfdf16d084c58cb02b98a7d16d00a152a9338aeb2
+The joint prompt EXPERIMENT adapts the large EP8 projection prologue and
+tail trimming from that file and mega_moe_config.py (SHA-256
+94589703ee071ca824aec938506de8b728cc05f5d9416e32beec266f2ffa5538).
+It reserves two adjacent claims per shard and uses Petit's 32-row groups.
 The projection loops and eight-value returns also adapt gemm1.py, gemm2.py
 (Copyright (C) 2025-2026 FlyDSL Project Contributors), gemm_util.py and
 mega_moe_stage2.py from the same directory. TokenSpeed changed the operand
