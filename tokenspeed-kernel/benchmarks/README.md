@@ -237,3 +237,7 @@ because no compatible baseline exists.
 For more information about GitHub Actions triggers, artifacts, pull request
 comments, and runner setup, see the
 [CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks).
+
+## DEP8 prompt store experiment
+
+Use `amd/gfx950/dsv41_flash/dep8_served_cases.py --prompt-chain "$TOKENSPEED_DSV41_CHECKPOINT/config.json" --out "$DIR"` to generate a separate EXPERIMENT suite. Run with `TOKENSPEED_DSV41_MXFP8_NT_STORE=0` and `1` in fresh processes. Each case checks both final stores and their downstream bytes on identical inputs before timing. Compare matched consumer cases by layer, rows and cache state. Producer timings are diagnostic only. These single-rank cases use generated histories and the first checkpoint layer of each attention type.

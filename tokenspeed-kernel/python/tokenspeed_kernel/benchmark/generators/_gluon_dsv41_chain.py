@@ -47,28 +47,36 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected_waves
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, dep8_regions, mm
 
 
-def _layer_weights(root, layer):
+def _checkpoint(root, layer, names):
     from safetensors import safe_open
 
     index = json.loads((root / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
     tensors = {}
-    for name in (
-        "attn.wo_a.weight",
-        "attn.wo_a.scale",
-        "attn.wo_b.weight",
-        "attn.wo_b.scale",
-        "attn.attn_sink",
-        "hc_ffn_fn",
-        "hc_ffn_scale",
-        "hc_ffn_base",
-        "ffn_norm.weight",
-    ):
+    for name in names:
         key = f"layers.{layer}.{name}"
         with safe_open(root / index[key], framework="pt", device="cpu") as shard:
             tensors[name] = shard.get_tensor(key)
     return tensors
+
+
+def _layer_weights(root, layer):
+    return _checkpoint(
+        root,
+        layer,
+        (
+            "attn.wo_a.weight",
+            "attn.wo_a.scale",
+            "attn.wo_b.weight",
+            "attn.wo_b.scale",
+            "attn.attn_sink",
+            "hc_ffn_fn",
+            "hc_ffn_scale",
+            "hc_ffn_base",
+            "ffn_norm.weight",
+        ),
+    )
 
 
 def _attention_layer(raw, layer, device):
@@ -149,7 +157,9 @@ def _inputs(root, config, attn, source, rows, seed):
 
 
 def _check_bytes(actual, expected):
-    for name, got, want in zip(
+    _compare_bytes(
+        actual,
+        expected,
         (
             "attention codes",
             "attention scales",
@@ -162,10 +172,11 @@ def _check_bytes(actual, expected):
             "comb",
             "normalized",
         ),
-        actual,
-        expected,
-        strict=True,
-    ):
+    )
+
+
+def _compare_bytes(actual, expected, names):
+    for name, got, want in zip(names, actual, expected, strict=True):
         if (
             got.dtype != want.dtype
             or got.shape != want.shape
@@ -173,11 +184,11 @@ def _check_bytes(actual, expected):
                 got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)
             )
         ):
-            raise AssertionError(f"decode chain differs at {name}")
+            raise AssertionError(f"projection chain differs at {name}")
 
 
 @contextlib.contextmanager
-def _observe_launches():
+def _observe_launches(*extra):
     """Record pointers and specialization choices during validation only."""
     calls = []
     with contextlib.ExitStack() as stack:
@@ -187,6 +198,7 @@ def _observe_launches():
             mm.gluon_mm_mxfp8_gfx950,
             mm.gluon_mm_mxfp8_reduce_gfx950,
             mhc.gluon_mega_mhc_gfx950,
+            *extra,
         ):
 
             def record(*args, op=kernel, **kwargs):
@@ -408,6 +420,41 @@ def _validation(attention, invoke, rows, inputs, weights, config, timing_mode):
     )
 
 
+def _join(inputs, config, rows):
+    from tokenspeed.runtime.models import deepseek_v41 as model
+
+    skip, post, comb, pre, mixer, scale, base, norm_weight = inputs
+    shifted = model.prepare_mhc_shifted_weight(mixer)
+    if shifted is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE, "no shifted mHC weight"
+        )
+    norm = model.RMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(norm_weight)
+    norm.weight.copy_(norm_weight)
+
+    def consume(projected):
+        updated, x, mixes, quantized = model._v41_hc_post_pre(
+            skip,
+            pre,
+            model.V41HCPost(projected, post.flatten(1), comb, None),
+            hc_weights=(shifted, scale, base),
+            packed_weight=None,
+            norm=norm,
+            hc_norm_eps=config.rms_norm_eps,
+            hc_eps=config.hc_eps,
+            sinkhorn_iters=config.hc_sinkhorn_iters,
+            prefer_overlap=False,
+            quantize_fp8=False,
+            fp8_staging=None,
+        )
+        if mixes is None or x is None or quantized is not None:
+            raise RuntimeError("mHC fell back from the shifted FFN join")
+        new_pre, new_post, new_comb = mixes
+        return projected, updated, new_pre, new_post.view(rows, 4), new_comb, x
+
+    return consume
+
+
 @torch.no_grad()
 def prepare(request, platform):
     from tokenspeed.runtime.models import deepseek_v41 as model
@@ -499,38 +546,14 @@ def prepare(request, platform):
         platform,
         layer_inputs=tables,
     )
-    skip, post, comb, pre, mixer, scale, base, norm_weight = inputs
-    shifted = model.prepare_mhc_shifted_weight(mixer)
-    if shifted is None:
-        raise BenchmarkCaseError(
-            BenchmarkStatus.NOT_APPLICABLE, "no shifted mHC weight"
-        )
-    norm = model.RMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(norm_weight)
-    norm.weight.copy_(norm_weight)
+    join = _join(inputs, config, rows)
 
     def invoke():
         encoded = attention.invocation.invoke()
         if encoded is None:
             raise RuntimeError("attention did not provide group-32 output")
         projected = attn._project_output_mxfp8(*encoded, reduce_output=True)
-        updated, x, mixes, quantized = model._v41_hc_post_pre(
-            skip,
-            pre,
-            model.V41HCPost(projected, post.flatten(1), comb, None),
-            hc_weights=(shifted, scale, base),
-            packed_weight=None,
-            norm=norm,
-            hc_norm_eps=config.rms_norm_eps,
-            hc_eps=config.hc_eps,
-            sinkhorn_iters=config.hc_sinkhorn_iters,
-            prefer_overlap=False,
-            quantize_fp8=False,
-            fp8_staging=None,
-        )
-        if mixes is None or x is None or quantized is not None:
-            raise RuntimeError("mHC fell back from the shifted FFN join")
-        new_pre, new_post, new_comb = mixes
-        return projected, updated, new_pre, new_post.view(rows, 4), new_comb, x
+        return join(projected)
 
     return PreparedBenchmark(
         registration=KernelSpec(

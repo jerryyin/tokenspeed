@@ -893,3 +893,110 @@ def test_dep8_decode_chain_suite(tmp_path, coverage_only):
             for cold in (False, True):
                 assert coverage[rows, live, "checkpoint", cold] == set(range(40))
                 assert coverage[rows, live, "generated", cold] == {0, 2, 20}
+
+
+def test_prompt_store_suite(tmp_path):
+    import json
+    from collections import defaultdict
+
+    maker = _maker()
+    config = tmp_path / "config.json"
+    ratios = [0] * 2 + [2] * 18 + [1] * 20
+    config.write_text(
+        json.dumps(
+            {"text_config": {"num_hidden_layers": 40, "compress_ratios": ratios}}
+        )
+    )
+    args = ["--prompt-chain", str(config), "--out", str(tmp_path)]
+    assert maker.main(args) == 0
+    assert maker.main([*args, "--check"]) == 0
+    with pytest.raises(SystemExit):
+        maker.main([*args, "--no-validation"])
+    suite = load_suite(tmp_path / "gfx950-dsv41-dep8-prompt-chain.json")
+    _load_builtin_generators()
+    seen = defaultdict(set)
+    seeds = {}
+    for case in suite.cases:
+        req = case.request
+        assert (req.family, req.mode) in _BENCHMARK_GENERATORS
+        p = req.parameters
+        assert req.timing_mode == "eager" and p["validation"] == {"runs": 1}
+        rows = sum(int(pair.split(":")[1]) for pair in p["requests"].split(","))
+        key = (p["projection"], rows, p["layer"])
+        assert seeds.setdefault(key, req.seed) == req.seed
+        assert p["compress_ratio"] == ratios[p["layer"]]
+        seen[key].add((req.cold_cache, p["endpoint"]))
+    assert seen == {
+        (site, m, l): {
+            (cold, end) for cold in (False, True) for end in ("producer", "consumer")
+        }
+        for site in ("wq_b", "wo_b", "wq_a_wkv")
+        for m in (32400, 32767, 32768)
+        for l in (0, 2, 20)
+    }
+
+
+def test_prompt_store_checkpoint():
+    import json
+    import os
+
+    import torch
+    from tokenspeed_kernel.benchmark.generators import _gluon_dsv41_chain as chain
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_prompt import _weights
+
+    if "TOKENSPEED_DSV41_CHECKPOINT" not in os.environ:
+        pytest.skip("needs the local DSV4.1 Flash checkpoint")
+    root = Path(os.environ["TOKENSPEED_DSV41_CHECKPOINT"])
+    raw = json.loads((root / "config.json").read_text())
+    with torch.no_grad():
+        for ratio in (0, 1, 2):
+            layer = raw["text_config"]["compress_ratios"].index(ratio)
+            _, attn = chain._attention_layer(raw, layer, "cpu")
+            for site, n, k in (
+                ("wq_a_wkv", 1792, 5120),
+                ("wq_b", 32768, 1280),
+                ("wo_b", 5120, 8192),
+            ):
+                b, s, extra = _weights(root, attn, site)
+                linear = getattr(attn, site)
+                assert b.shape == (n, k) and s.shape == (n // 32, k // 32)
+                assert torch.equal(linear.weight.view(torch.uint8), b.view(torch.uint8))
+                assert torch.equal(linear.weight_scale_inv, s.repeat_interleave(32, 0))
+                assert extra
+            assert attn._q_scale_layout(None, False) == "canonical"
+
+
+def test_prompt_store_guard(monkeypatch):
+    import torch
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_prompt import (
+        _check_launches,
+        _rmsnorm_fp8_group32_ue8m0,
+        _swa_rope_insert,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions, mm
+
+    monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", True)
+    assert not mm._nt_store_launch_option(468, 5120, 8192, 3, False)
+    assert not mm._nt_store_launch_option(32768, 5120, 8192, 1, True)
+    x = torch.zeros(2, 1792)
+    q, kv = x.split((1280, 512), 1)
+    launch = {
+        "SPLITS": 1,
+        "SHUFFLED_B_SCALES": True,
+        "FP32_SCALES": False,
+        "CHANNEL_SCALES": False,
+        "c_ptr": x,
+        **mm._nt_store_launch_option(32767, 1792, 5120, 1, False),
+    }
+    calls = [
+        (mm.gluon_mm_mxfp8_gfx950, launch),
+        (_rmsnorm_fp8_group32_ue8m0, {"X": q}),
+        (_swa_rope_insert, {"X": kv}),
+    ]
+    outputs = x, q, q, kv
+    _check_launches("wq_a_wkv", calls, outputs, True)
+    with pytest.raises(AssertionError):
+        _check_launches("wq_a_wkv", calls, outputs, False)
+    calls[-1][1]["X"] = kv.clone()
+    with pytest.raises(AssertionError):
+        _check_launches("wq_a_wkv", calls, outputs, True)

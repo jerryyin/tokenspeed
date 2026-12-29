@@ -703,6 +703,52 @@ def _projection_attention(batch, graph, ratio):
     }  # fmt: skip
 
 
+def prompt_chain(config: Path) -> dict[str, str]:
+    """EXPERIMENT: keep the first three P1 chunks and vary its last tail."""
+    ratios = _target_ratios(config)
+    cases = Cases("dsv41_flash.EXPERIMENT", 14000)
+    prefix, _ = PREFILL_WINDOWS["p1"].rsplit(":", 1)
+    for rows in (32400, MIX_M - 1, MIX_M):
+        requests = f"{prefix}:{rows - 3 * PREFILL_CHUNK}"
+        for projection, n, k, _ in PROJECTIONS:
+            if projection not in ("wq_b", "wo_b", "wq_a_wkv"):
+                continue
+            for ratio in RATIOS:
+                seed = cases.seed + len(cases.cases)
+                for cold in (False, True):
+                    for end in ("producer", "consumer"):
+                        cases.add(
+                            "gemm",
+                            "dsv41_prompt_chain",
+                            f"{projection}-m{rows}-{ratio_name(ratio)}-{end}-{'cold' if cold else 'warm'}",
+                            {
+                                **DSV41_COMMON,
+                                "requests": requests,
+                                "compress_ratio": ratio,
+                                "layer": ratios.index(ratio),
+                                "projection": projection,
+                                "N": n,
+                                "K": k,
+                                "endpoint": end,
+                                "swa_page_stride": SWA_PAGE_STRIDE["e4m3"],
+                                "validation": VALIDATE,
+                            },
+                            timing="eager",
+                            seed=seed,
+                        )
+                        cases.cases[-1]["definition"]["cold_cache"] = cold
+    name = "dep8_prompt_chain"
+    return {
+        f"{CASE_DIR}/{name}.json": cases.text(),
+        "gfx950-dsv41-dep8-prompt-chain.json": suite_text(
+            "prompt-chain",
+            "experiment",
+            "EXPERIMENT: paired prompt stores through consumption.",
+            (name,),
+        ),
+    }
+
+
 def _chain_batches(coverage):
     if coverage:
         # Minima, both neighbors of the old partial, just below full and
@@ -719,12 +765,17 @@ def _chain_batches(coverage):
             yield graph, batch, None
 
 
-def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
-    """Extend the final wo_a cases separately so historical suites stay identical."""
+def _target_ratios(config):
     model = json.loads(config.read_text())["text_config"]
     ratios = model["compress_ratios"][: model["num_hidden_layers"]]
     if [ratios.count(r) for r in (0, 2, 1)] != [2, 18, 20] or len(ratios) != 40:
         raise ValueError("expected the 40 Flash target layers")
+    return ratios
+
+
+def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
+    """Extend the final wo_a cases separately so historical suites stay identical."""
+    ratios = _target_ratios(config)
     cases = Cases("dsv41_flash.dep8experiment", 13000 if coverage else 12000)
     sources = ("checkpoint",) if coverage else ("generated", "checkpoint")
     for graph, batch, timing in _chain_batches(coverage):
@@ -1426,6 +1477,12 @@ def without_validation(text: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
+        "--prompt-chain",
+        type=Path,
+        metavar="CONFIG",
+        help="with --out: paired prompt store EXPERIMENT",
+    )
+    parser.add_argument(
         "--decode-chain",
         type=Path,
         metavar="CONFIG",
@@ -1522,14 +1579,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"final parameters checked: {len(missing)} not read")
         return 1 if missing else 0
     stale = []
+    if args.prompt_chain and (
+        args.decode_chain or args.no_validation or args.out is None
+    ):
+        parser.error("--prompt-chain requires --out, validation and no --decode-chain")
     if args.decode_chain and (args.out is None or args.no_validation):
         parser.error("--decode-chain requires --out and validation")
     if args.decode_coverage and not args.decode_chain:
         parser.error("--decode-coverage requires --decode-chain")
     files = (
-        decode_chain(args.decode_chain, coverage=args.decode_coverage)
-        if args.decode_chain
-        else outputs()
+        prompt_chain(args.prompt_chain)
+        if args.prompt_chain
+        else (
+            decode_chain(args.decode_chain, coverage=args.decode_coverage)
+            if args.decode_chain
+            else outputs()
+        )
     )
     for relative, text in files.items():
         if args.no_validation:

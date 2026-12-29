@@ -85,6 +85,7 @@ __all__ = [
     "prepare_dense_mm",
     "prepare_dsv4_linear_fp32",
     "prepare_dsv41_decode_chain",
+    "prepare_dsv41_prompt_chain",
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
     "prepare_grouped_fp8_projection",
@@ -2550,5 +2551,14 @@ def prepare_dsv41_decode_chain(
     parameters. Both captures are validated before timing the selected side.
     """
     from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import prepare
+
+    return prepare(request, platform)
+
+
+def prepare_dsv41_prompt_chain(
+    request: BenchmarkRequest, platform: PlatformInfo
+) -> PreparedBenchmark:
+    """EXPERIMENT: pair final stores through the next prompt consumer."""
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_prompt import prepare
 
     return prepare(request, platform)
