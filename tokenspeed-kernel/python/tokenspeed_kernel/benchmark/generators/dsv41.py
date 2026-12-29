@@ -396,6 +396,7 @@ def _validate_fp8_attention(
     min_cosine = float(spec.kwargs["min_cosine"])
     max_relative = float(spec.kwargs["max_relative_error"])
     worst_cosine, worst_relative = 1.0, 0.0
+    location = ""
     for run_index, datum in enumerate(data):
         actual, expected = datum.actual, datum.expected
         if not isinstance(actual, torch.Tensor) or not isinstance(
@@ -423,7 +424,16 @@ def _validate_fp8_attention(
             cosine = (a[live] * e[live]).sum(-1) / (
                 a_norm[live] * e_norm[live]
             ).clamp_min(1e-300)
-            worst_cosine = min(worst_cosine, float(cosine.min()))
+            minimum, index = cosine.min(dim=0)
+            if float(minimum) < worst_cosine:
+                worst_cosine = float(minimum)
+                if worst_cosine < min_cosine:
+                    row = int(live.nonzero()[index, 0])
+                    location = f" run={run_index} flat_row={row}"
+                    if actual.ndim == 3:
+                        token, head = divmod(row, actual.shape[1])
+                        location += f" token={token} head={head}"
+                    location += f" actual_norm={float(a_norm[row])} expected_norm={float(e_norm[row])}"
         total = float(e.norm())
         if total > 0:
             worst_relative = max(worst_relative, float((a - e).norm()) / total)
@@ -431,7 +441,7 @@ def _validate_fp8_attention(
     return ValidationOutcome(
         passed,
         f"worst_row_cosine={worst_cosine:.6f} (>= {min_cosine}) "
-        f"relative_error={worst_relative:.6f} (<= {max_relative})",
+        f"relative_error={worst_relative:.6f} (<= {max_relative}){location}",
     )
 
 

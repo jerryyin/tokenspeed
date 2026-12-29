@@ -474,6 +474,11 @@ def _result_payload(result: KernelBenchmarkResult) -> dict[str, Any]:
 
     return {
         "status": result.status.value,
+        **(
+            {"observed_launch": result.parameters["observed_launch"]}
+            if result.parameters.get("observed_launch")
+            else {}
+        ),
         "registration_name": result.registration_name,
         "cold_cache": result.cold_cache,
         "timing_mode": result.timing_mode,

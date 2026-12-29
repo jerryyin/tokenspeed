@@ -1424,3 +1424,15 @@ def test_gfx950_dsv41_woa_tiles_suite_sweeps_the_eight_group_wo_a():
             assert len(config) == 8 and 1024 % config[1] == 0 and 4096 % config[2] == 0
             configs.add(tuple(config))
     assert len(configs) == 9
+
+
+def test_result_retains_only_observed_launch(tmp_path):
+    request = load_suite(_write_suite(tmp_path, _suite_payload())).cases[0].request
+    result = _success_result(request)
+    observed = {}
+    result.parameters["observed_launch"] = observed
+    assert "observed_launch" not in benchmark_ci._result_payload(result)
+    observed.update(phase="graph_capture", arm=True, wo_b96=False, splits=3)
+    payload = benchmark_ci._result_payload(result)
+    assert json.loads(json.dumps(payload))["observed_launch"] == observed
+    assert "parameters" not in payload

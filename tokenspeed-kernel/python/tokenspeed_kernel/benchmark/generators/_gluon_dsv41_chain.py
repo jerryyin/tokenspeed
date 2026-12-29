@@ -157,7 +157,7 @@ def _inputs(root, config, attn, source, rows, seed):
     )
 
 
-def _check_bytes(actual, expected):
+def _check_bytes(actual, expected, *, b_weights=None):
     _compare_bytes(
         actual,
         expected,
@@ -173,24 +173,83 @@ def _check_bytes(actual, expected):
             "comb",
             "normalized",
         ),
+        b_weights=b_weights,
     )
 
 
-def _compare_bytes(actual, expected, names):
+def _b_rounding(codes, scales, b, bs, row, col):
+    """Model FP32 rounding after each exact partial for a single B element."""
+    x = dequantize_fp8_groups(codes[row].cpu(), scales[row].cpu(), 32)
+    w = dequantize_fp8_groups(b[col].cpu(), bs[col // 32].cpu(), 32)
+    terms = x.double() * w.double()
+
+    def walk(values, width):
+        acc = torch.zeros((), dtype=torch.float32)
+        for tile in values.view(-1, width):
+            acc = (acc + tile.sum()).float()
+        return acc
+
+    # The large tile divides K into three contiguous runs of 256-value pairs.
+    pairs = terms.numel() // 256
+    bounds = [i * pairs // 3 * 256 for i in range(4)]
+    parts = [walk(terms[lo:hi], 64) for lo, hi in zip(bounds, bounds[1:])]
+    ordered = parts[0] + parts[1] + parts[2]
+    serial = walk(terms, 128)
+    return (
+        f"dot64={terms.sum().item()} model_split64={ordered.item()}"
+        f" -> {ordered.bfloat16().item()} model_serial128={serial.item()}"
+        f" -> {serial.bfloat16().item()}"
+    )
+
+
+def _compare_bytes(actual, expected, names, *, b_weights=None):
     for name, got, want in zip(names, actual, expected, strict=True):
-        if (
-            got.dtype != want.dtype
-            or got.shape != want.shape
-            or not torch.equal(
-                got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)
+        error = f"projection chain differs at {name}"
+        if got.dtype != want.dtype or got.shape != want.shape:
+            raise AssertionError(
+                f"{error}: {got.dtype} {got.shape} != {want.dtype} {want.shape}"
             )
-        ):
-            raise AssertionError(f"projection chain differs at {name}")
+        a = got.contiguous().view(torch.uint8).flatten()
+        b = want.contiguous().view(torch.uint8).flatten()
+        if torch.equal(a, b):
+            continue
+        # A prompt tensor can exceed two billion bytes. Bound failure scratch.
+        for start in range(0, a.numel(), 1 << 20):
+            end = start + (1 << 20)
+            diff = a[start:end] != b[start:end]
+            if diff.any():
+                offset = start + int(diff.byte().argmax())
+                break
+        index, byte = divmod(offset, got.element_size())
+        row, col = divmod(index, got.shape[-1])
+        detail = (
+            f"{error}: flat_row={row} col={col} byte={byte}"
+            f" got={got.flatten()[index].item()} (0x{int(a[offset]):02x})"
+            f" expected={want.flatten()[index].item()} (0x{int(b[offset]):02x})"
+        )
+        if name == "B" and b_weights is not None:
+            detail += " " + _b_rounding(*expected[2:4], *b_weights, row, col)
+        raise AssertionError(detail)
+
+
+def _check_b_layout(b, bs, canonical, scales, packed, shuffled):
+    """Invert the layouts used by the two launches against checkpoint bytes."""
+    n, k = b.shape
+    unpacked = (
+        packed.view(n // 16, k // 64, 4, 16, 16).permute(0, 3, 1, 2, 4).reshape(n, k)
+    )
+    restored = shuffled.view(n, -1, 8)[:, :, [0, 4, 1, 5, 2, 6, 3, 7]]
+    expanded = bs.repeat_interleave(32, 0)
+    _compare_bytes(
+        (canonical, scales, unpacked, restored.reshape_as(scales)),
+        (b, expanded, b, expanded),
+        ("B weight", "B scales", "packed B weight", "shuffled B scales"),
+    )
 
 
 @contextlib.contextmanager
 def _observe_launches(*extra):
-    """Record pointers and specialization choices during validation only."""
+    """Record launch arguments outside the timed samples."""
     calls = []
     with contextlib.ExitStack() as stack:
         for kernel in (
@@ -210,10 +269,48 @@ def _observe_launches(*extra):
         yield calls
 
 
+def _projection_observer(record, *, arm, wo_b96, nt_store):
+    @contextlib.contextmanager
+    def observe(phase):
+        with _observe_launches() as calls:
+            yield
+        projections = [
+            (op, args)
+            for op, args in calls
+            if op in (mm.gluon_mm_mxfp8_gfx950, decode.gluon_mm_mxfp8_decode_gfx950)
+            and not args.get("GROUP_N", 0)
+        ]
+        ((op, launch),) = projections
+        reduced = any(kernel is mm.gluon_mm_mxfp8_reduce_gfx950 for kernel, _ in calls)
+        splits = launch.get("SPLITS", launch.get("SPLIT_K"))
+        selected = launch["BLOCK_M"] == 96 and launch.get("B_PRESHUFFLED", False)
+        store = launch.get("NT_STORE_ALLOWED", False)
+        if selected != wo_b96 or store != nt_store or reduced != (splits > 1):
+            raise AssertionError(f"wrong measured projection during {phase}")
+        record.update(
+            phase=phase,
+            arm=arm,
+            kernel=op.__name__,
+            rows=launch["M"],
+            output_bytes=launch["M"] * launch["N"] * 2,
+            tile=[launch["BLOCK_M"], launch["BLOCK_N"], launch["BLOCK_K"]],
+            splits=splits,
+            reduced=reduced,
+            wo_b96=selected,
+            nt_store=store,
+            scale_chunks=[a["SCALE_CHUNK"] for _, a in calls if a.get("GROUP_N", 0)],
+        )
+
+    return observe
+
+
 @dataclasses.dataclass(frozen=True)
 class _OutputB:
     graph_rows: int | None
     preshuffled: torch.Tensor
+    canonical: torch.Tensor
+    scales: torch.Tensor
+    shuffled: torch.Tensor
     project: Callable
 
     def __call__(self):
@@ -313,7 +410,13 @@ def _captured_outputs(calls, outputs, rows, experiment):
             or b["GROUP_N"]
         ):
             raise AssertionError("unexpected wo_b96 specialization")
-        pairs.append((b["b_ptr"], experiment.preshuffled))
+    if experiment is not None:
+        pairs.append(
+            (b["b_ptr"], experiment.preshuffled if unsplit else experiment.canonical)
+        )
+        pairs.append(
+            (b["b_scales_ptr"], experiment.shuffled if split else experiment.scales)
+        )
     if experiment is not None and not unsplit:
         if split:
             if not b["SHUFFLED_B_SCALES"] or b.get("NT_STORE_ALLOWED", False):
@@ -424,7 +527,9 @@ def _validation(attention, invoke, rows, inputs, weights, config, timing_mode):
         execute = _eager if timing_mode == "eager" else _replay
         control = execute(invoke, rows, False)
         trial = execute(invoke, rows, True)
-        _check_bytes(trial, control)
+        _check_bytes(
+            trial, control, b_weights=(b, bs) if isinstance(invoke, _OutputB) else None
+        )
         att_codes, att_scales, codes, scales, projected, *joined = control
         x = dequantize_fp8_groups(att_codes.view(rows, -1), att_scales, 32)
         y = dequantize_fp8_groups(codes, scales, 32)
@@ -637,11 +742,26 @@ def prepare(request, platform):
             projected, _ = attn.wo_b(codes, scale=scales, out=None)
         return join(projected)
 
+    observed = {}
+    observe = None
     if wo_b:
-        weight = attn.wo_b.quant_method.decode_weight
-        if weight is None:
-            raise AssertionError("missing preshuffled output weight")
-        invoke = _OutputB(graph_rows, weight, invoke)
+        observe = _projection_observer(
+            observed,
+            arm=dep8_regions.WO_B96_FORCED,
+            wo_b96=dep8_regions.uses_wo_b96(rows, 5120, 8192),
+            nt_store=False,
+        )
+        linear = attn.wo_b
+        weight = linear.quant_method.decode_weight
+        shuffled = linear.quant_method.shuffled_weight_scales
+        if weight is None or shuffled is None:
+            raise AssertionError("missing preshuffled output weight or shuffled scales")
+        _check_b_layout(
+            *weights[1:], linear.weight, linear.weight_scale_inv, weight, shuffled
+        )
+        invoke = _OutputB(
+            graph_rows, weight, linear.weight, linear.weight_scale_inv, shuffled, invoke
+        )
 
     return PreparedBenchmark(
         registration=KernelSpec(
@@ -650,7 +770,7 @@ def prepare(request, platform):
             mode=request.mode,
             solution="gluon",
         ),
-        invocation=PreparedInvocation(invoke=invoke),
+        invocation=PreparedInvocation(invoke=invoke, observe_launch=observe),
         parameters={
             **attention.parameters,
             "layer": layer,
@@ -658,6 +778,7 @@ def prepare(request, platform):
             "experiment": "EXPERIMENT" if wo_b else True,
             **(
                 {
+                    "observed_launch": observed,
                     "wo_b96": dep8_regions.uses_wo_b96(rows, 5120, 8192),
                     "graph_rows": graph_rows,
                     "arm": dep8_regions.WO_B96_FORCED,

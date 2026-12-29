@@ -905,6 +905,12 @@ def test_fp8_attention_validator_holds_rows_to_cosine_and_relative_error():
     assert not validate_output(
         spec, [ValidationDatum(far.bfloat16(), expected.bfloat16())]
     ).passed
+    sparse = expected.clone()
+    sparse[0, 0].zero_()
+    isolated = sparse.clone()
+    isolated[1, 2].neg_()
+    bad = validate_output(spec, [ValidationDatum(isolated, sparse)])
+    assert not bad.passed and "flat_row=6 token=1 head=2" in bad.diagnostic
     leak = close.clone()
     leak[5, 0, 0] = 1.0
     outcome = validate_output(

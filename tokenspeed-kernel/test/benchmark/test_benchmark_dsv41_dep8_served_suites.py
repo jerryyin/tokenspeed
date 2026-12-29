@@ -1074,3 +1074,120 @@ def test_dep8_wo_b_suite(tmp_path):
                 expected[graph, batch, "graph_replay", cold] = set(range(40))
     assert coverage == expected
     assert len(suite.cases) == len(expected) * 40
+
+
+def test_wo_b96_first_difference():
+    import torch
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import _check_bytes
+
+    # At the BF16 midpoint, adding a half FP32 ulp twice separately loses
+    # both terms. Starting a fresh partial at 2560 keeps both.
+    # Four layer-32 wo_b coefficients (output 0) with constructed inputs.
+    indices = [3, 148, 2582, 2833]
+    x = torch.zeros(1, 8192)
+    x[0, indices] = torch.tensor([-256, -256, 256, -256]).float()
+    sa = torch.full((1, 256), 127, dtype=torch.uint8)
+    sa[0, [0, 4, 80, 88]] = torch.tensor([124, 117, 100, 100], dtype=torch.uint8)
+    b = torch.zeros(2, 8192)
+    b[1, indices] = torch.tensor([-128, -64, 128, -128]).float()
+    b = b.to(torch.float8_e4m3fn)
+    sb = torch.full_like(sa, 115)
+    control = [x, sa, x.to(b.dtype), sa, torch.tensor([[0, 1 + 2**-7]]).bfloat16()]
+    trial = [*control[:4], torch.tensor([[0, 1]]).bfloat16()]
+    with pytest.raises(AssertionError, match="at B: flat_row=0 col=1 byte=0") as exc:
+        _check_bytes(trial, control, b_weights=(b, sb))
+    message = str(exc.value)
+    assert "got=1.0 (0x80) expected=1.0078125 (0x81)" in message
+    assert "model_split64=1.0039063692092896 -> 1.0078125" in message
+    assert "model_serial128=1.00390625 -> 1.0" in message
+
+
+@pytest.mark.parametrize("layer", [22, 31, 32])
+def test_wo_b96_checkpoint_layout(layer):
+    import os
+
+    import torch
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import (
+        _check_b_layout,
+        _checkpoint,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm
+
+    if "TOKENSPEED_DSV41_CHECKPOINT" not in os.environ:
+        pytest.skip("needs the local DSV4.1 Flash checkpoint")
+    root = Path(os.environ["TOKENSPEED_DSV41_CHECKPOINT"])
+    weights = _checkpoint(root, layer, ("attn.wo_b.weight", "attn.wo_b.scale"))
+    b = weights["attn.wo_b.weight"]
+    bs = weights["attn.wo_b.scale"].view(torch.uint8)
+    expanded = bs.repeat_interleave(32, 0)
+    packed = decode.preshuffle_mxfp8_decode_weight(b)
+    shuffled = mm.shuffle_mxfp8_weight_scales(expanded)
+    _check_b_layout(b, bs, b, expanded, packed, shuffled)
+    shuffled[0, 0] ^= 1
+    with pytest.raises(AssertionError, match="shuffled B scales"):
+        _check_b_layout(b, bs, b, expanded, packed, shuffled)
+
+
+def test_projection_observer():
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import (
+        _projection_observer,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm
+
+    large = mm.gluon_mm_mxfp8_gfx950
+    small = decode.gluon_mm_mxfp8_decode_gfx950
+    reduce = mm.gluon_mm_mxfp8_reduce_gfx950
+    observed = {}
+    observe = _projection_observer(observed, arm=True, wo_b96=False, nt_store=False)
+
+    def split():
+        small.pre_run_hooks[-1](GROUP_N=1024, SCALE_CHUNK=1)
+        large.pre_run_hooks[-1](
+            M=420, N=5120, BLOCK_M=128, BLOCK_N=256, BLOCK_K=128, SPLITS=3
+        )
+
+    with pytest.raises(AssertionError, match="wrong measured projection"):
+        with observe("eager_warmup"):
+            split()
+    assert not observed
+    with observe("graph_capture"):
+        split()
+        reduce.pre_run_hooks[-1]()
+    assert observed == dict(
+        kernel="gluon_mm_mxfp8_gfx950",
+        phase="graph_capture",
+        rows=420,
+        output_bytes=420 * 5120 * 2,
+        tile=[128, 256, 128],
+        scale_chunks=[1],
+        splits=3,
+        reduced=True,
+        arm=True,
+        wo_b96=False,
+        nt_store=False,
+    )
+    observe = _projection_observer(observed, arm=True, wo_b96=False, nt_store=True)
+    with observe("eager_warmup"):
+        large.pre_run_hooks[-1](
+            M=32768,
+            N=32768,
+            BLOCK_M=256,
+            BLOCK_N=256,
+            BLOCK_K=128,
+            SPLITS=1,
+            NT_STORE_ALLOWED=True,
+        )
+    assert observed["nt_store"] and not observed["reduced"]
+    observe = _projection_observer(observed, arm=True, wo_b96=True, nt_store=False)
+    with observe("graph_capture"):
+        small.pre_run_hooks[-1](GROUP_N=1024, SCALE_CHUNK=4)
+        small.pre_run_hooks[-1](
+            M=468,
+            N=5120,
+            BLOCK_M=96,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            SPLIT_K=1,
+            B_PRESHUFFLED=True,
+        )
+    assert observed["wo_b96"] and observed["scale_chunks"] == [4]

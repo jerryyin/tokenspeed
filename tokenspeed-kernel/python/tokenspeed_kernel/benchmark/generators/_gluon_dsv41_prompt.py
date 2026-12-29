@@ -389,6 +389,7 @@ def prepare(request, platform):
         )
 
     tol = gemm._parse_validation({}, dtype=torch.bfloat16, K=b.shape[1])
+    observed = {}
     return PreparedBenchmark(
         registration=KernelSpec(
             name="dsv41_prompt_through_reader_gfx950",
@@ -397,11 +398,15 @@ def prepare(request, platform):
             solution="gluon",
         ),
         invocation=PreparedInvocation(
-            invoke=project if p["endpoint"] == "producer" else invoke
+            invoke=project if p["endpoint"] == "producer" else invoke,
+            observe_launch=chain._projection_observer(
+                observed, arm=selected, wo_b96=False, nt_store=selected
+            ),
         ),
         parameters={
             **p,
             "experiment": "EXPERIMENT",
+            "observed_launch": observed,
             "nt_store": selected,
             "rows": rows,
             "output_bytes": rows * b.shape[0] * x.element_size(),

@@ -573,3 +573,27 @@ def test_cleanup_failure_is_typed() -> None:
 
     assert raised.value.phase == "cleanup"
     assert isinstance(raised.value.cause, RuntimeError)
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_launch_observer_runs_outside_samples(eager):
+    backend = _FakeBackend([1.0, 2.0])
+    phases = []
+    calls = []
+
+    @contextmanager
+    def observe(phase):
+        phases.append((phase, len(calls)))
+        yield
+        assert len(calls) == phases[-1][1] + 1
+
+    GraphTimer(GraphBenchmarkConfig(2, 1), backend=backend).measure(
+        PreparedInvocation(lambda: calls.append(1), observe_launch=observe),
+        cold_cache=False,
+        measurement_blocks=2,
+        eager=eager,
+    )
+    expected = [("eager_warmup", 1)]
+    if not eager:
+        expected.append(("graph_capture", 2))
+    assert phases == expected

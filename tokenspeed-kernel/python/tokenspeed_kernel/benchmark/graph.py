@@ -74,10 +74,13 @@ class PreparedInvocation:
 
     ``reset`` restores static device state before each eager call, capture, and
     replay. It is always called outside the timed event interval.
+    The optional observer inspects the final eager warmup and graph
+    capture without instrumenting the measured samples.
     """
 
     invoke: Callable[[], object]
     reset: Callable[[], None] | None = None
+    observe_launch: Callable[[str], AbstractContextManager[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -388,14 +391,17 @@ class GraphTimer:
                     _reset(prepared)
                     if cold_cache:
                         self._clear_cache()
-                    if (
-                        profile_invocation is None
-                        or index != self.config.eager_warmup_iterations - 1
-                    ):
+                    if index != self.config.eager_warmup_iterations - 1:
                         prepared.invoke()
-                    else:
-                        with profile_invocation("eager_metadata", index):
-                            prepared.invoke()
+                        continue
+                    with contextlib.ExitStack() as stack:
+                        if profile_invocation is not None:
+                            stack.enter_context(
+                                profile_invocation("eager_metadata", index)
+                            )
+                        if prepared.observe_launch is not None:
+                            stack.enter_context(prepared.observe_launch("eager_warmup"))
+                        prepared.invoke()
             backend.synchronize_stream(stream)
 
             # Event allocation can be lazy. Record every event before capture so
@@ -433,7 +439,11 @@ class GraphTimer:
             ):
                 # One graph replay is one operation sample. Timing events stay
                 # outside the graph so reset and cache clearing remain untimed.
-                prepared.invoke()
+                if prepared.observe_launch is None:
+                    prepared.invoke()
+                else:
+                    with prepared.observe_launch("graph_capture"):
+                        prepared.invoke()
             backend.synchronize_stream(stream)
             return graph
         except Exception as error:
