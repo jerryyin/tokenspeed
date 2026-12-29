@@ -968,6 +968,25 @@ case checks both forced paths on identical inputs, including padding, and
 compares to independent references before the harness times the selected
 path. Keep validation enabled and compare identical case IDs and cache modes.
 
+For the EXPERIMENT on changing masks, generate a separate checkpoint-only
+suite. Run the following from the same directory with the same environment.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+python3 benchmarks/amd/gfx950/dsv41_flash/dep8_served_cases.py --decode-chain "$TOKENSPEED_DSV41_CHECKPOINT/config.json" --decode-coverage --out "$out"
+export TOKENSPEED_DSV41_CHAIN_SUITE="$out/gfx950-dsv41-dep8-final-wo-a-chain.json"
+python3 -m pytest -q test/amd/gfx950/ops/gemm/test_gluon_mxfp8_decode_gfx950.py -k grouped_decode_changing_masks
+```
+
+The test uses the full eager inputs to check all live prefixes on the same
+two captures per layer, from idle through full and back. Each rank at a tied
+maximum has the full mask. Time only new cases with the benchmark harness.
+Filter with `/m(426|468)-` for padded replays and `/eager-m426-` for an
+unpadded decode peer beside a prompt. The eager 468 inputs are for correctness
+only. Force the existing switch in separate processes and alternate order.
+The experiment leaves the default region empty.
+
 ### gfx950 FP8 block-scale decode projection
 
 `gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale

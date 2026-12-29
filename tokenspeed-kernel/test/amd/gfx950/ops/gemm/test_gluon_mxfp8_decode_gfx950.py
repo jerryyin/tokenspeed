@@ -729,10 +729,25 @@ def test_dep8_decode_ext_rows_through_mm_take_the_decode_kernel(monkeypatch, m):
 
 
 @pytest.mark.parametrize("forced", [None, False, True])
-def test_grouped_scale_launch_contract(monkeypatch, forced):
+@pytest.mark.parametrize("candidate", [False, True])
+def test_grouped_scale_launch_contract(monkeypatch, forced, candidate):
     """Exercise the real launchers, stopping at the JIT boundary on CPU."""
     table = dep8_regions.GROUPED_SCALE_REGIONS
     assert not table.rows
+    if candidate:
+        # Exercise a possible default without enabling it in the model.
+        from dataclasses import replace
+
+        table = replace(
+            table,
+            rows=tuple(
+                dep8_regions._row(
+                    "chunked", (1024, 4096), m, m, "EXPERIMENT", screen=False
+                )
+                for m in (426, 468)
+            ),
+        )
+        monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_REGIONS", table)
     env = {} if forced is None else {table.switch: str(int(forced))}
     monkeypatch.setattr(dep8_regions, "GROUPED_SCALE_FORCED", table.forced(env))
     launches = []
@@ -751,7 +766,11 @@ def test_grouped_scale_launch_contract(monkeypatch, forced):
         args = a[:m], sa[:m], b, sb, counters
         launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(*args)
         launch = launches.pop()
-        enabled = forced is True and m in range(426, 511, 6)
+        enabled = (
+            candidate and m in (426, 468)
+            if forced is None
+            else forced and m in range(426, 511, 6)
+        )
         assert launch["LDS_SCALES"] is enabled
         assert launch["SCALE_CHUNK"] == (4 if enabled else 1)
         assert launch["B_PRESHUFFLED"] and launch["QUANT"]
@@ -764,7 +783,7 @@ def test_grouped_scale_launch_contract(monkeypatch, forced):
     monkeypatch.setattr(gluon, "zeroed_state", torch.zeros)
     warmup_grouped_mxfp8_projection(b, sb, 8, 512)
     assert [kw["SCALE_CHUNK"] for kw in launches] == [1] * 9 + (
-        [4] if forced else []
+        [4] if forced or (candidate and forced is None) else []
     ) + [1]
     launches.clear()
     assert not dep8_regions.uses_grouped_scales(468, 2, 1024, 4096)
@@ -994,3 +1013,133 @@ def test_grouped_chain_graph(rows, batch):
     assert seen == {
         (r, source) for r in (0, 1, 2) for source in ("generated", "checkpoint")
     }
+
+
+def _prefix_mask(att):
+    fields = {"rope_positions": 0, "swa_slots": -1, "swa_lens": 0}
+    if att["HAS_GLOBAL"]:
+        fields.update(global_slots=-1, global_lens=0)
+    original = {name: att[name].clone() for name in fields}
+
+    def refresh(live):
+        # Leave the queries nonzero even behind the mask. Only the selection
+        # metadata should determine which rows have keys.
+        for name, fill in fields.items():
+            att[name][:live].copy_(original[name][:live])
+            att[name][live:].fill_(fill)
+
+    return refresh
+
+
+@pytest.mark.parametrize("global_keys", [True, False])
+def test_grouped_chain_prefix_mask(global_keys):
+    fields = dict(rope_positions=1, swa_slots=2, swa_lens=3)
+    if global_keys:
+        fields.update(global_slots=4, global_lens=5)
+    att = {name: torch.arange(18).view(6, 3) + n for name, n in fields.items()}
+    addresses = {name: tensor.data_ptr() for name, tensor in att.items()}
+    refresh = _prefix_mask(dict(att, HAS_GLOBAL=global_keys))
+    for live in (0, 6, 2, 5, 1, 6):
+        refresh(live)
+        for name, n in fields.items():
+            expected = torch.arange(18).view(6, 3) + n
+            expected[live:] = -1 if name.endswith("slots") else 0
+            assert att[name].data_ptr() == addresses[name]
+            assert torch.equal(att[name], expected)
+
+
+def _check_prefix(actual, full, idle, live):
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import _check_bytes
+
+    for part, expected in ((slice(live), full), (slice(live, None), idle)):
+        _check_bytes((x[part] for x in actual), (y[part] for y in expected))
+
+
+def test_grouped_chain_rejects_stale_prefix():
+    full = [torch.arange(6).view(3, 2) + i for i in range(10)]
+    idle = [x + 100 for x in full]
+    mixed = [torch.cat((x[:1], y[1:])) for x, y in zip(full, idle, strict=True)]
+    _check_prefix(mixed, full, idle, 1)
+    for stale in (0, 2):
+        with pytest.raises(AssertionError, match="differs"):
+            _check_prefix(mixed, full, idle, stale)
+
+
+@torch.no_grad()
+def _check_grouped_masks(prepared, graph):
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import (
+        _capture,
+        _check_bytes,
+        _eager,
+    )
+    from tokenspeed_kernel.benchmark.harness import KernelBenchmarkHarness
+
+    invoke = prepared.invocation.invoke
+    rows = graph * 6
+    with _capture(invoke, rows, False) as (control, att), _capture(
+        invoke, rows, True
+    ) as (trial, other):
+        for key in (
+            "q",
+            "swa_slots",
+            "swa_lens",
+            "global_slots",
+            "global_lens",
+            "rope_positions",
+        ):
+            assert att[key].data_ptr() == other[key].data_ptr()
+        refresh = _prefix_mask(att)
+
+        def endpoint(live):
+            refresh(live)
+            result = KernelBenchmarkHarness._run_validation(prepared.validation)
+            assert result["passed"], (live, result)
+            expected = _eager(invoke, rows, False)
+            _check_bytes(control(), expected)
+            _check_bytes(trial(), expected)
+            return expected
+
+        full = endpoint(rows)
+        idle = endpoint(0)
+        assert torch.all(full[0].float().flatten(1).ne(0).any(dim=1))
+        assert not torch.count_nonzero(idle[0].float())
+        # Each output row depends only on its own attention and carried
+        # state. Splice independently checked endpoints, never two replays
+        # that might both have ignored the refreshed mask.
+        for batch in (*range(1, graph + 1), *range(graph - 1, -1, -1)):
+            live = batch * 6
+            refresh(live)
+            for replay in ((control, trial) if batch % 2 else (trial, control)):
+                _check_prefix(replay(), full, idle, live)
+
+
+@pytest.mark.parametrize("graph", [71, 78])
+def test_grouped_decode_changing_masks(graph):
+    """EXPERIMENT: two fixed graphs, all live prefixes and eager endpoints."""
+    import os
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+    from tokenspeed_kernel.benchmark.generators.gemm import prepare_dsv41_decode_chain
+    from tokenspeed_kernel.platform import current_platform
+
+    if "TOKENSPEED_DSV41_CHAIN_SUITE" not in os.environ:
+        pytest.skip("needs the --decode-coverage suite")
+    suite = load_suite(Path(os.environ["TOKENSPEED_DSV41_CHAIN_SUITE"]))
+    seen = set()
+    for case in suite.cases:
+        req = case.request
+        p = req.parameters
+        if req.timing_mode != "eager" or req.cold_cache or p["graph_batch"] != graph:
+            continue
+        assert p["batch"] == graph and p["weights"] == "checkpoint"
+        assert p["layer"] not in seen
+        prepared = prepare_dsv41_decode_chain(req, current_platform())
+        _check_grouped_masks(prepared, graph)
+        print(
+            f"EXPERIMENT {case.id} layer={p['layer']} masks=0..{graph} passed",
+            flush=True,
+        )
+        seen.add(p["layer"])
+        del prepared
+    assert seen == set(range(40))

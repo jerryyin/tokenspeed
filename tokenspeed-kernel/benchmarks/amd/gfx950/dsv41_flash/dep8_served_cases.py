@@ -703,40 +703,55 @@ def _projection_attention(batch, graph, ratio):
     }  # fmt: skip
 
 
-def decode_chain(config: Path) -> dict[str, str]:
+def _chain_batches(coverage):
+    if coverage:
+        # Minima, both neighbors of the old partial, just below full and
+        # the smaller graph's maximum on the larger graph. Full batches
+        # are eager peers only, also used to seed changing-mask tests.
+        for graph, batches in ((78, (25, 52, 54, 71, 77)), (71, (24, 45, 47, 70))):
+            for batch in batches:
+                yield graph, batch, None
+            yield graph, graph, "eager"
+        return
+    graphs = (78, 71, *[g for g in range(72, 86) if g != 78], 70, 86, 99, 25, 106)
+    for graph in graphs:
+        for batch in (min(graph - 1, 46 if graph == 71 else 53), graph):
+            yield graph, batch, None
+
+
+def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
     """Extend the final wo_a cases separately so historical suites stay identical."""
     model = json.loads(config.read_text())["text_config"]
     ratios = model["compress_ratios"][: model["num_hidden_layers"]]
     if [ratios.count(r) for r in (0, 2, 1)] != [2, 18, 20] or len(ratios) != 40:
         raise ValueError("expected the 40 Flash target layers")
-    cases = Cases("dsv41_flash.dep8experiment", 12000)
-    # The first partial cases reproduce 53/78 and the owner's p10 46/71.
-    graphs = (78, 71, *[g for g in range(72, 86) if g != 78], 70, 86, 99, 25, 106)
-    for graph in graphs:
-        for batch in (min(graph - 1, 46 if graph == 71 else 53), graph):
-            for ratio in RATIOS:
-                layers = [i for i, r in enumerate(ratios) if r == ratio]
-                shape = _projection_attention(batch, graph, ratio)
-                for source in ("generated", "checkpoint"):
-                    seed = cases.seed + len(cases.cases)
-                    for cold in (False, True):
-                        label = f"m{graph*Q_LEN}-b{batch}-{ratio_name(ratio)}-{source}-{'cold' if cold else 'warm'}"
-                        cases.add(
-                            "gemm",
-                            "dsv41_decode_chain",
-                            label,
-                            {
-                                **shape,
-                                "mxfp8_out": True,
-                                "weights": source,
-                                "layer": (
-                                    layers if source == "checkpoint" else layers[0]
-                                ),
-                                "validation": VALIDATE,
-                            },
-                            seed=seed,
-                        )
-                        cases.cases[-1]["definition"]["cold_cache"] = cold
+    cases = Cases("dsv41_flash.dep8experiment", 13000 if coverage else 12000)
+    sources = ("checkpoint",) if coverage else ("generated", "checkpoint")
+    for graph, batch, timing in _chain_batches(coverage):
+        for ratio in RATIOS:
+            layers = [i for i, r in enumerate(ratios) if r == ratio]
+            shape = _projection_attention(batch, graph, ratio)
+            for source in sources:
+                seed = cases.seed + len(cases.cases)
+                for cold in (False, True):
+                    label = f"m{graph*Q_LEN}-b{batch}-{ratio_name(ratio)}-{source}-{'cold' if cold else 'warm'}"
+                    if timing:
+                        label = f"{timing}-{label}"
+                    cases.add(
+                        "gemm",
+                        "dsv41_decode_chain",
+                        label,
+                        {
+                            **shape,
+                            "mxfp8_out": True,
+                            "weights": source,
+                            "layer": (layers if source == "checkpoint" else layers[0]),
+                            "validation": VALIDATE,
+                        },
+                        timing=timing,
+                        seed=seed,
+                    )
+                    cases.cases[-1]["definition"]["cold_cache"] = cold
     name = "dep8_final_wo_a_chain"
     suite = json.loads(
         suite_text(
@@ -1416,6 +1431,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="CONFIG",
         help="with --out: write only the paired decode experiment using the checkpoint config.json",
     )
+    parser.add_argument(
+        "--decode-coverage",
+        action="store_true",
+        help="with --decode-chain: only new checkpoint padding and eager peer cases",
+    )
     parser.add_argument("--check", action="store_true", help="compare, write nothing")
     parser.add_argument(
         "--final-generators",
@@ -1504,7 +1524,13 @@ def main(argv: list[str] | None = None) -> int:
     stale = []
     if args.decode_chain and (args.out is None or args.no_validation):
         parser.error("--decode-chain requires --out and validation")
-    files = decode_chain(args.decode_chain) if args.decode_chain else outputs()
+    if args.decode_coverage and not args.decode_chain:
+        parser.error("--decode-coverage requires --decode-chain")
+    files = (
+        decode_chain(args.decode_chain, coverage=args.decode_coverage)
+        if args.decode_chain
+        else outputs()
+    )
     for relative, text in files.items():
         if args.no_validation:
             text = without_validation(text)

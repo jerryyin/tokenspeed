@@ -162,3 +162,19 @@ def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
 
     for local_bs in global_bs:
         assert not runner.can_run(local_bs, _context(local_bs, global_bs))
+
+
+@pytest.mark.parametrize("capacity,minimum", [(71, 24), (78, 25)])
+def test_dep8_decode_graph_ties_and_prompt_peer(capacity, minimum):
+    runner = _runner(local=False, capture_bs=list(range(1, 161)), verify_width=6)
+    runner.dp_size = 8
+    counts = [capacity, minimum, capacity - 1, 0, minimum + 1, 53, capacity, 46]
+    for local_bs in counts:
+        ctx = _context(local_bs, counts, verify_width=6)
+        assert runner.can_run(local_bs, ctx)
+        assert runner.padded_bs(local_bs, ctx) * 6 == capacity * 6
+
+    peer = _context(capacity, counts, verify_width=6, all_decode_or_idle=False)
+    peer.global_num_tokens[3] = 30886
+    assert peer.forward_mode.is_decode() and peer.input_num_tokens == capacity * 6
+    assert not runner.can_run(capacity, peer)

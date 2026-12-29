@@ -178,7 +178,7 @@ def _check_bytes(actual, expected):
 
 @contextlib.contextmanager
 def _observe_launches():
-    """Record pointers and specialization choices during validation capture only."""
+    """Record pointers and specialization choices during validation only."""
     calls = []
     with contextlib.ExitStack() as stack:
         for kernel in (
@@ -217,6 +217,10 @@ def _captured_outputs(calls, outputs, rows):
         not join["QUANT"]
         and a["GROUP_N"] == 1024
         and a["M"] == rows
+        and att["q"].shape == (rows, 64, 512)
+        and a["q_ptr"].shape == (rows, 8192)
+        and a["qs_ptr"].shape == (rows, 256)
+        and outputs[0].shape == (rows, 5120)
         and att["Q_ROPE"] == att["ROPE_DIM"] == 64
         and att["OUT_GROUP32"]
         and att["num_warps"] == 8
@@ -226,6 +230,25 @@ def _captured_outputs(calls, outputs, rows):
         and a["LDS_SCALES"] == chunked
     ):
         raise AssertionError("wrong rotation, quantizer or grouped scale path")
+    if rows in dep8_regions.GROUPED_SCALE_ROWS:
+        tile = tuple(
+            a[k]
+            for k in (
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_K",
+                "WARPS_M",
+                "WARPS_N",
+                "NUM_BUFFERS",
+                "SPLIT_K",
+                "NUM_XCDS",
+            )
+        )
+        if (
+            tile != decode._GROUPED_SCALE_TILE
+            or chunked != dep8_regions.GROUPED_SCALE_FORCED
+        ):
+            raise AssertionError("expected two distinct grouped decode paths")
     pairs = [
         (att["out"], a["a_ptr"]),
         (att["out_scales"], a["a_scales_ptr"]),
@@ -266,7 +289,8 @@ def _captured_outputs(calls, outputs, rows):
 _validation_backend = _TorchCudaBackend()
 
 
-def _replay(invoke, rows, forced):
+@contextlib.contextmanager
+def _capture(invoke, rows, forced):
     backend = _validation_backend
     stream = backend.measurement_stream()
     stream.wait_stream(backend.current_stream())
@@ -282,18 +306,45 @@ def _replay(invoke, rows, forced):
             ):
                 outputs = invoke()
             tensors = _captured_outputs(calls, outputs, rows)
-            backend.replay(graph)
-            snapshot = tuple(t.clone() for t in tensors)
-            backend.replay(graph)
-            _check_bytes(tensors, snapshot)
-            stream.synchronize()
-        return snapshot
+
+            def replay():
+                backend.replay(graph)
+                return tensors
+
+            try:
+                yield replay, calls[0][1]
+            finally:
+                stream.synchronize()
     finally:
         dep8_regions.GROUPED_SCALE_FORCED = saved
         backend.cleanup_graph(graph)
 
 
-def _validation(attention, invoke, rows, inputs, weights, config):
+def _replay(invoke, rows, forced):
+    with _capture(invoke, rows, forced) as (replay, _):
+        snapshot = tuple(t.clone() for t in replay())
+        _check_bytes(replay(), snapshot)
+        return snapshot
+
+
+def _eager(invoke, rows, forced):
+    saved = dep8_regions.GROUPED_SCALE_FORCED
+    try:
+        dep8_regions.GROUPED_SCALE_FORCED = forced
+
+        def once():
+            with _observe_launches() as calls:
+                outputs = invoke()
+            return _captured_outputs(calls, outputs, rows)
+
+        snapshot = tuple(t.clone() for t in once())
+        _check_bytes(once(), snapshot)
+        return snapshot
+    finally:
+        dep8_regions.GROUPED_SCALE_FORCED = saved
+
+
+def _validation(attention, invoke, rows, inputs, weights, config, timing_mode):
     from tokenspeed.runtime.models.deepseek_v41 import v41_quantize_fp8
 
     live = attention.parameters["live_rows"]
@@ -306,12 +357,15 @@ def _validation(attention, invoke, rows, inputs, weights, config):
         return OutputValidationSpec("close", {k: tol[k] for k in ("atol", "rtol")})
 
     def run(index):
-        control = _replay(invoke, rows, False)
-        trial = _replay(invoke, rows, True)
+        execute = _eager if timing_mode == "eager" else _replay
+        control = execute(invoke, rows, False)
+        trial = execute(invoke, rows, True)
         _check_bytes(trial, control)
         att_codes, att_scales, codes, scales, projected, *joined = control
         x = dequantize_fp8_groups(att_codes.view(rows, -1), att_scales, 32)
         y = dequantize_fp8_groups(codes, scales, 32)
+        if live < rows and torch.count_nonzero(x[live:]):
+            raise AssertionError("masked attention rows must decode to zero")
 
         def reference():
             (expected,) = attention.validation.prepare_run(index).reference()
@@ -385,8 +439,7 @@ def prepare(request, platform):
     params = dict(request.parameters)
     source, layer = params.pop("weights"), params.pop("layer")
     if (
-        request.timing_mode != "graph_replay"
-        or request.selection_mode != "normal"
+        request.selection_mode != "normal"
         or source not in ("generated", "checkpoint")
         or params.get("validation") != {"runs": 1}
         or params["q_len_per_req"] != 6
@@ -398,6 +451,14 @@ def prepare(request, platform):
     ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE, "requires the served paired decode graph"
+        )
+    if request.timing_mode == "eager" and (
+        source != "checkpoint"
+        or params["batch"] != params["graph_batch"]
+        or params["batch"] not in (71, 78)
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE, "requires an unpadded local decode peer"
         )
     root = Path(os.environ["TOKENSPEED_DSV41_CHECKPOINT"])
     raw = json.loads((root / "config.json").read_text())
@@ -486,5 +547,7 @@ def prepare(request, platform):
             "experiment": True,
             "chunked": dep8_regions.uses_grouped_scales(rows, 8, 1024, 4096),
         },
-        validation=_validation(attention, invoke, rows, inputs, weights, config),
+        validation=_validation(
+            attention, invoke, rows, inputs, weights, config, request.timing_mode
+        ),
     )

@@ -823,7 +823,8 @@ def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
         _check_generator_parameters(case)
 
 
-def test_dep8_decode_chain_suite(tmp_path):
+@pytest.mark.parametrize("coverage_only", [False, True])
+def test_dep8_decode_chain_suite(tmp_path, coverage_only):
     import json
     from collections import defaultdict
 
@@ -841,6 +842,10 @@ def test_dep8_decode_chain_suite(tmp_path):
     )
     args = ["--decode-chain", str(config), "--out", str(tmp_path)]
     maker = _maker()
+    if coverage_only:
+        with pytest.raises(SystemExit):
+            maker.main(["--decode-coverage", "--out", str(tmp_path)])
+        args.append("--decode-coverage")
     assert maker.main(args) == 0
     assert maker.main([*args, "--check"]) == 0
     with pytest.raises(SystemExit):
@@ -855,8 +860,11 @@ def test_dep8_decode_chain_suite(tmp_path):
     for case in suite.cases:
         req = case.request
         assert (req.family, req.mode) in _BENCHMARK_GENERATORS
-        assert case.measurement_blocks == 30 and req.timing_mode == "graph_replay"
+        assert case.measurement_blocks == 30
         p = req.parameters
+        eager = coverage_only and p["batch"] == p["graph_batch"]
+        assert req.timing_mode == ("eager" if eager else "graph_replay")
+        assert ("/eager-" in case.id) == eager
         assert p["validation"] == {"runs": 1}
         assert p["query_rope"] == "prologue" and p["output_rope"] and p["mxfp8_out"]
         assert p["local_heads"] == 64 and p["cache_format"] == "e4m3"
@@ -867,6 +875,16 @@ def test_dep8_decode_chain_suite(tmp_path):
         key = (p["graph_batch"] * 6, p["batch"], p["weights"])
         coverage[key + (req.cold_cache,)].add(p["layer"])
         assert seeds.setdefault(key + (p["layer"],), req.seed) == req.seed
+    if coverage_only:
+        batches = {426: (24, 45, 47, 70, 71), 468: (25, 52, 54, 71, 77, 78)}
+        assert coverage == {
+            (rows, batch, "checkpoint", cold): set(range(40))
+            for rows, live in batches.items()
+            for batch in live
+            for cold in (False, True)
+        }
+        assert len(suite.cases) == len(coverage) * 40
+        return
     extents = {150, 420, *range(426, 511, 6), 516, 594, 636}
     assert len(suite.cases) == len(extents) * 2 * 2 * (40 + 3)
     for rows in extents:
