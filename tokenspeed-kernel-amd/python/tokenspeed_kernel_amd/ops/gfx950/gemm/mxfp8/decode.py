@@ -725,7 +725,7 @@ def _wo_b96(
     m0 = (pid % tiles_m) * 96
     n0 = (pid // tiles_m) * 128
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
+        version=4, instr_shape=[32, 32, 64], transposed=True, warps_per_cta=[1, 4]
     )
     da: gl.constexpr = gl.DotOperandLayout(0, mfma, 16)
     db: gl.constexpr = gl.DotOperandLayout(1, mfma, 16)
@@ -741,7 +741,7 @@ def _wo_b96(
     ao = ()
     mask = ()
     sao = ()
-    acc = ()
+    zero = ()
     for i in gl.static_range(3):
         buffers += (
             gl.allocate_shared_memory(a.dtype.element_ty, [DEPTH, 32, 128], shared),
@@ -753,7 +753,7 @@ def _wo_b96(
         sao += (
             gl.minimum(m0 + i * 32 + sr, M - 1)[:, None] * asm_stride + sg[None, :],
         )
-        acc += (gl.zeros((32, 128), gl.float32, mfma),)
+        zero += (gl.zeros((32, 128), gl.float32, mfma),)
     bn = n0 + gl.arange(0, 128, gl.SliceLayout(0, db))
     bk = gl.arange(0, 128, gl.SliceLayout(1, db))
     bo = _preshuffled_offsets(bn, bk, K)
@@ -765,12 +765,25 @@ def _wo_b96(
     for j in gl.static_range(DEPTH - 1):
         _issue_wo_b96_a(a, buffers, ao, mask, j, DEPTH)
     STEADY: gl.constexpr = K // 128 - DEPTH + 1
-    for t in range(STEADY):
-        async_copy.wait_group(DEPTH - 2)
-        _issue_wo_b96_a(a, buffers, ao, mask, t + DEPTH - 1, DEPTH)
-        next_stage = _load_wo_b96(b, sa, sb, bo, sao, sbo, t + 1)
-        acc = _accumulate_wo_b96(acc, stage, buffers, t, da, DEPTH)
-        stage = next_stage
+    # Match the large tile's 32x32x64 MFMAs and its three FP32 sums.
+    # Keep the load pipeline live across the K-pair boundaries and only
+    # reset the accumulators. The last partial includes the drain below.
+    PAIRS: gl.constexpr = K // 256
+    gl.static_assert(K % 256 == 0 and STEADY >= 2 * (2 * PAIRS // 3))
+    total = zero
+    for part in gl.static_range(3):
+        acc = zero
+        for t in range(
+            2 * (part * PAIRS // 3),
+            2 * ((part + 1) * PAIRS // 3) if part < 2 else STEADY,
+        ):
+            async_copy.wait_group(DEPTH - 2)
+            _issue_wo_b96_a(a, buffers, ao, mask, t + DEPTH - 1, DEPTH)
+            next_stage = _load_wo_b96(b, sa, sb, bo, sao, sbo, t + 1)
+            acc = _accumulate_wo_b96(acc, stage, buffers, t, da, DEPTH)
+            stage = next_stage
+        if part < 2:
+            total = (total[0] + acc[0], total[1] + acc[1], total[2] + acc[2])
     for j in gl.static_range(DEPTH - 1):
         async_copy.wait_group(DEPTH - 2 - j)
         if j < DEPTH - 2:
@@ -784,7 +797,7 @@ def _wo_b96(
         cdna4.buffer_store(
             ptr=c,
             offsets=row[:, None] * cm + col[None, :],
-            stored_value=acc[i].to(c.dtype.element_ty),
+            stored_value=(total[i] + acc[i]).to(c.dtype.element_ty),
             mask=(row < M)[:, None],
         )
 

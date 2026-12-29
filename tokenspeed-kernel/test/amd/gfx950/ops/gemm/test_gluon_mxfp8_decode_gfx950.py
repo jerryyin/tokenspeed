@@ -1259,7 +1259,9 @@ def test_wo_b96_counters(monkeypatch):
 
 @pytest.mark.parametrize("m", range(426, 511, 6))
 def test_wo_b96_tail(monkeypatch, m):
-    """EXPERIMENT: check every tail against FP32 and guard both output edges."""
+    """EXPERIMENT: check the split result, FP32 and both output edges."""
+    from tokenspeed_kernel.benchmark.generators._gluon_dsv41_chain import _compare_bytes
+
     monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", True)
     torch.manual_seed(15000 + m)
     a, b, sa, sb = _operands(m, 5120, 8192)
@@ -1273,6 +1275,19 @@ def test_wo_b96_tail(monkeypatch, m):
         result.float(), _reference(a, b, sa, sb), atol=_ATOL, rtol=_RTOL
     )
     assert (storage[0] == -37).all() and (storage[m + 1 :] == -37).all()
+
+    control = mm.launch_gluon_mm_mxfp8_gfx950(
+        a,
+        b,
+        sa,
+        sb,
+        torch.bfloat16,
+        alpha=None,
+        block_size=[1, 32],
+        out=None,
+        shuffled_B_scales=mm.shuffle_mxfp8_weight_scales(sb),
+    )
+    _compare_bytes((result,), (control,), ("B",))
 
 
 @pytest.mark.parametrize("graph", [71, 78, 81, 85])

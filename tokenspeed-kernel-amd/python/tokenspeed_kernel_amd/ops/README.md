@@ -953,10 +953,14 @@ main's launches.
 
 On gfx950, set `TOKENSPEED_DSV41_MXFP8_WO_B96=1` before import to prepare
 an extra preshuffled 5120 x 8192 weight. The contiguous BF16 output path
-can then use one 96 x 128 tile with no split reduction for multiples of
+can then use one 96 x 128 tile with no reduction kernel for multiples of
 six from 426 through 510 rows. Each of four waves reuses the same 32
-columns across three 32-row fragments. Missing copies and other shapes
-keep the ordinary route. Unset and `0` leave the experiment off.
+columns across three 32-row fragments. To preserve BF16 rounding, the
+tile follows the ordinary kernel's 32 x 32 x 64 matrix instructions. It
+accumulates K ranges [0, 2560), [2560, 5376) and [5376, 8192) separately,
+adding the FP32 partials in order in registers before the BF16 store.
+Missing copies and other shapes keep the ordinary route. Unset and
+`0` leave the experiment off.
 
 #### Grouped decode scales
 
