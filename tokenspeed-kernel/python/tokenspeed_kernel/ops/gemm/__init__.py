@@ -1296,7 +1296,10 @@ def mm(
         kernel_kwargs["enable_pdl"] = enable_pdl
     if shuffled_B_scales is not None and kernel.name == "gluon_mm_mxfp8_gfx950":
         kernel_kwargs["shuffled_B_scales"] = shuffled_B_scales
-    if decode_B is not None and kernel.name == "gluon_mm_mxfp8_decode_gfx950":
+    if decode_B is not None and kernel.name in (
+        "gluon_mm_mxfp8_decode_gfx950",
+        "gluon_mm_mxfp8_gfx950",
+    ):
         kernel_kwargs["B_preshuffled"] = decode_B
 
     shape_params = {"M": M, "N": N, "K": K}

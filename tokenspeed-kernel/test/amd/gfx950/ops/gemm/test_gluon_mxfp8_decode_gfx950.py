@@ -1209,3 +1209,134 @@ def test_grouped_decode_changing_masks(graph):
         seen.add(p["layer"])
         del prepared
     assert seen == set(range(40))
+
+
+@pytest.mark.parametrize("forced", [None, False, True])
+def test_wo_b96_selection(monkeypatch, forced):
+    table = dep8_regions.WO_B96_REGIONS
+    env = {} if forced is None else {table.switch: str(int(forced))}
+    monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", table.forced(env))
+    n, k = 5120, 8192
+    assert decode.supports_preshuffled_mxfp8_decode_gfx950(n, k) is bool(forced)
+    a = torch.empty((516, k), dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), dtype=a.dtype)
+    sa = torch.empty((516, k // 32), dtype=torch.uint8)
+    sb = torch.empty((n, k // 32), dtype=torch.uint8)
+    copy = torch.empty_like(b)
+    for m in range(420, 517):
+        on = bool(forced) and m in range(426, 511, 6)
+        args = a[:m], b, sa[:m], sb, torch.bfloat16, [1, 32], None
+        assert decode.can_launch_wo_b96(*args, copy) is on
+        assert not decode.can_launch_wo_b96(*args, None)
+        assert not dep8_regions.uses_wo_b96(m, n, k // 2)
+        assert not dep8_regions.uses_wo_b96(m, n // 2, k)
+        tile = decode._choose_preshuffled_config(m, n, k)
+        assert tile == ((96, 128, 128, 1, 4, 8, 1, 8) if on else None)
+    args = a[:468], b, sa[:468], sb
+    for dtype, block, out, weight in (
+        (torch.float16, [1, 32], None, copy),
+        (torch.bfloat16, [128, 128], None, copy),
+        (torch.bfloat16, [1, 32], None, copy.t()),
+        (torch.bfloat16, [1, 32], torch.empty(n, 468).t(), copy),
+    ):
+        assert not decode.can_launch_wo_b96(*args, dtype, block, out, weight)
+
+
+@pytest.mark.parametrize("m", range(426, 511, 6))
+def test_wo_b96_tail(monkeypatch, m):
+    """EXPERIMENT: check every tail against FP32 and guard both output edges."""
+    monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", True)
+    torch.manual_seed(15000 + m)
+    a, b, sa, sb = _operands(m, 5120, 8192)
+    storage = torch.full((m + 97, 5120), -37.0, device=a.device, dtype=torch.bfloat16)
+    out = storage[1 : m + 1]
+    result = _run(
+        a, b, sa, sb, out=out, b_preshuffled=preshuffle_mxfp8_decode_weight(b)
+    )
+    assert result.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(
+        result.float(), _reference(a, b, sa, sb), atol=_ATOL, rtol=_RTOL
+    )
+    assert (storage[0] == -37).all() and (storage[m + 1 :] == -37).all()
+
+
+@pytest.mark.parametrize("graph", [71, 78, 81, 85])
+def test_wo_b96_changing_masks(monkeypatch, graph):
+    """EXPERIMENT: keep the upstream graph policy fixed as live rows change."""
+    from pathlib import Path
+
+    from tokenspeed_kernel.benchmark.ci import load_suite
+    from tokenspeed_kernel.benchmark.generators.gemm import prepare_dsv41_decode_chain
+    from tokenspeed_kernel.platform import current_platform
+
+    if "TOKENSPEED_DSV41_WO_B_SUITE" not in os.environ:
+        pytest.skip("needs the --wo-b suite")
+    monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", False)
+    suite = load_suite(Path(os.environ["TOKENSPEED_DSV41_WO_B_SUITE"]))
+    seen = set()
+    for case in suite.cases:
+        req = case.request
+        p = req.parameters
+        if (
+            req.timing_mode != "graph_replay"
+            or req.cold_cache
+            or not p["batch"] == p["graph_batch"] == graph
+        ):
+            continue
+        assert p["layer"] not in seen
+        prepared = prepare_dsv41_decode_chain(req, current_platform())
+        _check_grouped_masks(prepared, graph)
+        print(
+            f"EXPERIMENT {case.id} layer={p['layer']} masks=0..{graph} passed",
+            flush=True,
+        )
+        seen.add(p["layer"])
+        del prepared
+    assert seen == set(range(40))
+
+
+def test_wo_b96_dispatch(monkeypatch):
+    """Exercise registry and copy forwarding with the device launches replaced."""
+    from tokenspeed_kernel.ops.gemm import gluon
+    from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+
+    a = torch.empty((510, 8192), dtype=torch.float8_e4m3fn)
+    b = torch.empty((5120, 8192), dtype=a.dtype)
+    sa = torch.empty((510, 256), dtype=torch.uint8)
+    sb = torch.empty((5120, 256), dtype=torch.uint8)
+    copy = torch.empty_like(b)
+    calls = []
+
+    def large(*args, **kwargs):
+        calls.append("large")
+        return args[0]
+
+    def unsplit(*args, **kwargs):
+        assert kwargs["B_preshuffled"] is copy and kwargs["counters"] is None
+        calls.append("unsplit")
+        return args[0]
+
+    monkeypatch.setattr(gluon, "_mm_mxfp8_impl", large)
+    monkeypatch.setattr(gluon, "_mm_mxfp8_decode_impl", unsplit)
+    for forced in (None, False, True, False):
+        monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", forced)
+        for rows, weight in (
+            (420, copy),
+            (468, None),
+            (468, copy),
+            (469, copy),
+            (510, copy),
+        ):
+            kernel_mm(
+                a[:rows],
+                b,
+                A_scales=sa[:rows],
+                B_scales=sb,
+                quant="mxfp8",
+                out_dtype=torch.bfloat16,
+                block_size=[1, 32],
+                decode_B=weight,
+            )
+        selected = "unsplit" if forced else "large"
+        assert calls == ["large", "large", selected, "large", selected]
+        calls.clear()

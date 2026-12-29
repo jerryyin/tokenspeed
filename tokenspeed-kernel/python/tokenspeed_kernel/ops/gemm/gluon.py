@@ -1482,6 +1482,9 @@ else:
 
 if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        can_launch_wo_b96,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         gluon_mm_mxfp8_decode_num_counters_gfx950 as _mm_mxfp8_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
@@ -1573,12 +1576,30 @@ if platform.is_amd:
         block_size: list[int] | None,
         out: torch.Tensor | None = None,
         shuffled_B_scales: torch.Tensor | None = None,
+        B_preshuffled: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch the canonical true-MXFP8 layout to the gfx950 kernel."""
         if A_scales is None or B_scales is None:
             raise ValueError("gfx950 MXFP8 GEMM requires both scale tensors")
         if block_size is None:
             raise ValueError("gfx950 MXFP8 GEMM requires block_size")
+        # The registry keys on shape. Only the actual call knows whether
+        # the opt-in decode copy and a compatible scale layout are available.
+        if can_launch_wo_b96(
+            A, B, A_scales, B_scales, out_dtype, block_size, out, B_preshuffled
+        ):
+            return _mm_mxfp8_decode_impl(
+                A,
+                B,
+                A_scales,
+                B_scales,
+                out_dtype,
+                alpha=alpha,
+                block_size=block_size,
+                counters=None,
+                out=out,
+                B_preshuffled=B_preshuffled,
+            )
         return _mm_mxfp8_impl(
             A,
             B,

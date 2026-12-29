@@ -664,6 +664,131 @@ def _steady_step(
     return scales, acc
 
 
+@gluon.jit
+def _preshuffled_offsets(n, k, K: gl.constexpr):
+    offsets = ((n // 16) * (K // 64) * 1024 + (n % 16) * 16)[None, :] + (
+        (k // 64) * 1024 + ((k % 64) // 16) * 256 + k % 16
+    )[:, None]
+    return gl.max_contiguous(gl.multiple_of(offsets, [16, 1]), [16, 1])
+
+
+@gluon.jit
+def _issue_wo_b96_a(a, buffers, ao, mask, t, DEPTH: gl.constexpr):
+    for i in gl.static_range(3):
+        async_copy.buffer_load_to_shared(
+            buffers[i].index(t % DEPTH), a + t * 128, ao[i], mask=mask[i]
+        )
+    async_copy.commit_group()
+
+
+@gluon.jit
+def _load_wo_b96(b, sa, sb, bo, sao, sbo, t):
+    # One preshuffled B fragment serves all three row fragments.
+    bv = cdna4.buffer_load(b + t * 128 * 16, bo)
+    bs = cdna4.buffer_load(sb + t * 4, sbo)
+    scales = ()
+    for i in gl.static_range(3):
+        scales += (cdna4.buffer_load(sa + t * 4, sao[i]),)
+    return bv, bs, scales
+
+
+@gluon.jit
+def _accumulate_wo_b96(acc, stage, buffers, t, DOT: gl.constexpr, DEPTH: gl.constexpr):
+    bv, bs, scales = stage
+    result = ()
+    for i in gl.static_range(3):
+        av = buffers[i].index(t % DEPTH).load(DOT)
+        result += (cdna4.mfma_scaled(av, scales[i], "e4m3", bv, bs, "e4m3", acc[i]),)
+    return result
+
+
+@gluon.jit
+def _wo_b96(
+    a,
+    b,
+    sa,
+    sb,
+    c,
+    M,
+    N,
+    K: gl.constexpr,
+    am,
+    asm_stride,
+    bsn,
+    cm,
+    DEPTH: gl.constexpr,
+    XCDS: gl.constexpr,
+):
+    """Unsplit output B. Each wave owns 96 rows by 32 adjacent columns."""
+    tiles_m = gl.cdiv(M, 96)
+    pid = _remap_xcd(gl.program_id(0), tiles_m * (N // 128), XCDS)
+    m0 = (pid % tiles_m) * 96
+    n0 = (pid // tiles_m) * 128
+    mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
+    )
+    da: gl.constexpr = gl.DotOperandLayout(0, mfma, 16)
+    db: gl.constexpr = gl.DotOperandLayout(1, mfma, 16)
+    la: gl.constexpr = cdna4.get_mfma_scale_layout(da, [32, 4])
+    lb: gl.constexpr = cdna4.get_mfma_scale_layout(db, [128, 4])
+    shared: gl.constexpr = _operand_shared_layout(da, [32, 128], a.dtype.element_ty, 1)
+    copy: gl.constexpr = _copy_layout(shared, [32, 128], 4)
+    ak = gl.arange(0, 128, gl.SliceLayout(0, copy))
+    ar = gl.arange(0, 32, gl.SliceLayout(1, copy))
+    sr = gl.arange(0, 32, gl.SliceLayout(1, la))
+    sg = gl.arange(0, 4, gl.SliceLayout(0, la))
+    buffers = ()
+    ao = ()
+    mask = ()
+    sao = ()
+    acc = ()
+    for i in gl.static_range(3):
+        buffers += (
+            gl.allocate_shared_memory(a.dtype.element_ty, [DEPTH, 32, 128], shared),
+        )
+        rows = m0 + i * 32 + ar
+        offsets = rows[:, None] * am + ak[None, :]
+        ao += (gl.max_contiguous(gl.multiple_of(offsets, [1, 16]), [1, 16]),)
+        mask += ((rows < M)[:, None],)
+        sao += (
+            gl.minimum(m0 + i * 32 + sr, M - 1)[:, None] * asm_stride + sg[None, :],
+        )
+        acc += (gl.zeros((32, 128), gl.float32, mfma),)
+    bn = n0 + gl.arange(0, 128, gl.SliceLayout(0, db))
+    bk = gl.arange(0, 128, gl.SliceLayout(1, db))
+    bo = _preshuffled_offsets(bn, bk, K)
+    sn = n0 + gl.arange(0, 128, gl.SliceLayout(1, lb))
+    sbo = sn[:, None] * bsn + gl.arange(0, 4, gl.SliceLayout(0, lb))[None, :]
+    # Keep A eight stages deep, but only double-buffer B and scales in
+    # registers to avoid moving a full ring of values at each iteration.
+    stage = _load_wo_b96(b, sa, sb, bo, sao, sbo, 0)
+    for j in gl.static_range(DEPTH - 1):
+        _issue_wo_b96_a(a, buffers, ao, mask, j, DEPTH)
+    STEADY: gl.constexpr = K // 128 - DEPTH + 1
+    for t in range(STEADY):
+        async_copy.wait_group(DEPTH - 2)
+        _issue_wo_b96_a(a, buffers, ao, mask, t + DEPTH - 1, DEPTH)
+        next_stage = _load_wo_b96(b, sa, sb, bo, sao, sbo, t + 1)
+        acc = _accumulate_wo_b96(acc, stage, buffers, t, da, DEPTH)
+        stage = next_stage
+    for j in gl.static_range(DEPTH - 1):
+        async_copy.wait_group(DEPTH - 2 - j)
+        if j < DEPTH - 2:
+            next_stage = _load_wo_b96(b, sa, sb, bo, sao, sbo, STEADY + j + 1)
+        acc = _accumulate_wo_b96(acc, stage, buffers, STEADY + j, da, DEPTH)
+        if j < DEPTH - 2:
+            stage = next_stage
+    col = n0 + gl.arange(0, 128, gl.SliceLayout(0, mfma))
+    for i in gl.static_range(3):
+        row = m0 + i * 32 + gl.arange(0, 32, gl.SliceLayout(1, mfma))
+        cdna4.buffer_store(
+            ptr=c,
+            offsets=row[:, None] * cm + col[None, :],
+            stored_value=acc[i].to(c.dtype.element_ty),
+            mask=(row < M)[:, None],
+        )
+
+
 # M follows the batch; without do_not_specialize its value-1 and
 # divisible-by-16 classes would each compile another binary.
 @gluon.jit(launch_metadata=_mxfp8_decode_launch_metadata, do_not_specialize=("M",))
@@ -770,6 +895,132 @@ def gluon_mm_mxfp8_decode_gfx950(
     ``K_TILES / SPLIT_K`` a multiple of ``SCALE_CHUNK`` and
     ``SCALE_CHUNK >= NUM_BUFFERS - 1`` (the launcher checks, ``_scale_chunk``).
     """
+    if BLOCK_M == 96:
+        gl.static_assert(
+            B_PRESHUFFLED
+            and not FP32_SCALES
+            and not QUANT
+            and not SWIGLU
+            and GROUP_N == 0
+        )
+        gl.static_assert(
+            BLOCK_N == 128
+            and BLOCK_K == 128
+            and WARPS_M == 1
+            and WARPS_N == 4
+            and SPLIT_K == 1
+            and K % 128 == 0
+        )
+        _wo_b96(
+            a_ptr,
+            b_ptr,
+            a_scales_ptr,
+            b_scales_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_asm,
+            stride_bsn,
+            stride_cm,
+            NUM_BUFFERS,
+            NUM_XCDS,
+        )
+    else:
+        _decode_tile(
+            a_ptr,
+            b_ptr,
+            a_scales_ptr,
+            b_scales_ptr,
+            c_ptr,
+            partial_ptr,
+            counter_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_bn,
+            stride_asm,
+            stride_bsn,
+            stride_cm,
+            stride_ask,
+            stride_bsk,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            WARPS_M,
+            WARPS_N,
+            NUM_BUFFERS,
+            SPLIT_K,
+            NUM_XCDS,
+            FP32_SCALES,
+            ALIGNED_VALUES,
+            q_ptr,
+            qs_ptr,
+            stride_qm,
+            stride_qsm,
+            SWIGLU,
+            INTER,
+            HAS_LIMIT,
+            LIMIT,
+            B_PRESHUFFLED,
+            SCALE_TILES,
+            GROUP_N,
+            stride_ag,
+            stride_asg,
+            QUANT,
+            LDS_SCALES,
+            SCALE_CHUNK,
+        )
+
+
+@gluon.jit
+def _decode_tile(
+    a_ptr,
+    b_ptr,
+    a_scales_ptr,
+    b_scales_ptr,
+    c_ptr,
+    partial_ptr,
+    counter_ptr,
+    M,
+    N,
+    K: gl.constexpr,
+    stride_am,
+    stride_bn,
+    stride_asm,
+    stride_bsn,
+    stride_cm,
+    stride_ask,
+    stride_bsk,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+    FP32_SCALES: gl.constexpr,
+    ALIGNED_VALUES: gl.constexpr,
+    q_ptr,
+    qs_ptr,
+    stride_qm,
+    stride_qsm,
+    SWIGLU: gl.constexpr,
+    INTER: gl.constexpr,
+    HAS_LIMIT: gl.constexpr,
+    LIMIT: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
+    GROUP_N: gl.constexpr,
+    stride_ag,
+    stride_asg,
+    QUANT: gl.constexpr,
+    LDS_SCALES: gl.constexpr = False,
+    SCALE_CHUNK: gl.constexpr = 1,
+):
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(not LDS_SCALES or (not FP32_SCALES and K % BLOCK_K == 0))
     gl.static_assert(BLOCK_K % 128 == 0)
@@ -879,10 +1130,7 @@ def gluon_mm_mxfp8_decode_gfx950(
         bd_n = gl.minimum(
             pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b)), N - 1
         )
-    b_reg_offsets = ((bd_n // 16) * (K // 64) * 1024 + (bd_n % 16) * 16)[None, :] + (
-        (bd_k // 64) * 1024 + ((bd_k % 64) // 16) * 256 + bd_k % 16
-    )[:, None]
-    b_reg_offsets = gl.max_contiguous(gl.multiple_of(b_reg_offsets, [16, 1]), [16, 1])
+    b_reg_offsets = _preshuffled_offsets(bd_n, bd_k, K)
 
     offs_am = gl.arange(0, BLOCK_M, gl.SliceLayout(1, gload_a))
     a_k_offs = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gload_a))
@@ -1930,10 +2178,47 @@ def _preshuffled_decode_configs(M: int, N: int, K: int) -> dict[int, _Config]:
     return table
 
 
+WO_B96_TILE = (96, 128, 128, 1, 4, 8, 1, 8)
+
+
+def _wo_b96_layout(A, B, A_scales, B_scales, out_dtype, block_size, out, B_preshuffled):
+    return (
+        out_dtype == torch.bfloat16
+        and block_size == [1, 32]
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and A.data_ptr() % 16 == B.data_ptr() % 16 == 0
+        and B_preshuffled.dtype == B.dtype
+        and B_preshuffled.device == B.device
+        and B_preshuffled.data_ptr() % 16 == 0
+        and B_preshuffled.is_contiguous()
+        and B_preshuffled.shape == B.shape
+        and (out is None or out.is_contiguous())
+        and all(
+            s.dtype == torch.uint8 and s.is_contiguous() and s.data_ptr() % 4 == 0
+            for s in (A_scales, B_scales)
+        )
+    )
+
+
+def can_launch_wo_b96(
+    A, B, A_scales, B_scales, out_dtype, block_size, out, B_preshuffled
+):
+    return (
+        B_preshuffled is not None
+        and dep8_regions.uses_wo_b96(A.shape[0], *B.shape)
+        and _wo_b96_layout(
+            A, B, A_scales, B_scales, out_dtype, block_size, out, B_preshuffled
+        )
+    )
+
+
 def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
     if not 1 <= M <= MAX_M:
         return None
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    if dep8_regions.uses_wo_b96(M, N, K):
+        return WO_B96_TILE
     table = _preshuffled_decode_configs(M, N, K)
     finer = [rows for rows in table if M <= rows < bucket]
     return table[min(finer)] if finer else table.get(bucket)
@@ -1941,6 +2226,8 @@ def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
 
 def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
     """Whether some decode row count reads ``preshuffle_mxfp8_decode_weight``."""
+    if (n, k) == dep8_regions.WO_B96_SHAPE and dep8_regions.WO_B96_FORCED:
+        return True
     return (n, k) in _PRESHUFFLED_DECODE_CONFIGS or (
         n,
         k,
@@ -2036,7 +2323,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     *,
     alpha: torch.Tensor | None,
     block_size: list[int],
-    counters: torch.Tensor,
+    counters: torch.Tensor | None,
     out: torch.Tensor | None,
     B_preshuffled: torch.Tensor | None,
 ) -> torch.Tensor:
@@ -2087,7 +2374,11 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     N, b_k = B.shape
     if b_k != K:
         raise ValueError(f"gfx950 MXFP8 decode GEMM K mismatch: A={K}, B={b_k}")
-    if not supports_gluon_mm_mxfp8_decode_gfx950(M, N, K):
+    if not supports_gluon_mm_mxfp8_decode_gfx950(M, N, K) and not (
+        not fp32_scales
+        and B_preshuffled is not None
+        and dep8_regions.uses_wo_b96(M, N, K)
+    ):
         raise ValueError(f"gfx950 MXFP8 decode GEMM does not cover M={M}, N={N}, K={K}")
     for name, tensor in (("A", A), ("B", B)):
         if (
@@ -2137,6 +2428,12 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
         if B_preshuffled.shape != B.shape or not B_preshuffled.is_contiguous():
             raise ValueError("preshuffled MXFP8 weight must be a contiguous [N, K]")
         config = _choose_preshuffled_config(M, N, K)
+        if config == WO_B96_TILE and not _wo_b96_layout(
+            A, B, A_scales, B_scales, out_dtype, block_size, output, B_preshuffled
+        ):
+            raise ValueError(
+                "wo_b96 requires aligned contiguous BF16 output and MXFP8 operands"
+            )
         groups = 0 if config is None else config[2] // MXFP8_SCALE_GROUP
         if groups and any(
             s.stride(0) % groups or s.data_ptr() % groups for s in (A_scales, B_scales)
@@ -2144,6 +2441,8 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
             # The scale preload reads each row's tile bytes as one vector.
             config = None
     if config is None:
+        if not supports_gluon_mm_mxfp8_decode_gfx950(M, N, K):
+            raise ValueError("wo_b96 requires aligned preshuffled operands")
         B_preshuffled = None
         config = _choose_config(M, N, K, fp32_scales)
     _launch(
@@ -2568,6 +2867,7 @@ def launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950(
 
 
 __all__ = [
+    "can_launch_wo_b96",
     "gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950",
     "launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
     "launch_gluon_grouped_mm_mxfp8_prompt_quant_gfx950",

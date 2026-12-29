@@ -513,6 +513,27 @@ def uses_grouped_scales(
     )
 
 
+# EXPERIMENT only. No automatic region until paired device qualification.
+WO_B96_REGIONS = RegionTable(
+    name="mxfp8_wo_b96",
+    switch="TOKENSPEED_DSV41_MXFP8_WO_B96",
+    rows=(),
+    forced_impl="wo_b96",
+)
+WO_B96_FORCED = WO_B96_REGIONS.forced()
+WO_B96_ROWS = range(426, 511, 6)
+WO_B96_SHAPE = (5120, 8192)
+
+
+def uses_wo_b96(rows: int, n: int, k: int) -> bool:
+    return (
+        PLATFORM == "gfx950"
+        and (n, k) == WO_B96_SHAPE
+        and rows in WO_B96_ROWS
+        and WO_B96_REGIONS.resolve(key(n, k, rows), WO_B96_FORCED) == "wo_b96"
+    )
+
+
 DECODE_EXT_SWITCH = "TOKENSPEED_DSV41_MXFP8_DECODE_EXT"
 # The extension's entries above.
 DECODE_EXT = "dep8_decode_ext"
@@ -588,6 +609,11 @@ def uses_nt_store(n: int, k: int, rows: int) -> bool:
 
 
 __all__ = [
+    "WO_B96_REGIONS",
+    "WO_B96_ROWS",
+    "WO_B96_SHAPE",
+    "WO_B96_FORCED",
+    "uses_wo_b96",
     "DECODE_EXT",
     "DECODE_EXT_FORCED",
     "DECODE_EXT_SWITCH",

@@ -26,6 +26,7 @@ import contextlib
 import dataclasses
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -209,9 +210,20 @@ def _observe_launches(*extra):
         yield calls
 
 
-def _captured_outputs(calls, outputs, rows):
+@dataclasses.dataclass(frozen=True)
+class _OutputB:
+    graph_rows: int | None
+    preshuffled: torch.Tensor
+    project: Callable
+
+    def __call__(self):
+        return self.project()
+
+
+def _captured_outputs(calls, outputs, rows, experiment):
     # The outside rows can use an unsplit B on the decode kernel.
-    split = 385 <= rows <= 512
+    unsplit = experiment is not None and dep8_regions.uses_wo_b96(rows, 5120, 8192)
+    split = 385 <= rows <= 512 and not unsplit
     grouped = decode.gluon_mm_mxfp8_decode_gfx950
     expected = [selected_waves.gluon_dsv41_selected_attention_waves_gfx950, grouped]
     expected += (
@@ -224,7 +236,10 @@ def _captured_outputs(calls, outputs, rows):
         raise AssertionError(f"unexpected chain: {[op.__name__ for op, _ in calls]}")
     att, a, b, *rest = [args for _, args in calls]
     join = rest[-1]
-    chunked = dep8_regions.uses_grouped_scales(rows, 8, 1024, 4096)
+    graph_rows = experiment.graph_rows if experiment is not None else None
+    chunked = dep8_regions.uses_grouped_scales(
+        rows, 8, 1024, 4096, global_decode_graph_rows=graph_rows
+    )
     if not (
         not join["QUANT"]
         and a["GROUP_N"] == 1024
@@ -256,11 +271,10 @@ def _captured_outputs(calls, outputs, rows):
                 "NUM_XCDS",
             )
         )
-        if (
-            tile != decode._GROUPED_SCALE_TILE
-            or chunked != dep8_regions.GROUPED_SCALE_FORCED
+        if tile != decode._GROUPED_SCALE_TILE or (
+            experiment is None and chunked != dep8_regions.GROUPED_SCALE_FORCED
         ):
-            raise AssertionError("expected two distinct grouped decode paths")
+            raise AssertionError("wrong grouped decode policy")
     pairs = [
         (att["out"], a["a_ptr"]),
         (att["out_scales"], a["a_scales_ptr"]),
@@ -278,6 +292,34 @@ def _captured_outputs(calls, outputs, rows):
             strict=True,
         )
     )
+    if unsplit:
+        config = tuple(
+            b[k]
+            for k in (
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_K",
+                "WARPS_M",
+                "WARPS_N",
+                "NUM_BUFFERS",
+                "SPLIT_K",
+                "NUM_XCDS",
+            )
+        )
+        if (
+            config != decode.WO_B96_TILE
+            or not b["B_PRESHUFFLED"]
+            or b["QUANT"]
+            or b["GROUP_N"]
+        ):
+            raise AssertionError("unexpected wo_b96 specialization")
+        pairs.append((b["b_ptr"], experiment.preshuffled))
+    if experiment is not None and not unsplit:
+        if split:
+            if not b["SHUFFLED_B_SCALES"] or b.get("NT_STORE_ALLOWED", False):
+                raise AssertionError("unexpected canonical large output route")
+        elif b["B_PRESHUFFLED"] or b["SPLIT_K"] != 1:
+            raise AssertionError("unexpected canonical decode bypass")
     if split:
         reduce = rest[0]
         if (b["BLOCK_M"], b["BLOCK_N"], b["SPLITS"], reduce["SPLITS"]) != (
@@ -302,22 +344,36 @@ _validation_backend = _TorchCudaBackend()
 
 
 @contextlib.contextmanager
+def _arm(wo_b, forced):
+    previous_b = dep8_regions.WO_B96_FORCED
+    previous_a = dep8_regions.GROUPED_SCALE_FORCED
+    try:
+        if wo_b:
+            dep8_regions.WO_B96_FORCED = forced
+        else:
+            dep8_regions.GROUPED_SCALE_FORCED = forced
+        yield
+    finally:
+        dep8_regions.WO_B96_FORCED = previous_b
+        dep8_regions.GROUPED_SCALE_FORCED = previous_a
+
+
+@contextlib.contextmanager
 def _capture(invoke, rows, forced):
+    experiment = invoke if isinstance(invoke, _OutputB) else None
     backend = _validation_backend
     stream = backend.measurement_stream()
     stream.wait_stream(backend.current_stream())
     graph = backend.new_graph()
-    saved = dep8_regions.GROUPED_SCALE_FORCED
     try:
-        dep8_regions.GROUPED_SCALE_FORCED = forced
-        with backend.use_stream(stream):
+        with _arm(experiment is not None, forced), backend.use_stream(stream):
             invoke()
             stream.synchronize()
             with _observe_launches() as calls, backend.capture(
                 graph, stream, capture_error_mode="global"
             ):
                 outputs = invoke()
-            tensors = _captured_outputs(calls, outputs, rows)
+            tensors = _captured_outputs(calls, outputs, rows, experiment)
 
             def replay():
                 backend.replay(graph)
@@ -328,7 +384,6 @@ def _capture(invoke, rows, forced):
             finally:
                 stream.synchronize()
     finally:
-        dep8_regions.GROUPED_SCALE_FORCED = saved
         backend.cleanup_graph(graph)
 
 
@@ -340,20 +395,17 @@ def _replay(invoke, rows, forced):
 
 
 def _eager(invoke, rows, forced):
-    saved = dep8_regions.GROUPED_SCALE_FORCED
-    try:
-        dep8_regions.GROUPED_SCALE_FORCED = forced
+    experiment = invoke if isinstance(invoke, _OutputB) else None
+    with _arm(experiment is not None, forced):
 
         def once():
             with _observe_launches() as calls:
                 outputs = invoke()
-            return _captured_outputs(calls, outputs, rows)
+            return _captured_outputs(calls, outputs, rows, experiment)
 
         snapshot = tuple(t.clone() for t in once())
         _check_bytes(once(), snapshot)
         return snapshot
-    finally:
-        dep8_regions.GROUPED_SCALE_FORCED = saved
 
 
 def _validation(attention, invoke, rows, inputs, weights, config, timing_mode):
@@ -499,10 +551,22 @@ def prepare(request, platform):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE, "requires the served paired decode graph"
         )
+    wo_b = request.mode == "dsv41_wo_b_chain"
+    if wo_b and (
+        source != "checkpoint"
+        or dep8_regions.WO_B96_FORCED is None
+        or dep8_regions.GROUPED_SCALE_FORCED is not None
+        or dep8_regions.DECODE_EXT_FORCED
+        or dep8_regions.NT_STORE_FORCED
+    ):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "requires explicit wo_b96 arm and automatic upstream selection",
+        )
     if request.timing_mode == "eager" and (
         source != "checkpoint"
         or params["batch"] != params["graph_batch"]
-        or params["batch"] not in (71, 78)
+        or (not wo_b and params["batch"] not in (71, 78))
     ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE, "requires an unpadded local decode peer"
@@ -535,7 +599,11 @@ def prepare(request, platform):
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE, "outside model MXFP8 decode route"
         )
-    tables, inputs, weights = _inputs(root, config, attn, source, rows, request.seed)
+    # Prepare both copies through the real loader for either timed arm.
+    with _arm(wo_b=True, forced=True) if wo_b else contextlib.nullcontext():
+        tables, inputs, weights = _inputs(
+            root, config, attn, source, rows, request.seed
+        )
     attention = dsv41.prepare_dsv41_selected_attention(
         dataclasses.replace(
             request,
@@ -547,13 +615,33 @@ def prepare(request, platform):
         layer_inputs=tables,
     )
     join = _join(inputs, config, rows)
+    graph_rows = rows if wo_b and request.timing_mode == "graph_replay" else None
 
     def invoke():
         encoded = attention.invocation.invoke()
         if encoded is None:
             raise RuntimeError("attention did not provide group-32 output")
-        projected = attn._project_output_mxfp8(*encoded, reduce_output=True)
+        if not wo_b:
+            projected = attn._project_output_mxfp8(*encoded, reduce_output=True)
+        else:
+            # Supply the runner's qualified extent at the grouped op boundary.
+            # A local single-rank module has no global ForwardContext.
+            codes, scales = encoded
+            codes, scales = model.grouped_mxfp8_projection_quantize_fp8(
+                codes.reshape(rows, attn.n_local_groups, -1),
+                scales,
+                attn.wo_a_decode_weight,
+                attn.wo_a_decode_scales,
+                global_decode_graph_rows=graph_rows,
+            )
+            projected, _ = attn.wo_b(codes, scale=scales, out=None)
         return join(projected)
+
+    if wo_b:
+        weight = attn.wo_b.quant_method.decode_weight
+        if weight is None:
+            raise AssertionError("missing preshuffled output weight")
+        invoke = _OutputB(graph_rows, weight, invoke)
 
     return PreparedBenchmark(
         registration=KernelSpec(
@@ -567,8 +655,19 @@ def prepare(request, platform):
             **attention.parameters,
             "layer": layer,
             "weights": source,
-            "experiment": True,
-            "chunked": dep8_regions.uses_grouped_scales(rows, 8, 1024, 4096),
+            "experiment": "EXPERIMENT" if wo_b else True,
+            **(
+                {
+                    "wo_b96": dep8_regions.uses_wo_b96(rows, 5120, 8192),
+                    "graph_rows": graph_rows,
+                    "arm": dep8_regions.WO_B96_FORCED,
+                }
+                if wo_b
+                else {}
+            ),
+            "chunked": dep8_regions.uses_grouped_scales(
+                rows, 8, 1024, 4096, global_decode_graph_rows=graph_rows
+            ),
         },
         validation=_validation(
             attention, invoke, rows, inputs, weights, config, request.timing_mode

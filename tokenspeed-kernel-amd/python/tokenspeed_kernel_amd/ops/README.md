@@ -949,6 +949,15 @@ each K tile's scales load into registers beside its values, and the
 store layout (`DESC_WALK_ALLOWED=False`, `QUADRANT_STORE_ALLOWED=False`),
 main's launches.
 
+#### EXPERIMENT: output projection B
+
+On gfx950, set `TOKENSPEED_DSV41_MXFP8_WO_B96=1` before import to prepare
+an extra preshuffled 5120 x 8192 weight. The contiguous BF16 output path
+can then use one 96 x 128 tile with no split reduction for multiples of
+six from 426 through 510 rows. Each of four waves reuses the same 32
+columns across three 32-row fragments. Missing copies and other shapes
+keep the ordinary route. Unset and `0` leave the experiment off.
+
 #### Grouped decode scales
 
 On gfx950, the V4.1 E4M3 target at DP8 and EP8 stages both operands'

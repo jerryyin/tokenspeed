@@ -405,6 +405,9 @@ def _load_builtin_generators() -> None:
         ("gemm", "grouped_mxfp8_projection_fp8"), prepare_grouped_mxfp8_projection_fp8
     )
     _BENCHMARK_GENERATORS.setdefault(
+        ("gemm", "dsv41_wo_b_chain"), prepare_dsv41_decode_chain
+    )
+    _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "dsv41_decode_chain"), prepare_dsv41_decode_chain
     )
     _BENCHMARK_GENERATORS.setdefault(
@@ -572,7 +575,10 @@ class KernelBenchmarkHarness:
             )
 
         try:
-            if request.mode == "dsv41_prompt_chain" and not validate:
+            if (
+                request.mode in ("dsv41_prompt_chain", "dsv41_wo_b_chain")
+                and not validate
+            ):
                 raise BenchmarkCaseError(
                     BenchmarkStatus.INVALID_CASE,
                     "EXPERIMENT requires paired validation",

@@ -1000,3 +1000,77 @@ def test_prompt_store_guard(monkeypatch):
     calls[-1][1]["X"] = kv.clone()
     with pytest.raises(AssertionError):
         _check_launches("wq_a_wkv", calls, outputs, True)
+
+
+@pytest.mark.parametrize("mode", ["dsv41_prompt_chain", "dsv41_wo_b_chain"])
+def test_experiment_requires_validation(mode):
+    from tokenspeed_kernel.benchmark.harness import (
+        BenchmarkRequest,
+        BenchmarkStatus,
+        KernelBenchmarkHarness,
+    )
+    from tokenspeed_kernel.platform import current_platform
+
+    harness = KernelBenchmarkHarness(None, platform_provider=current_platform)
+    result = harness.run(
+        BenchmarkRequest(
+            family="gemm",
+            mode=mode,
+            parameters={},
+            solution=None,
+            registration=None,
+            cold_cache=False,
+            seed=1,
+        ),
+        measurement_blocks=1,
+        validate=False,
+    )
+    assert result.status == BenchmarkStatus.INVALID_CASE
+    assert result.error_message == "EXPERIMENT requires paired validation"
+
+
+def test_dep8_wo_b_suite(tmp_path):
+    import json
+    from collections import defaultdict
+
+    config = tmp_path / "config.json"
+    ratios = [0] * 2 + [2] * 18 + [1] * 20
+    config.write_text(
+        json.dumps(
+            {"text_config": {"num_hidden_layers": 40, "compress_ratios": ratios}}
+        )
+    )
+    args = ["--decode-chain", str(config), "--wo-b", "--out", str(tmp_path)]
+    maker = _maker()
+    assert maker.main(args) == 0
+    assert maker.main([*args, "--check"]) == 0
+    for incompatible in ("--no-validation", "--decode-coverage"):
+        with pytest.raises(SystemExit):
+            maker.main([*args, incompatible])
+    _load_builtin_generators()
+    suite = load_suite(tmp_path / "gfx950-dsv41-dep8-decode-chain.json")
+    coverage = defaultdict(set)
+    seeds = {}
+    for case in suite.cases:
+        req = case.request
+        assert (
+            req.mode == "dsv41_wo_b_chain"
+            and (req.family, req.mode) in _BENCHMARK_GENERATORS
+        )
+        p = req.parameters
+        assert p["weights"] == "checkpoint" and p["validation"] == {"runs": 1}
+        assert p["q_len_per_req"] == 6 and p["compress_ratio"] == ratios[p["layer"]]
+        assert p["context_lengths"] == maker.contexts(p["batch"])
+        key = (p["graph_batch"], p["batch"], p["layer"])
+        assert seeds.setdefault(key, req.seed) == req.seed
+        coverage[key[:2] + (req.timing_mode, req.cold_cache)].add(p["layer"])
+    expected = {}
+    for graph in range(70, 87):
+        live = {graph, 46 if graph == 71 else 53}
+        live.update({71: (24, 45, 47, 70), 78: (25, 52, 54, 71, 77)}.get(graph, ()))
+        for cold in (False, True):
+            expected[graph, graph, "eager", cold] = set(range(40))
+            for batch in live:
+                expected[graph, batch, "graph_replay", cold] = set(range(40))
+    assert coverage == expected
+    assert len(suite.cases) == len(expected) * 40

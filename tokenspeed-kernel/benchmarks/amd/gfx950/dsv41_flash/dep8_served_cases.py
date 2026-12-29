@@ -765,6 +765,23 @@ def _chain_batches(coverage):
             yield graph, batch, None
 
 
+def _wo_b_batches():
+    # Reuse both historical mask sets. Time an unpadded eager peer
+    # independently of each graph, including the two bypass probes.
+    batches = list(_chain_batches(False)) + list(_chain_batches(True))
+    for graph in (
+        71,
+        78,
+        81,
+        85,
+        *[i for i in range(70, 87) if i not in (71, 78, 81, 85)],
+    ):
+        live = sorted({b for g, b, _ in batches if g == graph})
+        for batch in live:
+            yield graph, batch, None
+        yield graph, graph, "eager"
+
+
 def _target_ratios(config):
     model = json.loads(config.read_text())["text_config"]
     ratios = model["compress_ratios"][: model["num_hidden_layers"]]
@@ -773,24 +790,32 @@ def _target_ratios(config):
     return ratios
 
 
-def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
+def decode_chain(
+    config: Path, *, coverage: bool = False, wo_b: bool = False
+) -> dict[str, str]:
     """Extend the final wo_a cases separately so historical suites stay identical."""
     ratios = _target_ratios(config)
     cases = Cases("dsv41_flash.dep8experiment", 13000 if coverage else 12000)
     sources = ("checkpoint",) if coverage else ("generated", "checkpoint")
-    for graph, batch, timing in _chain_batches(coverage):
+    if wo_b:
+        cases = Cases("dsv41_flash.EXPERIMENT", 15000)
+        sources = ("checkpoint",)
+    seeds = {}
+    for graph, batch, timing in (_wo_b_batches() if wo_b else _chain_batches(coverage)):
         for ratio in RATIOS:
             layers = [i for i, r in enumerate(ratios) if r == ratio]
             shape = _projection_attention(batch, graph, ratio)
             for source in sources:
                 seed = cases.seed + len(cases.cases)
+                if wo_b:
+                    seed = seeds.setdefault((graph, batch, ratio), seed)
                 for cold in (False, True):
                     label = f"m{graph*Q_LEN}-b{batch}-{ratio_name(ratio)}-{source}-{'cold' if cold else 'warm'}"
                     if timing:
                         label = f"{timing}-{label}"
                     cases.add(
                         "gemm",
-                        "dsv41_decode_chain",
+                        "dsv41_wo_b_chain" if wo_b else "dsv41_decode_chain",
                         label,
                         {
                             **shape,
@@ -803,11 +828,11 @@ def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
                         seed=seed,
                     )
                     cases.cases[-1]["definition"]["cold_cache"] = cold
-    name = "dep8_final_wo_a_chain"
+    name = "dep8_wo_b_chain" if wo_b else "dep8_final_wo_a_chain"
     suite = json.loads(
         suite_text(
-            "wo-a-chain",
-            "final",
+            "wo-b-chain" if wo_b else "wo-a-chain",
+            "experiment" if wo_b else "final",
             "EXPERIMENT: selected attention through the FFN mHC join.",
             (name,),
         )
@@ -815,7 +840,12 @@ def decode_chain(config: Path, *, coverage: bool = False) -> dict[str, str]:
     suite["timer"]["replay_warmup_iterations"] = 5
     return {
         f"{CASE_DIR}/{name}.json": cases.text(),
-        "gfx950-dsv41-dep8-final-wo-a-chain.json": json.dumps(suite, indent=2) + "\n",
+        (
+            "gfx950-dsv41-dep8-decode-chain.json"
+            if wo_b
+            else "gfx950-dsv41-dep8-final-wo-a-chain.json"
+        ): json.dumps(suite, indent=2)
+        + "\n",
     }
 
 
@@ -1489,6 +1519,11 @@ def main(argv: list[str] | None = None) -> int:
         help="with --out: write only the paired decode experiment using the checkpoint config.json",
     )
     parser.add_argument(
+        "--wo-b",
+        action="store_true",
+        help="with --decode-chain: EXPERIMENT on output B with the production grouped policy",
+    )
+    parser.add_argument(
         "--decode-coverage",
         action="store_true",
         help="with --decode-chain: only new checkpoint padding and eager peer cases",
@@ -1585,13 +1620,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--prompt-chain requires --out, validation and no --decode-chain")
     if args.decode_chain and (args.out is None or args.no_validation):
         parser.error("--decode-chain requires --out and validation")
+    if args.wo_b and (not args.decode_chain or args.decode_coverage):
+        parser.error("--wo-b requires --decode-chain without --decode-coverage")
     if args.decode_coverage and not args.decode_chain:
         parser.error("--decode-coverage requires --decode-chain")
     files = (
         prompt_chain(args.prompt_chain)
         if args.prompt_chain
         else (
-            decode_chain(args.decode_chain, coverage=args.decode_coverage)
+            decode_chain(
+                args.decode_chain, coverage=args.decode_coverage, wo_b=args.wo_b
+            )
             if args.decode_chain
             else outputs()
         )
