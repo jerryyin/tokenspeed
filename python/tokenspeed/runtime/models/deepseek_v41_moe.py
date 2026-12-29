@@ -23,6 +23,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -34,6 +35,7 @@ from tokenspeed_kernel.ops.moe import (
     MaskedGateRouting,
     MegaMoEStagingBuffers,
     dispatch_topk_ids_hashed,
+    joint_decode,
     moe_topk,
     replica_hash_salt,
 )
@@ -269,6 +271,78 @@ def _is_group32_fp8_projection(proj: nn.Module) -> bool:
         and scales.dtype == torch.uint8
         and scales.shape == (weight.shape[0], weight.shape[1] // 32)
     )
+
+
+@contextmanager
+def joint_decode_experiment(arm, rows, shared_experts):
+    """Prepare exclusive TP1 fixtures for one EXPERIMENT arm outside capture.
+
+    Enter again for replay. Every rank uses the same padded decode bucket.
+    Synchronize between arms and keep all other users off these weights.
+    """
+    packed = (
+        tuple(shared_experts)
+        if arm in ("joint", "shared") and rows in joint_decode.ROWS
+        else ()
+    )
+    with joint_decode.force(arm, rows, packed=packed) as mode, ExitStack() as stack:
+        if mode in ("shared", "joint"):
+            if not packed:
+                raise ValueError("EXPERIMENT requires the shared expert fixtures")
+            from tokenspeed_kernel.platform import Platform
+            from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.joint_decode import (
+                packed_projection,
+            )
+
+            if not Platform.get().is_cdna4 or torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Prepare the EXPERIMENT on gfx950 before capture")
+            seen = set()
+            with torch.no_grad():
+                for mlp in packed:
+                    if (
+                        not isinstance(mlp.act_fn, SiluAndMul)
+                        or mlp.act_fn.swiglu_limit != 10.0
+                    ):
+                        raise ValueError("Expected the clamped Flash shared expert")
+                    for proj, shape in (
+                        (mlp.gate_up_proj, (4608, 5120)),
+                        (mlp.down_proj, (5120, 2304)),
+                    ):
+                        if (
+                            not _is_group32_fp8_projection(proj)
+                            or proj.weight.shape != shape
+                            or proj.bias is not None
+                            or proj.weight.data_ptr() in seen
+                            or proj.quant_method.prepared_weight_scales is not None
+                        ):
+                            raise ValueError(
+                                "Expected exclusive TP1 group-32 Flash projections"
+                            )
+                        seen.add(proj.weight.data_ptr())
+                        stack.enter_context(packed_projection(proj.weight.detach()))
+        yield mode
+
+
+def joint_decode_shared(mlp, x, x_quantized):
+    """Return shared output and codec intermediates for a packed EXPERIMENT arm."""
+    from tokenspeed_kernel.ops.quantization import silu_and_mul_quantize_fp8_group32
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.joint_decode import project
+
+    if not joint_decode.packed_for(mlp, len(x)) or x.dtype != torch.bfloat16:
+        raise ValueError("Expected a packed BF16 joint decode EXPERIMENT")
+    if x_quantized is None:
+        x_quantized = quantize_fp8(
+            x,
+            granularity="token_group",
+            group_size=32,
+            scale_encoding="ue8m0",
+            enable_pdl=False,
+        )
+    gate, down = mlp.gate_up_proj, mlp.down_proj
+    gate_up = project(*x_quantized, gate.weight, gate.weight_scale_inv)
+    activated = silu_and_mul_quantize_fp8_group32(gate_up, mlp.act_fn.swiglu_limit)
+    result = project(*activated, down.weight, down.weight_scale_inv)
+    return result, (*x_quantized, gate_up, *activated)
 
 
 def _deepseek_v4_routed_expert_quant_config(
@@ -857,6 +931,12 @@ class DeepseekV4MoE(nn.Module):
         if hidden_states.shape[0] == 0:
             return None
         with nvtx_range("moe_shared_experts"):
+            if joint_decode.packed_for(self.shared_experts, hidden_states.shape[0]):
+                if comm_manager is not None or out is not None:
+                    raise ValueError("EXPERIMENT requires local shared expert rows")
+                return joint_decode_shared(
+                    self.shared_experts, hidden_states, x_quantized
+                )[0]
             if (
                 out is not None
                 and x_quantized is None
@@ -1125,8 +1205,20 @@ class DeepseekV4MoE(nn.Module):
         # scope joins it once, before the sum. Other kernels fork under capture
         # only, after the routed experts.
         early_fork = self.experts.overlaps_shared_experts
+        packed = joint_decode.packed_for(self.shared_experts, hidden_states.shape[0])
+        if packed and not (
+            self.use_gluon_petit
+            and early_fork
+            and not deferred_finalize
+            and min_num_tokens_per_gpu == max_num_tokens_per_gpu == len(hidden_states)
+            and num_global_tokens == len(hidden_states) * 8
+        ):
+            raise ValueError("EXPERIMENT requires uniform padded EP8 decode")
+        # The single changes retain the original overlap for comparison.
+        joint = packed and joint_decode.selected(len(hidden_states)) == "joint"
+        early_fork = early_fork and not joint
         with self.stream_fork.scope(
-            enable=early_fork or get_is_capture_mode(),
+            enable=not joint and (early_fork or get_is_capture_mode()),
             fork_in_hip_graph=early_fork or router_fork,
         ) as fork:
             if router_fork:

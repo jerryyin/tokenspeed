@@ -30,6 +30,23 @@ Source image: vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804
 
 Licensed under the Apache License, Version 2.0, whose full license text is available below.
 
+Notice for amd-kernels
+-------------------------------
+Apache License, Version 2.0
+
+Copyright contributors to the amd-kernels project
+Protocol adapted from AITER mega_moe_small_m.py (ROCm/aiter#7788).
+Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+The Gluon Petit joint decode EXPERIMENT adapts the queue and weight prefetch
+design of amd_kernels/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/kernel.py
+to Petit's dynamic dispatch, 52 local slots, MXFP4 arithmetic and peer heap.
+Original file SHA-256:
+38b9e4894f1761de662b7ab31f615bb33795ea5400a76190b371cfc3600ec89f
+Source image: vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d
+
+Licensed under the Apache License, Version 2.0, whose full license text is available below.
+
 Notice for NVIDIA/TensorRT-LLM
 -------------------------------
 Apache License, Version 2.0

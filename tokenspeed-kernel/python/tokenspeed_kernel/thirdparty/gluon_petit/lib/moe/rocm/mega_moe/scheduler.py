@@ -549,3 +549,63 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                 )
             preceding_pairs += first(group_gather(inclusive, 63, 64))
         return False, self.EmptyWork()
+
+    @host_device
+    def JointStart(self, blocks, die):
+        return blocks * die // 8
+
+    @host_device
+    def JointLength(self, blocks, die, multi):
+        if multi:
+            count = self.JointStart(blocks, die + 1) - self.JointStart(blocks, die)
+            return count * (self.kLinear1Tiles + self.kLinear2Tiles // 2)
+        prefix = blocks * self.kLinear1Tiles
+        if prefix > self.kNumSMs:
+            return (self.kNumSMs + 7 - die) // 8
+        return (prefix + 7 - die) // 8
+
+    @host_device
+    def JointIndex(self, blocks, die, slot, multi):
+        # Translate to one phase-major index over the rank. The short-list
+        # prefix consists entirely of independent W13 work.
+        if not multi:
+            return slot * 8 + die
+        start = self.JointStart(blocks, die)
+        first = (self.JointStart(blocks, die + 1) - start) * self.kLinear1Tiles
+        if slot < first:
+            return start * self.kLinear1Tiles + slot
+        return (
+            blocks * self.kLinear1Tiles
+            + start * (self.kLinear2Tiles // 2)
+            + slot
+            - first
+        )
+
+    @device_method
+    def JointBlocks(self, state):
+        tokens = state.expert_metadata_[0][0]
+        counts = (tokens + 63) // 64
+        blocks = first(group_gather(wave_inclusive_sum(counts), 63, 64))
+        return blocks, first(amdgcn_ballot(tokens > 64)) != 0
+
+    @device_method
+    def JointWork(self, state, wtid, index, blocks):
+        # The two projections use exactly the same 64-row pairs. Reuse
+        # the wave prefix scan and ballot even for W13.
+        first = blocks * self.kLinear1Tiles
+        down = index >= first
+        cols = l.where(down, self.kLinear2Tiles // 2, self.kLinear1Tiles).to(l.uint32)
+        offset = l.where(down, index - first, index)
+        block = offset // cols
+        tile = offset % cols
+        valid, pair = self.GetStage2WidePairWork(
+            state, wtid, block * (self.kLinear2Tiles // 2)
+        )
+        return Work(
+            down.to(l.uint32),
+            pair.expert_idx,
+            pair.pool_block,
+            pair.pool_row,
+            pair.work_m,
+            l.where(down, tile * 2, tile),
+        )

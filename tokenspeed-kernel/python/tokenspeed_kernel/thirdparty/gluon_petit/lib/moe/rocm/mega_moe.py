@@ -16,6 +16,7 @@ from lib.moe.rocm.fused_moe import (
     kFusedMoEErrorUnsupported,
 )
 from lib.moe.rocm.mega_moe.fused_prompt import FusedPrompt
+from lib.moe.rocm.mega_moe.joint_decode import JointDecode
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
     MegaMoECombineKernel,
@@ -43,6 +44,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
+from tokenspeed_kernel.ops.moe import joint_decode
 from tokenspeed_kernel.regions import MAIN, RegionKey, RegionRow, RegionTable, Span
 
 
@@ -1146,6 +1148,11 @@ class MegaMoESolutionAdapter:
         )
 
     @cache
+    def JointKernel(self, compute_inter, input_bf16):
+        config = MegaMoEStage1M64W8Config(self.ComputeInterConfig(compute_inter))
+        return JointDecode(config, input_bf16)
+
+    @cache
     def ComputeInterConfig(self, compute_inter):
         return MegaMoEComputeInterConfig(self.Config, compute_inter)
 
@@ -1657,12 +1664,31 @@ class MegaMoESolutionAdapter:
         ready_tiles = self.ReadyTiles(p.num_tokens)
         if ready_tiles:
             stage2_kw["ready_tiles"] = True
-        stage1, stage2, combine = self.Kernels(
-            external_input_count == 3,
-            *self.Stage1Tile(p.num_tokens),
-            p.reduce_routes,
-            **stage2_kw,
-        )
+        if (
+            joint_decode.selected(p.num_tokens) in ("routed", "joint")
+            and self.IsReplicatedFlash()
+            and p.reduce_routes
+            and external_input_count == 3
+            and p.w13_bias is None
+            and p.w2_bias is None
+            and compute_inter == p.logical_inter_dim == 2304
+            and fuse_stage2
+            and not (fused_prompt or ready_tiles or self.ShareInput())
+            and not stage2_kw.get("route_i8_capable")
+            and (
+                (compile_only and p.round_rows is None and p.min_round_rows is None)
+                or p.min_round_rows == p.num_tokens == p.round_rows
+            )
+        ):
+            decode_combine = True
+            stage1 = stage2 = combine = self.JointKernel(compute_inter, p.input_bf16)
+        else:
+            stage1, stage2, combine = self.Kernels(
+                external_input_count == 3,
+                *self.Stage1Tile(p.num_tokens),
+                p.reduce_routes,
+                **stage2_kw,
+            )
         # The prompt rows' combine replaces only the combine kernel (its own
         # cache entry), so off keeps main's Kernels entries and kernels.
         if not fused_prompt and self.PromptCombine(p.num_tokens):

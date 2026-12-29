@@ -3765,3 +3765,125 @@ def test_fused_prompt_experiment_publish_on_completed_work():
             assert count & 511 == index + 1
         assert published == [publisher]
         assert count >> 9 == total
+
+
+def test_joint_decode_experiment_launches(monkeypatch):
+    from tokenspeed_kernel.ops.moe import joint_decode
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    other = _config(8, 384, 6, 32768, logical_inter_dim=2304)
+
+    def launch(cfg, n, low, high, rank):
+        return _invoke_launches(
+            module, monkeypatch, cfg, n, high, rank, min_round_rows=low
+        )
+
+    for n in (426, 431, *range(432, 499, 6), 469, 499, 504, 4096, 26934):
+        for rank in range(8):
+            original = launch(config, n, n, n, rank)
+            for arm in ("off", "shared", "routed", "joint"):
+                with joint_decode.force(arm, n):
+                    got = launch(config, n, n, n, rank)
+                assert joint_decode.selected(n) == "off"
+                if arm in ("routed", "joint") and 432 <= n <= 498 and n % 6 == 0:
+                    assert len(got) == 1
+                    name, grid, _, kw, _, kernel = got[0]
+                    assert (name, grid, kw["num_warps"]) == (
+                        "MegaMoEStage12Combine",
+                        (256,),
+                        8,
+                    )
+                    assert kernel.kJointDecode and kernel.DecodeCombine.kReducers == 256
+                    assert kernel.kStage1TileCount == kernel.kK256Tiles == 9
+                else:
+                    assert got == original
+    for cfg, low, high in (
+        (config, None, 468),
+        (config, 462, 468),
+        (config, 468, 474),
+        (config, None, -1),
+        (other, 468, 468),
+    ):
+        control = launch(cfg, 468, low, high, 0)
+        with joint_decode.force("joint", 468):
+            assert launch(cfg, 468, low, high, 0) == control
+    with pytest.raises(ValueError), joint_decode.force("on", 468):
+        pass
+
+
+def test_joint_decode_experiment_drain(monkeypatch):
+    """One resident worker can finish all queues even with no home work."""
+    from tokenspeed_kernel.ops.moe import joint_decode
+
+    module = _launch_module()
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    cfg = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    with joint_decode.force("joint", 468):
+        (launch,) = _invoke_launches(
+            module, monkeypatch, cfg, 468, 468, 0, min_round_rows=468
+        )
+    schedule = launch[-1].Scheduler
+    for blocks in (0, 1, 2, 7, 8, 9, 28, 29, 52, 53, 374, 425):
+        for multi in (False, True):
+            if not multi and blocks > 52:
+                continue
+            queues = [
+                list(range(schedule.JointLength(blocks, d, multi))) for d in range(8)
+            ]
+            for home in range(8):
+                heads = [0] * 8
+                indices = []
+                while any(len(q) > h for q, h in zip(queues, heads)):
+                    die = home
+                    if heads[die] == len(queues[die]):
+                        die = max(
+                            range(8), key=lambda d: (len(queues[d]) - heads[d], d)
+                        )
+                    indices.append(schedule.JointIndex(blocks, die, heads[die], multi))
+                    heads[die] += 1
+                if not multi:
+                    assert len(indices) == min(256, blocks * 9)
+                    indices.extend(range(len(indices), blocks * 19))
+                assert sorted(indices) == list(range(blocks * 19))
+                produced = [0] * blocks
+                for i in indices:
+                    if i < blocks * 9:
+                        produced[i // 9] += 1
+                    else:
+                        assert produced[(i - blocks * 9) // 10] == 9
+
+
+@pytest.mark.parametrize("n,k", [(4608, 5120), (5120, 2304)])
+def test_joint_decode_experiment_packing(n, k):
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.joint_decode import (
+        packed_projection,
+    )
+
+    gen = torch.Generator().manual_seed(468)
+    original = torch.randint(256, (n, k), dtype=torch.uint8, generator=gen)
+    weight = original.clone().view(torch.float8_e4m3fn)
+    address = weight.data_ptr()
+    with pytest.raises(RuntimeError, match="restore"), packed_projection(weight):
+        for r in (0, 15, 16, 31, 32, n - 1):
+            group = 32 if n == 4608 else 16
+            base = (r // group) * k * group + (r % group) * 16
+            row = (
+                weight.view(torch.uint8)
+                .flatten()[base:]
+                .as_strided((k // 16, 16), (group * 16, 1))
+            )
+            assert torch.equal(row.flatten(), original[r])
+        raise RuntimeError("restore")
+    assert weight.data_ptr() == address
+    assert torch.equal(original, weight.view(torch.uint8))
+
+
+def test_joint_decode_experiment_rounding_boundaries():
+    from tokenspeed_kernel.ops.moe.joint_decode import ROWS
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import _native_launch_config
+
+    for m in ROWS:
+        assert tuple(_native_launch_config(m, 4608, 5120)) == (128, 256, 3)

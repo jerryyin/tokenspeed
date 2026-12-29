@@ -227,6 +227,19 @@ class DirectPushTokenShuffle(DeviceTemplate):
 
     @device_method
     def Run(self, state, block, tid, wid, wtid, plan_only: l.constexpr = False):
+        return self.Dispatch(state, block, tid, wid, wtid, plan_only, False)
+
+    @device_method
+    def Dispatch(
+        self,
+        state,
+        block,
+        tid,
+        wid,
+        wtid,
+        plan_only: l.constexpr,
+        dynamic_producers: l.constexpr,
+    ):
         generation = atomic_add(
             state.workspace_.control_,
             self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, block),
@@ -257,7 +270,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             self.AdmitLaunch(state, tid, epoch)
             self.PopulateSendCounters(state, tid, parity, expected)
             self.BuildDestinationPlan(state, tid, wid, wtid, parity, expected)
-        elif block <= self.kProducerBlocks:
+        elif not dynamic_producers and block <= self.kProducerBlocks:
             if self.kInputBf16:
                 self.QuantizeLocalRows(state, block - 1, tid)
             if not plan_only:

@@ -362,6 +362,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                 if self.kStage2Wide
                 else MegaMoETwoStage2ReturnsEpilogue(self.Stage2Tiles)
             )
+        self.kJointDecode = False
         self.kDecodeCombine = kDecodeCombine
         if kDecodeCombine:
             # The decode combine: the fused stage two's epilogue returns its
@@ -609,6 +610,12 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             if self.kFuseStage2 or self.kEarlyStage2
             else BufferResource.kAtomicScopeAgent
         )
+        if self.kJointDecode:
+            # Recompute the quantizer indices after the matrix loop. Holding
+            # them through both branches spills the column offset to scratch.
+            tid = l.inline_asm_elementwise(
+                "", "=v,0", [tid], l.uint32, is_pure=False, pack=1
+            )
         route_in_slice, col_lane = tid // 32, tid % 32
         # Skip slices containing no routed rows, as the original per-thread
         # predicate did. Keep the existing lane ownership and store masks.
@@ -781,6 +788,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             tiles, w2_bias, work.expert_idx, work.tile
         )
         accum = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        if self.kJointDecode:
+            # Only the weights are independent of the W13 publication.
+            tiles = self.Stage2Tiles.LoadKStage(tiles, 0, tid, wid, wtid)
+            compiler_memory_barrier()
         if not self.kReadyTiles:
             self.WaitL2Block(workspace, work.pool_block, tid)
         stage_tid = tid % (4 * 64)
@@ -827,7 +838,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     wtid,
                     BufferResource.kSC1Bit,
                 )
-            tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
+            if not self.kJointDecode or tile_k != 0:
+                tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
             l.barrier()
             input_regs = self.Stage2Input.ReadLds(shm, stage, scale, wtid)
             accum = self.Stage2Tiles.Matmul(tiles, accum, input_regs, stage, wtid)
@@ -882,6 +894,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         )
         accum0 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
         accum1 = ClearMat(tid, self.Stage2Tiles.kAccumFragments)
+        if self.kJointDecode:
+            # Only the weights are independent of the W13 publication.
+            tiles = self.Stage2Tiles.LoadKStage(tiles, 0, tid, wid, wtid)
+            compiler_memory_barrier()
         if not self.kReadyTiles:
             self.WaitL2Block(workspace, work.pool_block, tid)
             self.WaitL2Block(workspace, work.pool_block + 1, tid)
@@ -955,7 +971,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     wtid,
                     BufferResource.kSC1Bit,
                 )
-            tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
+            if not self.kJointDecode or tile_k != 0:
+                tiles = self.Stage2Tiles.LoadKStage(tiles, stage, tid, wid, wtid)
             l.barrier()
             input_regs0 = self.Stage2Input.ReadLds(shm, stage, scale0, wtid)
             accum0 = self.Stage2Tiles.Matmul(tiles, accum0, input_regs0, stage, wtid)

@@ -161,3 +161,16 @@ Compare repeated paired runs with the same environment and report `total_ms`.
 When evaluating the tensor conversion, keep the original baseline results and
 also compare against a baseline with only the partial scale-load predicate fix;
 that separates the correctness repair from execution-path differences.
+
+## V4.1 Flash joint decode EXPERIMENT
+
+For a controlled comparison on eight gfx950 ranks, use `joint_decode_experiment(arm, rows, shared_experts)` from `tokenspeed.runtime.models.deepseek_v41_moe`. The context returns the selected arm. Outside a context it is always off. There is no serving switch. Use only exclusive TP1 fixtures with the regular 416-slot Petit workspace (capacity 32768), the normal route hash and no other experimental overrides. Pass each shared GatedMLP once, before capture. Shared arms temporarily permute their weights in place and undo the permutation on exit. Never use a module concurrently or run a graph against a different layout.
+
+Use the same arm and padded row count on all ranks. Use six rows times the busiest request count for the graph, including on idle ranks. Pass the padded minimum and maximum to the model and set the two live row counters and the placement load mask for each replay. Multiples of six from 432 through 498 select the EXPERIMENT. Other buckets keep the original layout and launches. Use a separate context and graph per bucket and arm. Keep the context open across warmup, capture and replay, synchronizing all uses before exit. Re-enter the same context to reuse that graph later. Never time packing.
+
+* `off` uses the original fork, routed operation and shared projections.
+* `routed` changes the routed operation only. One persistent grid distributes 64-row expert blocks over eight compute dies, steals from the longest queue and reduces the weighted BF16 returns in route order.
+* `shared` changes the two projections only. A single workgroup owns each output tile, preserving the three FP32 sums of gate/up inside that group.
+* `joint` runs both changes on the main stream, routed first.
+
+Use the distributed test `test_distributed_petit_joint_decode_ep8` with only `TOKENSPEED_PETIT_SHARE_INPUT=0` set among Petit switches. It checks the actual launches and streams, receive and activation codecs, return bytes, load counters, routed output, shared output, add and first residual consumer. Qualify all four arms with identical inputs and live placement changes before timing an uninstrumented sequence. This is a prequalification implementation only.
