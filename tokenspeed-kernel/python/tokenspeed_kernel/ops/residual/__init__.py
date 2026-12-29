@@ -959,6 +959,8 @@ def try_mhc_shifted_post_pre_norm(
     sinkhorn_iters: int,
     norm_weight: _torch.Tensor,
     norm_eps: float,
+    *,
+    addend: _torch.Tensor | None = None,
 ) -> (
     tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor]
     | None
@@ -966,6 +968,7 @@ def try_mhc_shifted_post_pre_norm(
     """Fuse HC post, shifted input/RMSNorm, and the next HC coefficients.
 
     Args:
+        addend: Optional BF16 local term [T,H] for the prepared gfx950 join.
         x: BF16 sublayer output [T,H], already reduced across ranks.
         residual: BF16 residual before that sublayer [T,4,H].
         pre: FP32 previous pre-mix [T,4], used to collapse the new residual.
@@ -1009,7 +1012,10 @@ def try_mhc_shifted_post_pre_norm(
             sinkhorn_iters,
             norm_weight,
             norm_eps,
+            addend=addend,
         )
+    if addend is not None:
+        return None
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
@@ -1057,6 +1063,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     norm_weight: _torch.Tensor,
     norm_eps: float,
     *,
+    addend: _torch.Tensor | None = None,
     y_fp8_out: _torch.Tensor | None = None,
     y_routed_sf_out: _torch.Tensor | None = None,
     y_shared_sf_out: _torch.Tensor | None = None,
@@ -1085,7 +1092,10 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     uint8 ``[T,H/32]``, as ``mhc_apply_pre_quantize_fp8`` writes them, and the
     MegaMoE and routed destinations are not supported (None is returned).
 
-    The four keyword arguments, given together, are MegaMoE symmetric-buffer
+    The optional BF16 addend is a second local term for the prepared gfx950
+    join, incompatible with output destinations.
+
+    The four staging arguments, given together, are MegaMoE symmetric-buffer
     destinations (``MegaMoEStagingBuffers``): the codes ``y_fp8_out``, the
     routed experts' scales ``y_routed_sf_out`` (row-major), and the fused
     shared expert's scales ``y_shared_sf_out``, MN-major for MegaMoE's
@@ -1126,7 +1136,10 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             sinkhorn_iters,
             norm_weight,
             norm_eps,
+            addend=addend,
         )
+    if addend is not None:
+        return None
 
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
@@ -1294,6 +1307,8 @@ def _try_prepared_mhc_shifted_post_pre_norm(
     sinkhorn_iters: int,
     norm_weight: _torch.Tensor,
     norm_eps: float,
+    *,
+    addend: _torch.Tensor | None = None,
 ) -> tuple[_torch.Tensor, ...] | None:
     """Run a shifted join kernel that reads ``prepare_mhc_shifted_weight``.
 
@@ -1323,6 +1338,8 @@ def _try_prepared_mhc_shifted_post_pre_norm(
         (scale, (3,), _torch.float32),
         (base, (24,), _torch.float32),
     )
+    if addend is not None:
+        tensors += ((addend, (tokens, hidden), _torch.bfloat16),)
     if (
         not x.is_cuda
         or x.dtype != _torch.bfloat16
@@ -1370,6 +1387,7 @@ def _try_prepared_mhc_shifted_post_pre_norm(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        **({"addend": addend} if addend is not None else {}),
     )
 
 

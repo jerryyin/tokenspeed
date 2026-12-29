@@ -523,6 +523,7 @@ if current_platform().is_amd:
         norm_weight,
         norm_eps,
         quantize,
+        addend,
     ):
         tokens, hidden = hidden_states.shape
         # Declined batches and shapes fall back to the unfused path.
@@ -549,6 +550,7 @@ if current_platform().is_amd:
             norm_weight,
             norm_eps,
             quantize,
+            addend=addend,
         )
 
     @register_kernel(
@@ -575,6 +577,8 @@ if current_platform().is_amd:
         sinkhorn_iters: int,
         norm_weight: torch.Tensor,
         norm_eps: float,
+        *,
+        addend: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
         """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
 
@@ -617,6 +621,7 @@ if current_platform().is_amd:
             norm_weight,
             norm_eps,
             False,
+            addend,
         )
 
     @register_kernel(
@@ -643,6 +648,8 @@ if current_platform().is_amd:
         sinkhorn_iters: int,
         norm_weight: torch.Tensor,
         norm_eps: float,
+        *,
+        addend: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
         """The shifted boundary, also returning group-32 E4M3 codes and scales.
 
@@ -685,6 +692,7 @@ if current_platform().is_amd:
             norm_weight,
             norm_eps,
             True,
+            addend,
         )
 
     @register_kernel(

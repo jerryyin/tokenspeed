@@ -1360,9 +1360,26 @@ def _mhc_shifted_metadata(grid, kernel, args):
         "name": kernel.name,
         # Read the layer output and four streams; write four streams and the
         # collapse.
-        "bytes": tokens * hidden * 2 * (1 + 4 + 4 + 1),
+        "bytes": tokens
+        * hidden
+        * 2
+        * (1 + 4 + 4 + 1 + int(args.get("addend") is not None)),
         "flops16": args["TERMS"] * 2 * tokens * 32 * 4 * hidden,
     }
+
+
+@gluon.jit
+def _mhc_load_output(
+    hidden_states, addend, rounded, offsets, mask, writer, CACHE: gl.constexpr
+):
+    x = cdna4.buffer_load(hidden_states, offsets, mask=mask, cache=CACHE)
+    if addend is not None:
+        shared = cdna4.buffer_load(addend, offsets, mask=mask, cache=CACHE)
+        # Preserve torch.add's BF16 rounding before the FP32 post multiply.
+        x = (x.to(gl.float32) + shared.to(gl.float32)).to(gl.bfloat16)
+        if rounded is not None:
+            cdna4.buffer_store(x, rounded, offsets, mask=mask & writer)
+    return x
 
 
 @gluon.jit
@@ -1552,6 +1569,8 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     LOAD_CACHE: gl.constexpr,
     STORE_CACHE: gl.constexpr,
     SINGLE_TILE: gl.constexpr,
+    addend=None,
+    rounded=None,
 ):
     """Post-mapping, collapse and projection partials of the shifted boundary.
 
@@ -1678,7 +1697,9 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     collapse_squares = gl.zeros([BLOCK_M, BLOCK_K], gl.float32, ew_layout)
 
     _mhc_shifted_copy_weights(w_even, fn, w_offsets, w_mask, HIDDEN_SIZE, TERMS)
-    x_raw = cdna4.buffer_load(hidden_states, x_offsets, mask=a_mask, cache=LOAD_CACHE)
+    x_raw = _mhc_load_output(
+        hidden_states, addend, rounded, x_offsets, a_mask, True, LOAD_CACHE
+    )
     r0_raw = cdna4.buffer_load(residual, r_offsets, mask=a_mask, cache=LOAD_CACHE)
     r1_raw = cdna4.buffer_load(
         residual, r_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
@@ -1709,8 +1730,14 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
             w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
         )
         odd_tile_offsets = r_offsets + offset + BLOCK_K
-        x_next = cdna4.buffer_load(
-            hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
+        x_next = _mhc_load_output(
+            hidden_states,
+            addend,
+            rounded,
+            x_offsets + offset + BLOCK_K,
+            a_mask,
+            True,
+            LOAD_CACHE,
         )
         r0_next = cdna4.buffer_load(
             residual, odd_tile_offsets, mask=a_mask, cache=LOAD_CACHE
@@ -1747,11 +1774,14 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
         )
         next_pair_offsets = r_offsets + offset + 2 * BLOCK_K
         a_more = a_mask & more
-        x_raw = cdna4.buffer_load(
+        x_raw = _mhc_load_output(
             hidden_states,
+            addend,
+            rounded,
             x_offsets + offset + 2 * BLOCK_K,
-            mask=a_more,
-            cache=LOAD_CACHE,
+            a_more,
+            True,
+            LOAD_CACHE,
         )
         r0_raw = cdna4.buffer_load(
             residual, next_pair_offsets, mask=a_more, cache=LOAD_CACHE
@@ -2384,7 +2414,7 @@ def _mega_mhc_metadata(grid, kernel, args):
     hidden = args["HIDDEN_SIZE"]
     return {
         "name": kernel.name,
-        "bytes": tokens * hidden * 22
+        "bytes": tokens * hidden * (22 + 2 * int(args.get("addend") is not None))
         + 24 * 4 * hidden * 2 * triton.cdiv(tokens, 16)
         + (tokens * hidden * 33 // 32 if args["QUANT"] else 0),
     }
@@ -2424,6 +2454,8 @@ def gluon_mega_mhc_gfx950(
     SINKHORN_ITERS: gl.constexpr,
     NORM_EPS: gl.constexpr,
     QUANT: gl.constexpr,
+    addend=None,
+    rounded=None,
 ):
     """One decode-sized shifted boundary: the contract of
     ``launch_gluon_mhc_shifted_post_pre_norm_gfx950``.
@@ -2534,7 +2566,17 @@ def gluon_mega_mhc_gfx950(
     xs = ()
     for c in gl.static_range(NC):
         rs = rs + (cdna4.buffer_load(residual, stream_offsets + c * 32, mask=live),)
-        xs = xs + (cdna4.buffer_load(hidden_states, input_offsets + c * 32, mask=live),)
+        xs = xs + (
+            _mhc_load_output(
+                hidden_states,
+                addend,
+                rounded,
+                input_offsets + c * 32,
+                live,
+                st == 0,
+                "",
+            ),
+        )
     post = cdna4.buffer_load(post_mix, tok * 4 + st + gg * 0, mask=live)
     comb = cdna4.buffer_load(
         comb_mix,
@@ -2602,7 +2644,15 @@ def gluon_mega_mhc_gfx950(
                     cdna4.buffer_load(residual, stream_offsets + off, mask=live),
                 )
                 xs = xs + (
-                    cdna4.buffer_load(hidden_states, input_offsets + off, mask=live),
+                    _mhc_load_output(
+                        hidden_states,
+                        addend,
+                        rounded,
+                        input_offsets + off,
+                        live,
+                        st == 0,
+                        "",
+                    ),
                 )
         if it > 0:
             gl.barrier()
@@ -3073,6 +3123,8 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
     norm_weight: torch.Tensor,
     norm_eps: float,
     quantize: bool,
+    *,
+    addend: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Fuse the hc=4 post-mapping, shifted input RMSNorm and next mixes.
 
@@ -3082,6 +3134,7 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
 
     Args:
         hidden_states: BF16 sublayer output ``[T, H]``.
+        addend: Optional contiguous BF16 second local term, shaped like hidden_states.
         residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
         pre: FP32 previous pre-mix ``[T, 4]`` that collapses the new streams.
         post: FP32 sublayer output mix ``[T, 4]``.
@@ -3125,6 +3178,10 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         base,
         norm_weight,
     )
+    if addend is not None:
+        if addend.shape != hidden_states.shape or addend.dtype != torch.bfloat16:
+            raise ValueError("Expected a matching BF16 local mHC addend")
+        tensors += (addend,)
     if not all(tensor.is_contiguous() for tensor in tensors):
         raise ValueError("GFX950 shifted mHC boundary tensors must be contiguous")
     if any(tensor.device != residual.device for tensor in tensors):
@@ -3179,6 +3236,7 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             next_comb,
             norm_weight,
             HIDDEN_SIZE=hidden_size,
+            addend=addend,
             SPLIT=config.split,
             G=config.groups,
             NC=config.chunks,
@@ -3226,6 +3284,7 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         WARPS_M=_SHIFTED_WARPS_M,
         LOAD_CACHE=cache,
         STORE_CACHE=cache,
+        addend=addend,
         SINGLE_TILE=decode,
         num_warps=_SHIFTED_NUM_WARPS,
     )

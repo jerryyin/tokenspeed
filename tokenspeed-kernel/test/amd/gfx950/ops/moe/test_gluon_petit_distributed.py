@@ -34,6 +34,7 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -6499,3 +6500,468 @@ def _joint_prompt_rounds(
         case("return", eligible, eligible, True)
     finally:
         pair.fill_(1)
+
+
+def _residual_decoder(rt, model, moe, rank, index):
+    layer = model.DeepseekV41DecoderLayer.__new__(model.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.comm_manager = model.CommManager(
+        mapping=rt.Mapping(
+            rank=rank, world_size=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8
+        ),
+        layer_id=index,
+        is_moe=True,
+        prev_is_moe=True,
+        dense_batch_invariant=False,
+        query_sharded=False,
+    )
+    layer.ffn = moe
+    moe.owns_ep_communication = True
+    return layer
+
+
+def _residual_context(model, counts, n, *, decode, decoder, mixed):
+    layout = pytest.importorskip("tokenspeed.runtime.execution.output_layout")
+    mode = model.ForwardMode
+    return model.ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=n // 6 if decode else 1,
+        num_extends=int(not decode),
+        input_num_tokens=n,
+        global_num_tokens=counts,
+        collective_num_tokens=n if decoder else None,
+        all_decode_or_idle=decode,
+        forward_mode=mode.DECODE if decode else (mode.MIXED if mixed else mode.EXTEND),
+        output_layout=(
+            layout.ForwardOutputLayout(0, 0, n // 6, 6)
+            if decode
+            else layout.ForwardOutputLayout(1, 1, 0, 1)
+        ),
+        global_decode_graph_rows=n if decode else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "n,decode,decoder,selected",
+    [
+        (426, True, False, False),
+        (432, True, False, True),
+        (468, True, True, True),
+        (469, True, False, False),
+        (498, True, False, True),
+        (504, True, False, False),
+        (468, False, False, False),
+        (26933, False, False, False),
+        (26934, False, False, True),
+        (32768, False, False, True),
+        (30000, False, True, False),
+        (0, False, False, False),
+    ],
+)
+def test_petit_residual_scope(monkeypatch, joint_runtime, n, decode, decoder, selected):
+    """Keep the decoder's count and staging checks in front of the split."""
+    rt, model = joint_runtime
+    moe = rt.v4.DeepseekV4MoE.__new__(rt.v4.DeepseekV4MoE)
+    torch.nn.Module.__init__(moe)
+    moe.use_gluon_petit, moe.use_mega_moe = True, False
+    moe.shared_experts = torch.nn.Identity()
+    moe.experts = SimpleNamespace(
+        overlaps_shared_experts=True, supports_deferred_cuda_finalize=False
+    )
+    layer = _residual_decoder(rt, model, moe, 0, 9)
+    counts = [n] * 8 if decode else [n, 0] + [32768] * 6
+    ctx = _residual_context(
+        model, counts, n, decode=decode, decoder=decoder, mixed=True
+    )
+    x = torch.empty(n, 5120, dtype=torch.bfloat16, device="meta")
+    routed = torch.tensor([1.0], dtype=x.dtype)
+    shared = torch.tensor([0.006], dtype=x.dtype)
+
+    def rows(hidden, mask, total, maximum, **kwargs):
+        assert hidden is x and total == sum(counts) and maximum == max(counts)
+        assert kwargs["min_num_tokens_per_gpu"] == (None if decoder else min(counts))
+        return routed, shared
+
+    monkeypatch.setattr(moe, "_normal_expert_rows", rows)
+
+    def call(allow=True, staging=None):
+        return layer._forward_ffn(
+            x, None, ctx, defer_reduce=False, staging=staging, allow_local_post=allow
+        )
+
+    assert torch.equal(call(), routed + shared)
+    with model.petit_residual_experiment():
+        result = call()
+        if selected:
+            assert result[0] is routed and result[1] is shared
+        else:
+            assert torch.equal(result, routed + shared)
+        assert torch.equal(call(False), routed + shared)
+        with monkeypatch.context() as other:
+            other.setattr(moe.experts, "overlaps_shared_experts", False)
+            assert torch.equal(call(), routed + shared)
+        with monkeypatch.context() as other:
+            other.setattr(moe, "use_gluon_petit", False)
+            other.setattr(moe, "forward", lambda *a, **kw: routed + shared)
+            assert torch.equal(call(), routed + shared)
+        with pytest.raises(ValueError, match="Pre-staged"):
+            call(staging=object())
+        with pytest.raises(ValueError, match="cannot defer"):
+            layer._forward_ffn(
+                x, None, ctx, defer_reduce=True, staging=None, allow_local_post=True
+            )
+        with monkeypatch.context() as capture:
+            capture.setattr(model, "is_breakable_capture_active", lambda: True)
+            assert torch.equal(call(), routed + shared)
+    assert torch.equal(call(), routed + shared)
+
+
+@contextmanager
+def _residual_dispatch(expected, pending, *, probe):
+    """Verify the actual submitted post and optionally expose its rounded tile."""
+    from tokenspeed_kernel_amd.ops.gfx950 import mhc
+
+    seen = []
+    projections = []
+    rounded = (
+        torch.full_like(pending.x, float("nan"))
+        if probe and pending.addend is not None
+        else None
+    )
+
+    class Submission:
+        def __init__(self, name, kernel, position):
+            self.name, self.kernel, self.position = name, kernel, position
+
+        def __getitem__(self, grid):
+            def submit(*args, **kwargs):
+                if self.name == "finish":
+                    assert args[0] is projections[0] and kwargs["QUANT"]
+                    seen.append(self.name)
+                    return self.kernel[grid](*args, **kwargs)
+                if self.name == "shifted":
+                    projections.append(args[8])
+                assert args[self.position] is pending.x
+                assert kwargs.get("addend") is pending.addend
+                assert kwargs.get("rounded") is None
+                if self.name == "mega":
+                    assert kwargs["QUANT"]
+                if rounded is not None:
+                    kwargs["rounded"] = rounded
+                seen.append(self.name)
+                return self.kernel[grid](*args, **kwargs)
+
+            return submit
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name, key, position in (
+            ("mega", "gluon_mega_mhc_gfx950", 2),
+            ("shifted", "gluon_mhc_shifted_post_pre_norm_gfx950", 0),
+            ("post", "gluon_mhc_post_gfx950", 0),
+            ("finish", "gluon_mhc_shifted_post_pre_norm_finish_gfx950", 0),
+            ("finish", "gluon_mhc_shifted_finish_decode_gfx950", 0),
+        ):
+            patch.setattr(mhc, key, Submission(name, getattr(mhc, key), position))
+        yield rounded
+    assert seen == ([expected, "finish"] if expected == "shifted" else [expected]), (
+        expected,
+        seen,
+    )
+
+
+def _residual_post(model, pending, residual, pre, hc, norm, *, boundary, final, config):
+    """Complete the attention input with the model's own post and FP8 join."""
+    if boundary:
+        residual = pending.finish(residual)
+        if final:
+            return residual, model._v41_hc_input(residual, pre, norm), (), None
+        x = mixes = quant = None
+    else:
+        residual, x, mixes, quant = model._v41_hc_post_pre(
+            residual,
+            pre,
+            pending,
+            hc_weights=hc,
+            packed_weight=None,
+            norm=norm,
+            hc_norm_eps=config["rms_norm_eps"],
+            hc_eps=config["hc_eps"],
+            sinkhorn_iters=config["hc_sinkhorn_iters"],
+            prefer_overlap=False,
+            quantize_fp8=True,
+            fp8_staging=None,
+        )
+    if x is None:
+        x, codes, scales = model._v41_hc_input_fp8(residual, pre, norm)
+        quant = model.MXFP8Rows(codes, scales, "rowwise")
+    assert quant is not None and quant.codes is not None and quant.scales is not None
+    return residual, x, mixes or (), quant
+
+
+@pytest.mark.skipif(_WORLD_SIZE != 8 or not is_cdna4(), reason="requires EP8 gfx950")
+@torch.no_grad()
+def test_distributed_petit_residual_decode_ep8(monkeypatch, joint_runtime):
+    _check_residual(monkeypatch, joint_runtime, decode=True)
+
+
+@pytest.mark.skipif(_WORLD_SIZE != 8 or not is_cdna4(), reason="requires EP8 gfx950")
+@torch.no_grad()
+def test_distributed_petit_residual_prompt_ep8(monkeypatch, joint_runtime):
+    _check_residual(monkeypatch, joint_runtime, decode=False)
+
+
+def _check_residual(monkeypatch, runtime, *, decode):
+    rt, model = runtime
+    rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    first = _slot_experts(384, 416, 8, seed=20261223)
+    moe, placement = _placed_petit_layer(
+        rt,
+        _PROFILES["dsv41_flash_r32"],
+        384,
+        first,
+        rank,
+        8,
+        device,
+        32768,
+        capacity=32768,
+    )
+    moe.shared_experts = _joint_fixture(rt, model, device, rank)
+    moe.stream_fork = rt.v4.StreamFork(torch.cuda.Stream(device))
+    moe.experts.overlaps_shared_experts = True
+    moe.experts.supports_deferred_cuda_finalize = False
+    layer = _residual_decoder(rt, model, moe, rank, 9)
+    state = moe.experts.layer._moe_backend_state
+    workspace = petit._get_workspace(device, state.profile)
+    mod = _petit_launch_module()
+    layout = mod._MegaMoESolution(workspace.config._solution_id).Workspace
+    raw = workspace.heap.local_tensor().view(torch.uint8)
+    slot = layout.kRankSymBufferBase + rank * layout.kSlotStride
+    offset = slot + layout.kRouteOutputSlotOffset
+    wire = raw[offset : offset + layout.kRouteOutputBytes].view(32768, 6, 10240)
+    epochs = raw[layout.DirectPushEntryCountOffset(rank, 0) :][:1024].view(torch.int32)
+    epoch = epochs[0].item()
+    counts = (
+        [468] * 8
+        if decode
+        else [32768, 26934, 26933, 30000, 32767, 32768, 26935, 31000]
+    )
+    n = counts[rank]
+    ctx = _residual_context(
+        model, counts, n, decode=decode, decoder=False, mixed=not decode
+    )
+    ids, weights = _routing(n, rank, _PROFILES["dsv41_flash"], 8, device)
+    monkeypatch.setattr(
+        moe,
+        "_compute_topk_output",
+        lambda *_: rt.StandardTopKOutput(weights, ids, None),
+    )
+    gen = torch.Generator(device=device).manual_seed(14100 + rank)
+    x = torch.randn(n, 5120, dtype=torch.bfloat16, device=device, generator=gen)
+    residual = x[:, None].repeat(1, 4, 1)
+    pre = torch.full((n, 4), 0.25, device=device)
+    post = torch.full_like(pre, 1.5)
+    comb = torch.eye(4, device=device).repeat(n, 1, 1)
+    fn = torch.randn(24, 20480, device=device, generator=gen) * 0.01
+    hc = (
+        model.prepare_mhc_shifted_weight(fn),
+        torch.ones(3, device=device),
+        torch.zeros(24, device=device),
+    )
+    norm = SimpleNamespace(weight=torch.ones_like(x[0]), variance_epsilon=1e-20)
+    cfg = dict(rms_norm_eps=1e-20, hc_eps=1e-6, hc_sinkhorn_iters=20)
+    pair = petit.gluon_petit_live_requests(device)
+    original = moe._normal_expert_rows
+    terms = []
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        terms[:] = result
+        return result
+
+    monkeypatch.setattr(moe, "_normal_expert_rows", observe)
+
+    def forward(reader):
+        result = layer._forward_ffn(
+            x, None, ctx, defer_reduce=False, staging=None, allow_local_post=True
+        )
+        selected = reader and (decode or n >= 26934)
+        assert isinstance(result, tuple) == selected
+        a, b = result if selected else (result, None)
+        if selected:
+            assert a is terms[0] and b is terms[1]
+        pending = model.V41HCPost(a, post, comb, None, b)
+        with _residual_dispatch(
+            "mega" if decode else "shifted", pending, probe=True
+        ) as rounded:
+            mixed, y, mixes, quant = _residual_post(
+                model,
+                pending,
+                residual,
+                pre,
+                hc,
+                norm,
+                boundary=False,
+                final=False,
+                config=cfg,
+            )
+        assert len(mixes) == 3
+        return (
+            moe.experts.slot_ids,
+            *terms,
+            rounded if selected else a,
+            mixed,
+            y,
+            *mixes,
+            quant.codes,
+            quant.scales,
+        )
+
+    graphs = {}
+
+    def compare(live, *, replay):
+        nonlocal epoch
+        pair[0].fill_(live)
+        pair[1].fill_(n)
+        for reader in (False, True):
+            with (
+                model.petit_residual_experiment() if reader else nullcontext()
+            ), placement.load_rows.local_replay(n, live):
+                placement.physical_load.zero_()
+                if reader:
+                    torch.bitwise_not(expected[-1], out=wire[:live, :, :width])
+                dist.barrier()
+                if replay:
+                    graph, outputs = graphs[reader]
+                    for t in outputs:
+                        t.view(torch.uint8).fill_(255)
+                    if rank == 3:
+                        time.sleep(0.05)
+                    graph.replay()
+                else:
+                    outputs = forward(reader)
+                _wait_or_hang(
+                    torch.cuda.current_stream().record_event(),
+                    180,
+                    "EXPERIMENT residual",
+                )
+                epoch += 1
+                assert epochs.tolist() == [epoch] * 256
+                slots, routed, shared, added = outputs[:4]
+                sends = _expert_counts(slots[:live], 416)
+                assert torch.equal(placement.physical_load[0], sends)
+                assert torch.equal(
+                    _send_counts(moe.experts.layer, device, n)[:, epoch & 1], sends
+                )
+                assert torch.equal(
+                    placement.physical_to_logical_map[0][slots.long()], ids
+                )
+                assert torch.count_nonzero(routed[live:].view(torch.uint8)) == 0
+                assert torch.equal(
+                    added.view(torch.uint8), (routed + shared).view(torch.uint8)
+                )
+                assert all(torch.isfinite(t).all() for t in outputs[1:-2])
+                width = 10240 if decode else 5280
+                actual = tuple(
+                    t.contiguous().view(torch.uint8)
+                    for t in (*outputs, wire[:live, :, :width])
+                )
+                if reader:
+                    for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+                        assert torch.equal(a, b), (rank, live, i)
+                else:
+                    expected = tuple(t.clone() for t in actual)
+                dist.barrier()
+        return expected
+
+    try:
+        compare(n, replay=False)
+        for reader in (False, True):
+            graph = torch.cuda.CUDAGraph()
+            with (
+                model.petit_residual_experiment() if reader else nullcontext()
+            ), placement.load_rows.local_replay(n, n), torch.cuda.graph(graph):
+                graphs[reader] = graph, forward(reader)
+        x.neg_()
+        ids.copy_(ids.flip(0))
+        weights.copy_(weights.flip(0))
+        before = compare(n, replay=True)
+        if decode:
+            compare([426, 426, 318, 468, 234, 354, 228, 378][rank], replay=True)
+        _move_prompt_slots(rt, first, state, moe.experts.layer, placement, rank)
+        after = compare(n, replay=True)
+        assert not torch.equal(before[0], after[0])
+        for a, b in zip(before[1:], after[1:], strict=True):
+            assert torch.equal(a, b)
+    finally:
+        pair.fill_(1)
+
+
+@pytest.mark.parametrize(
+    "n,expected",
+    [
+        (426, "mega"),
+        (468, "mega"),
+        (504, "mega"),
+        (1536, "shifted"),
+        (26933, "shifted"),
+        (32768, "shifted"),
+    ],
+)
+def test_petit_residual_dispatch(monkeypatch, joint_runtime, n, expected):
+    """Keep the real model, registration, prepared dispatcher and JIT arguments."""
+    from tokenspeed_kernel_amd.ops.gfx950 import mhc
+
+    _, model = joint_runtime
+
+    class DeviceRows(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    class NoLaunch:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: None
+
+    for name in (
+        "gluon_mega_mhc_gfx950",
+        "gluon_mhc_shifted_post_pre_norm_gfx950",
+        "gluon_mhc_shifted_post_pre_norm_finish_gfx950",
+        "gluon_mhc_shifted_finish_decode_gfx950",
+    ):
+        monkeypatch.setattr(mhc, name, NoLaunch())
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=256),
+    )
+    monkeypatch.setattr(
+        mhc, "_mega_mhc_counters", lambda _: torch.empty(1536, dtype=torch.int32)
+    )
+    x = torch.empty(n, 5120, dtype=torch.bfloat16).as_subclass(DeviceRows)
+    residual = torch.empty(n, 4, 5120, dtype=x.dtype)
+    pre = torch.empty(n, 4)
+    hc = torch.empty(4, 24, 20480, dtype=x.dtype), torch.empty(3), torch.empty(24)
+    norm = SimpleNamespace(
+        weight=torch.empty(5120, dtype=x.dtype), variance_epsilon=1e-20
+    )
+    for addend in (None, torch.empty_like(x)):
+        pending = model.V41HCPost(x, pre, torch.empty(n, 4, 4), None, addend)
+        with _residual_dispatch(expected, pending, probe=False):
+            _, y, mixes, quant = _residual_post(
+                model,
+                pending,
+                residual,
+                pre,
+                hc,
+                norm,
+                boundary=False,
+                final=False,
+                config=dict(rms_norm_eps=1e-20, hc_eps=1e-6, hc_sinkhorn_iters=20),
+            )
+        assert len(mixes) == 3 and y.shape == quant.codes.shape == x.shape
+        assert quant.scales.shape == (n, 160)

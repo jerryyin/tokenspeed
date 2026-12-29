@@ -1215,10 +1215,12 @@ class DeepseekV4MoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        min_num_tokens_per_gpu: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """forward_normal's routed and shared outputs, unsummed.
 
-        For a reduction that adds them itself. The shared output is None for
+        For a reduction or local post that adds them itself. The shared output is None for
         a layer without a separate one. ``shared_x_quantized`` is
         ``forward_normal``'s.
         """
@@ -1230,6 +1232,7 @@ class DeepseekV4MoE(nn.Module):
             True,
             None,
             shared_x_quantized,
+            min_num_tokens_per_gpu=min_num_tokens_per_gpu,
         )
 
     def _normal_expert_rows(

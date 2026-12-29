@@ -7267,3 +7267,37 @@ def test_forward_mega_moe_defers_direct_routing_during_cuda_graph_capture(
         a is b for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized)
     )
     assert experts_kwargs["routing_staged"] is False
+
+
+def test_hc_post_local_addend_before_unprepared_consumers(monkeypatch):
+    x = torch.ones(3, 128, dtype=torch.bfloat16)
+    shared = torch.full_like(x, 0.006)
+    residual = torch.zeros(3, 4, 128, dtype=x.dtype)
+    post = torch.full((3, 4), 1.5)
+    comb = torch.zeros(3, 4, 4)
+    pending = v41.V41HCPost(x, post, comb, None, shared)
+    expected = v41_hc_post(x + shared, residual, post, comb)
+    assert torch.equal(pending.finish(residual), expected)
+
+    def packed(value, *args):
+        assert torch.equal(value, x + shared)
+        return expected, value, post, post, comb
+
+    monkeypatch.setattr(v41, "try_mhc_decode_boundary", packed)
+    for weight in (None, x):
+        got, value, _, _ = v41._v41_hc_post_pre(
+            residual,
+            post,
+            pending,
+            hc_weights=(post, post, post),
+            packed_weight=weight,
+            norm=v41.RMSNorm(128, eps=1e-5),
+            hc_norm_eps=1e-20,
+            hc_eps=1e-6,
+            sinkhorn_iters=1,
+            prefer_overlap=True,
+            quantize_fp8=False,
+            fp8_staging=None,
+        )
+        assert torch.equal(got, expected)
+        assert (value is None) == (weight is None)

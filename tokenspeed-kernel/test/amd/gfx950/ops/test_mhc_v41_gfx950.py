@@ -388,3 +388,20 @@ def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
         and segment["address"] <= pointer < segment["address"] + segment["total_size"]
     }
     assert pools == {tuple(pool.id)}
+
+
+@pytest.mark.parametrize("rows", [468, 1536, 4097, 32768])
+def test_shifted_local_addend_exact(rows):
+    args = _shifted_args(rows, seed=rows)
+    x = args[0]
+    shared = torch.randn_like(x)
+    tail = (*args[1:5], prepare_mhc_shifted_weight(args[5]), *args[6:])
+    for join in (
+        try_mhc_shifted_post_pre_norm,
+        try_mhc_shifted_post_pre_norm_quantize_fp8,
+    ):
+        expected = join(x + shared, *tail)
+        actual = join(x, *tail, addend=shared)
+        assert expected is not None and actual is not None
+        for a, b in zip(actual, expected, strict=True):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))

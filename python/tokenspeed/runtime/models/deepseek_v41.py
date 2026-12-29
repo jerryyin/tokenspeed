@@ -68,6 +68,8 @@ import os
 import re
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, replace
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -4111,6 +4113,39 @@ class DeepseekV41MoE(DeepseekV4MoE):
                     break
 
 
+_PETIT_RESIDUAL = ContextVar("petit_residual", default=False)
+
+
+@contextmanager
+def petit_residual_experiment():
+    """Opt into the EXPERIMENT for this forward or graph recording only."""
+    token = _PETIT_RESIDUAL.set(True)
+    try:
+        yield
+    finally:
+        _PETIT_RESIDUAL.reset(token)
+
+
+def _petit_residual_rows(ctx, n, counts, minimum, maximum):
+    """Admit uniform verify graphs and full local prompts with trusted sizing."""
+    if ctx.forward_mode is ForwardMode.DECODE:
+        # The decoder reports local sizing even in a full padded graph.
+        # Keep the original absent lower bound on the Petit call itself.
+        return (
+            ctx.all_decode_or_idle
+            and ctx.collective_num_tokens in (None, n)
+            and min(counts) == maximum == n
+            and n in range(432, 499, 6)
+        )
+    return (
+        ctx.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and ctx.collective_num_tokens is None
+        and minimum is not None
+        and minimum >= 0
+        and 26934 <= n <= maximum <= 32768
+    )
+
+
 @dataclass(frozen=True)
 class V41HCPost:
     """A sublayer output whose HC post is completed by its consumer.
@@ -4125,8 +4160,7 @@ class V41HCPost:
     post: torch.Tensor
     comb: torch.Tensor
     reduce_group: Group | None
-    # With a deferred reduction on AMD, the partial's second term (the MoE's
-    # shared expert output), which the fused reduction adds itself.
+    # The shared expert term for the AMD reduction or a local Petit post.
     addend: torch.Tensor | None = None
 
     def __post_init__(self):
@@ -4151,7 +4185,8 @@ class V41HCPost:
         if self.has_expert_rows:
             raise RuntimeError("Deferred expert rows require the next attention norm")
         if self.reduce_group is None:
-            return v41_hc_post(self.x, residual, self.post, self.comb)
+            x = self.x if self.addend is None else self.x + self.addend
+            return v41_hc_post(x, residual, self.post, self.comb)
         # all_reduce_mhc_norm boundaries prohibit deferral before the producer
         # is run.
         if not defers_all_reduce_to_mhc_post():
@@ -4323,6 +4358,19 @@ def _v41_hc_post_pre(
             fp8_out=fp8_out,
         )
         return residual, x, None, fp8_out
+    # Only the prepared gfx950 join accepts two local terms. Materialize
+    # before trying any other consumer, keeping its normal dispatch order.
+    if pending.addend is not None and (
+        packed_weight is not None
+        or prefer_overlap
+        or fp8_staging is not None
+        or routed_out is not None
+        or not pending.x.is_contiguous()
+        or not pending.addend.is_contiguous()
+        or hc_weights[0].dtype != torch.bfloat16
+        or not current_platform().is_cdna4
+    ):
+        pending = replace(pending, x=pending.x + pending.addend, addend=None)
     if packed_weight is not None:
         _, scale, base = hc_weights
         shifted = try_mhc_decode_boundary(
@@ -4384,6 +4432,7 @@ def _v41_hc_post_pre(
             norm.weight,
             norm.variance_epsilon,
             **({"routed_out": routed_out} if routed_out is not None else {}),
+            **({"addend": pending.addend} if pending.addend is not None else {}),
         )
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
@@ -4798,6 +4847,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 x_quantized=ffn_quantized if routed_out is not None else None,
                 gate_rows=gate_rows,
                 shared_quantized=shared_quantized,
+                allow_local_post=allow_ffn_reduce_fusion and rows.keep_rows is None,
             )
             ffn_pre, post, comb = ffn_mixes
             if ffn_overlap:
@@ -5230,6 +5280,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         x_quantized=None,
         gate_rows=None,
         shared_quantized=None,
+        allow_local_post=False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None] | DeferredExpertRows:
         """MoE output after its communication.
 
@@ -5237,6 +5288,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         group is left to the caller; admission guarantees one is required.
         ``staging`` holds the MegaMoE inputs MegaMHC already wrote for ``x``.
         ``shared_quantized`` holds the shared expert's FP8 input rows of ``x``.
+
+        When allow_local_post admits the next attention input, the Petit
+        experiment may return two already-local terms without a reduction.
 
         Returns:
             The MoE output. With a deferred reduction that fuses into the HC
@@ -5273,6 +5327,35 @@ class DeepseekV41DecoderLayer(nn.Module):
                     or not mapping.attn.has_dp
                 ) and counts[mapping.moe.tp_ep_rank] == x.shape[0]:
                     bounds["min_num_tokens_per_gpu"] = min(counts)
+                if (
+                    allow_local_post
+                    and _PETIT_RESIDUAL.get()
+                    and mapping.attn.dp_size == mapping.moe.ep_size == len(counts) == 8
+                    and not self.ffn.use_mega_moe
+                    and ctx.query_shard is None
+                    and _petit_residual_rows(
+                        ctx,
+                        len(x),
+                        counts,
+                        bounds.get("min_num_tokens_per_gpu"),
+                        maximum,
+                    )
+                    and staging is None
+                    and x_quantized is None
+                    and gate_rows is None
+                    and x.dtype == torch.bfloat16
+                    and x.ndim == 2
+                    and x.shape[1] == 5120
+                    and x.is_contiguous()
+                    and self.ffn.shared_experts is not None
+                    and self.ffn.experts.overlaps_shared_experts
+                    and not self.ffn.experts.supports_deferred_cuda_finalize
+                    and current_platform().is_cdna4
+                    and not is_breakable_capture_active()
+                ):
+                    return self.ffn.forward_normal_split(
+                        x, image_mask, sum(counts), maximum, **bounds
+                    )
             return self.ffn(
                 x,
                 image_mask,
