@@ -1242,6 +1242,21 @@ def test_wo_b96_selection(monkeypatch, forced):
         assert not decode.can_launch_wo_b96(*args, dtype, block, out, weight)
 
 
+def test_wo_b96_counters(monkeypatch):
+    count = gluon_mm_mxfp8_decode_num_counters_gfx950
+    monkeypatch.setattr(dep8_regions, "WO_B96_FORCED", True)
+    for rows in range(426, 511, 6):
+        assert count(rows, 5120, 8192, fp32_scales=False, preshuffled=True) == 0
+    for fp32, copy in ((False, False), (True, True)):
+        with pytest.raises(ValueError, match="does not cover"):
+            count(468, 5120, 8192, fp32_scales=fp32, preshuffled=copy)
+    # An unaligned scale can still select the ordinary split-K tile when
+    # both routes exist. The preshuffled 256-row tile alone would need zero.
+    for copy in (False, True):
+        assert count(256, 1792, 5120, fp32_scales=False, preshuffled=copy) == 112
+    assert count(256, 1792, 5120, fp32_scales=True, preshuffled=True) == 112
+
+
 @pytest.mark.parametrize("m", range(426, 511, 6))
 def test_wo_b96_tail(monkeypatch, m):
     """EXPERIMENT: check every tail against FP32 and guard both output edges."""

@@ -2271,14 +2271,19 @@ def gluon_mm_mxfp8_decode_num_counters_gfx950(
     contract has its own measured configurations) rather than UE8M0 ones;
     ``preshuffled`` whether it also passes the preshuffled weight.
     """
-    configs = [_choose_config(m, n, k, fp32_scales)]
+    configs = []
     if preshuffled and not fp32_scales:
-        # The launch may still take the canonical config (unaligned scales),
-        # so cover both.
-        configs.append(_choose_preshuffled_config(m, n, k))
+        config = _choose_preshuffled_config(m, n, k)
+        if config is not None:
+            configs.append(config)
+    # Unaligned scales can fall back only where a canonical tile exists.
+    if supports_gluon_mm_mxfp8_decode_gfx950(m, n, k):
+        configs.append(_choose_config(m, n, k, fp32_scales))
+    if not configs:
+        raise ValueError(f"gfx950 MXFP8 decode GEMM does not cover M={m}, N={n}, K={k}")
     return max(
         triton.cdiv(m, block_m) * triton.cdiv(n, block_n) if split_k > 1 else 0
-        for block_m, block_n, *_, split_k, _ in filter(None, configs)
+        for block_m, block_n, *_, split_k, _ in configs
     )
 
 
