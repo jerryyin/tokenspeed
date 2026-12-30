@@ -3076,6 +3076,31 @@ def test_share_input_bounds_and_route_identity():
     assert w.kTokenMetadataBytes == w.kMaxPoolTokens * 8
 
 
+def _flash_r32_config():
+    return _config(8, 416, 6, 32768, logical_inter_dim=2304)
+
+
+def _use_prompt_regions(module, monkeypatch, *extra):
+    # Restore table selection only for the switches exercised by this test.
+    for switch in (
+        "kDecodeModesForced",
+        "kPromptRouteI8Forced",
+        "kPromptStage2Forced",
+        "kPromptCombineForced",
+        *extra,
+    ):
+        monkeypatch.setattr(module, switch, None)
+
+
+def _startup_keys(config, launches, reduce):
+    return {
+        config.variant_key(
+            n, reduce_routes=reduce, round_capable=config.round_capable(r)
+        )
+        for n, r in launches
+    }
+
+
 @pytest.mark.parametrize("reduce", [True, False])
 def test_share_input_launches(monkeypatch, reduce):
     module = _launch_module()
@@ -3083,15 +3108,8 @@ def test_share_input_launches(monkeypatch, reduce):
     assert not table.rows
     for value, forced in ((None, None), ("0", False), ("1", True)):
         assert table.forced({table.switch: value} if value else {}) is forced
-    for name in (
-        "kDecodeModesForced",
-        "kShareW2Forced",
-        "kPromptRouteI8Forced",
-        "kPromptCombineForced",
-        "kPromptStage2Forced",
-    ):
-        monkeypatch.setattr(module, name, None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    _use_prompt_regions(module, monkeypatch, "kShareW2Forced")
+    config = _flash_r32_config()
     counts = (32768, 4096, 1025, 468, 64, 1, 0, 0)
     probes = (*counts, 255, 256, 511, 512, 1024, 4095, 16383, 16384)
     monkeypatch.setattr(module, "kShareInputForced", None)
@@ -3105,12 +3123,7 @@ def test_share_input_launches(monkeypatch, reduce):
     for forced in (None, False, True):
         monkeypatch.setattr(module, "kShareInputForced", forced)
         assert config.variant_launches(reduce_routes=reduce) == launches
-        compiled = {
-            config.variant_key(
-                n, reduce_routes=reduce, round_capable=config.round_capable(r)
-            )
-            for n, r in launches
-        }
+        compiled = _startup_keys(config, launches, reduce)
         for n, key in zip(probes, keys):
             current = config.variant_key(n, reduce_routes=reduce)
             assert current == (key[0], key[1] + ("/si" if forced else ""), *key[2:])
@@ -3194,15 +3207,8 @@ def test_ready_tiles_launches_and_startup(monkeypatch, reduce):
     module = _launch_module()
     table = module.PETIT_READY_TILES_REGIONS
     assert table.switch == "TOKENSPEED_PETIT_READY_TILES" and not table.rows
-    for switch in (
-        "kDecodeModesForced",
-        "kShareW2Forced",
-        "kPromptRouteI8Forced",
-        "kPromptStage2Forced",
-        "kPromptCombineForced",
-    ):
-        monkeypatch.setattr(module, switch, None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    _use_prompt_regions(module, monkeypatch, "kShareW2Forced")
+    config = _flash_r32_config()
     calls = _record_grid_launches(
         module, monkeypatch, live_rows="pair", include_early=False
     )
@@ -3234,12 +3240,9 @@ def test_ready_tiles_launches_and_startup(monkeypatch, reduce):
     for value, forced in ((None, None), ("0", False), ("1", True)):
         assert table.forced({table.switch: value} if value else {}) is forced
         monkeypatch.setattr(module, "kReadyTilesForced", forced)
-        compiled = {
-            config.variant_key(
-                n, reduce_routes=reduce, round_capable=config.round_capable(r)
-            )
-            for n, r in config.variant_launches(reduce_routes=reduce)
-        }
+        compiled = _startup_keys(
+            config, config.variant_launches(reduce_routes=reduce), reduce
+        )
         for n in cases:
             solution = config._solution_id_for_tokens(n)
             adapter = module._MegaMoESolution(solution)
@@ -3388,14 +3391,8 @@ def test_fused_prompt_launches(monkeypatch, reduce):
     assert (region.rows.lo, region.rows.hi) == (26934, 32768)
     assert region.shape == (416, 6, 5120, 2560)
     assert (region.platform, region.layout) == ("gfx950", "ep8")
-    for switch in (
-        "kDecodeModesForced",
-        "kPromptRouteI8Forced",
-        "kPromptStage2Forced",
-        "kPromptCombineForced",
-    ):
-        monkeypatch.setattr(module, switch, None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    _use_prompt_regions(module, monkeypatch)
+    config = _flash_r32_config()
     calls = _record_grid_launches(
         module, monkeypatch, live_rows="pair", include_early=False
     )
@@ -3403,12 +3400,9 @@ def test_fused_prompt_launches(monkeypatch, reduce):
     for value, forced in (("0", False), (None, None), ("1", True)):
         assert table.forced({table.switch: value} if value else {}) is forced
         monkeypatch.setattr(module, "kFusedPromptForced", forced)
-        compiled = {
-            config.variant_key(
-                n, reduce_routes=reduce, round_capable=config.round_capable(r)
-            )
-            for n, r in config.variant_launches(reduce_routes=reduce)
-        }
+        compiled = _startup_keys(
+            config, config.variant_launches(reduce_routes=reduce), reduce
+        )
         for n in (
             0,
             1,
@@ -3555,17 +3549,18 @@ def test_fused_prompt_default_requires_served_inputs(monkeypatch):
             assert calls[0][2][-1].kStage1TileCount == (9 if fused else 10)
 
 
+def _check_mixed_returns(launches, n):
+    first = launches[0][-1]
+    writer = first if first.kFuseStage2 else launches[1][-1]
+    assert writer.kRouteI8Capable
+    assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
+    assert launches[-1][-1].Reducer.kRouteI8 is (n >= 4096)
+
+
 def test_fused_prompt_mixed_return_capability(monkeypatch):
     module = _launch_module()
-    for name in (
-        "kFusedPromptForced",
-        "kDecodeModesForced",
-        "kPromptRouteI8Forced",
-        "kPromptStage2Forced",
-        "kPromptCombineForced",
-    ):
-        monkeypatch.setattr(module, name, None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    _use_prompt_regions(module, monkeypatch, "kFusedPromptForced")
+    config = _flash_r32_config()
     counts = (30705, 656, 0, 1, 4095, 4096, 26933, 26934)
     assert config.route_i8_round_rows() == 4096
     # Supplying the small peer's own rows as the common maximum would
@@ -3578,16 +3573,13 @@ def test_fused_prompt_mixed_return_capability(monkeypatch):
         launches = _invoke_launches(module, monkeypatch, config, n, max(counts), rank)
         first = launches[0][-1]
         assert isinstance(first, module.FusedPrompt) is (n >= 26934)
-        writer = first if first.kFuseStage2 else launches[1][-1]
-        assert writer.kRouteI8Capable
-        assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
-        assert launches[-1][-1].Reducer.kRouteI8 is (n >= 4096)
+        _check_mixed_returns(launches, n)
 
 
 def test_fused_prompt_common_experiment(monkeypatch):
     module = _launch_module()
     assert module.kCommonPrompt is False
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    config = _flash_r32_config()
     monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
 
     def launch(n, minimum, maximum, rank, *, forced, common):
@@ -3596,12 +3588,10 @@ def test_fused_prompt_common_experiment(monkeypatch):
         calls = _invoke_launches(
             module, monkeypatch, config, n, maximum, rank, min_round_rows=minimum
         )
-        first = calls[0][-1]
-        writer = first if first.kFuseStage2 else calls[1][-1]
-        assert writer.kRouteI8Capable
-        assert first.TokenDispatch.kSourceRankFlags == (1 << 31 if n >= 4096 else 0)
-        assert calls[-1][-1].Reducer.kRouteI8 is (n >= 4096)
-        return isinstance(first, module.FusedPrompt), [item[:-1] for item in calls]
+        _check_mixed_returns(calls, n)
+        return isinstance(calls[0][-1], module.FusedPrompt), [
+            item[:-1] for item in calls
+        ]
 
     for counts in (
         (0, 1, 456, 4095, 4096, 26933, 26934, 32768),
@@ -3772,7 +3762,7 @@ def test_joint_decode_experiment_launches(monkeypatch):
 
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    config = _flash_r32_config()
     other = _config(8, 384, 6, 32768, logical_inter_dim=2304)
 
     def launch(cfg, n, low, high, rank):
@@ -3819,7 +3809,7 @@ def test_joint_decode_experiment_drain(monkeypatch):
 
     module = _launch_module()
     monkeypatch.setattr(module, "kDecodeModesForced", None)
-    cfg = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    cfg = _flash_r32_config()
     with joint_decode.force("joint", 468):
         (launch,) = _invoke_launches(
             module, monkeypatch, cfg, 468, 468, 0, min_round_rows=468
@@ -3894,15 +3884,8 @@ def test_joint_prompt_launches(monkeypatch, common):
     from tokenspeed_kernel.ops.moe import joint_prompt
 
     module = _launch_module()
-    for key in (
-        "kDecodeModesForced",
-        "kPromptRouteI8Forced",
-        "kFusedPromptForced",
-        "kPromptStage2Forced",
-        "kPromptCombineForced",
-    ):
-        monkeypatch.setattr(module, key, None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    _use_prompt_regions(module, monkeypatch, "kFusedPromptForced")
+    config = _flash_r32_config()
     for counts in (
         (0, 468, 4095, 4096, 26933, 26934, 26935, 32768),
         (26933,) + (32768,) * 7,
@@ -3957,7 +3940,7 @@ def test_joint_prompt_claim_tail(monkeypatch):
     module = _launch_module()
     monkeypatch.setattr(module, "kFusedPromptForced", None)
     monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
-    config = _config(8, 416, 6, 32768, logical_inter_dim=2304)
+    config = _flash_r32_config()
     with joint_prompt.force("joint", 32768, common=True):
         kernel = _invoke_launches(
             module, monkeypatch, config, 32768, 32768, 0, min_round_rows=32768

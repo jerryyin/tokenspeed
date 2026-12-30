@@ -473,6 +473,43 @@ def _check_eager_and_refreshed_graph(
         dist.barrier()
 
 
+def _rank_device():
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    return rank, device
+
+
+def _check_all_ranks(device, check):
+    """Report a local assertion to peers before any rank advances."""
+    error = None
+    try:
+        check()
+    except AssertionError as exc:
+        error = exc
+    flag = torch.tensor([int(error is not None)], device=device)
+    dist.all_reduce(flag)
+    if error is not None:
+        raise error
+    assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+
+def _variant_layers(profile, ws, rank, device):
+    plan = _make_plan(profile, ws)
+    layers = {}
+    for kind in ("sparse", "dense"):
+        layer = _TestMoeLayer(profile, ws, device)
+        _weights(layer, profile, rank, ws)
+        if kind == "dense":
+            _dense_weights(layer, rank)
+        kernel_moe_process_weights(plan, layer)
+        layers[kind] = layer
+    return plan, layers
+
+
 @pytest.mark.skipif(
     _WORLD_SIZE not in (4, 8) or not is_cdna4(),
     reason="requires torchrun with four or eight gfx950 GPUs",
@@ -490,12 +527,7 @@ def test_distributed_petit_reference(profile_name):
             .resolve()
             .is_relative_to(Path(expected_root).resolve())
         ), "pytest imported a different runtime checkout"
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     ws = _WORLD_SIZE
     layer = _TestMoeLayer(profile, ws, device)
     capacity = _capacity(profile, ws)
@@ -602,12 +634,7 @@ def test_distributed_petit_takes_a_32k_token_prefill_step(profile_name):
     start more than 4 GiB past its base.
     """
     profile = _PROFILES[profile_name]
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     ws = _WORLD_SIZE
     assert (
         _capacity(profile, ws) >= _PREFILL_STEP_TOKENS
@@ -674,12 +701,7 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
     that once compiled for 27-28 s inside a serving step.
     """
     profile = _PROFILES[profile_name]
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     ws = _WORLD_SIZE
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws)
@@ -772,12 +794,7 @@ def test_distributed_petit_deferred_routes(profile_name):
     alternates them in eager execution and CUDA graph replay with changed
     inputs.
     """
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     profile = _PROFILES[profile_name]
     layer = _TestMoeLayer(profile, 8, device)
     _weights(layer, profile, rank, 8)
@@ -873,12 +890,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
     copies them out with coherent loads, and an ordinary kernel reads every
     copy immediately, with no other traffic in between to evict cached lines.
     """
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     profile = _PROFILES["muse_spark"]
     layer = _TestMoeLayer(profile, 8, device)
     _weights(layer, profile, rank, 8)
@@ -1007,12 +1019,7 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
     ws = _WORLD_SIZE
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws)
     plan = _make_plan(profile, ws)
@@ -1033,18 +1040,6 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
         dtype=torch.int32,
         device=device,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     # Live requests per rank for each replay of one case's graph; the padded
     # count is the group's largest batch, so one rank has no filler.
@@ -1185,7 +1180,7 @@ def test_distributed_petit_padded_decode_replay_routes_live_rows_only(profile_na
                     [all_counts.tolist(), live_counts.tolist()]
                 )
 
-            all_ranks(check)
+            _check_all_ranks(device, check)
             dist.barrier()
         del graphs, graph
         torch.cuda.synchronize()
@@ -1228,12 +1223,7 @@ def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
     """
     profile = _PROFILES["dsv41_flash"]
     ws = _WORLD_SIZE
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws)
     plan = _make_plan(profile, ws)
@@ -1265,18 +1255,6 @@ def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
             shared_out=None,
             routing_staged=False,
         )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     replays = {}
     for on in (False, True):
@@ -1331,7 +1309,7 @@ def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
                 f"{on[live_rows:].float().abs().max().item() if live_rows < rows else 0.0}"
             )
 
-    all_ranks(check)
+    _check_all_ranks(device, check)
     dist.barrier()
     assert pair.tolist() == [1, 1]
 
@@ -1402,21 +1380,8 @@ def test_distributed_petit_decode_combine_bit_exact(profile_name):
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     pair = petit.gluon_petit_live_requests(device)
     per_request = _DECODE_ROWS_PER_REQUEST
     initial = (
@@ -1424,18 +1389,6 @@ def test_distributed_petit_decode_combine_bit_exact(profile_name):
         module.kShareW2Forced,
         module.kDecodeCombineForced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     cases = [
         # (name, rows a rank, padded requests, live requests a rank)
@@ -1551,7 +1504,7 @@ def test_distributed_petit_decode_combine_bit_exact(profile_name):
                         f"{count} rows, {len(base)} outputs bit-identical"
                     )
 
-                all_ranks(check)
+                _check_all_ranks(device, check)
                 dist.barrier()
     finally:
         (
@@ -1590,12 +1543,7 @@ def test_distributed_petit_decode_combine_replays_without_hanging(combine):
     profile = _PROFILES["dsv41_flash"]
     ws = _WORLD_SIZE
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     replays = int(os.environ.get("PETIT_DECODE_COMBINE_REPLAYS", "3000"))
     timeout_s = float(os.environ.get("PETIT_DECODE_COMBINE_TIMEOUT_S", "120"))
     calls = int(os.environ.get("PETIT_DECODE_COMBINE_LAYERS", "8"))
@@ -1748,21 +1696,8 @@ def test_distributed_petit_decode_returns_bit_exact(profile_name):
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     pair = petit.gluon_petit_live_requests(device)
     per_request = _DECODE_ROWS_PER_REQUEST
     initial = (
@@ -1771,18 +1706,6 @@ def test_distributed_petit_decode_returns_bit_exact(profile_name):
         module.kDecodeCombineForced,
         module.kDecodeReturnsForced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     cases = [
         # (name, rows a rank, padded requests, live requests a rank)
@@ -1908,7 +1831,7 @@ def test_distributed_petit_decode_returns_bit_exact(profile_name):
                         f"{len(outputs)} configurations"
                     )
 
-                all_ranks(check)
+                _check_all_ranks(device, check)
                 dist.barrier()
     finally:
         (
@@ -1979,12 +1902,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
     ws = _WORLD_SIZE
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     local_experts = profile.experts // ws
     # The same permutation on every rank (a seeded CPU generator).
     perm = torch.randperm(
@@ -2000,18 +1918,6 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
         _weights(layers[name], profile, rank, ws, slot_experts=slot_experts)
         plans[name] = _make_plan(profile, ws)
         kernel_moe_process_weights(plans[name], layers[name])
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     for case, counts in (
         ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
@@ -2088,7 +1994,7 @@ def test_distributed_petit_permuted_placement_equals_trivial(profile_name):
                         rtol=8e-3,
                     )
 
-            all_ranks(check)
+            _check_all_ranks(device, check)
             dist.barrier()
         del graph
         torch.cuda.synchronize()
@@ -2312,12 +2218,7 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     routed, slots = _REBALANCE_ROUTED[profile_name], profile.experts
     local_experts = slots // ws
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     group = dist.new_group(list(range(ws)))
     first = _slot_experts(routed, slots, ws, seed=20261223)
     maps = (
@@ -2374,18 +2275,6 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
         else:
             torch.cuda.synchronize()
 
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
-
     for case_index, (case, counts) in enumerate(counts_by_case.items()):
         current, target = case_index % 2, 1 - case_index % 2
         count = counts[rank]
@@ -2437,7 +2326,7 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
             torch.testing.assert_close(before, eager, atol=0, rtol=0)
             torch.testing.assert_close(before, at_current, atol=0, rtol=0)
 
-        all_ranks(check_before)
+        _check_all_ranks(device, check_before)
         dist.barrier()
 
         # The live move: plan, P2P over RCCL, same-GPU copies, table switch.
@@ -2516,7 +2405,7 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
                         rtol=8e-3,
                     )
 
-            all_ranks(check)
+            _check_all_ranks(device, check)
             dist.barrier()
 
         # A padded replay. A filler row's first route holds n_routed_experts
@@ -2564,7 +2453,7 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
             )
             assert torch.equal(placed.physical_load, reference_placement.physical_load)
 
-        all_ranks(check_padded)
+        _check_all_ranks(device, check_padded)
         del graph
         wait_for_move()
         dist.barrier()
@@ -3078,21 +2967,8 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     pair = petit.gluon_petit_live_requests(device)
     capacity = _capacity(profile, ws)
     # name: (the decode modes forced on)
@@ -3121,18 +2997,6 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
     )
     per_request = _DECODE_ROWS_PER_REQUEST
     served_live = [78, 97, 60, 91, 85, 97, 70, 64][:ws]
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         cases = [
@@ -3290,7 +3154,7 @@ def test_distributed_petit_decode_variants_bit_exact(profile_name):
                                 outputs[name]["eager"], expected, atol=2e-6, rtol=8e-3
                             )
 
-                all_ranks(check)
+                _check_all_ranks(device, check)
                 dist.barrier()
     finally:
         (
@@ -3323,35 +3187,10 @@ def test_distributed_petit_prompt_logical_width_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = (module.kDecodeModesForced, module.kPromptLogicalWidthForced)
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         module.kDecodeModesForced = None
@@ -3431,7 +3270,7 @@ def test_distributed_petit_prompt_logical_width_bit_exact(profile_name):
                                 outputs[name]["eager"], expected, atol=2e-6, rtol=8e-3
                             )
 
-                all_ranks(check)
+                _check_all_ranks(device, check)
                 dist.barrier()
     finally:
         module.kDecodeModesForced, module.kPromptLogicalWidthForced = initial
@@ -3460,39 +3299,14 @@ def test_distributed_petit_prompt_stage2_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = (
         module.kDecodeModesForced,
         module.kPromptLogicalWidthForced,
         module.kPromptStage2Forced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         module.kDecodeModesForced = None
@@ -3578,7 +3392,7 @@ def test_distributed_petit_prompt_stage2_bit_exact(profile_name):
                                     rtol=8e-3,
                                 )
 
-                    all_ranks(check)
+                    _check_all_ranks(device, check)
                     dist.barrier()
     finally:
         (
@@ -3614,21 +3428,8 @@ def test_distributed_petit_prompt_combine_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = (
         module.kDecodeModesForced,
@@ -3636,18 +3437,6 @@ def test_distributed_petit_prompt_combine_bit_exact(profile_name):
         module.kPromptRouteI8Forced,
         module.kPromptCombineForced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         module.kDecodeModesForced = None
@@ -3740,7 +3529,7 @@ def test_distributed_petit_prompt_combine_bit_exact(profile_name):
                                     rtol=8e-3,
                                 )
 
-                    all_ranks(check)
+                    _check_all_ranks(device, check)
                     dist.barrier()
     finally:
         (
@@ -3796,39 +3585,14 @@ def test_distributed_petit_prompt_route_i8(profile_name):
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
     route_output = _route_output_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = (
         module.kDecodeModesForced,
         module.kPromptStage2Forced,
         module.kPromptRouteI8Forced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     def bf16_ulp(value):
         magnitude = value.float().abs().clamp_min(2.0**-126)
@@ -3977,7 +3741,7 @@ def test_distributed_petit_prompt_route_i8(profile_name):
                                 (far <= limit + 2e-6 + 8e-3 * exact.abs()).all()
                             ), (label, float((far - limit).max()))
 
-                    all_ranks(check)
+                    _check_all_ranks(device, check)
                     dist.barrier()
     finally:
         (
@@ -4024,12 +3788,7 @@ def test_distributed_petit_prompt_route_i8_round(profile_name):
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
     route_output = _route_output_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     plan = _make_plan(profile, ws)
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws)
@@ -4069,18 +3828,6 @@ def test_distributed_petit_prompt_route_i8_round(profile_name):
     def recorded_kernels(self, *args, **kwargs):
         keywords.append(dict(kwargs))
         return kernels(self, *args, **kwargs)
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     def bf16_ulp(value):
         magnitude = value.float().abs().clamp_min(2.0**-126)
@@ -4163,7 +3910,7 @@ def test_distributed_petit_prompt_route_i8_round(profile_name):
             finally:
                 triton.knobs.runtime.jit_cache_hook = previous
             label = f"stage2={stage2} rank={rank}"
-            all_ranks(lambda: _no_compiles(compiled, label))
+            _check_all_ranks(device, lambda: _no_compiles(compiled, label))
             module.kPromptRouteI8Forced = False
             for case, _ in cases:
                 del keywords[:]
@@ -4215,7 +3962,7 @@ def test_distributed_petit_prompt_route_i8_round(profile_name):
                         float((diff - limit).max()),
                     )
 
-            all_ranks(check)
+            _check_all_ranks(device, check)
             dist.barrier()
     finally:
         triton.knobs.runtime.jit_cache_hook = previous
@@ -4260,21 +4007,8 @@ def test_distributed_petit_prompt_stage1_m128_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = (
         module.kDecodeModesForced,
@@ -4283,18 +4017,6 @@ def test_distributed_petit_prompt_stage1_m128_bit_exact(profile_name):
         module.kPromptRouteI8Forced,
         module.kPromptStage1M128Forced,
     )
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         module.kDecodeModesForced = None
@@ -4391,7 +4113,7 @@ def test_distributed_petit_prompt_stage1_m128_bit_exact(profile_name):
                                     rtol=8e-3,
                                 )
 
-                    all_ranks(check)
+                    _check_all_ranks(device, check)
                     dist.barrier()
     finally:
         (
@@ -4470,35 +4192,10 @@ def test_distributed_petit_prompt_early_stage2_bit_exact(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
-    plan = _make_plan(profile, ws)
-    layers = {}
-    for kind in ("sparse", "dense"):
-        layer = _TestMoeLayer(profile, ws, device)
-        _weights(layer, profile, rank, ws)
-        if kind == "dense":
-            _dense_weights(layer, rank)
-        kernel_moe_process_weights(plan, layer)
-        layers[kind] = layer
+    rank, device = _rank_device()
+    plan, layers = _variant_layers(profile, ws, rank, device)
     capacity = _capacity(profile, ws)
     initial = _early_stage2_switches(module)
-
-    def all_ranks(check):
-        error = None
-        try:
-            check()
-        except AssertionError as exc:
-            error = exc
-        flag = torch.tensor([int(error is not None)], device=device)
-        dist.all_reduce(flag)
-        if error is not None:
-            raise error
-        assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
 
     try:
         module.kDecodeModesForced = None
@@ -4622,7 +4319,7 @@ def test_distributed_petit_prompt_early_stage2_bit_exact(profile_name):
                                     rtol=8e-3,
                                 )
 
-                    all_ranks(check)
+                    _check_all_ranks(device, check)
                     dist.barrier()
     finally:
         _set_early_stage2_switches(module, initial)
@@ -4651,12 +4348,7 @@ def test_distributed_petit_prompt_early_stage2_many_launches(profile_name):
     if ws not in profile.world_sizes:
         pytest.skip(f"{profile_name} is not registered for EP{ws}")
     module = _petit_launch_module()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     plan = _make_plan(profile, ws)
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws)
@@ -4741,12 +4433,7 @@ def test_distributed_petit_share_input(monkeypatch):
     module = _petit_launch_module()
     route_output = _route_output_module()
     profile = _PROFILES["dsv41_flash_r32"]
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     layer = _TestMoeLayer(profile, 8, device)
     _weights(layer, profile, rank, 8)
     plan = _make_plan(profile, 8)
@@ -4947,12 +4634,7 @@ def test_distributed_petit_fused_prompt_ep8(monkeypatch):
 def _check_prompt_or_decode(monkeypatch, *, prompt, fused=False):
     module = _petit_launch_module()
     profile = _PROFILES["dsv41_flash_r32"]
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     layer = _TestMoeLayer(profile, 8, device)
     _weights(layer, profile, rank, 8)
     plan = _make_plan(profile, 8)
@@ -5188,7 +4870,7 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     _check_prompt_placement(monkeypatch, experiment=False)
 
 
-@pytest.mark.skipif(
+_ep8_share_input_off = pytest.mark.skipif(
     _WORLD_SIZE != 8
     or not is_cdna4()
     or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "0"
@@ -5198,9 +4880,44 @@ def test_distributed_petit_production_prompt_ep8(monkeypatch):
     ),
     reason="requires eight gfx950 GPUs with only Petit input sharing forced off",
 )
+
+
+@_ep8_share_input_off
 def test_distributed_petit_common_prompt_ep8(monkeypatch):
     """EXPERIMENT: compare off, local and common launches across a live move."""
     _check_prompt_placement(monkeypatch, experiment=True)
+
+
+def _assert_exact(actual, expected, *context):
+    for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        assert torch.equal(got, want), (*context, index)
+
+
+def _ep8_placement(rt, profile, rank, device):
+    first = _slot_experts(384, 416, 8, seed=20261223)
+    moe, placement = _placed_petit_layer(
+        rt, profile, 384, first, rank, 8, device, 32768, capacity=32768
+    )
+    return first, moe, placement
+
+
+def _prepare_ep8_move(rt, first, target, tensors, placement, rank):
+    updater = rt.ExpertLocationUpdater(
+        placement,
+        {0: tensors},
+        process_group=dist.new_group(list(range(8))),
+        peer_ranks=tuple(range(8)),
+        ep_rank=rank,
+        all_to_all_ep=True,
+        num_groups=None,
+        num_nodes=1,
+    )
+    updater.prewarm()
+    moves = rt.plan_slot_moves(
+        first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
+    )
+    assert moves.recv
+    return updater, moves
 
 
 def _move_prompt_slots(rt, first, state, layer, placement, rank):
@@ -5228,21 +4945,7 @@ def _move_prompt_slots(rt, first, state, layer, placement, rank):
     sample = weight_sample()
     samples = [torch.empty_like(sample) for _ in range(8)]
     dist.all_gather(samples, sample)
-    updater = rt.ExpertLocationUpdater(
-        placement,
-        {0: tensors},
-        process_group=dist.new_group(list(range(8))),
-        peer_ranks=tuple(range(8)),
-        ep_rank=rank,
-        all_to_all_ep=True,
-        num_groups=None,
-        num_nodes=1,
-    )
-    updater.prewarm()
-    moves = rt.plan_slot_moves(
-        first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
-    )
-    assert moves.recv
+    updater, moves = _prepare_ep8_move(rt, first, target, tensors, placement, rank)
     updater.apply((0,), target[None, :], {0: moves})
     _wait_or_hang(torch.cuda.current_stream().record_event(), 180, "prompt move")
     assert torch.equal(placement.physical_to_logical_map_cpu[0], target)
@@ -5260,18 +4963,10 @@ def _move_prompt_slots(rt, first, state, layer, placement, rank):
 
 def _check_prompt_placement(monkeypatch, *, experiment, joint_runtime=None):
     rt = _rebalance_runtime()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    if not dist.is_initialized():
-        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    rank = dist.get_rank()
-    device = torch.device("cuda", local_rank)
+    rank, device = _rank_device()
     profile = _PROFILES["dsv41_flash_r32"]
     logical = _PROFILES["dsv41_flash"]
-    first = _slot_experts(384, 416, 8, seed=20261223)
-    moe, placement = _placed_petit_layer(
-        rt, profile, 384, first, rank, 8, device, 32768, capacity=32768
-    )
+    first, moe, placement = _ep8_placement(rt, profile, rank, device)
     layer = moe.experts.layer
     state = layer._moe_backend_state
     workspace = petit._get_workspace(device, state.profile)
@@ -5659,16 +5354,7 @@ def _joint_received(raw, layout, slot, counts):
     )
 
 
-@pytest.mark.skipif(
-    _WORLD_SIZE != 8
-    or not is_cdna4()
-    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "0"
-    or any(
-        name.startswith("TOKENSPEED_PETIT_") and name != "TOKENSPEED_PETIT_SHARE_INPUT"
-        for name in os.environ
-    ),
-    reason="requires eight gfx950 GPUs with only Petit input sharing forced off",
-)
+@_ep8_share_input_off
 @torch.no_grad()
 def test_distributed_petit_joint_decode_ep8(monkeypatch, joint_runtime):
     """EXPERIMENT. Replay the actual model fork and join through HC post."""
@@ -5682,10 +5368,7 @@ def test_distributed_petit_joint_decode_ep8(monkeypatch, joint_runtime):
     rank = dist.get_rank()
     profile = _PROFILES["dsv41_flash_r32"]
     logical = _PROFILES["dsv41_flash"]
-    first = _slot_experts(384, 416, 8, seed=20261223)
-    moe, placement = _placed_petit_layer(
-        rt, profile, 384, first, rank, 8, device, 32768, capacity=32768
-    )
+    first, moe, placement = _ep8_placement(rt, profile, rank, device)
     moe.shared_experts = _joint_fixture(rt, model, device, rank)
     moe.stream_fork = rt.v4.StreamFork(torch.cuda.Stream(device))
     monkeypatch.setattr(_PetitExperts, "overlaps_shared_experts", True, raising=False)
@@ -5917,8 +5600,7 @@ def test_distributed_petit_joint_decode_ep8(monkeypatch, joint_runtime):
                 torch.bitwise_not(expected[10], out=wire[:live])
                 dist.barrier()
                 got = run(arm, live, replay, repeat=repeat)
-                for j, (actual, want) in enumerate(zip(got, expected, strict=True)):
-                    assert torch.equal(actual, want), (rank, n, live, arm, j)
+                _assert_exact(got, expected, rank, n, live, arm)
             return expected
 
         compare(n, False)
@@ -5932,8 +5614,7 @@ def test_distributed_petit_joint_decode_ep8(monkeypatch, joint_runtime):
             t.copy_(t.flip(0))
         eager = run("off", n, False)
         full = compare(n, True)
-        for j, (actual, want) in enumerate(zip(full, eager, strict=True)):
-            assert torch.equal(actual, want), (rank, n, "eager/replay", j)
+        _assert_exact(full, eager, rank, n, "eager/replay")
         live = (
             (426, 426, 318, 468, 234, 354, 228, 378)[rank]
             if n == 468
@@ -5947,21 +5628,9 @@ def test_distributed_petit_joint_decode_ep8(monkeypatch, joint_runtime):
             target = first.roll(52)
             tensors = state.slot_tensors()
             pointers = [t.data_ptr() for t in tensors]
-            updater = rt.ExpertLocationUpdater(
-                placement,
-                {0: tensors},
-                process_group=dist.new_group(list(range(8))),
-                peer_ranks=tuple(range(8)),
-                ep_rank=rank,
-                all_to_all_ep=True,
-                num_groups=None,
-                num_nodes=1,
+            updater, moves = _prepare_ep8_move(
+                rt, first, target, tensors, placement, rank
             )
-            updater.prewarm()
-            moves = rt.plan_slot_moves(
-                first, target, ep_rank=rank, ep_rank_nodes=(0,) * 8, num_local=52
-            )
-            assert moves.recv
             updater.apply((0,), target[None, :], {0: moves})
             wait("move")
             assert [t.data_ptr() for t in state.slot_tensors()] == pointers
@@ -6155,16 +5824,7 @@ def test_joint_prompt_model_scope(monkeypatch, joint_runtime):
                 assert torch.equal(p.weight.view(torch.uint8), before)
 
 
-@pytest.mark.skipif(
-    _WORLD_SIZE != 8
-    or not is_cdna4()
-    or os.environ.get("TOKENSPEED_PETIT_SHARE_INPUT") != "0"
-    or any(
-        name.startswith("TOKENSPEED_PETIT_") and name != "TOKENSPEED_PETIT_SHARE_INPUT"
-        for name in os.environ
-    ),
-    reason="requires eight gfx950 GPUs with only Petit input sharing forced off",
-)
+@_ep8_share_input_off
 @torch.no_grad()
 def test_distributed_petit_joint_prompt_ep8(monkeypatch, joint_runtime):
     """EXPERIMENT. Qualify the four prompt arms under both selection policies."""
@@ -6718,17 +6378,8 @@ def _check_residual(monkeypatch, runtime, *, decode):
     torch.cuda.set_device(device)
     if not dist.is_initialized():
         dist.init_process_group("nccl", timeout=timedelta(minutes=5))
-    first = _slot_experts(384, 416, 8, seed=20261223)
-    moe, placement = _placed_petit_layer(
-        rt,
-        _PROFILES["dsv41_flash_r32"],
-        384,
-        first,
-        rank,
-        8,
-        device,
-        32768,
-        capacity=32768,
+    first, moe, placement = _ep8_placement(
+        rt, _PROFILES["dsv41_flash_r32"], rank, device
     )
     moe.shared_experts = _joint_fixture(rt, model, device, rank)
     moe.stream_fork = rt.v4.StreamFork(torch.cuda.Stream(device))
@@ -6871,8 +6522,7 @@ def _check_residual(monkeypatch, runtime, *, decode):
                     for t in (*outputs, wire[:live, :, :width])
                 )
                 if reader:
-                    for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
-                        assert torch.equal(a, b), (rank, live, i)
+                    _assert_exact(actual, expected, rank, live)
                 else:
                     expected = tuple(t.clone() for t in actual)
                 dist.barrier()
