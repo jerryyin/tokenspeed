@@ -347,6 +347,64 @@ def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
     return size, huge
 
 
+def _mappings_over(begin: int, end: int) -> list[tuple[int, int, int, str]]:
+    """``(start, end, AnonHugePages bytes, VmFlags)`` of each mapping that meets
+    ``[begin, end)``, in address order."""
+    found: list[list] = []
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            field = line.split()
+            if "-" in field[0] and not field[0].endswith(":"):
+                low, high = (int(bound, 16) for bound in field[0].split("-"))
+                if low >= end:
+                    break
+                if high > begin:
+                    found.append([low, high, 0, ""])
+            elif found and field[0] == "AnonHugePages:":
+                found[-1][2] = int(field[1]) << 10
+            elif found and field[0] == "VmFlags:":
+                found[-1][3] = " ".join(field[1:])
+    return [(low, high, huge, flags) for low, high, huge, flags in found]
+
+
+def _collapse_failure_state(begin: int, end: int, results: list[int]) -> str:
+    """What a failed ``MADV_COLLAPSE`` of ``[begin, end)`` leaves to explain it:
+    each call's result, the mappings over the range with their huge-page
+    coverage and flags, and the process's and the host's huge-page settings.
+    Each part that cannot be read says so instead of hiding the failure."""
+    gib = 1 << 30
+    calls = ", ".join(errno.errorcode.get(r, str(r)) if r else "ok" for r in results)
+    parts = [
+        f"calls returned {calls}",
+        f"range {begin:#x}-{end:#x} ({(end - begin) / gib:.2f} GiB)",
+    ]
+    try:
+        mappings = "; ".join(
+            f"{low:#x}-{high:#x} ({(high - low) / gib:.2f} GiB, "
+            f"{huge / gib:.2f} GiB in huge pages, VmFlags {flags})"
+            for low, high, huge, flags in _mappings_over(begin, end)
+        )
+        parts.append(f"mappings over it: {mappings or 'none'}")
+    except (OSError, ValueError) as error:
+        parts.append(f"mappings unread ({error})")
+    try:
+        with open("/proc/self/status") as status:
+            enabled = next(
+                (line.split()[1] for line in status if line.startswith("THP_enabled:")),
+                "unreported",
+            )
+        parts.append(f"process THP_enabled {enabled}")
+    except OSError as error:
+        parts.append(f"process THP_enabled unread ({error})")
+    for knob in ("enabled", "defrag"):
+        try:
+            with open(f"/sys/kernel/mm/transparent_hugepage/{knob}") as setting:
+                parts.append(f"transparent_hugepage/{knob} {setting.read().strip()}")
+        except OSError as error:
+            parts.append(f"transparent_hugepage/{knob} unread ({error})")
+    return "; ".join(parts)
+
+
 def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     """Back the 2 MiB-aligned interior of a movable pinned ``buffer`` with
     transparent huge pages before it serves.
@@ -373,7 +431,9 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     Raises:
         OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
             free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
-            with the coverage reached.
+            with the coverage reached. Its message gives the coverage, each
+            call's result, the range and the mappings over it, and the
+            huge-page settings (``_collapse_failure_state``).
     """
     import time
 
@@ -396,11 +456,13 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
         return
     libc = ctypes.CDLL(None, use_errno=True)
     began = time.monotonic()
+    results: list[int] = []
     for attempt in range(1, _COLLAPSE_ATTEMPTS + 1):
         failed = libc.madvise(
             ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
         )
         error = ctypes.get_errno() if failed else 0
+        results.append(error)
         if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
             break
         time.sleep(_COLLAPSE_RETRY_SECONDS)
@@ -415,7 +477,11 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
             f"rest ({os.strerror(error)}), whose migrations will stall this rank"
         )
     elif error:
-        raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
+        raise OSError(
+            error,
+            f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}; {coverage}; "
+            f"{_collapse_failure_state(begin, end, results)}",
+        )
     else:
         logger.info(f"{purpose}: {coverage}")
 

@@ -22,6 +22,7 @@
 
 import ctypes
 import ctypes.util
+import errno
 import gc
 import json
 import logging
@@ -35,6 +36,7 @@ import psutil
 import pytest
 import torch
 
+from tokenspeed.runtime.cache import host_allocation
 from tokenspeed.runtime.cache.host_allocation import (
     _mapping_huge_page_bytes,
     allocate_host_buffer,
@@ -243,6 +245,65 @@ def test_collapse_backs_the_aligned_interior_with_huge_pages():
     size, huge = _mapping_huge_page_bytes(start)
     assert size >= 16 << 20 and huge >= interior > 0
     assert torch.all(buffer == 3).item()
+    del buffer
+    mapping.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or _thp_never()
+    or not _thp_is_2mib()
+    or not _kernel_has_madv_collapse(),
+    reason="requires Linux 6.1+ 2 MiB transparent huge pages",
+)
+def test_collapse_failure_names_the_calls_the_mapping_and_thp_state():
+    # A warm start died on "MADV_COLLAPSE of 4.54 GB pinned Host buffer failed:
+    # Invalid argument" with nothing else to explain it. MADV_COLLAPSE refuses a
+    # mapping advised MADV_NOHUGEPAGE with the same EINVAL; the error now names
+    # each call's result, the range, the mapping's flags ("nh") and coverage,
+    # and the huge-page settings.
+    mapping = mmap.mmap(-1, 16 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    mapping.madvise(mmap.MADV_NOHUGEPAGE)
+    buffer = torch.frombuffer(mapping, dtype=torch.uint8)
+    buffer.fill_(1)
+    with pytest.raises(OSError) as failure:
+        collapse_to_huge_pages(buffer, purpose="test buffer")
+    message = str(failure.value)
+    assert failure.value.errno == errno.EINVAL
+    assert "MADV_COLLAPSE of test buffer failed: Invalid argument" in message
+    assert "after 1 MADV_COLLAPSE calls" in message
+    assert "calls returned EINVAL; range 0x" in message
+    assert "VmFlags " in message and " nh" in message.split("mappings over it:")[1]
+    assert "process THP_enabled " in message
+    assert "transparent_hugepage/enabled " in message
+    del buffer
+    mapping.close()
+
+
+def test_collapse_failure_lists_every_call_after_retries(monkeypatch, tmp_path):
+    # Retries for EAGAIN, then a failure that is not retried: each result is
+    # named in order, whatever the kernel the test runs on.
+    osrelease = tmp_path / "osrelease"
+    osrelease.write_text("6.8.0-84-generic\n")
+    monkeypatch.setattr(launcher, "KERNEL_OSRELEASE", str(osrelease))
+    monkeypatch.setattr(host_allocation, "_COLLAPSE_RETRY_SECONDS", 0.0)
+    returns = [errno.EAGAIN, errno.EAGAIN, errno.EINVAL]
+
+    class _Libc:
+        def madvise(self, address, length, advice):
+            assert advice == host_allocation._MADV_COLLAPSE
+            ctypes.set_errno(returns.pop(0))
+            return -1
+
+    monkeypatch.setattr(host_allocation.ctypes, "CDLL", lambda *a, **k: _Libc())
+    mapping = mmap.mmap(-1, 16 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    buffer = torch.frombuffer(mapping, dtype=torch.uint8)
+    with pytest.raises(OSError) as failure:
+        collapse_to_huge_pages(buffer, purpose="test buffer")
+    assert failure.value.errno == errno.EINVAL
+    assert "after 3 MADV_COLLAPSE calls" in str(failure.value)
+    assert "calls returned EAGAIN, EAGAIN, EINVAL;" in str(failure.value)
+    assert not returns
     del buffer
     mapping.close()
 
