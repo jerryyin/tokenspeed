@@ -331,40 +331,47 @@ def pinned_pages_movable() -> bool:
     )
 
 
-def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
-    """``(size, AnonHugePages)`` in bytes of the mapping that holds ``address``."""
-    inside, size, huge = False, 0, 0
+def _read_smaps(begin: int, end: int | None) -> list[tuple[int, int, int, str]]:
+    """Read whole mappings overlapping [begin, end), or just the mapping
+    containing begin when end is None. Only parse fields for selected mappings.
+    """
+    found: list[list] = []
+    low = high = 0
     with open("/proc/self/smaps") as smaps:
         for line in smaps:
             field = line.split()
             if "-" in field[0] and not field[0].endswith(":"):
                 low, high = (int(bound, 16) for bound in field[0].split("-"))
-                if inside:
+                if end is None:
+                    if found:
+                        break
+                    if not low <= begin < high:
+                        continue
+                elif low >= end:
                     break
-                inside, size = low <= address < high, high - low
-            elif inside and field[0] == "AnonHugePages:":
-                huge = int(field[1]) << 10
-    return size, huge
+                elif high <= begin:
+                    continue
+                found.append([low, high, 0, ""])
+            elif found and field[0] == "AnonHugePages:":
+                found[-1][2] = int(field[1]) << 10
+            elif found and end is not None and field[0] == "VmFlags:":
+                found[-1][3] = " ".join(field[1:])
+    if end is None and not found:
+        # An unmapped address historically reports the last mapping's size.
+        return [(low, high, 0, "")]
+    return [(low, high, huge, flags) for low, high, huge, flags in found]
+
+
+def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
+    """``(size, AnonHugePages)`` in bytes of the mapping that holds ``address``."""
+    low, high, huge, _ = _read_smaps(address, None)[0]
+    return high - low, huge
 
 
 def _mappings_over(begin: int, end: int) -> list[tuple[int, int, int, str]]:
     """``(start, end, AnonHugePages bytes, VmFlags)`` of each mapping that meets
     ``[begin, end)``, in address order."""
-    found: list[list] = []
-    with open("/proc/self/smaps") as smaps:
-        for line in smaps:
-            field = line.split()
-            if "-" in field[0] and not field[0].endswith(":"):
-                low, high = (int(bound, 16) for bound in field[0].split("-"))
-                if low >= end:
-                    break
-                if high > begin:
-                    found.append([low, high, 0, ""])
-            elif found and field[0] == "AnonHugePages:":
-                found[-1][2] = int(field[1]) << 10
-            elif found and field[0] == "VmFlags:":
-                found[-1][3] = " ".join(field[1:])
-    return [(low, high, huge, flags) for low, high, huge, flags in found]
+    return _read_smaps(begin, end)
 
 
 def _collapse_failure_state(begin: int, end: int, results: list[int]) -> str:

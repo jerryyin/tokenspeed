@@ -24,6 +24,7 @@ import ctypes
 import ctypes.util
 import errno
 import gc
+import io
 import json
 import logging
 import mmap
@@ -257,11 +258,8 @@ def test_collapse_backs_the_aligned_interior_with_huge_pages():
     reason="requires Linux 6.1+ 2 MiB transparent huge pages",
 )
 def test_collapse_failure_names_the_calls_the_mapping_and_thp_state():
-    # A warm start died on "MADV_COLLAPSE of 4.54 GB pinned Host buffer failed:
-    # Invalid argument" with nothing else to explain it. MADV_COLLAPSE refuses a
-    # mapping advised MADV_NOHUGEPAGE with the same EINVAL; the error now names
-    # each call's result, the range, the mapping's flags ("nh") and coverage,
-    # and the huge-page settings.
+    # MADV_NOHUGEPAGE makes the kernel reject collapse with EINVAL and
+    # leaves "nh" in the mapping's flags.
     mapping = mmap.mmap(-1, 16 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     mapping.madvise(mmap.MADV_NOHUGEPAGE)
     buffer = torch.frombuffer(mapping, dtype=torch.uint8)
@@ -281,8 +279,7 @@ def test_collapse_failure_names_the_calls_the_mapping_and_thp_state():
 
 
 def test_collapse_failure_lists_every_call_after_retries(monkeypatch, tmp_path):
-    # Retries for EAGAIN, then a failure that is not retried: each result is
-    # named in order, whatever the kernel the test runs on.
+    # Force transient failures before a permanent one on any kernel.
     osrelease = tmp_path / "osrelease"
     osrelease.write_text("6.8.0-84-generic\n")
     monkeypatch.setattr(launcher, "KERNEL_OSRELEASE", str(osrelease))
@@ -306,6 +303,35 @@ def test_collapse_failure_lists_every_call_after_retries(monkeypatch, tmp_path):
     assert not returns
     del buffer
     mapping.close()
+
+
+def test_collapse_smaps_coverage_and_range_boundaries(monkeypatch):
+    smaps = (
+        "1000-2000 rw-p\nAnonHugePages: invalid kB\n"
+        "2000-4000 rw-p\nAnonHugePages: 2 kB\nVmFlags: rd   nh\n"
+        "5000-8000 rw-p\n"
+    )
+    monkeypatch.setattr(
+        host_allocation, "open", lambda path: io.StringIO(smaps), raising=False
+    )
+    assert _mapping_huge_page_bytes(0x2000) == (8192, 2048)
+    assert _mapping_huge_page_bytes(0x4000) == (12288, 0)
+    assert host_allocation._mappings_over(0x4000, 0x5000) == []
+    assert host_allocation._mappings_over(0x3000, 0x6000) == [
+        (0x2000, 0x4000, 2048, "rd nh"),
+        (0x5000, 0x8000, 0, ""),
+    ]
+    with pytest.raises(ValueError, match="invalid"):
+        _mapping_huge_page_bytes(0x1000)
+
+    smaps += "AnonHugePages: invalid kB\n"
+    assert _mapping_huge_page_bytes(0x3FFF) == (8192, 2048)
+    assert host_allocation._mappings_over(0x2000, 0x5000) == [
+        (0x2000, 0x4000, 2048, "rd nh")
+    ]
+    smaps = ""
+    assert _mapping_huge_page_bytes(0) == (0, 0)
+    assert host_allocation._mappings_over(0, 1) == []
 
 
 def test_collapse_warns_on_a_kernel_without_madv_collapse(
