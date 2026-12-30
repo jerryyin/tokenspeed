@@ -1014,7 +1014,6 @@ maximum has the full mask. Time only new cases with the benchmark harness.
 Filter with `/m(426|468)-` for padded replays and `/eager-m426-` for an
 unpadded decode peer beside a prompt. The eager 468 inputs are for correctness
 only. Force the existing switch in separate processes and alternate order.
-The experiment leaves the default region empty.
 
 ### gfx950 FP8 block-scale decode projection
 
@@ -2743,9 +2742,9 @@ windows of 4,096-8,192 rows after up to 238,080 and of 1,024-4,095 rows after
 8,192-238,080; and 8,192-row windows of both after up to 800,000 (the table
 is the reference: `python -m tokenspeed_kernel.regions
 tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer_route:PREFILL_INDEX_REGIONS`
-lists its rows); candidate consumers keep `main`'s path. A server's index calls carry their
-keys (`dsv41.index_route_defaults`, `indexer_route.server_scope`); the
-forcing switch `TOKENSPEED_DSV41_PREFILL_INDEX` (read at import) is `1` for
+lists its rows); candidate consumers keep `main`'s path. A server's index calls
+carry their keys (`dsv41.index_route_defaults`, `indexer_route.server_scope`);
+the forcing switch `TOKENSPEED_DSV41_PREFILL_INDEX` (read at import) is `1` for
 the port at every window, `0` for `main`'s path at every window. Where the
 port runs, its corners choose the two-level selection
 (`prefill_two_level`) or prefill32 on the one-level path
@@ -2760,9 +2759,9 @@ quantities a captured graph fixes (launched rows, the layer kind, table
 widths), never live lengths. Its forcing switch
 `TOKENSPEED_DSV41_DECODE_INDEX` (read at import) is `1` for the port at
 every call, `0` for `main`'s path. Where the port runs, its kind floors
-(`decode_two_level`) choose the two-level path or `main`'s. A shape the path cannot serve (other heads, cache rows,
-`topk` above 512, scratch beyond the one-level path's peak) keeps the
-one-level path.
+(`decode_two_level`) choose the two-level path or `main`'s. A shape the path
+cannot serve (other heads, cache rows, `topk` above 512, scratch beyond the
+one-level path's peak) keeps the one-level path.
 
 ### gfx950 DeepSeek V4.1 selected attention
 
