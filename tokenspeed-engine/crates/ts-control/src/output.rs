@@ -39,6 +39,7 @@ use crate::{
         AbortCode, FinishReason, InputLogprobs, PrefillExecutionTiming, RequestState,
         FORCED_STREAM_INTERVAL,
     },
+    request_events::{Event, Events},
     request_stats::{self, wall_seconds, PdMilestone, RequestTimings},
     request_timing::EventStamp,
 };
@@ -591,6 +592,7 @@ pub struct RequestMetrics {
 
 /// The admitted requests and their outputs.
 pub struct OutputProcessor {
+    pub(crate) events: Option<Events>,
     states: HashMap<String, RequestState>,
     /// Aborts for requests not registered yet, oldest first.
     pending_aborts: VecDeque<(String, Instant)>,
@@ -657,6 +659,7 @@ impl OutputProcessor {
         trace: Option<Arc<crate::trace::TracePublisher>>,
     ) -> Self {
         Self {
+            events: None,
             states: HashMap::new(),
             pending_aborts: VecDeque::new(),
             spec_num_tokens,
@@ -688,6 +691,83 @@ impl OutputProcessor {
             completion_tokens: 0,
             completion_token_samples: Vec::new(),
             spec_decode_accept_length_samples: Vec::new(),
+        }
+    }
+
+    pub(crate) fn observe_dispatch(&mut self, batch: Option<&ForwardBatchView>) -> u64 {
+        let Some(events) = &mut self.events else {
+            return 0;
+        };
+        events.index += 1;
+        let mut unresolved = Vec::new();
+        let rows = batch
+            .into_iter()
+            .flat_map(|b| &b.request_ids)
+            .enumerate()
+            .map(|(row, rid)| {
+                let Some(s) = self.states.get(rid) else {
+                    unresolved.push((row, rid.clone()));
+                    return None;
+                };
+                Some((
+                    s.admission,
+                    s.prompt_len + s.output_ids.len() as i64,
+                    s.computed_length,
+                    s.cached_tokens,
+                ))
+            })
+            .collect();
+        events.emit(Event::Dispatch {
+            unresolved,
+            idle: batch.is_none(),
+            rows,
+            input: batch.map(|b| b.input_lengths.clone()).unwrap_or_default(),
+            prefix: batch
+                .map(|b| b.extend_prefix_lens.clone())
+                .unwrap_or_default(),
+            replay: batch
+                .map(|b| b.extend_replay_lens.clone())
+                .unwrap_or_default(),
+            prompt: batch
+                .map(|b| b.prefill_lengths[..b.num_extends].to_vec())
+                .unwrap_or_default(),
+        });
+        events.index
+    }
+
+    pub(crate) fn observe_commit(&mut self, index: u64, batch: &ForwardBatchView) {
+        if let Some(events) = &mut self.events {
+            let rows = batch
+                .request_ids
+                .iter()
+                .map(|rid| {
+                    self.states
+                        .get(rid)
+                        .map(|s| (s.output_ids.len(), s.spec_verify_ct, s.cached_tokens))
+                })
+                .collect();
+            events.commit(index, rows);
+        }
+    }
+
+    pub(crate) fn observe_send(&mut self, outputs: &[StreamedOutput]) {
+        if let Some(events) = &mut self.events {
+            if !outputs.is_empty() {
+                let rows = outputs
+                    .iter()
+                    .map(|o| {
+                        let id = self.states.get(&o.rid).map(|s| s.admission);
+                        (
+                            id,
+                            id.is_none().then(|| o.rid.clone()),
+                            o.output_ids.len(),
+                            o.completion_tokens,
+                            o.finish_reason,
+                        )
+                    })
+                    .collect();
+                events.emit(Event::Send { rows });
+            }
         }
     }
 
@@ -905,6 +985,12 @@ impl OutputProcessor {
                 state.created_time,
                 &finished,
             ));
+        }
+        if let Some(events) = &mut self.events {
+            let terminal = outputs
+                .last()
+                .is_some_and(|o| o.rid == rid && o.finish_reason.is_some());
+            events.finish(rid, state, terminal);
         }
         self.log_finished(rid, state, finished_at);
     }
@@ -1156,6 +1242,15 @@ impl OutputProcessor {
         if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
             self.pending_aborts.remove(index);
             state.abort("AbortReq from client", false, None);
+        }
+        if let Some(events) = &mut self.events {
+            events.emit(Event::Admit {
+                rid: rid.to_owned(),
+                id: state.admission,
+                prompt: state.prompt_len,
+                limit: state.max_new_tokens,
+                pending_abort: state.to_abort,
+            });
         }
         if self.role == Role::Decode {
             // The prompt was computed on the prefill node.
@@ -1435,6 +1530,13 @@ impl OutputProcessor {
 
     /// Abort a request now, or when it registers if it has not yet.
     pub fn mark_abort(&mut self, rid: &str, notify_client: bool) {
+        if let Some(events) = &mut self.events {
+            events.emit(Event::Abort {
+                rid: rid.to_owned(),
+                id: self.states.get(rid).map(|s| s.admission),
+                notify: notify_client,
+            });
+        }
         tracing::debug!(
             rid,
             notify_client,
@@ -5190,6 +5292,96 @@ mod tests {
         assert!(c.outputs[0].output_ids.is_empty());
         assert_eq!(c.outputs[0].finish_reason, Some("length"));
         assert_eq!(c.released, ["r"]);
+    }
+
+    #[test]
+    fn request_events_follow_delayed_results_stops_and_reused_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        for enabled in [false, true] {
+            let mut p = processor(Some(3));
+            if enabled {
+                p.events = Some(Events::open(dir.path(), 2, 1, Some(3)).unwrap());
+            }
+            register(&mut p, "r", 5, 10, &[5]);
+            let prompt = batch(&[("r", 3, 2, 5)], 1);
+            let decode = batch(&[("r", 3, 0, 5)], 0);
+            let first = p.observe_dispatch(Some(&prompt));
+            let second = p.observe_dispatch(Some(&decode));
+            for (index, batch, result, expected) in [
+                (first, prompt, result(&[3], &[1]), vec![3]),
+                (second, decode, result(&[4, 5, 6], &[3]), vec![4, 5]),
+            ] {
+                if let Some(events) = &mut p.events {
+                    events.verify(
+                        index,
+                        crate::request_events::now(),
+                        crate::request_events::now(),
+                        &result,
+                    );
+                }
+                let committed = p.commit(&batch, None, &result).unwrap();
+                p.observe_commit(index, &batch);
+                p.observe_send(&committed.outputs);
+                assert_eq!(committed.outputs[0].output_ids, expected);
+            }
+            p.mark_abort("r", false);
+            register(&mut p, "r", 2, 4, &[]);
+            assert!(p.reap_unscheduled("r").outputs.is_empty());
+            p.observe_dispatch(None);
+            assert_eq!(p.num_running(), 0);
+            if !enabled {
+                assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            }
+        }
+        let path = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let data = std::fs::read_to_string(path).unwrap();
+        assert!(data.ends_with('\n'));
+        let records: Vec<serde_json::Value> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (i, row) in records.iter().enumerate() {
+            assert_eq!(row["seq"], i + 1);
+            assert_eq!(row["rank"], 2);
+            assert_eq!(row["dp"], 1);
+            assert_eq!(row["dropped"], 0);
+            assert_eq!(row["v"], 1);
+            assert!(row["wall_ns"].is_u64() && row["mono_ns"].is_u64());
+        }
+        let rows = |name: &str| {
+            records
+                .iter()
+                .filter(|row| row["event"] == name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("dispatch")[0]["prefix"], serde_json::json!([2]));
+        assert_eq!(rows("dispatch")[1]["rows"][0][0], 1);
+        assert_eq!(rows("dispatch")[2]["idle"], true);
+        assert_eq!(rows("verify")[0]["index"], 1);
+        assert_eq!(rows("verify")[1]["lengths"][0], 3);
+        assert_eq!(rows("commit")[0]["rows"][0], serde_json::json!([1, 0, 2]));
+        assert_eq!(rows("send").len(), 2);
+        assert_eq!(
+            rows("send")[1]["rows"][0],
+            serde_json::json!([null, "r", 2, 3, "stop"])
+        );
+        assert_eq!(rows("finish")[0]["from_verify"], true);
+        assert_eq!(rows("finish")[0]["verifies"], 1);
+        assert_eq!(rows("finish")[0]["streamed"], 3);
+        assert_eq!(rows("admit")[1]["id"], 2);
+        assert_eq!(rows("admit")[1]["pending_abort"], true);
+        assert_eq!(rows("finish")[1]["from_verify"], false);
+        assert_eq!(rows("finish")[1]["terminal"], false);
+        assert_eq!(rows("finish")[1]["reason"], "abort");
+        assert_eq!(records.last().unwrap()["event"], "close");
+        assert!(!data.contains("output_ids"));
     }
 
     #[test]

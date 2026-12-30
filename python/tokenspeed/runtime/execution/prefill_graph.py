@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import bisect
 import os
+import time
 import zlib
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -94,6 +95,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
+from tokenspeed.runtime.execution.forward_events import current_forward
 from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
 from tokenspeed.runtime.execution.history_embedding import HistoryEmbeddingModel
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
@@ -1594,6 +1596,9 @@ class PrefillGraph:
         encoder uses live embeddings. Both read positions from InputBuffers.
         """
         bucket, decoder_bucket = buckets
+        if (event := current_forward.get()) is not None:
+            event.prefill_ns = time.monotonic_ns()
+            event.prefill = buckets
         if bucket is not None:
             self._log_engaged_once(bucket, ctx, multimodal_context is not None)
         num_tokens = ctx.input_num_tokens

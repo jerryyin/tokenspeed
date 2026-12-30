@@ -145,6 +145,7 @@ from tokenspeed.runtime.execution.device import (
     maybe_control_plane_guard,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_events import ForwardEvent, ForwardEvents
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     InputLogprobPlan,
@@ -914,6 +915,7 @@ class _Dispatched:
 
     results: ModelExecutionResult
     forward_mode: ForwardMode
+    observation: ForwardEvent | None = None
 
 
 class HostDataPlane:
@@ -945,7 +947,9 @@ class HostDataPlane:
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
+        forward_events: ForwardEvents | None = None,
     ) -> None:
+        self._forward_events = forward_events
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
@@ -1029,6 +1033,8 @@ class HostDataPlane:
         try:
             self._device.settle()
         finally:
+            if self._forward_events is not None:
+                self._forward_events.close()
             self._device.shutdown_model()
 
     def admit(
@@ -1231,7 +1237,14 @@ class HostDataPlane:
                 request.replay_slot = slot
         # The engine's own startup requests let the kernels they reach
         # prepare their compile variants, as model-only warmup does.
-        with kernel_warmup(enabled=self._starting):
+        with kernel_warmup(enabled=self._starting), (
+            self._forward_events.launch(
+                self._starting, planned.admission_ids if planned else ()
+            )
+            if self._forward_events is not None
+            and (planned is not None or idle_forward)
+            else nullcontext()
+        ) as observation:
             results = self._device.execute(
                 plan,
                 planned,
@@ -1251,6 +1264,7 @@ class HostDataPlane:
             ForwardMode.from_num_extends(
                 planned.forward_op.num_extends(), len(planned.forward_op.request_ids)
             ),
+            observation,
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
@@ -1267,7 +1281,11 @@ class HostDataPlane:
         logprob buffers retain CPU storage while Rust copies them into owned
         vectors; no per-element Python list is built."""
         results = dispatched.results
+        if dispatched.observation is not None:
+            dispatched.observation.sync_begin_ns = time.monotonic_ns()
         results.sync()
+        if dispatched.observation is not None:
+            dispatched.observation.sync_end_ns = time.monotonic_ns()
         compiles = compile_stats() if self._report_compiles else None
         return completed_result(
             results,
@@ -1283,6 +1301,8 @@ class HostDataPlane:
         """A committed forward counts toward a profile's steps. The forward
         thread runs this, after the commit's ``complete``: the profiler
         starts and stops on the thread whose launches it traces."""
+        if dispatched.observation is not None:
+            self._forward_events.write(dispatched.observation)
         self._profiler.note_forward(dispatched.forward_mode)
 
     def poll_cache_events(self) -> list[tuple[str, int]]:
@@ -1373,15 +1393,20 @@ class HostDataPlane:
         """A frozen round's idle forward: every rank's tokens, requests and
         prefill rows, plus the ranks scoring prompts."""
         num_tokens, batch_sizes, num_extends, prompt_ranks = dp
-        self._device.run_idle_forward(
-            DpForwardMetadata.from_ranks(
-                global_num_tokens=num_tokens,
-                global_batch_size=batch_sizes,
-                global_num_extends=num_extends,
-                prompt_logprob_ranks=frozenset(prompt_ranks),
-                need_idle_forward=True,
+        with (
+            self._forward_events.launch(self._starting, ())
+            if self._forward_events is not None
+            else nullcontext()
+        ):
+            self._device.run_idle_forward(
+                DpForwardMetadata.from_ranks(
+                    global_num_tokens=num_tokens,
+                    global_batch_size=batch_sizes,
+                    global_num_extends=num_extends,
+                    prompt_logprob_ranks=frozenset(prompt_ranks),
+                    need_idle_forward=True,
+                )
             )
-        )
 
     def check_weight_update(self, payload: bytes) -> tuple[bool, str]:
         """Check a weight load's local prerequisites (a msgpack control
@@ -2300,6 +2325,7 @@ class HostBootstrap:
                     host_spans=host_spans,
                 ),
                 regions,
+                forward_events=ForwardEvents.configured(global_rank),
                 report_compiles=self.config.engine_metrics,
                 max_encoder_tokens=(
                     server_args.chunked_prefill_size

@@ -46,6 +46,7 @@ pub mod peer;
 pub mod prefill_work;
 pub mod relay;
 pub mod request;
+mod request_events;
 pub mod request_stats;
 mod request_timing;
 pub mod sampling;

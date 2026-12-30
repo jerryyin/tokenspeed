@@ -94,6 +94,7 @@ use crate::{
     prefill_work::{Estimator, Features, Projection},
     relay::{self, ForwardWaitAction, RelayError, RoundInputs},
     request::RequestGrammar,
+    request_events::{self, Event, Events},
     request_stats::PdTimings,
     shared_l2::{Pool, PoolClient, PoolError},
 };
@@ -999,6 +1000,7 @@ struct PrefillTiming {
 }
 
 struct InFlight<P> {
+    observation_index: u64,
     batch: ForwardBatchView,
     input_logprobs: Option<InputLogprobPlan>,
     pending: P,
@@ -1180,7 +1182,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         scheduler: Arc<Mutex<Scheduler>>,
         data_plane: D,
         frontend: F,
-        outputs: OutputProcessor,
+        mut outputs: OutputProcessor,
         config: LoopConfig,
         ranks: Ranks,
         subsystems: Subsystems,
@@ -1202,6 +1204,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|(limit, timeout)| {
                 crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
             });
+        outputs.events = Events::configured(
+            ranks.mesh.rank(),
+            config.batch_log.dp_rank,
+            outputs.spec_num_tokens(),
+        );
         let replay_retirements = data_plane
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
@@ -1310,6 +1317,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         phases: Vec<Vec<EngineRequest>>,
         stop: &AtomicBool,
     ) -> Result<bool, LoopError> {
+        if let Some(events) = &mut self.outputs.events {
+            events.phase("startup");
+        }
         for requests in phases {
             let mut submitted = if self.owns_frontend() {
                 requests
@@ -1359,6 +1369,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
             self.startup_cache_clear = false;
+        }
+        if let Some(events) = &mut self.outputs.events {
+            events.phase("serve");
         }
         Ok(false)
     }
@@ -1626,6 +1639,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let mut forwarded = false;
             if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear)? {
                 if dp.idle_forward && memory_resident {
+                    self.outputs.observe_dispatch(None);
                     if !copies_clear {
                         self.data_plane.idle_forward(&dp)?;
                     } else {
@@ -1992,6 +2006,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
         {
             let _span = profile::span("Frontend::send");
+            self.outputs.observe_send(&outputs);
             self.frontend.send(outputs, load);
             self.reported_load = Some(load);
             self.last_load_report = Some(Instant::now());
@@ -2182,6 +2197,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 None
             };
+            let observation_index = if has_forward || idle_forward {
+                self.outputs.observe_dispatch(forward.as_ref())
+            } else {
+                0
+            };
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -2201,6 +2221,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
                 self.in_flight.push_back(InFlight {
+                    observation_index,
                     batch,
                     input_logprobs,
                     pending,
@@ -4066,8 +4087,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let eplb_error = |error: String| LoopError::Control(format!("expert rebalance: {error}"));
         match op {
             InternalOp::Snapshot => {
+                let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
                 let (mut physical, old_map, mut logical, mut by_kind) =
                     self.data_plane.snapshot_expert_load()?;
+                if let (Some(events), Some(begin_ns)) = (&mut self.outputs.events, begin_ns) {
+                    events.emit(Event::Load {
+                        begin_ns,
+                        physical: physical.clone(),
+                        map: old_map.clone(),
+                        logical: logical.clone(),
+                        by_kind: by_kind.clone(),
+                    });
+                }
                 let all_to_all = self
                     .eplb
                     .as_ref()
@@ -4082,7 +4113,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             .flatten()
                             .copied()
                             .collect();
+                        let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
                         let summed = self.ranks.mesh.all_reduce(ep, &flat, Reduce::Sum)?;
+                        if let (Some(events), Some(begin_ns)) = (&mut self.outputs.events, begin_ns)
+                        {
+                            events.emit(Event::ReduceLoad { begin_ns });
+                        }
                         let mut offset = 0;
                         for row in physical
                             .iter_mut()
@@ -4138,6 +4174,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         LoopError::Control("EP rank 0 derived no placement".to_owned())
                     })?,
                 };
+                if let Some(events) = &mut self.outputs.events {
+                    events.emit(Event::Plan {
+                        map: placement.clone(),
+                    });
+                }
                 self.eplb_controller()?
                     .on_commit(placement)
                     .map_err(eplb_error)?;
@@ -4147,8 +4188,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .eplb_controller()?
                     .chunk_payload(&layer_ids)
                     .map_err(eplb_error)?;
+                let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
                 self.data_plane
                     .apply_expert_placement(&layer_ids, &rows, &moves)?;
+                if let (Some(events), Some(begin_ns)) = (&mut self.outputs.events, begin_ns) {
+                    events.emit(Event::Apply {
+                        begin_ns,
+                        layers: layer_ids.clone(),
+                        map: rows,
+                    });
+                }
                 self.eplb_controller()?
                     .on_chunk_applied(&layer_ids)
                     .map_err(eplb_error)?;
@@ -4975,6 +5024,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             prefill_ready,
             hold_clock_us,
         ];
+        let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
         {
@@ -4991,6 +5041,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         *stop = rows.iter().any(|row| row[3] != 0);
         let any_work = rows.iter().any(|row| row[0] > 0);
+        if let (Some(events), Some(begin_ns)) = (&mut self.outputs.events, begin_ns) {
+            if any_work {
+                events.at(
+                    events.index + 1,
+                    Event::Agreement {
+                        begin_ns,
+                        returned_ns: request_events::now(),
+                        tokens: rows.iter().map(|r| r[0]).collect(),
+                        sizes: rows.iter().map(|r| r[1]).collect(),
+                        extends: rows.iter().map(|r| r[2]).collect(),
+                    },
+                );
+            }
+        }
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
@@ -5351,11 +5415,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
             let InFlight {
+                observation_index,
                 batch,
                 input_logprobs,
                 pending,
                 prefill,
             } = self.in_flight.pop_front().expect("non-empty");
+            let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
             let data_plane = &mut self.data_plane;
             let result = {
                 let _window = self
@@ -5367,6 +5433,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            let completion = begin_ns.map(|start| (start, request_events::now()));
             if let Some(estimator) = &mut self.prefill_estimator {
                 let completed_at = Instant::now();
                 if let Some(timing) = prefill.filter(|timing| timing.uncontended) {
@@ -5405,6 +5472,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let serving_compiles = result.serving_compiles;
             let mut result = self.adopt_last_stage(result)?;
+            if let (Some(observer), Some((begin_ns, returned_ns))) =
+                (&mut self.outputs.events, completion)
+            {
+                observer.verify(observation_index, begin_ns, returned_ns, &result);
+            }
             let Committed {
                 events: committed_events,
                 outputs: committed_outputs,
@@ -5413,6 +5485,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } = self
                 .outputs
                 .commit(&batch, input_logprobs.as_ref(), &result)?;
+            self.outputs.observe_commit(observation_index, &batch);
             self.record_commit(stats, serving_compiles);
             if batch.num_extends == 0 {
                 self.batch_logger.record_decode(&result.output_lengths);

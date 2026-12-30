@@ -84,6 +84,10 @@ from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
 )
 from tokenspeed.runtime.execution.device import DeviceHandle  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.forward_events import (  # noqa: E402
+    ForwardEvents,
+    current_forward,
+)
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.execution.types import (  # noqa: E402
     InputLogprobPlan,
@@ -1280,7 +1284,11 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    defer_recurrent_state=False,
+    epd_publisher=None,
+    forward_events=None,
 ) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
@@ -1300,6 +1308,7 @@ def _data_plane(
         max_encoder_tokens=None,
         attn_tp_cpu_group=None,
         epd_publisher=epd_publisher,
+        forward_events=forward_events,
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
@@ -1485,6 +1494,75 @@ def _plan_with_one_request(rid: str):
     spec.max_new_tokens = 8
     scheduler.submit_requests([spec])
     return scheduler.next_execution_plan()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_forward_events_follow_the_launched_result(
+    executor, tmp_path, monkeypatch, enabled
+):
+    if enabled:
+        monkeypatch.setenv("TOKENSPEED_REQUEST_EVENTS_DIR", str(tmp_path))
+    else:
+        monkeypatch.delenv("TOKENSPEED_REQUEST_EVENTS_DIR", raising=False)
+    events = ForwardEvents.configured(2)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        forward_events=events,
+    )
+    plane.admit([("r1", 42, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    pending = plane.execute(
+        _plan_with_one_request("r1"),
+        ([3, 0], [1, 0], [1, 0], [], False),
+        None,
+        None,
+        (None, 0),
+        None,
+    )
+    plane.idle_forward(([0, 6], [0, 1], [0, 0], []))
+    assert current_forward.get() is None
+    completed = plane.complete(pending)
+    plane.note_committed(pending)
+    assert completed[:2] == ([100], [1])
+    assert pending.results.copy_event.waits == 1
+    assert len(executor.forwards) == len(executor.idle_forwards) == 1
+    if not enabled:
+        assert list(tmp_path.iterdir()) == []
+        return
+    events.close()
+    (path,) = tmp_path.iterdir()
+    idle, landed, end = [
+        msgspec.json.decode(line) for line in path.read_bytes().splitlines()
+    ]
+    assert [row["seq"] for row in (idle, landed, end)] == [1, 2, 3]
+    assert idle["forward"]["index"] == 2
+    assert idle["forward"]["sync_begin_ns"] is None
+    assert landed["rank"] == 2
+    forward = landed["forward"]
+    assert (forward["index"], forward["rows"], forward["first_id"]) == (1, 1, 42)
+    assert (
+        forward["mono_ns"]
+        <= forward["submitted_ns"]
+        <= forward["sync_begin_ns"]
+        <= forward["sync_end_ns"]
+    )
+    assert end["event"] == "close" and end["dropped"] == 0 and end["dispatched"] == 2
+    assert "output_tokens" not in forward
+
+
+def test_forward_events_expose_an_unfinished_launch_and_do_not_overwrite(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TOKENSPEED_REQUEST_EVENTS_DIR", str(tmp_path))
+    events = ForwardEvents.configured(0)
+    with pytest.raises(RuntimeError, match="failed"):
+        with events.launch(True, (12,)):
+            raise RuntimeError("failed")
+    assert current_forward.get() is None
+    events.close()
+    assert ForwardEvents.configured(0) is None
+    (path,) = tmp_path.iterdir()
+    end = msgspec.json.decode(path.read_bytes())
+    assert (end["event"], end["seq"], end["dispatched"]) == ("close", 1, 1)
 
 
 def test_a_data_parallel_forward_carries_every_ranks_batch(executor):

@@ -122,3 +122,62 @@ calculate proxy TPOT by dividing that duration by the containing output's
 `completion_tokens - kv_output_tokens`. Missing measurements remain
 unavailable. These are backend proxies; client receipt, GPU execution time,
 and the existing native first-local-output TTFT/TPOT use different boundaries.
+
+## Optional local request events
+
+Set `TOKENSPEED_REQUEST_EVENTS_DIR` to a fresh, private, writable directory
+before starting the host. An absent or empty variable disables collection.
+Use matching Python and compiled engine revisions. The directory contains
+request IDs, counts and rank metadata. It contains no prompts, sampled token
+IDs, text, sampling parameters or scores. This local diagnostic is independent
+of OTLP sampling.
+
+Each host rank writes `control-RANK-PID.jsonl` and
+`forward-RANK-PID.jsonl`. Read version `v=1` as newline-terminated JSON with
+integer nanosecond clocks. Use `wall_ns` for wall-time anchors and `mono_ns`
+for intervals on one Linux host. Within a file `seq` starts at one and counts
+attempts. Check both files for a final `close`, zero `dropped`, consecutive
+sequence numbers and complete lines. The control thread submits to a bounded
+queue without waiting. The forward thread buffers its own records. File
+creation failures, write errors, abrupt exit or an unfinished launch can leave
+partial evidence. Reject incomplete joins, including a missing rank, mismatched
+dispatch counts or a missing result. No event is required for progress.
+
+- Scope `admit.id` to this launch and rank. It maps an admission to its wire
+  `rid`. A later admission can reuse the string. An abort before registration
+  has no ID. A rejected request can finish with ID zero.
+- `index` counts model forwards from one, including idle participants and
+  startup requests, excluding cache-only work. For attention DP, require the
+  same `agreement` vectors on every rank at that index. Validate each local
+  dispatch against its rank's token, batch and extend counts. The host
+  collective is bracketed by `begin_ns` and `returned_ns`.
+- Each `dispatch.rows` entry gives admission ID, prompt plus committed output
+  length, processor computed length and cumulative cache hits before the
+  commit. Missing states have a null row and a zero-based row and wire ID in
+  `unresolved`. `input` gives row widths. The leading `len(prompt)` rows are
+  prompt chunks with `prefix`, `replay` and full prompt lengths. `commit.rows`
+  gives cumulative output, verify and cache counts for surviving requests.
+- `verify` and `commit` follow the original in-flight index. Raw result
+  `lengths` can include unused samples on partial prompts, padding, or results
+  for retired requests. Check `flags` and the verify count. A `finish` with
+  `from_verify` uses that same index. It records committed and prepared
+  stream counts even for a silent cancellation. Other lifecycle, expert
+  and send events carry the most recent dispatch index as a time marker.
+- Each `send.rows` entry gives live ID or released wire ID, new output
+  count, cumulative output count and optional finish reason. Match released
+  rows in stream order to the corresponding finish and admission. This
+  measures the handoff to the frontend, before transport. Startup uses a
+  detached frontend. Receipt and external cancellation need client records.
+- `load` contains the existing local expert window before rank reduction,
+  including the slot map and optional step-kind split. `reduce_load` brackets
+  the host sum. `plan` records selected placement and `apply` the layer rows
+  issued to the data plane. A declined update can return empty counts and
+  unchanged rows. Use the rebalance logs to identify skipped moves.
+- Join the nested `forward.index` to the control index, checking rank, PID,
+  phase, row count and first admission. Its clocks mark host launch,
+  graph selection (decode variant and batch size or prefill buckets),
+  submission and the existing copy wait. Null graph fields mean no such
+  replay was observed. Idle ranks have no copy wait. Active records are
+  written when the committed note reaches the forward thread, possibly after
+  another launch. Compare the trailer's `dispatched` to the complete index
+  set. These clocks cannot distinguish device computation from spin.

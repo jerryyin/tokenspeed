@@ -24,6 +24,7 @@ import bisect
 import dataclasses
 import gc
 import os
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -51,6 +52,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
+from tokenspeed.runtime.execution.forward_events import current_forward
 from tokenspeed.runtime.execution.graph_ptr_guard import (
     graph_debug_enabled,
     snapshot_graph_metadata,
@@ -1857,6 +1859,9 @@ class ForwardStepRunner:
 
             graph_key = self._cuda_graph_key(padded_bs, verify_layout=verify_layout)
             captured = self.graphs[graph_key]
+            if (event := current_forward.get()) is not None:
+                event.decode_ns = time.monotonic_ns()
+                event.decode = graph_key
             graph = captured.graph
             report_key = (*graph_key, self._decode_query_tokens)
             if (
