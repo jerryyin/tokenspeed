@@ -28,7 +28,9 @@ registration and generator checks in sync.
 from __future__ import annotations
 
 import importlib.util
+import json
 import statistics
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -193,8 +195,6 @@ def test_dep8_main_selected_attention_takes_the_served_tolerance() -> None:
 def test_dep8_maker_writes_under_out_with_or_without_validation(tmp_path) -> None:
     """--out DIR writes the same files under DIR; --no-validation (only with
     --out) drops every case's validation and keeps everything else."""
-    import json
-
     maker = _maker()
     assert maker.main(["--out", str(tmp_path / "with")]) == 0
     for relative, text in maker.outputs().items():
@@ -229,7 +229,6 @@ def test_dep8_maker_writes_another_hours_shapes(tmp_path) -> None:
     suites loading; a key it does not know, a wrong kind or a missing name is
     a usage error; and the tree's own suites are left as they are."""
     import hashlib
-    import json
 
     contexts = {
         "5": [1000, 2000, 3000, 4000, 5000],
@@ -823,23 +822,21 @@ def test_dep8_d1r_suite_pairs_the_mxfp8_wo_a_at_prompt_rows(
         _check_generator_parameters(case)
 
 
+def _chain_config(tmp_path, *, extra_ratios):
+    # Decode also checks that ratios beyond the target layers are ignored.
+    ratios = [0] * 2 + [2] * 18 + [1] * 20
+    text_config = {
+        "num_hidden_layers": 40,
+        "compress_ratios": ratios + [0] * extra_ratios,
+    }
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"text_config": text_config}))
+    return config, ratios
+
+
 @pytest.mark.parametrize("coverage_only", [False, True])
 def test_dep8_decode_chain_suite(tmp_path, coverage_only):
-    import json
-    from collections import defaultdict
-
-    config = tmp_path / "config.json"
-    ratios = [0] * 2 + [2] * 18 + [1] * 20
-    config.write_text(
-        json.dumps(
-            {
-                "text_config": {
-                    "num_hidden_layers": 40,
-                    "compress_ratios": ratios + [0] * 3,
-                }
-            }
-        )
-    )
+    config, ratios = _chain_config(tmp_path, extra_ratios=3)
     args = ["--decode-chain", str(config), "--out", str(tmp_path)]
     maker = _maker()
     if coverage_only:
@@ -896,17 +893,8 @@ def test_dep8_decode_chain_suite(tmp_path, coverage_only):
 
 
 def test_prompt_store_suite(tmp_path):
-    import json
-    from collections import defaultdict
-
     maker = _maker()
-    config = tmp_path / "config.json"
-    ratios = [0] * 2 + [2] * 18 + [1] * 20
-    config.write_text(
-        json.dumps(
-            {"text_config": {"num_hidden_layers": 40, "compress_ratios": ratios}}
-        )
-    )
+    config, ratios = _chain_config(tmp_path, extra_ratios=0)
     args = ["--prompt-chain", str(config), "--out", str(tmp_path)]
     assert maker.main(args) == 0
     assert maker.main([*args, "--check"]) == 0
@@ -937,7 +925,6 @@ def test_prompt_store_suite(tmp_path):
 
 
 def test_prompt_store_checkpoint():
-    import json
     import os
 
     import torch
@@ -1030,16 +1017,7 @@ def test_experiment_requires_validation(mode):
 
 
 def test_dep8_wo_b_suite(tmp_path):
-    import json
-    from collections import defaultdict
-
-    config = tmp_path / "config.json"
-    ratios = [0] * 2 + [2] * 18 + [1] * 20
-    config.write_text(
-        json.dumps(
-            {"text_config": {"num_hidden_layers": 40, "compress_ratios": ratios}}
-        )
-    )
+    config, ratios = _chain_config(tmp_path, extra_ratios=0)
     args = ["--decode-chain", str(config), "--wo-b", "--out", str(tmp_path)]
     maker = _maker()
     assert maker.main(args) == 0
