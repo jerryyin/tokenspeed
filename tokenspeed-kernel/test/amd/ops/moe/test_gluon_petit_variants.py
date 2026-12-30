@@ -27,8 +27,10 @@ where a test names one (no device needed).
 import pytest
 from tokenspeed_kernel.thirdparty.gluon_petit import petit_kernel as pk
 
-# Every decode mode forced off (the launch module's kDecodeModesForced): the
-# old kernels. A test that forces one mode keeps the others off.
+# Every decode mode with an off path forced off (the launch module's
+# kDecodeModesForced): fused stage two, the split and the logical width off;
+# the dispatch is the pipelined copy. A test that forces one mode keeps the
+# others off.
 _DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0, "logical_inter": 0}
 
 

@@ -1237,8 +1237,9 @@ def _petit_launch_module():
     return sys.modules[forwarding.MegaMoESolutionAdapter.__module__]
 
 
-# Every decode mode forced off (the launch module's kDecodeModesForced): the
-# old kernels.
+# Every decode mode with an off path forced off (the launch module's
+# kDecodeModesForced): fused stage two, the split and the logical width off;
+# the dispatch is the pipelined copy.
 _DECODE_MODES_OFF = {"fused_stage2": 0, "split_hot_experts": 0, "logical_inter": 0}
 
 
