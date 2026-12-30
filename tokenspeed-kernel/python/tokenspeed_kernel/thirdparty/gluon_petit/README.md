@@ -47,19 +47,6 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
-## Kernel switches
-
-The launch module (`lib/moe/rocm/mega_moe.py`) reads its `TOKENSPEED_PETIT_*`
-switches once at import, each documented by its reader there. Every switch is
-bit-exact against the path it replaces. For the configurations
-`DecodeModesDefault` names (DeepSeek V4.1 Flash's experts at EP8) the decode
-modes are on by default for calls of up to 1,024 rows a rank: the fused stage
-two, the hot-expert split, the pipelined dispatch and the logical intermediate
-width. A set variable decides alone and `0` restores the old path. Startup's
-warm-up (`MegaMoeConfig.compile_variants`) compiles the kernels the switches
-select; `MegaMoeConfig.variant_key` names each switch that splits a count
-class.
-
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
@@ -100,9 +87,7 @@ writes across peers, stage two interleaves row blocks across column tiles.
 For column tile `t`, expert-local block `b` swaps with `b ^ t` if that block
 exists. Otherwise it stays in place. The swap is its own inverse, so each
 tile runs once, including the final partial block. Each result goes to its
-original destination and the reduction order stays the same. The eight-wave
-fused stage two (`TOKENSPEED_PETIT_FUSED_STAGE2`) takes two adjacent column
-tiles a ticket and swaps by the pair's index `p` instead (`b ^ p`).
+original destination and the reduction order stays the same.
 
 By default, the combine sums each token's routes on its source rank.
 `MegaMoeConfig.run_routes` copies them instead. After the combine handshake,
@@ -121,16 +106,10 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 Triton's compile hooks serialize each launch specialization as JSON. Each
 kernel takes the solution ID and a digest of the vendored device helpers as
 named compile-time arguments. Both projection stages take the external input
-flag and the intermediate columns they compute
-(`TOKENSPEED_PETIT_LOGICAL_INTER`, 0 for all of them). Only Stage 1 takes the
-tile flags, the hot-expert split flag (`TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS`)
-and the pipelined dispatch flag (`TOKENSPEED_PETIT_PIPELINED_DISPATCH`), and
-only Combine takes the route reduction flag. The launcher and Gluon compiler
-use the same builders to construct the device helpers from these values.
-Changing the Stage 1 tile leaves Stage 2 and Combine specializations unchanged
-for the same solution. The fused launch `MegaMoEStage12`
-(`TOKENSPEED_PETIT_FUSED_STAGE2`) takes Stage 1's arguments and builds Stage
-1's device helpers with stage two fused in.
+flag. Only Stage 1 takes the tile flags, and only Combine takes the route
+reduction flag. The launcher and Gluon compiler use the same builders to
+construct the device helpers from these values. Changing the Stage 1 tile
+leaves Stage 2 and Combine specializations unchanged for the same solution.
 
 ## Tensor execution
 

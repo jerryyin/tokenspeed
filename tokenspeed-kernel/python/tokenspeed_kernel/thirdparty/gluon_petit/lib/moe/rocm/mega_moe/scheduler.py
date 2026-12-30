@@ -49,12 +49,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         self.kNumExpertsPerRank = Config.kNumExperts // Config.kNumRanks
         self.kNumExpertsPerLane = (self.kNumExpertsPerRank + 63) // 64
         assert self.kNumExpertsPerLane <= 2
-        # Stage-1 tiles a block: MegaMoEComputeInterConfig's computed columns
-        # (TOKENSPEED_PETIT_LOGICAL_INTER), else every column.
-        self.kLinear1Tiles = (
-            getattr(Config, "kComputeInterDim", Config.kInterDim)
-            // Config.kStage1GroupN
-        )
+        self.kLinear1Tiles = Config.kInterDim // Config.kStage1GroupN
         self.kLinear2Tiles = Config.kComputeHiddenSize // Config.kGroupN
         self.kStage1M = Config.kGroupM
         # Each expert's receive count and first pool block are two words, so
@@ -272,57 +267,3 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         )
         return self.GetWork(state, wtid, total_blocks * self.kLinear1Tiles + stage2_id)
-
-    @device_method
-    def GetStage2WideWork(self, state, wtid, stage2_id):
-        """Map a stage-two ticket of the eight-wave fused launch to one 32-row
-        block and two adjacent W2 column tiles (``tile`` the first, even).
-
-        Tickets run block-major as GetStage2Work's, one per tile pair, with
-        its interleave of row blocks by the pair's index; returns false after
-        the last block's last pair.
-        """
-        wtid = l.arange(
-            0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
-        ).to(l.uint32)
-        kTilePairs: l.constexpr = self.kLinear2Tiles // 2
-        target_block = stage2_id // kTilePairs
-        pair = stage2_id % kTilePairs
-        for i in l.static_range(self.kNumExpertsPerLane):
-            lane_tokens, lane_base = state.expert_metadata_[i]
-            lane_blocks = (
-                lane_tokens + self.kSortedTokenBlock - 1
-            ) // self.kSortedTokenBlock
-            matches = (
-                amdgcn_ballot(
-                    (i * 64 + wtid < self.kNumExpertsPerRank)
-                    & (lane_base <= target_block)
-                    & (target_block < lane_base + lane_blocks)
-                )
-                & self.kExpertLaneMask
-            )
-            matches = first(matches)
-            if matches != 0:
-                expert = amdgcn_ctz64(matches)
-                tokens = first(group_gather(lane_tokens, expert, 64))
-                block_base = first(group_gather(lane_base, expert, 64))
-                block_in_expert = target_block - block_base
-                # Interleave return writes across source ranks as GetWork
-                # does, by tile pair: XOR pairs blocks within the expert and
-                # leaves unmatched tail blocks in place.
-                partner = block_in_expert ^ pair
-                swap = partner * self.kSortedTokenBlock < tokens
-                block_in_expert = l.where(swap, partner, block_in_expert)
-                target_block = block_base + block_in_expert
-                return True, Work(
-                    l.full((), 1, l.uint32),
-                    i * 64 + expert,
-                    target_block,
-                    target_block * self.kSortedTokenBlock,
-                    l.minimum(
-                        self.kSortedTokenBlock,
-                        tokens - block_in_expert * self.kSortedTokenBlock,
-                    ),
-                    pair * 2,
-                )
-        return False, self.EmptyWork()

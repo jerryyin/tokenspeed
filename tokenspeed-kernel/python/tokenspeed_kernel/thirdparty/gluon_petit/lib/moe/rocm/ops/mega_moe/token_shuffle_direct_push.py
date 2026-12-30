@@ -5,7 +5,6 @@ from typing import NamedTuple
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
-    _resource_content,
     lds_load,
     lds_load_masked,
     lds_store_masked,
@@ -33,42 +32,7 @@ from lib.tal.tensor_ops import (
     wave_inclusive_sum,
 )
 from tokenspeed_kernel._triton import gl as l
-from tokenspeed_kernel._triton import gluon as g
 from tokenspeed_kernel._triton import tl
-
-
-@g.jit
-def _store_words_in_range(
-    resource, voffset, values, width: l.constexpr, aux: l.constexpr, mask
-):
-    """store_words without a branch: a lane outside ``mask`` stores at offset
-    0xFFFFFFFF, past the resource's range, which the buffer store drops. No
-    exec-masked block, so the compiler's wait counts stay exact across it."""
-    offset = l.where(mask, (l.full((), 0, l.uint32) + voffset).to(l.uint32), 0xFFFFFFFF)
-    if width == 4:
-        _native_call(
-            "llvm.amdgcn.raw.buffer.store.v4i32",
-            "void",
-            ("v4i32", "v4i32", "i32", "i32", "#i32"),
-            (values, _resource_content(resource), offset, 0, aux),
-            False,
-        )
-    elif width == 2:
-        _native_call(
-            "llvm.amdgcn.raw.buffer.store.v2i32",
-            "void",
-            ("v2i32", "v4i32", "i32", "i32", "#i32"),
-            (values, _resource_content(resource), offset, 0, aux),
-            False,
-        )
-    else:
-        _native_call(
-            "llvm.amdgcn.raw.buffer.store.i32",
-            "void",
-            ("i32", "v4i32", "i32", "i32", "#i32"),
-            (values, _resource_content(resource), offset, 0, aux),
-            False,
-        )
 
 
 class Shm(NamedTuple):
@@ -89,21 +53,8 @@ class DirectPushState(NamedTuple):
 
 
 class DirectPushTokenShuffle(DeviceTemplate):
-    def __init__(self, Config, kExternalInputs, kSplitHotExperts, kPipelinedDispatch):
-        # kSplitHotExperts (opt-in): every producer count splits an expert's
-        # list of 64 rows or more over its destination's producers.
-        # kPipelinedDispatch (opt-in): CopyPayloadRows copies one row a wave in
-        # every case and loads each row whole, one row ahead (its route two
-        # ahead), before storing the previous one (PushRowsPipelined); the
-        # owner block's route count, plan and route lists load ahead too
-        # (CountRoutesPipelined, IndexRoutesPipelined, the plan's counts).
-        self._key = (
-            (Config.cache_key, kExternalInputs)
-            + (("split_hot_experts",) if kSplitHotExperts else ())
-            + (("pipelined_dispatch",) if kPipelinedDispatch else ())
-        )
-        self.kSplitHotExperts = kSplitHotExperts
-        self.kPipelinedDispatch = kPipelinedDispatch
+    def __init__(self, Config, kExternalInputs):
+        self._key = (Config.cache_key, kExternalInputs)
         self.Workspace, self.Common = MegaMoEWorkspace(Config), TokenShuffleCommon(
             Config
         )
@@ -123,9 +74,6 @@ class DirectPushTokenShuffle(DeviceTemplate):
             8,
             Config.kProducerBlocks,
         )
-        self.kRowPasses = (self.kRowVecs + 63) // 64
-        # kPipelinedDispatch: routes a thread loads ahead in the owner's loops.
-        self.kRouteLoadsAhead = 4
         self.kPeerCoherent = self.kDeviceStore = BufferResource.kSC1Bit
         self.kSystemStore = BufferResource.kSC0Bit | BufferResource.kSC1Bit
         self.kShmWords = self.kNumExperts * 2 + 4
@@ -455,23 +403,20 @@ class DirectPushTokenShuffle(DeviceTemplate):
     def PopulateSendCounters(self, state, tid, parity, expected):
         self.Common.ClearExpertCounts(state.shm_.expert_count, tid)
         route_count = state.num_tokens_ * self.kTopK
-        if self.kPipelinedDispatch:
-            self.CountRoutesPipelined(state, tid, route_count)
-        else:
-            for route_base in range(0, route_count, self.kThreads):
-                route = route_base + tid
-                expert = self.LoadInputExpert(state, route)
-                _native_call(
-                    "when:memory.atomic.add.i32",
-                    "i32",
-                    ("p3", "i32", "i1"),
-                    (
-                        state.shm_.expert_count + expert,
-                        1,
-                        (route < route_count) & (expert < self.kNumExperts),
-                    ),
-                    False,
-                )
+        for route_base in range(0, route_count, self.kThreads):
+            route = route_base + tid
+            expert = self.LoadInputExpert(state, route)
+            _native_call(
+                "when:memory.atomic.add.i32",
+                "i32",
+                ("p3", "i32", "i1"),
+                (
+                    state.shm_.expert_count + expert,
+                    1,
+                    (route < route_count) & (expert < self.kNumExperts),
+                ),
+                False,
+            )
         l.barrier()
         for i in l.static_range(
             (self.kNumExperts + self.kThreads - 1) // self.kThreads
@@ -559,41 +504,23 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 plan_expert = i * 64 + plan_lane
                 plan_valid = plan_expert < self.kExpertsPerRank
                 total = l.full(plan_lane.shape, 0, l.uint32, plan_lane.type.layout)
-                if self.kPipelinedDispatch:
-                    # Every source's count in flight at once (one wait, not
-                    # one a source), kept in registers for the prefix below.
-                    source_counts = ()
-                    for source in l.static_range(self.kNumRanks):
-                        source_counts += (
-                            load_words(
-                                recv_counters,
-                                self.Workspace.RecvCounterOffset(source, plan_expert),
-                                parity * 4,
-                                1,
-                                self.kPeerCoherent,
-                                plan_valid,
-                            ),
-                        )
-                    for source in l.static_range(self.kNumRanks):
-                        total += source_counts[source]
-                else:
-                    for source in range(self.kNumRanks):
-                        count = load_words(
-                            recv_counters,
-                            self.Workspace.RecvCounterOffset(source, plan_expert),
-                            parity * 4,
-                            1,
-                            self.kPeerCoherent,
-                            plan_valid,
-                        )
-                        lds_store_masked(
-                            state.shm_.source_count
-                            + source * self.kExpertsPerRank
-                            + plan_expert,
-                            count,
-                            plan_valid,
-                        )
-                        total += count
+                for source in range(self.kNumRanks):
+                    count = load_words(
+                        recv_counters,
+                        self.Workspace.RecvCounterOffset(source, plan_expert),
+                        parity * 4,
+                        1,
+                        self.kPeerCoherent,
+                        plan_valid,
+                    )
+                    lds_store_masked(
+                        state.shm_.source_count
+                        + source * self.kExpertsPerRank
+                        + plan_expert,
+                        count,
+                        plan_valid,
+                    )
+                    total += count
                 padded = l.where(plan_valid, (total + 31) // 32 * 32, 0)
                 inclusive = wave_inclusive_sum(padded)
                 pool_base = pool_rows + inclusive - padded
@@ -609,39 +536,24 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 source_prefix = l.full(
                     plan_lane.shape, 0, l.uint32, plan_lane.type.layout
                 )
-                if self.kPipelinedDispatch:
-                    for source in l.static_range(self.kNumRanks):
-                        store_words(
-                            state.workspace_.control_,
-                            self.Workspace.DirectPushPlanBaseOffset(
-                                source, state.workspace_.rank_id_, plan_expert
-                            ),
-                            parity * 4,
-                            pool_base + source_prefix,
-                            1,
-                            self.kSystemStore,
-                            plan_valid,
-                        )
-                        source_prefix += l.where(plan_valid, source_counts[source], 0)
-                else:
-                    for source in range(self.kNumRanks):
-                        store_words(
-                            state.workspace_.control_,
-                            self.Workspace.DirectPushPlanBaseOffset(
-                                source, state.workspace_.rank_id_, plan_expert
-                            ),
-                            parity * 4,
-                            pool_base + source_prefix,
-                            1,
-                            self.kSystemStore,
-                            plan_valid,
-                        )
-                        source_prefix += lds_load_masked(
-                            state.shm_.source_count
-                            + source * self.kExpertsPerRank
-                            + plan_expert,
-                            plan_valid,
-                        )
+                for source in range(self.kNumRanks):
+                    store_words(
+                        state.workspace_.control_,
+                        self.Workspace.DirectPushPlanBaseOffset(
+                            source, state.workspace_.rank_id_, plan_expert
+                        ),
+                        parity * 4,
+                        pool_base + source_prefix,
+                        1,
+                        self.kSystemStore,
+                        plan_valid,
+                    )
+                    source_prefix += lds_load_masked(
+                        state.shm_.source_count
+                        + source * self.kExpertsPerRank
+                        + plan_expert,
+                        plan_valid,
+                    )
                 pool_rows += group_gather(inclusive, 63, 64)
             pool_rows = first(pool_rows)
             arrival_masks = self.Workspace.L1PayloadArrivalMasks(
@@ -672,33 +584,30 @@ class DirectPushTokenShuffle(DeviceTemplate):
             group_tid = (wid - 1) * 64 + wtid
             group_threads = (self.kThreads // 64 - 1) * 64
             route_count = state.num_tokens_ * self.kTopK
-            if self.kPipelinedDispatch:
-                self.IndexRoutesPipelined(state, group_tid, group_threads, route_count)
-            else:
-                for route_base in range(0, route_count, group_threads):
-                    route = route_base + group_tid
-                    expert = self.LoadInputExpert(state, route)
-                    valid = (route < route_count) & (expert < self.kNumExperts)
-                    ordinal = _native_call(
-                        "when:memory.atomic.add.i32",
-                        "i32",
-                        ("p3", "i32", "i1"),
-                        (state.shm_.expert_count + expert, 1, valid),
-                        False,
-                    )
-                    store_words(
-                        state.workspace_.local_,
-                        self.Workspace.RouteIndexOffset(
-                            expert // self.kExpertsPerRank,
-                            expert % self.kExpertsPerRank,
-                            ordinal,
-                        ),
-                        0,
-                        route,
-                        1,
-                        self.kDeviceStore,
-                        valid,
-                    )
+            for route_base in range(0, route_count, group_threads):
+                route = route_base + group_tid
+                expert = self.LoadInputExpert(state, route)
+                valid = (route < route_count) & (expert < self.kNumExperts)
+                ordinal = _native_call(
+                    "when:memory.atomic.add.i32",
+                    "i32",
+                    ("p3", "i32", "i1"),
+                    (state.shm_.expert_count + expert, 1, valid),
+                    False,
+                )
+                store_words(
+                    state.workspace_.local_,
+                    self.Workspace.RouteIndexOffset(
+                        expert // self.kExpertsPerRank,
+                        expert % self.kExpertsPerRank,
+                        ordinal,
+                    ),
+                    0,
+                    route,
+                    1,
+                    self.kDeviceStore,
+                    valid,
+                )
         complete_scoped_vmem()
         l.barrier()
         store_words(
@@ -744,13 +653,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             expected.to(l.int32),
         )
         l.barrier()
-        # An expert's list of 64 rows or more goes from all of its
-        # destination's producers, an even slice each: with 56 producers, and
-        # with kSplitHotExperts at every producer count (with 192 producers at
-        # EP8 a hot expert's rows otherwise go from one block).
-        if (
-            kDispatchBlocks == 56 or self.kSplitHotExperts
-        ) and kDispatchBlocks >= self.kNumRanks:
+        if kDispatchBlocks == 56 and kDispatchBlocks >= self.kNumRanks:
             kProducersPerDestination: l.constexpr = kDispatchBlocks // self.kNumRanks
             destination_producer = producer_slot // self.kNumRanks
             if wave_id() == 0:
@@ -862,17 +765,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         wtid,
     ):
         rows = ordinal_end - ordinal_begin
-        if self.kPipelinedDispatch:
-            self.PushRowsPipelined(
-                state,
-                destination,
-                local_expert,
-                pool_base,
-                ordinal_begin,
-                ordinal_end,
-                wtid,
-            )
-        elif rows >= self.kThreads // 64 * 2:
+        if rows >= self.kThreads // 64 * 2:
             for ordinal in range(
                 ordinal_begin + wave_id(), ordinal_end, self.kThreads // 64
             ):
@@ -929,232 +822,6 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 tid == 0,
             )
         l.barrier()
-
-    @device_method
-    def CountRoutesPipelined(self, state, tid, route_count):
-        """PopulateSendCounters' route count (kPipelinedDispatch): each
-        thread's kRouteLoadsAhead routes' experts are loaded at once, then
-        counted, instead of one load and its wait a route. The counts are
-        the same."""
-        for route_base in range(0, route_count, self.kThreads * self.kRouteLoadsAhead):
-            experts = ()
-            for u in l.static_range(self.kRouteLoadsAhead):
-                experts += (
-                    self.LoadInputExpert(state, route_base + u * self.kThreads + tid),
-                )
-            for u in l.static_range(self.kRouteLoadsAhead):
-                route = route_base + u * self.kThreads + tid
-                _native_call(
-                    "when:memory.atomic.add.i32",
-                    "i32",
-                    ("p3", "i32", "i1"),
-                    (
-                        state.shm_.expert_count + experts[u],
-                        1,
-                        (route < route_count) & (experts[u] < self.kNumExperts),
-                    ),
-                    False,
-                )
-
-    @device_method
-    def IndexRoutesPipelined(self, state, group_tid, group_threads, route_count):
-        """BuildDestinationPlan's route ordinals (kPipelinedDispatch): each
-        thread's kRouteLoadsAhead routes' experts are loaded at once, then
-        each claims its ordinal in its expert's list and stores its route
-        there. Which ordinal a route gets may differ (it already depends on
-        the waves' timing); every route is listed once, as before."""
-        for route_base in range(0, route_count, group_threads * self.kRouteLoadsAhead):
-            experts = ()
-            for u in l.static_range(self.kRouteLoadsAhead):
-                experts += (
-                    self.LoadInputExpert(
-                        state, route_base + u * group_threads + group_tid
-                    ),
-                )
-            for u in l.static_range(self.kRouteLoadsAhead):
-                route = route_base + u * group_threads + group_tid
-                expert = experts[u]
-                valid = (route < route_count) & (expert < self.kNumExperts)
-                ordinal = _native_call(
-                    "when:memory.atomic.add.i32",
-                    "i32",
-                    ("p3", "i32", "i1"),
-                    (state.shm_.expert_count + expert, 1, valid),
-                    False,
-                )
-                store_words(
-                    state.workspace_.local_,
-                    self.Workspace.RouteIndexOffset(
-                        expert // self.kExpertsPerRank,
-                        expert % self.kExpertsPerRank,
-                        ordinal,
-                    ),
-                    0,
-                    route,
-                    1,
-                    self.kDeviceStore,
-                    valid,
-                )
-
-    @device_method
-    def LoadRouteIndex(self, state, destination, local_expert, ordinal, valid):
-        """The route of ``destination``'s ``local_expert`` at ``ordinal`` (the
-        owner's plan), in every lane of the wave; 0 where not ``valid``."""
-        return load_words(
-            state.workspace_.local_,
-            self.Workspace.RouteIndexOffset(destination, local_expert, ordinal),
-            0,
-            1,
-            self.kPeerCoherent,
-            valid,
-        )
-
-    @device_method
-    def LoadPayloadRow(self, state, route, vec_lane, valid):
-        """``route``'s token row as CopyPayloadRow reads it, whole: lane
-        ``vec_lane`` holds pieces ``vec_lane + 64 p`` (kRowPasses of them),
-        lane 0 also the route weight. Nothing is read where not ``valid``."""
-        source_token = route // self.kTopK
-        source_row = (
-            self.Workspace.InputTokensOffset() + source_token * self.kInputTokenBytes
-        )
-        pieces = ()
-        for p in l.static_range(self.kRowPasses):
-            vec = p * 64 + vec_lane
-            piece_valid = valid & (vec < self.kRowVecs)
-            if self.kExternalInputs:
-                value = load_words(
-                    state.input_tokens_,
-                    source_token * self.kInputTokenBytes + vec * 16,
-                    0,
-                    4,
-                    BufferResource.kNone,
-                    piece_valid,
-                )
-            else:
-                value = load_words(
-                    state.workspace_.local_,
-                    source_row + vec * 16,
-                    0,
-                    4,
-                    BufferResource.kNone,
-                    piece_valid,
-                )
-            pieces += (value,)
-        header_valid = valid & (vec_lane == 0)
-        if self.kExternalInputs:
-            weight = load_words(
-                state.input_topk_weights_,
-                route * 4,
-                0,
-                1,
-                BufferResource.kNone,
-                header_valid,
-            )
-        else:
-            weight = load_words(
-                state.workspace_.local_,
-                self.Workspace.InputTokenTopKExpertWeightOffset() + route * 4,
-                0,
-                1,
-                BufferResource.kNone,
-                header_valid,
-            )
-        return pieces, weight
-
-    @device_method
-    def StorePayloadRow(self, state, destination, pool_index, route, row, vec_lane):
-        """Store a LoadPayloadRow row, its weight and metadata at
-        ``destination``'s pool row ``pool_index`` (wave-uniform): the bytes
-        and scopes of CopyPayloadRow's stores, issued without branches."""
-        pieces, weight = row
-        destination_row = self.Workspace.L1TokenRows(
-            state.workspace_, destination, pool_index, 1
-        )
-        for p in l.static_range(self.kRowPasses):
-            vec = p * 64 + vec_lane
-            _store_words_in_range(
-                destination_row,
-                vec * 16,
-                pieces[p],
-                4,
-                self.kSystemStore,
-                vec < self.kRowVecs,
-            )
-        header_owner = vec_lane == 0
-        _store_words_in_range(
-            self.Workspace.L1TokenWeights(state.workspace_, destination),
-            pool_index * 4,
-            weight,
-            1,
-            self.kSystemStore,
-            header_owner,
-        )
-        _store_words_in_range(
-            self.Workspace.TokenMetadata(state.workspace_, destination),
-            pool_index * 8,
-            (route, state.workspace_.rank_id_ + route * 0),
-            2,
-            self.kSystemStore,
-            header_owner,
-        )
-
-    @device_method
-    def PushRowsPipelined(
-        self,
-        state,
-        destination,
-        local_expert,
-        pool_base,
-        ordinal_begin,
-        ordinal_end,
-        wtid,
-    ):
-        """CopyPayloadRows' copies (kPipelinedDispatch), one row a wave: wave w
-        copies ordinals ordinal_begin + w, + kThreads / 64, ... Each row is
-        loaded whole one row ahead and its route two rows ahead, before the
-        previous row's stores issue, so the wait that retires a row's stores
-        to the peer (vmcnt counts loads and stores in order) comes after the
-        next row's loads are in flight, once a row instead of before every
-        16-byte piece: vLLM's fused EP dispatch holds the next token's row
-        in registers while it stores the current one. The same bytes go to
-        the same rows; the caller's completion wait and arrival bits follow.
-        """
-        kWaves: l.constexpr = self.kThreads // 64
-        lanes = wtid < 64
-        first_ordinal = ordinal_begin + wave_id()
-        route = self.LoadRouteIndex(
-            state,
-            destination,
-            local_expert,
-            first_ordinal,
-            lanes & (first_ordinal < ordinal_end),
-        )
-        next_route = self.LoadRouteIndex(
-            state,
-            destination,
-            local_expert,
-            first_ordinal + kWaves,
-            lanes & (first_ordinal + kWaves < ordinal_end),
-        )
-        row = self.LoadPayloadRow(
-            state, route, wtid, lanes & (first_ordinal < ordinal_end)
-        )
-        for ordinal in range(first_ordinal, ordinal_end, kWaves):
-            later_route = self.LoadRouteIndex(
-                state,
-                destination,
-                local_expert,
-                ordinal + 2 * kWaves,
-                lanes & (ordinal + 2 * kWaves < ordinal_end),
-            )
-            next_row = self.LoadPayloadRow(
-                state, next_route, wtid, lanes & (ordinal + kWaves < ordinal_end)
-            )
-            self.StorePayloadRow(
-                state, destination, pool_base + ordinal, route, row, wtid
-            )
-            route, next_route, row = next_route, later_route, next_row
 
     @device_method
     def LoadInputExpert(self, state, route):

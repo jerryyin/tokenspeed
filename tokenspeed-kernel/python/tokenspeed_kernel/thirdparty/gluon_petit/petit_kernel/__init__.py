@@ -294,10 +294,6 @@ class MegaMoeConfig:
     has_bias: bool = True
     # Rows one rank may send per call; sizes the symmetric heap.
     max_tokens_per_rank: int = field(kw_only=True)
-    # The model's intermediate width when the weights are zero-padded to
-    # inter_dim (0: inter_dim). Calls TOKENSPEED_PETIT_LOGICAL_INTER covers
-    # compute only it, rounded up to 256 columns.
-    logical_inter_dim: int = field(default=0, kw_only=True)
     _solution_id: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -385,8 +381,6 @@ class MegaMoeConfig:
         )
         if not supported:
             raise ValueError("unsupported registered MegaMoE configuration")
-        if not 0 <= self.logical_inter_dim <= self.inter_dim:
-            raise ValueError("MegaMoE logical_inter_dim must be in [0, inter_dim]")
         object.__setattr__(
             self,
             "_solution_id",
@@ -439,24 +433,9 @@ class MegaMoeConfig:
         geometry = _select_mega_moe_producer_geometry(
             self.num_experts, self.activation_function, num_tokens
         )
-        solution_id = self._solution_id_for_tokens(num_tokens)
-        tile = ops.mega_moe_stage1_tile(solution_id, num_tokens)
-        # TOKENSPEED_PETIT_FUSED_STAGE2 runs stage two in the stage-1 launch:
-        # its own stage-1 kernel.
-        if ops.mega_moe_stage2_tile(solution_id, num_tokens) == "fused":
-            tile += "/f12"
-        # TOKENSPEED_PETIT_SPLIT_HOT_EXPERTS: its own stage-1 kernel.
-        if ops.mega_moe_split_hot_experts(solution_id, num_tokens):
-            tile += "/sh"
-        # TOKENSPEED_PETIT_PIPELINED_DISPATCH: its own stage-1 kernel.
-        if ops.mega_moe_pipelined_dispatch(solution_id, num_tokens):
-            tile += "/pd"
-        # TOKENSPEED_PETIT_LOGICAL_INTER: stage-1 and stage-2 kernels of their
-        # own, computing only the logical intermediate columns.
-        if ops.mega_moe_compute_inter_dim(
-            solution_id, num_tokens, self.logical_inter_dim
-        ):
-            tile += "/li"
+        tile = ops.mega_moe_stage1_tile(
+            self._solution_id_for_tokens(num_tokens), num_tokens
+        )
         rows = num_tokens if reduce_routes else num_tokens * self.topk
         return (
             geometry.name,
@@ -707,5 +686,4 @@ class MegaMoeConfig:
             input_topk_ids,
             input_topk_weights,
             compile_only=compile_only,
-            logical_inter_dim=self.logical_inter_dim,
         )
