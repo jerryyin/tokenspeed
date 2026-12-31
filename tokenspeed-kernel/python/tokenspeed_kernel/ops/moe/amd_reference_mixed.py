@@ -31,12 +31,15 @@
 
 The target uses the control's 48 local slots, already covered by AITER's
 v41_flash_ep8 profile. The heap lives until exit. No memory saver or graphs.
+Use compatible wheels or the pinned Python-only AITER overlay alongside
+its MoRI, FlyDSL and amd-kernels packages with AITER_AOT_IMPORT=1.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -88,29 +91,153 @@ def expert_views(slots):
     )
 
 
+_SOURCE_MANIFEST = "a46886ef919f82da0aca5e7c6e28d3fed47d68e0be861540d931c3a9f73b552b"
+_AITER_VERSION = "0.1.31.post1"
+
+
+def _verify_source(root):
+    """Accept only the pinned CPython 3.12 overlay, including its native peers."""
+    import hashlib
+
+    if (
+        os.environ.get("AITER_AOT_IMPORT") != "1"
+        or os.environ.get("AITER_TRITON_ONLY") == "1"
+    ):
+        raise RuntimeError(
+            "Mixed EXPERIMENT requires AITER_AOT_IMPORT=1 without Triton-only mode"
+        )
+    manifest = root / "experiment.sha256"
+    data = manifest.read_bytes() if manifest.is_file() else b""
+    if hashlib.sha256(data).hexdigest() != _SOURCE_MANIFEST:
+        raise RuntimeError(
+            "Mixed EXPERIMENT requires the verified AITER source manifest"
+        )
+    expected = {}
+    for line in data.decode().splitlines():
+        if not line.startswith("#"):
+            digest, path = line.split("  ./")
+            expected[root / path] = digest
+
+    # Checking only listed files would allow an extra native module to
+    # shadow its Python counterpart. Only amd-kernels links to the image.
+    links = {root / "amd_kernels", root / "amd_kernels-20261215.1+4e5d7fd.dist-info"}
+    for directory, dirs, files in root.walk(follow_symlinks=True):
+        for name in dirs:
+            path = directory / name
+            if path.is_symlink() and path not in links:
+                raise RuntimeError(f"Unexpected mixed EXPERIMENT link: {path}")
+        for name in files:
+            path = directory / name
+            if path == manifest or (
+                path.is_relative_to(root / "amd_kernels")
+                and directory.name == "__pycache__"
+                and name.endswith(".cpython-314.pyc")
+            ):
+                continue
+            if path.is_symlink() or path not in expected:
+                raise RuntimeError(f"Unexpected mixed EXPERIMENT file: {path}")
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != expected.pop(path):
+                raise RuntimeError(f"Changed mixed EXPERIMENT file: {path}")
+    if expected:
+        raise RuntimeError(f"Missing mixed EXPERIMENT file: {next(iter(expected))}")
+
+
+def _check_origins(roots, source):
+    import sys
+    from importlib.machinery import PathFinder
+
+    packages = {name: (root / name).resolve() for name, root in roots.items()}
+    if source:
+        packages["hipify"] = packages["aiter"] / "jit/utils/hipify"
+    for name, package in packages.items():
+        spec = PathFinder.find_spec(name)
+        if (
+            not spec
+            or not spec.origin
+            or Path(spec.origin).resolve() != package / "__init__.py"
+        ):
+            raise RuntimeError(f"Mixed EXPERIMENT found shadowed {name}")
+
+    # Decode may have imported the router first. A fresh lookup alone cannot
+    # catch a module or JIT helper already cached from another overlay.
+    files = {"libmori_pybinds": packages["mori"] / "libmori_pybinds.so"}
+    if source:
+        files["six"] = roots["aiter"] / "six.py"
+        utils = packages["aiter"] / "jit/utils"
+        files.update({p.stem: p for p in utils.glob("*.py") if p.stem != "__init__"})
+    for name, module in sys.modules.copy().items():
+        top = name.partition(".")[0]
+        if top not in packages and name not in files:
+            continue
+        origin = getattr(module, "__file__", None)
+        if name in files:
+            valid = origin and Path(origin).resolve() == files[name]
+        elif name == top or (source and top in ("aiter", "hipify")):
+            path = packages[top].joinpath(*name.split(".")[1:])
+            search = getattr(module, "__path__", None)
+            if search is None:
+                valid = (
+                    name != top
+                    and origin
+                    and Path(origin).resolve() == path.with_suffix(".py")
+                )
+            else:
+                init = path / "__init__.py"
+                valid = [Path(p).resolve() for p in search] == [path] and (
+                    Path(origin).resolve() == init if origin else not init.exists()
+                )
+        else:
+            valid = not origin or Path(origin).resolve().is_relative_to(packages[top])
+        if not valid:
+            raise RuntimeError(f"Mixed EXPERIMENT found shadowed {name}")
+
+
 def check_packages():
-    """Reject a foreign image ABI before importing either native package."""
+    """Check wheel ABIs and import origins before loading the mixed runtime."""
     from importlib.metadata import PackageNotFoundError, distribution
 
     from packaging.tags import sys_tags
 
     tags = {str(tag) for tag in sys_tags()}
-    for name, version in (
-        ("amd-mori", "1.2.4"),
-        ("amd-aiter", "0.1.31.post1"),
-        ("flydsl", "0.5.5"),
-        ("amd-kernels", "20261215.1+4e5d7fd"),
+    roots = {}
+    for name, module, version in (
+        ("amd-mori", "mori", "1.2.4"),
+        ("amd-aiter", "aiter", _AITER_VERSION),
+        ("flydsl", "flydsl", "0.5.5"),
+        ("amd-kernels", "amd_kernels", "20261215.1+4e5d7fd"),
     ):
         requirement = f"Mixed EXPERIMENT requires compatible {name}=={version}"
         try:
             dist = distribution(name)
         except PackageNotFoundError as error:
+            if name == "amd-aiter":
+                continue
             raise RuntimeError(requirement) from error
         wheel = dist.read_text("WHEEL") or ""
         if dist.version != version or not any(
-            line.removeprefix("Tag: ") in tags for line in wheel.splitlines()
+            line.startswith("Tag: ") and line[5:] in tags for line in wheel.splitlines()
         ):
             raise RuntimeError(requirement)
+        roots[module] = Path(dist.locate_file("")).resolve()
+
+    source = "aiter" not in roots
+    if source:
+        root = roots["mori"]
+        if set(roots.values()) != {root}:
+            raise RuntimeError("Mixed EXPERIMENT requires a single source overlay")
+        roots["aiter"] = root
+        _verify_source(root)
+    _check_origins(roots, source)
+    if source:
+        from aiter import AITER_AOT_IMPORT, AITER_TRITON_ONLY
+        from aiter._version import __version__
+
+        if not AITER_AOT_IMPORT or AITER_TRITON_ONLY:
+            raise RuntimeError("Mixed EXPERIMENT found incompatible AITER import mode")
+        if __version__ != _AITER_VERSION:
+            raise RuntimeError(f"Mixed EXPERIMENT requires AITER {_AITER_VERSION}")
 
 
 def prepare_runtime(group, weights, layers):
