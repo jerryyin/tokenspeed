@@ -911,13 +911,61 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mix
         layer.ffn.experts._moe_backend_state = SimpleNamespace(
             decode_slots=ref.pack_slots(layer.ffn.experts)
         )
-        bound = ref.DecodeLayer.prepare(layer, None, ep)
+        bound = _check_reference_output_first_use(monkeypatch, layer, ep)
     assert bound.ep is ep and bound.router == ((experts, 5120), (experts,), k)
     assert bound.down[0].shape == (5120, 2304)
     assert bound.gate_up[0].shape == (4608, 5120)
     assert layer.attn.decode_q[0].shape == (32768, 1280)
     assert layer.attn.decode_qkv[0].shape == (1792, 5120)
     assert layer.attn.decode_wo_b[0].shape == (5120, 8192)
+
+
+def _check_reference_output_first_use(monkeypatch, layer, ep):
+    """Run the real first-call input builders and dispatch without launching kernels."""
+    from amd_kernels import warm_up
+    from amd_kernels.gemm.mxfp8_common import gemm
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096 import host as grouped
+    from amd_kernels.gemm.mxfp8_n5120_k8192 import host as down
+
+    # A fresh worker, compiling in process. Only device work is unavailable.
+    monkeypatch.setattr(warm_up, "_warmed", set())
+    monkeypatch.setattr(warm_up, "_workers", 1)
+    monkeypatch.setattr(warm_up, "_hook_compiler", lambda: None)
+    monkeypatch.setattr(grouped, "_WORKSPACES", {})
+    monkeypatch.setattr(grouped, "_launch", lambda *args: None)
+    monkeypatch.setattr(gemm, "_warmed_weights", {})
+    monkeypatch.setattr(gemm, "_warmup_weight", lambda *args: None)
+    monkeypatch.setattr(
+        down, "_run_rows", lambda table, x, w, s: x.new_empty((len(x), len(w)))
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    ref = v41.reference_decode
+    attn = layer.attn
+    # The grouped host checks that input and output have distinct addresses.
+    attn.decode_wo_a = ref.grouped_weight(
+        torch.empty(8192, 4096, dtype=torch.float8_e4m3fn, device="cpu"),
+        torch.empty(256, 128, dtype=torch.uint8, device="cpu"),
+    )
+    bound = ref.DecodeLayer.prepare(layer, None, ep)
+    ready = warm_up.warmed()
+    for rows in (960, 769, 1024, 768, 6):
+        x = torch.empty(rows, 8, 4096, dtype=torch.float8_e4m3fn, device="cpu")
+        scales = torch.empty(rows, 1024, dtype=torch.uint8, device="cpu")
+        result = ref.project_output(x, scales, attn.decode_wo_a, attn.decode_wo_b)
+        if rows >= 769:
+            assert result.shape == (rows, 5120) and result.dtype == torch.bfloat16
+        else:
+            codes, exponents = result
+            assert codes.shape == (rows, 8192) and codes.dtype == torch.float8_e4m3fn
+            assert exponents.shape == (rows, 256) and exponents.dtype == torch.uint8
+        assert warm_up.warmed() == ready
+    for entry in (grouped.grouped_gemm, grouped.grouped_gemm_mxfp8, down.mxfp8_linear):
+        assert (entry.entry.name, ()) in ready
+    return bound
 
 
 @pytest.mark.parametrize(

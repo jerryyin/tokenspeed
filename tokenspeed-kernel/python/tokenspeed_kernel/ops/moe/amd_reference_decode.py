@@ -136,6 +136,20 @@ def grouped_weight(weight, scales):
     return preshuffle_mxfp8_decode_weight(weight), scales.view(8, 32, 128)
 
 
+def warmup_output(grouped, down):
+    """Prepare both wo_a outputs and the BF16-input wo_b before graph capture."""
+    from amd_kernels import gemm
+
+    # The BF16 wrapper forwards out=None positionally. Its cold input builder
+    # accepts only the four tensors supplied by the grouped warm-up.
+    weight, scales = grouped
+    groups = scales.shape[0]
+    gemm.warmup_mxfp8_grouped_gemm(
+        weight.device, groups, weight.shape[0] // groups, weight.shape[1]
+    )
+    gemm.warmup_mxfp8_gemm_weight(*down, CAPACITY, torch.bfloat16)
+
+
 def project_output(x, scales, grouped, down):
     """Run grouped wo_a and return wo_b's input, or a completed large-row output."""
     from amd_kernels import gemm
@@ -430,6 +444,8 @@ class DecodeLayer:
         attn.decode_q = dense_weight(attn.wq_b)
         if attn.wo_b.weight.shape == (5120, 8192):
             attn.decode_wo_b = dense_weight(attn.wo_b)
+            if attn.decode_wo_a is not None:
+                warmup_output(attn.decode_wo_a, attn.decode_wo_b)
         return cls(
             ep,
             weights,

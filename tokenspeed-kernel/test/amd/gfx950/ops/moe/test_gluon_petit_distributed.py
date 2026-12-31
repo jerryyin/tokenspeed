@@ -506,6 +506,79 @@ _reference_decode_only = pytest.mark.skipif(
 
 
 @_reference_decode_only
+@torch.no_grad()
+def test_distributed_reference_decode_large_projection():
+    """EXPERIMENT: the first graph probe runs wo_a in BF16, then wo_b."""
+    from amd_kernels import warm_up
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096 import reference as grouped_ref
+    from amd_kernels.gemm.mxfp8_n5120_k8192 import reference as down_ref
+    from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
+
+    rank, device = _rank_device()
+    gen = torch.Generator(device=device).manual_seed(769 + rank)
+    rows = 160 * (5 + 1)
+
+    # Small integer codes and power-of-two scales keep the grouped FP32
+    # sum exact, so its rounding cannot move wo_b across a quantization tie.
+    def codes(*shape):
+        return torch.randint(
+            -4, 5, shape, device=device, generator=gen, dtype=torch.float32
+        ).to(torch.float8_e4m3fn)
+
+    def scales(*shape):
+        return torch.randint(
+            121, 125, shape, device=device, generator=gen, dtype=torch.uint8
+        )
+
+    x, xs = codes(rows, 8, 4096), scales(rows, 1024)
+    w, ws = codes(8192, 4096), scales(8, 32, 128)
+    b, bs = down_ref.quantize_mxfp8(
+        torch.randn(5120, 8192, device=device, generator=gen) * 0.02
+    )
+    grouped = ref.grouped_weight(w, ws)
+    down = ref.dense_weight(
+        SimpleNamespace(
+            weight=b,
+            weight_scale_inv=bs,
+            quant_method=SimpleNamespace(decode_weight=None),
+        )
+    )
+    # Run first in a fresh torchrun, before the six-row boundary case.
+    name = "gemm/mxfp8_grouped_g8_n1024_k4096"
+    entries = {(name, ()), (name + "/mxfp8", ()), ("gemm/mxfp8_n5120_k8192", ())}
+    assert entries.isdisjoint(warm_up.warmed())
+    ref.warmup_output(grouped, down)
+    assert entries <= warm_up.warmed()
+
+    def run():
+        return ref.project_output(x, xs, grouped, down)
+
+    def check(actual, eager):
+        assert isinstance(actual, torch.Tensor) and actual.dtype == torch.bfloat16
+        assert actual.shape == (rows, 5120) and torch.isfinite(actual).all()
+        assert torch.equal(actual, eager)
+        projected = grouped_ref.grouped_gemm_reference(x.flatten(1), xs, w, ws)
+        expected = down_ref.mxfp8_linear_reference(projected, b, bs)
+        metrics = down_ref.compare(actual, expected)
+        assert metrics["cos"] >= down_ref.COS_MIN, metrics
+        assert metrics["rel_l2"] <= down_ref.REL_L2_MAX, metrics
+
+    first = run()
+    _check_all_ranks(device, lambda: check(first, run()))
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    _check_all_ranks(device, lambda: check(captured, first))
+    x.copy_(codes(*x.shape))
+    xs.copy_(scales(*xs.shape))
+    graph.replay()
+    _check_all_ranks(device, lambda: check(captured, run()))
+
+
+@_reference_decode_only
 @pytest.mark.parametrize(
     "profile_name,buckets",
     [
