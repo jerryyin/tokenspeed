@@ -696,6 +696,22 @@ def _listed_slots(slots, lengths):
 @torch.no_grad()
 def test_distributed_reference_decode_rectangular(rows, combined, early):
     """EXPERIMENT: compare both decoder primitives to the same selected keys."""
+    _check_decode_attention(rows, combined, early, sparse_only=False)
+
+
+@_reference_decode_only
+@pytest.mark.parametrize("rows", [528, 768])
+@pytest.mark.parametrize("early", [False, True], ids=["pending", "published"])
+@torch.no_grad()
+def test_distributed_reference_decode_sparse_only(rows, early, capsys):
+    """EXPERIMENT: isolate the window comparator without rectangular attention."""
+    # Preserve each rank's diagnostics even if torchrun stops a peer during
+    # pytest's failure summary.
+    with capsys.disabled():
+        _check_decode_attention(rows, False, early, sparse_only=True)
+
+
+def _check_decode_attention(rows, combined, early, *, sparse_only):
     from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference import (
         COS_MIN,
         attention_reference,
@@ -762,38 +778,44 @@ def test_distributed_reference_decode_rectangular(rows, combined, early):
     extras = _listed_slots(other, counts) if combined else (None, None)
     main = storage[:, :64]
     before = storage.clone()
-    dsv41.swa_rope_scatter(
-        values, positions, rope, main, destinations, "swa_e4m3", None, None, 0.0
-    )
-    assert torch.equal(storage, expected)
+    if early or not sparse_only:
+        dsv41.swa_rope_scatter(
+            values, positions, rope, main, destinations, "swa_e4m3", None, None, 0.0
+        )
+        assert torch.equal(storage, expected)
     # Early publication can come with the Q norm (deferred rotation)
     # or with the query projection (already rotated).
     deferred = not early or rank % 2 == 0
     query = q if deferred else rotated.clone()
-    args = (
-        query,
-        main,
-        slots,
-        lengths,
-        extra,
-        other,
-        counts,
-        sink,
-        512**-0.5,
-        None,
-        positions,
-        inverse,
-        rope if deferred else None,
-    )
-    rectangular = dsv41.selected_attention_rope_mxfp8(*args)
-    if rows <= 128:
-        assert rectangular is None
-        rectangular = ref.quantize_split_attention(dsv41.selected_attention_rope(*args))
-    assert rectangular is not None
-    assert torch.equal(storage, expected)
+    rectangular = None
+    if not sparse_only:
+        args = (
+            query,
+            main,
+            slots,
+            lengths,
+            extra,
+            other,
+            counts,
+            sink,
+            512**-0.5,
+            None,
+            positions,
+            inverse,
+            rope if deferred else None,
+        )
+        rectangular = dsv41.selected_attention_rope_mxfp8(*args)
+        if rows <= 128:
+            assert rectangular is None
+            rectangular = ref.quantize_split_attention(
+                dsv41.selected_attention_rope(*args)
+            )
+        assert rectangular is not None
+        assert torch.equal(storage, expected)
 
-    if not early:
+    if not early and not sparse_only:
         storage.copy_(before)
+    assert torch.equal(storage, expected if early else before)
     sparse = ref.sparse_attention(
         query,
         main,
@@ -853,9 +875,111 @@ def test_distributed_reference_decode_rectangular(rows, combined, early):
             # contract, measured over all heads of each nonempty token.
             codes, scales = sparse
             actual = dequant(codes.flatten(1), scales)
-            target = dequant(*epilogue_reference(exact, pos, rope))
+            reference = epilogue_reference(exact, pos, rope)
+            target = dequant(*reference)
             cosine = torch.nn.functional.cosine_similarity(actual[:-2], target[:-2])
+            native_failure = None
+            if sparse_only:
+                native_failure = diagnose(cosine, actual, target, reference, relative)
             assert cosine.min() >= COS_MIN, cosine.min()
+            if native_failure is not None:
+                raise native_failure
+
+    def diagnose(cosine, actual, target, reference, relative):
+        from amd_kernels.attention import sparse_mla_decode
+        from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference import (
+            check_close,
+        )
+
+        if rank == 0:
+            print(
+                f"EXPERIMENT test={__file__} adapter={ref.__file__} "
+                f"oracle={check_close.__code__.co_filename}",
+                flush=True,
+            )
+
+        # Independently feed the oracle's Q, pages and lists to the package's
+        # BF16 test mode. Re-encode that output to separate attention from packing.
+        unit = torch.ones(1, device=device)
+        pre = torch.empty_like(exact)
+        sparse_mla_decode(
+            rotated.to(fp8),
+            expected[:, :64],
+            lists[0].int(),
+            lists[1],
+            None,
+            None,
+            None,
+            sink,
+            512**-0.5,
+            unit,
+            unit,
+            pos,
+            rope,
+            None,
+            None,
+            out_bf16=pre,
+        )
+        repacked = epilogue_reference(pre, pos, rope)
+        codes, scales = sparse
+        raw = codes.flatten(1).view(torch.uint8)
+
+        def cos64(x, y):
+            return torch.nn.functional.cosine_similarity(
+                x[:-2].flatten(1).double(), y[:-2].flatten(1).double()
+            )
+
+        post = cos64(actual, target)
+        native = cos64(actual, want)
+        ideal = cos64(target, want)
+        attention = cos64(pre, exact)
+        row = cosine.argmin().item()
+        head = torch.nn.functional.cosine_similarity(
+            actual.view_as(want)[:-2], want[:-2], dim=-1
+        )
+        print(
+            f"EXPERIMENT sparse rank={rank} rows={rows} early={early} deferred={deferred} "
+            f"row={row} fp32={cosine[row].item()} fp64={post[row].item()} "
+            f"min64={post.min().item()} row64={post.argmin().item()} "
+            f"head={head.min().item()} relative={relative.item()} "
+            f"native={native.min().item()} native_row={native.argmin().item()} "
+            f"ideal={ideal.min().item()} pre={attention.min().item()} "
+            f"repack_codes={(raw != repacked[0]).sum().item()} "
+            f"repack_scales={(scales != repacked[1]).sum().item()}",
+            flush=True,
+        )
+        for r in (cosine < COS_MIN).nonzero().flatten().tolist():
+            a, b = actual[r].double(), target[r].double()
+            j = (a - b).abs().argmax().item()
+            before_pack = inverse_rope(pre[r : r + 1], pos[r : r + 1], rope).flatten()
+            print(
+                f"EXPERIMENT mismatch rank={rank} rows={rows} early={early} row={r} "
+                f"keys={(lists[0][r+1] - lists[0][r]).item()} "
+                f"fp32={cosine[r].item()} fp64={post[r].item()} "
+                f"dot={a.dot(b).item()} aa={a.dot(a).item()} bb={b.dot(b).item()} "
+                f"head={head[r].min().item()} native={native[r].item()} "
+                f"ideal={ideal[r].item()} pre={attention[r].item()} "
+                f"codes={(raw[r] != reference[0][r]).sum().item()} "
+                f"scales={(scales[r] != reference[1][r]).sum().item()} "
+                f"index={j} before_pack={before_pack[j].item()},{want[r].flatten()[j].item()} "
+                f"code={raw[r,j].item()},{reference[0][r,j].item()} "
+                f"scale={scales[r,j//32].item()},{reference[1][r,j//32].item()} "
+                f"decoded={a[j].item()},{b[j].item()}",
+                flush=True,
+            )
+        # Report both failures even when the package compares against a
+        # different target. Padding has no defined cosine.
+        try:
+            check_close(
+                raw[:-2], scales[:-2], exact[:-2], pos[:-2], rope, "EXPERIMENT sparse"
+            )
+        except AssertionError as error:
+            print(
+                f"EXPERIMENT check_close failed rank={rank} rows={rows} early={early} {error}",
+                flush=True,
+            )
+            return error
+        return None
 
     _check_all_ranks(device, check)
 
