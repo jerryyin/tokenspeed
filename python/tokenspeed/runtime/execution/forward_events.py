@@ -26,13 +26,15 @@ from __future__ import annotations
 import logging
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 import msgspec
+
+from tokenspeed.runtime.execution.device_events import DeviceEvents
 
 logger = logging.getLogger(__name__)
 
@@ -65,24 +67,27 @@ class ForwardEvents:
     def __init__(self, file: BinaryIO, rank: int):
         self.file = file
         self.rank = rank
+        self.device: DeviceEvents | None = None
         self.index = 0
         self.seq = 0
         self.dropped = 0
 
     @classmethod
-    def configured(cls, rank: int) -> ForwardEvents | None:
+    def configured(cls, rank: int, peers: int = 1) -> ForwardEvents | None:
         directory = os.environ.get("TOKENSPEED_REQUEST_EVENTS_DIR")
         if not directory:
             return None
         path = Path(directory) / f"forward-{rank}-{os.getpid()}.jsonl"
         try:
-            return cls(path.open("xb", buffering=65536), rank)
+            events = cls(path.open("xb", buffering=65536), rank)
+            events.device = DeviceEvents.configured(directory, rank, peers)
+            return events
         except OSError:
             logger.exception("Cannot open forward events")
             return None
 
     @contextmanager
-    def launch(self, starting: bool, ids: tuple[int, ...]):
+    def launch(self, starting: bool, ids: tuple[int, ...], dp=None):
         self.index += 1
         event = ForwardEvent(
             self.index,
@@ -94,9 +99,12 @@ class ForwardEvents:
         )
         token = current_forward.set(event)
         try:
-            yield event
+            with self.device.launch(event, dp) if self.device else nullcontext():
+                try:
+                    yield event
+                finally:
+                    event.submitted_ns = time.monotonic_ns()
         finally:
-            event.submitted_ns = time.monotonic_ns()
             current_forward.reset(token)
         if not ids:
             self.write(event)
@@ -123,6 +131,8 @@ class ForwardEvents:
                 logger.exception("Forward events incomplete")
 
     def close(self) -> None:
+        if self.device is not None:
+            self.device.close(self.index)
         self.write(None)
         try:
             self.file.close()

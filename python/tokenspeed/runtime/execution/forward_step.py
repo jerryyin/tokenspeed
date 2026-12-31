@@ -48,6 +48,11 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     probe_positions,
 )
+from tokenspeed.runtime.execution.device_events import (
+    capture_operations,
+    device_range,
+    observe_call,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -1237,7 +1242,9 @@ class ForwardStepRunner:
                 if self.draft_overlap is not None
                 else nullcontext()
             )
-            with overlap_capture, capture_session(graph), graph_capture:
+            with capture_operations(graph), overlap_capture, capture_session(
+                graph
+            ), graph_capture:
                 out = run_once()
             # Attention-only variants reuse the sampler and drafter's default graphs.
             if (
@@ -1455,6 +1462,7 @@ class ForwardStepRunner:
             # Block drafters also need them before a live decode publishes tables.
             self.drafter.round_block_tables = tables
 
+    @observe_call("decode_metadata")
     def _prepare_decode_metadata(
         self,
         padded_bs: int,
@@ -1940,6 +1948,14 @@ class ForwardStepRunner:
                 with (
                     torch.inference_mode() if self.device == "npu" else nullcontext(),
                     nvtx_range("graph_replay", color="red"),
+                    device_range(
+                        "decode",
+                        graph=graph,
+                        live=bs,
+                        capacity=padded_bs,
+                        query_rows=query_tokens,
+                        variant=graph_key[0],
+                    ),
                 ):
                     if self.drafter is not None:
                         self.drafter.replay_decode_graph(
@@ -1960,7 +1976,12 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
-            result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            with device_range(
+                "eager",
+                live=bs,
+                input_rows=ctx.input_num_tokens,
+            ):
+                result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a
         # graph state writer. Ordinary forwards still publish acceptance here.

@@ -91,6 +91,7 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     ladder_from_plan,
 )
+from tokenspeed.runtime.execution.device_events import capture_operations, device_range
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -1068,7 +1069,7 @@ class PrefillGraph:
                 spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
-        with observer, cap:
+        with observer, capture_operations(cap), cap:
             output = self._land_output(CapturedForward(*self._run_inner(bucket)))
         if self._pool is None:
             self._pool = cap.pool  # share the pool across all subsequent buckets
@@ -1096,7 +1097,7 @@ class PrefillGraph:
                 self._run_encoder(bucket)
         torch.cuda.synchronize()
         with observer:
-            with cap:
+            with capture_operations(cap), cap:
                 state = self._run_encoder(bucket)
             if isinstance(state, EncoderReplayState):
                 state = state.encoder_replay_view()
@@ -1140,7 +1141,7 @@ class PrefillGraph:
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
         rearm()
-        with observer, cap:
+        with observer, capture_operations(cap), cap:
             output = self._land_output(
                 CapturedForward(*self._narrowing.decoder_forward(statics, self._ctx))
             )
@@ -1700,7 +1701,12 @@ class PrefillGraph:
                         padded_global_num_tokens=[bucket] * self.config.world_size,
                         live_global_num_tokens=live_global_num_tokens,
                     )
-                cap.replay(valid_rows=num_tokens, noted_waits_done=whole_load_waited)
+                with device_range(
+                    "prefill", graph=cap, live_rows=num_tokens, capacity=bucket
+                ):
+                    cap.replay(
+                        valid_rows=num_tokens, noted_waits_done=whole_load_waited
+                    )
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
             hidden_states, aux_hidden_states = output.sliced(num_tokens)
@@ -1862,7 +1868,12 @@ class PrefillGraph:
         )
         with self.attn_backend.prefill_graph_scope(), ambient:
             if encoder is not None:
-                with self._stage_rows(num_tokens, bucket):
+                with self._stage_rows(num_tokens, bucket), device_range(
+                    "encoder",
+                    graph=encoder.capture,
+                    live_rows=num_tokens,
+                    capacity=bucket,
+                ):
                     encoder.capture.replay(
                         valid_rows=num_tokens, noted_waits_done=noted_waits_done
                     )
@@ -1870,20 +1881,28 @@ class PrefillGraph:
             else:
                 assert eager_inputs is not None
                 ids, positions, kwargs = eager_inputs
-                encoded = model.encoder_forward(ids, positions, ctx, **kwargs)
-            narrowed = model.narrowing_forward(encoded, ctx)
+                with device_range("encoder", live_rows=num_tokens, capacity=None):
+                    encoded = model.encoder_forward(ids, positions, ctx, **kwargs)
+            with device_range("narrow", live_rows=num_tokens, output_rows=rows):
+                narrowed = model.narrowing_forward(encoded, ctx)
             if narrowed.rows != rows:
                 raise RuntimeError(
                     f"prefill narrowing yielded {narrowed.rows} rows; the model "
                     f"reported {rows} for this forward"
                 )
             if decoder_bucket is None:
-                hidden, captured = model.decoder_forward(narrowed, ctx)
+                with device_range("decoder", live_rows=rows, capacity=None):
+                    hidden, captured = model.decoder_forward(narrowed, ctx)
             else:
                 decoder = self._decoders[decoder_bucket]
                 narrowed.land_into(decoder.statics)
                 with self._padded_to(ctx, decoder_bucket), self._stage_rows(
                     rows, decoder_bucket
+                ), device_range(
+                    "decoder",
+                    graph=decoder.capture,
+                    live_rows=rows,
+                    capacity=decoder_bucket,
                 ):
                     decoder.capture.replay(
                         valid_rows=rows, noted_waits_done=noted_waits_done

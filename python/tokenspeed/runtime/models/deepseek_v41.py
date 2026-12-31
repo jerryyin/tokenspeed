@@ -189,6 +189,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.execution.device_events import observe_call
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends import base as attention_base
@@ -2617,6 +2618,7 @@ class DeepseekV41Attention(nn.Module):
             None,
         )
 
+    @observe_call("qkv", layer_input="hidden")
     def _project_qkv(
         self,
         hidden: torch.Tensor,
@@ -4592,6 +4594,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_ffn_fn, self.hc_sinkhorn_iters, out=self.hc_ffn_packed_weight
         )
 
+    @observe_call("layer", layer_input="hidden_states")
     def forward(
         self,
         hidden_states,
@@ -5269,6 +5272,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             collective_global_num_tokens=None,
         )
 
+    @observe_call("ffn", layer_input="x")
     def _forward_ffn(
         self,
         x,

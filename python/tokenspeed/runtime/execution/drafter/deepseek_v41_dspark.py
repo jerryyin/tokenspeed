@@ -59,6 +59,7 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
     verify_layout_indices,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.device_events import observe_call
 from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
     GlooVerifyBudgetTransport,
@@ -1763,6 +1764,7 @@ class DeepseekV41DSpark(BaseDrafter):
             scores = self.model.confidence_logits(capture, tokens[:, :-1])
             self.confidence_scores.index_copy_(0, write_slots, scores)
 
+    @observe_call("draft")
     @nvtx_range("drafter:dspark", color="purple")
     def run(
         self,

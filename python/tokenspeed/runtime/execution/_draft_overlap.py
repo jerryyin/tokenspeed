@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from tokenspeed.runtime.execution.device_events import device_range
 from tokenspeed.runtime.utils import get_colorful_logger
 
 if TYPE_CHECKING:
@@ -224,9 +225,12 @@ class DecodeGraphOverlap:
         ready = self._events[graph]
         execution = torch.cuda.current_stream()
         self.round_stream.wait_stream(execution)
-        with torch.cuda.stream(self.round_stream):
+        with torch.cuda.stream(self.round_stream), device_range(
+            "round_graph", graph=graph, peer=execution
+        ):
             graph.replay()
-        execution.wait_event(ready)
+        with device_range("prefix_wait", peer=self.round_stream):
+            execution.wait_event(ready)
         self._pending = _PendingRound(graph, execution, None)
 
     def fence_outputs(

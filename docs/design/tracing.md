@@ -181,3 +181,91 @@ dispatch counts or a missing result. No event is required for progress.
   written when the committed note reaches the forward thread, possibly after
   another launch. Compare the trailer's `dispatched` to the complete index
   set. These clocks cannot distinguish device computation from spin.
+
+## Optional device events for request diagnostics
+
+For a single Linux host with one data-parallel rank per GPU, set
+`TOKENSPEED_REQUEST_EVENTS_DIR` as above and `TOKENSPEED_DEVICE_EVENTS` to
+the served commit (40 lowercase hex digits) **before importing the runtime**.
+Check that revision against the launcher. It labels the recording and does
+not verify the installation. Leave the second variable unset for ordinary
+request events. Use only for diagnostics. Stream events, host calls and file
+writes can perturb scheduling. No extra tensor copies or device waits are
+requested. The new files live under `device/device-RANK-PID.jsonl` so the
+existing reader can still require exactly two root files per rank.
+
+Each version 1 file contains the following newline-terminated records.
+
+- `open` identifies the engine, revision and expected peer count. Each
+  record has PID, native thread ID, rank, sequence number, cumulative drops
+  and an `anchor` of monotonic, Unix, raw monotonic, monotonic nanoseconds,
+  in read order. The outer samples bound uncertainty in the host clock
+  mapping. Check for drift and clock steps between anchors.
+- `submit` records each forward index, phase, local live requests, agreement
+  (input rows, requests and extends by rank), query capacity for a decode
+  replay, and `before` and `after` clock anchors around host submission.
+  Join by launch, PID, rank and index to the control and forward files.
+  Agreement return, dispatch, forward entry, device submission, completion
+  thread wait and commit are separate boundaries. The control file owns
+  the input widths, prompt chunks, cache history, replay, results and
+  expert counts. A load snapshot covers a window of local physical routes
+  before reduction. Check placement changes. Never assign a window's load
+  to a single operation or assume the receiving rank's work from input size.
+- `selection` labels full-width decode replays at capacities 96 and 120
+  (`decode_96`, `decode_120`) and mixed groups with a 32768-input rank
+  (`mixed_full`). The decode key requires six positions per live request
+  and six per captured request. All peers participate, even a zero-row
+  rank. Keep other capacities, widths, eager decodes, other prompts and
+  startup as coverage. Reject missing peers and invalid work. Match the
+  client's sending interval separately using the earliest control dispatch
+  of the group, never time since server start. Keep both adjacent groups.
+- `capture` describes a graph generation once, on first use. Its operations,
+  stream handles and host timestamps describe **capture**, including any
+  eager breaks. They are not replay timings. V4.1 target and DSpark layer,
+  projection and feed-forward calls identify the input shape, strides and
+  dtype. Projection metadata includes logical N and K and any supplied
+  quantized layout. Draft blocks in a capture include padding. A replay's
+  graph ID refers to this local generation. Use profiler graph/node
+  correlation for internal activity, rejecting ambiguous matches.
+- `result` gives the actual ranges for an index. Each invocation records
+  fresh timing events on its stream outside graph capture. The host
+  `record_start_ns` and `record_end_ns` pairs bracket marker submission,
+  `begin_ns` and `return_ns` bracket the operation. These are monotonic
+  nanoseconds. Use PID, thread, stream, host API intervals and profiler
+  correlation IDs to locate kernels, copies and queue dependencies.
+  `duration_ms` and `offset_ms` measure elapsed device time and start
+  relative to that stream's first marker in this dispatch. Compare offsets
+  only within that stream and dispatch. A successful poll bounds completion
+  from above (`observed_ns`). If present, `last_pending_ns` is the start
+  of the last poll that saw unfinished work, a lower bound on completion
+  of the entire marker set. The completion thread observes the existing output
+  fence. Idle participants have no such copy.
+- The execution ranges cover input preparation, metadata, replay or eager
+  execution and output staging where present. Split prefill records live
+  and bucket rows on both sides of narrowing. Full mixed groups also
+  bracket eager layer operations, stream branches and joins. A `peer` on a
+  stream range is the other local stream handle. With draft overlap, the
+  round graph can outlive the prefix wait on the execution stream. Capture
+  streams need not correspond to the hardware queues used on replay.
+- Require a single final `close`, consecutive sequences from one, zero
+  drops, and exactly one submit and one successful result for each index
+  through `dispatched`. Check the selection histogram, graph references,
+  operation errors, identical peer agreements and all three files on every
+  rank. Results can arrive out of order. The writer polls up to eight
+  outstanding steps, with at most 1024 ranges per step. Overflow, marker
+  failures and pending work at shutdown are losses. An absent trailer,
+  truncated line, missing peer or missing successor leaves evidence incomplete.
+
+Elapsed ranges can include gaps in host submission, dependency waits and
+spin. Keep overlaps as unions of correlated device activity. Do not subtract
+rank minima or classify fused exchange interiors without independent progress
+measurements. Require matching tensor layouts, masks, cache views and actual
+routed work for comparisons. Measure instrumentation effects with matched
+inputs and verify outputs independently.
+
+### Alternatives Considered
+
+Timing events recorded inside a graph can be overwritten by a later replay.
+Waiting before reuse changes overlap. Fresh events outside capture preserve
+the dependencies and trade internal timing detail for safe replay identity.
+Host timestamps alone cannot tell when the stream reached an operation.

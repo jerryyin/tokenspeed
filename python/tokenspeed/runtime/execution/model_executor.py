@@ -81,6 +81,7 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     ladder_from_plan,
 )
+from tokenspeed.runtime.execution.device_events import device_range, observe_call
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
     DrafterExtendCapture,
@@ -1907,6 +1908,7 @@ class ModelExecutor:
         """Execute the target model forward pass for a prepared decode/capture context."""
         return self._run_target_forward(ctx)
 
+    @observe_call("target")
     @nvtx_range("target_forward", color="red")
     def _run_target_forward(self, ctx: ForwardContext):
         # The model's rows: the whole packed span, or this rank's shard of it
@@ -2113,6 +2115,7 @@ class ModelExecutor:
         # State groups are masked in place on the dense upload; never compact.
         return target - frozenset(self._state_group_ids())
 
+    @observe_call("sampling")
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
         self,
@@ -2795,8 +2798,13 @@ class ModelExecutor:
         ranks do. The MoE all-to-all is a collective that requires ALL
         ranks to participate.
         """
-        self.execution_stream.wait_stream(self.default_stream)
-        with self.device_module.stream(self.execution_stream):
+        with device_range(
+            "wait_default", stream=self.execution_stream, peer=self.default_stream
+        ):
+            self.execution_stream.wait_stream(self.default_stream)
+        with self.device_module.stream(self.execution_stream), device_range(
+            "execution", idle=True
+        ):
             graph_forward_mode = ForwardMode.DECODE
             ctx = ForwardContext(
                 attn_backend=self.attn_backend,
@@ -2941,13 +2949,14 @@ class ModelExecutor:
                         global_num_decodes=dp_metadata.global_num_decodes,
                         all_decode_or_idle=dp_metadata.all_decode_or_idle,
                     )
-                    self.drafter.draft_model_runner.forward(
-                        draft_ctx,
-                        input_ids=empty,
-                        positions=empty,
-                        spec_step_idx=step_idx,
-                        **draft_kwargs,
-                    )
+                    with device_range("draft", idle=True, call=step_idx):
+                        self.drafter.draft_model_runner.forward(
+                            draft_ctx,
+                            input_ids=empty,
+                            positions=empty,
+                            spec_step_idx=step_idx,
+                            **draft_kwargs,
+                        )
                 self.drafter.finish_idle_forward(ctx)
 
     # ------------------------------------------------------------------
@@ -3253,8 +3262,13 @@ class ModelExecutor:
             # forward: the page zeroing, the retraction write-back's fence,
             # the multimodal features. The runtime-state reads below need no
             # cross-stream wait -- their writers ran on execution_stream too.
-            self.execution_stream.wait_stream(self.default_stream)
-        with self.device_module.stream(self.execution_stream):
+            with device_range(
+                "wait_default", stream=self.execution_stream, peer=self.default_stream
+            ):
+                self.execution_stream.wait_stream(self.default_stream)
+        with self.device_module.stream(self.execution_stream), device_range(
+            "execution", idle=False, input_rows=total_tokens
+        ):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
             self.nan_guard.reset(bs)
@@ -3681,7 +3695,7 @@ class ModelExecutor:
                     output_lengths=output_lengths,
                     request_ends=self.request_ends[:bs],
                 )
-            with nvtx_range("output_d2h", color="green"):
+            with nvtx_range("output_d2h", color="green"), device_range("output_d2h"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
                 bootstrap_draft_probs = None

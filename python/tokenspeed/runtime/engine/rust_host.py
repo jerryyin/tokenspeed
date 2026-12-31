@@ -1239,7 +1239,7 @@ class HostDataPlane:
         # prepare their compile variants, as model-only warmup does.
         with kernel_warmup(enabled=self._starting), (
             self._forward_events.launch(
-                self._starting, planned.admission_ids if planned else ()
+                self._starting, planned.admission_ids if planned else (), dp
             )
             if self._forward_events is not None
             and (planned is not None or idle_forward)
@@ -1394,7 +1394,7 @@ class HostDataPlane:
         prefill rows, plus the ranks scoring prompts."""
         num_tokens, batch_sizes, num_extends, prompt_ranks = dp
         with (
-            self._forward_events.launch(self._starting, ())
+            self._forward_events.launch(self._starting, (), dp)
             if self._forward_events is not None
             else nullcontext()
         ):
@@ -2325,7 +2325,9 @@ class HostBootstrap:
                     host_spans=host_spans,
                 ),
                 regions,
-                forward_events=ForwardEvents.configured(global_rank),
+                forward_events=ForwardEvents.configured(
+                    global_rank, mapping.attn.dp_size
+                ),
                 report_compiles=self.config.engine_metrics,
                 max_encoder_tokens=(
                     server_args.chunked_prefill_size

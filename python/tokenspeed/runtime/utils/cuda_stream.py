@@ -22,6 +22,8 @@ from contextlib import contextmanager
 
 import torch
 
+from tokenspeed.runtime.execution.device_events import device_range
+
 
 def _hip_graph_capture() -> bool:
     """Whether the current stream is capturing a HIP graph.
@@ -106,7 +108,8 @@ class StreamFork:
         two dependencies loses its programmatic (PDL) launch.
         """
         if self._active and not self._joined:
-            self.join_event.wait(self._current)
+            with device_range("join", stream=self._current, peer=self.aux_stream):
+                self.join_event.wait(self._current)
             self._joined = True
 
     def record_checkpoint(self):
@@ -142,8 +145,10 @@ class StreamFork:
             yield
             return
         with torch.cuda.stream(self.aux_stream):
-            self.fork_event.wait(self.aux_stream)
-            yield
+            with device_range("fork_wait", peer=self._current):
+                self.fork_event.wait(self.aux_stream)
+            with device_range("branch", peer=self._current):
+                yield
             self.join_event.record(self.aux_stream)
         self._joined = False
         if not self._overlap:

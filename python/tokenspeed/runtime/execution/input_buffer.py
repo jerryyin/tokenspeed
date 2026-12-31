@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.metadata import (
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
+from tokenspeed.runtime.execution.device_events import observe_call
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
@@ -465,6 +466,7 @@ class InputBuffers:
             )
         self.mm_pad_substitute_ids = dict(substitute_ids)
 
+    @observe_call("input_prep_fill")
     @nvtx_range("input_prep_fill", color="cyan")
     def fill_input_buffers(
         self,
@@ -987,6 +989,7 @@ class InputBuffers:
             runtime_states.spec_candidates_ready.index_fill_(0, slots, False)
         return invalid
 
+    @observe_call("input_prep_load")
     @nvtx_range("input_prep_load", color="cyan")
     def load_round_inputs(
         self,
