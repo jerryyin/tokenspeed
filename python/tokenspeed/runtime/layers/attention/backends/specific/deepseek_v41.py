@@ -4173,6 +4173,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_prefix_snapshot: torch.Tensor | None = None,
         prefill_query_rope_cache: torch.Tensor | None = None,
         query_rope_cache: torch.Tensor | None = None,
+        reference_rope: torch.Tensor | None = None,
         mxfp8_out: bool = False,
         bf16_out: torch.Tensor | None = None,
         mxfp8_dest: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -4536,6 +4537,43 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             written = self._prepared_swa_writes.pop(
                 (layer_id, forward_mode, id(positions), id(request_indices)), None
             )
+            if (
+                reference_rope is not None
+                and canonical
+                and mxfp8_out
+                and out_rope_cache is not None
+                and self.swa_format == "swa_e4m3"
+                and self.global_format == "global_e4m3"
+                and self.kvp_size == 1
+                and swa_prefix_snapshot is None
+                and grouped_decode is None
+                and fused_decode_groups is None
+                and (
+                    (written is not None and written[2] is swa_kv)
+                    or (written is None and swa_norm_weight is None)
+                )
+            ):
+                from tokenspeed_kernel.ops.moe.amd_reference_decode import (
+                    sparse_attention,
+                )
+
+                quantized = sparse_attention(
+                    q,
+                    cache,
+                    metadata.swa_read_slots,
+                    metadata.swa_read_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    softmax_scale,
+                    positions,
+                    reference_rope,
+                    query_rope_cache is not None,
+                    insert=(swa_kv, locations) if written is None else None,
+                )
+                if quantized is not None:
+                    return quantized
             if written is None and swa_prefix_snapshot is None:
                 self._scatter_decode_swa(
                     swa_kv,

@@ -1838,6 +1838,12 @@ class DeepseekV41DSpark(BaseDrafter):
             view.metadata.positions[:rows],
             view.metadata.swa_write_slots[:rows],
             pool,
+            **(
+                {"decode": True}
+                if getattr(self.model, "decode_main", None) is not None
+                and self.model.layers[0]._reference_maximum(base_ctx) is not None
+                else {}
+            ),
         )
         self._draft_blocks(base_ctx, start_pos, next_tokens)
         self._clamp_output_ids(next_tokens[:num_prefill_outputs])

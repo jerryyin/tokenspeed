@@ -644,3 +644,560 @@ def test_v41_petit_spreads_a_replicated_experts_routes_per_route(monkeypatch, ep
         [0, 2],
         [1, 3],
     ]
+
+
+def test_reference_decode_region(monkeypatch):
+    ref = v41.reference_decode
+    monkeypatch.delenv(ref.REGIONS.switch, raising=False)
+    assert ref.REGIONS.forced() is None
+    monkeypatch.setenv(ref.REGIONS.switch, "0")
+    assert ref.REGIONS.forced() is False
+    monkeypatch.setenv(ref.REGIONS.switch, "1")
+    assert ref.REGIONS.forced() is True
+    assert ref.supported("gfx950", 5120, 2304, 384, 6, 8)
+    assert ref.supported("gfx950", 5120, 2304, 128, 3, 8)
+    assert not ref.supported("gfx942", 5120, 2304, 384, 6, 8)
+    assert not ref.supported("gfx950", 5120, 2560, 384, 6, 8)
+    assert not ref.supported("gfx950", 5120, 2304, 416, 6, 8)
+    assert not ref.supported("gfx950", 5120, 2304, 128, 6, 8)
+    assert not ref.supported("gfx950", 5120, 2304, 384, 6, 4)
+    monkeypatch.setenv(ref.REGIONS.switch, "yes")
+    with pytest.raises(ValueError, match=ref.REGIONS.switch):
+        ref.REGIONS.forced()
+
+
+@pytest.mark.parametrize(
+    "counts,expected",
+    [
+        (None, None),
+        ([0] * 8, None),
+        ([1] * 7, None),
+        ([1] * 7 + [-1], None),
+        ([0] * 7 + [1], 1),
+        ([0, 60, 120, 420, 480, 498, 432, 960], 960),
+        ([800] * 8, 800),
+        ([1] * 7 + [1024], 1024),
+        ([1] * 7 + [1025], None),
+    ],
+)
+def test_reference_decode_collective_choice(counts, expected):
+    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    ctx = SimpleNamespace(
+        forward_mode=v41.ForwardMode.DECODE,
+        all_decode_or_idle=True,
+        global_num_tokens=counts,
+        query_shard=None,
+    )
+    assert layer._reference_maximum(ctx) is None
+    layer.decode_layer = object()
+    for mode in (v41.ForwardMode.DECODE, v41.ForwardMode.IDLE):
+        ctx.forward_mode = mode
+        assert layer._reference_maximum(ctx) == expected
+        # A draft call is locally DECODE even beside a prompt on another rank.
+        ctx.all_decode_or_idle = False
+        assert layer._reference_maximum(ctx) is None
+        ctx.all_decode_or_idle = True
+    for mode in (v41.ForwardMode.MIXED, v41.ForwardMode.EXTEND):
+        ctx.forward_mode = mode
+        assert layer._reference_maximum(ctx) is None
+
+
+def test_reference_decode_live_replay_and_idle(monkeypatch):
+    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED, windowed=True)
+    moe.experts.top_k = 2
+    moe.routed_scaling_factor = 1.5
+    events = []
+    logical = torch.arange(8, dtype=torch.int32).view(4, 2) % 4
+    x = torch.ones(4, 256, dtype=torch.bfloat16)
+    inputs = (x, x[:, :8])
+    weights = object()
+
+    def router(rows, factor, *, is_padding):
+        assert rows is x and factor == 1.5
+        events.append("router")
+        return torch.full((4, 2), 0.75), logical.masked_fill(is_padding[:, None], -1)
+
+    def ep(codes, scales, packed, scores, slots, *, rows_hint):
+        assert packed is weights and rows_hint == 498
+        events.append("routed")
+        if not len(codes):
+            assert scales is None and slots.shape == scores.shape == (0, 2)
+            return codes
+        assert codes is x and scales is inputs[1]
+        assert slots[2:].eq(-1).all() and scores[2:].eq(0).all()
+        assert scores[:2].eq(0.75).all()
+        assert torch.equal(current[0, slots[:2].long()], logical[:2])
+        return x * 2
+
+    def shared(rows, *, x_quantized):
+        assert rows is x and x_quantized is inputs
+        events.append("shared")
+        return x * 3
+
+    monkeypatch.setattr(moe, "_forward_shared_experts", shared)
+    decode = SimpleNamespace(ep=ep, router=router, weights=weights)
+    for current in (_REPLICATED, torch.tensor([[3, 0, 1, 0, 2, 1]])):
+        placed.switch_layer(placed.prepare_layers((0,), current), 0)
+        placed.physical_load.zero_()
+        for recording in (False, True):
+            placed.load_rows.recording_enabled.fill_(recording)
+            events.clear()
+            with placed.load_rows.local_replay(4, 2):
+                y = moe.forward_reference_decode(
+                    decode, x, None, 498, inputs, allow_local_post=False
+                )
+            assert events == ["router", "routed", "shared"]
+            assert torch.equal(y, x * 5)
+            assert int(placed.physical_load.sum()) == (4 if recording else 0)
+    events.clear()
+    y = moe.forward_reference_decode(
+        decode, x[:0], None, 498, None, allow_local_post=True
+    )
+    assert y.shape == (0, 256) and events == ["routed"]
+
+
+def test_reference_decode_slots_move_with_petit():
+    from tokenspeed_kernel.ops.moe.gluon import _GluonPetitState
+
+    def zeros(n, k):
+        return torch.zeros(2, n, k, dtype=torch.uint8)
+
+    layer = SimpleNamespace(
+        num_local_experts=2,
+        w13_weight=zeros(4608, 2560),
+        w13_weight_scale=zeros(4608, 160),
+        w2_weight=zeros(5120, 1152),
+        w2_weight_scale=zeros(5120, 72),
+    )
+    # In the first 32 rows: 16 gate rows then 16 up rows, with
+    # scale bytes for the same gate and up lane adjacent in a word.
+    layer.w13_weight[1, 2304, 0] = 17
+    layer.w13_weight_scale[1, 2304, 0] = 23
+    layer.w2_weight[1, 1, 0] = 31
+    layer.w2_weight_scale[1, 16, 0] = 47
+    slots = v41.reference_decode.pack_slots(layer)
+    petit = [zeros(1, 1) for _ in range(4)]
+    state = _GluonPetitState(None, *petit, None, None, decode_slots=slots)
+    assert len(state.slot_tensors()) == 8
+    for bank in state.slot_tensors():
+        bank[0].copy_(bank[1])
+    for bank, offset, value in zip(slots, (40960, 1, 16, 1), (17, 23, 31, 47)):
+        assert bank[0].flatten()[offset].item() == value
+
+
+def test_reference_decode_packed_slots_keep_row_order():
+    slots = torch.tensor([[2, -1, 9, 99], [0, 3, 4, 5], [-1, 7, 7, 8]])
+    lengths = torch.tensor([3, 0, 4])
+    indptr, packed = v41.reference_decode.ragged_slots(slots, lengths)
+    assert indptr.tolist() == [0, 2, 2, 5]
+    assert packed[:5].tolist() == [2, 9, 7, 7, 8]
+    assert packed.numel() == slots.numel()
+    assert packed.dtype == indptr.dtype == torch.int32
+
+
+@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize(
+    "switch,local", [(None, False), ("0", False), ("1", False), ("1", True)]
+)
+def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local):
+    from test.runtime import test_deepseek_v41_model as model
+
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=1,
+        attn_dp_size=8,
+        dense_tp_size=1,
+        moe_ep_size=8,
+    )
+    cfg = model._config()
+    cfg.hidden_size, cfg.moe_intermediate_size = 5120, 2304
+    cfg.num_attention_heads, cfg.head_dim, cfg.qk_rope_head_dim = 64, 512, 64
+    cfg.q_lora_rank, cfg.o_groups, cfg.o_lora_rank = 1280, 8, 1024
+    cfg.n_routed_experts, cfg.num_experts_per_tok = experts, k
+    placement = _placement(torch.arange(experts)[None], 0, (0,) * 8, local_rows=True)
+    model._mock_loader_hardware(monkeypatch, mapping)
+    for module in (v4, v41, model.expert_module):
+        monkeypatch.setattr(
+            module, "get_moe_backend", lambda: model.MoeBackend.GLUON_PETIT
+        )
+    monkeypatch.setattr(v4, "get_global_expert_location_metadata", lambda: placement)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.moe.expert_location._global_expert_location_metadata",
+        placement,
+    )
+    monkeypatch.setattr(
+        model.expert_module,
+        "kernel_moe_plan",
+        lambda *a, **kw: dict(
+            solution="gluon",
+            support_routing=False,
+            supports_precomputed_topk=True,
+            supports_deferred_finalize=False,
+            topk_weights_dtype=torch.float32,
+            apply_kernel_name="gluon_petit_mxfp4_megamoe_apply",
+            weight_preprocessor=None,
+            warmup=None,
+        ),
+    )
+    for key, value in dict(
+        enable_eplb=True,
+        ep_dispatch_algorithm="static",
+        numerics="auto",
+        enable_memory_saver=False,
+        enable_dp_local_cuda_graph=local,
+        moe_mxfp4_fp8_activation=False,
+    ).items():
+        monkeypatch.setitem(v4.global_server_args_dict, key, value)
+    name = v41.reference_decode.REGIONS.switch
+    if switch is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, switch)
+    with model.set_default_torch_dtype(torch.bfloat16), torch.device("meta"):
+        layer = v41.DeepseekV41DecoderLayer(
+            cfg, mapping, 0, 20, model._quant(), "model.layers.0", None, None, None
+        )
+    assert bool(layer.ffn.experts.plan.get("reference_decode")) == (
+        switch == "1" and not local
+    )
+    assert layer.decode_layer is None
+    if switch == "1" and local:
+        wrapper = SimpleNamespace(
+            post_load_weights=lambda: None, model=SimpleNamespace(layers=[layer])
+        )
+        with pytest.raises(RuntimeError, match="eligible EP8 plan on every layer"):
+            v41.DeepseekV41ForCausalLM.post_quant_warmup(wrapper)
+    if switch != "1" or local:
+        return
+    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
+    from amd_kernels import moe
+
+    ref = v41.reference_decode
+    assert (
+        moe.expert_parallel_blocker(
+            0,
+            8,
+            None,
+            torch.device("meta"),
+            hidden=5120,
+            inter=2304,
+            top_k=k,
+            experts_per_rank=experts // 8,
+            max_tokens=ref.CAPACITY,
+        )
+        is None
+    )
+    monkeypatch.setattr(
+        moe, "prepare_router_topk", lambda w, b, top_k: (w.shape, b.shape, top_k)
+    )
+    ep = object()
+    with torch.device("meta"):
+        layer.ffn.experts._moe_backend_state = SimpleNamespace(
+            decode_slots=ref.pack_slots(layer.ffn.experts)
+        )
+        bound = _check_reference_output_first_use(monkeypatch, layer, ep)
+    assert bound.ep is ep and bound.router == ((experts, 5120), (experts,), k)
+    assert bound.down[0].shape == (5120, 2304)
+    assert bound.gate_up[0].shape == (4608, 5120)
+    assert layer.attn.decode_q[0].shape == (32768, 1280)
+    assert layer.attn.decode_qkv[0].shape == (1792, 5120)
+    assert layer.attn.decode_wo_b[0].shape == (5120, 8192)
+
+
+def _check_reference_output_first_use(monkeypatch, layer, ep):
+    """Run the real first-call input builders and dispatch without launching kernels."""
+    from amd_kernels import warm_up
+    from amd_kernels.gemm.mxfp8_common import gemm
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096 import host as grouped
+    from amd_kernels.gemm.mxfp8_n5120_k8192 import host as down
+
+    # A fresh worker, compiling in process. Only device work is unavailable.
+    monkeypatch.setattr(warm_up, "_warmed", set())
+    monkeypatch.setattr(warm_up, "_workers", 1)
+    monkeypatch.setattr(warm_up, "_hook_compiler", lambda: None)
+    monkeypatch.setattr(grouped, "_WORKSPACES", {})
+    monkeypatch.setattr(grouped, "_launch", lambda *args: None)
+    monkeypatch.setattr(gemm, "_warmed_weights", {})
+    monkeypatch.setattr(gemm, "_warmup_weight", lambda *args: None)
+    monkeypatch.setattr(
+        down, "_run_rows", lambda table, x, w, s: x.new_empty((len(x), len(w)))
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    ref = v41.reference_decode
+    attn = layer.attn
+    # The grouped host checks that input and output have distinct addresses.
+    attn.decode_wo_a = ref.grouped_weight(
+        torch.empty(8192, 4096, dtype=torch.float8_e4m3fn, device="cpu"),
+        torch.empty(256, 128, dtype=torch.uint8, device="cpu"),
+    )
+    bound = ref.DecodeLayer.prepare(layer, None, ep)
+    ready = warm_up.warmed()
+    for rows in (960, 769, 1024, 768, 6):
+        x = torch.empty(rows, 8, 4096, dtype=torch.float8_e4m3fn, device="cpu")
+        scales = torch.empty(rows, 1024, dtype=torch.uint8, device="cpu")
+        result = ref.project_output(x, scales, attn.decode_wo_a, attn.decode_wo_b)
+        if rows >= 769:
+            assert result.shape == (rows, 5120) and result.dtype == torch.bfloat16
+        else:
+            codes, exponents = result
+            assert codes.shape == (rows, 8192) and codes.dtype == torch.float8_e4m3fn
+            assert exponents.shape == (rows, 256) and exponents.dtype == torch.uint8
+        assert warm_up.warmed() == ready
+    for entry in (grouped.grouped_gemm, grouped.grouped_gemm_mxfp8, down.mxfp8_linear):
+        assert (entry.entry.name, ()) in ready
+    return bound
+
+
+@pytest.mark.parametrize(
+    "force,all_decode,maximum,selected",
+    [
+        (False, True, 960, False),
+        (True, False, 960, False),
+        (True, True, 1025, False),
+        (True, True, 960, True),
+    ],
+)
+def test_reference_decode_ffn_dispatch(force, all_decode, maximum, selected):
+    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.decode_layer = object() if force else None
+    counts = [6] * 7 + [maximum]
+    ctx = SimpleNamespace(
+        query_shard=None,
+        all_decode_or_idle=all_decode,
+        global_num_tokens=counts,
+        collective_num_tokens=None,
+        collective_global_num_tokens=None,
+        forward_mode=v41.ForwardMode.DECODE,
+    )
+    layer.comm_manager = SimpleNamespace(
+        mapping=SimpleNamespace(
+            attn=SimpleNamespace(has_dp=True), moe=SimpleNamespace(tp_ep_rank=0)
+        ),
+        moe_tp_ep_group_scattered_num_tokens=lambda ctx: counts,
+    )
+    x = torch.empty(6, 5120, device="meta", dtype=torch.bfloat16)
+
+    class FFN:
+        owns_ep_communication = use_gluon_petit = True
+        use_mega_moe = False
+
+        def forward_reference_decode(
+            self, decode, rows, mask, hint, inputs, *, allow_local_post
+        ):
+            assert decode is layer.decode_layer and rows is x and hint == maximum
+            return "reference"
+
+        def __call__(self, rows, mask, total, limit, **kwargs):
+            assert rows is x and total == sum(counts) and limit == maximum
+            assert kwargs["min_num_tokens_per_gpu"] == 6
+            return "petit"
+
+    layer.ffn = FFN()
+    result = layer._forward_ffn(x, None, ctx, defer_reduce=False, staging=None)
+    assert result == ("reference" if selected else "petit")
+
+
+def test_reference_decode_checkpoint_layout():
+    """Compare both models' bytes with the pinned library's checkpoint loader."""
+    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
+    from amd_kernels import gemm, moe
+
+    ref = v41.reference_decode
+    generator = torch.Generator().manual_seed(121)
+
+    def bank(n, k):
+        return torch.randint(256, (1, n, k), dtype=torch.uint8, generator=generator)
+
+    layer = SimpleNamespace(
+        num_local_experts=1,
+        w13_weight=bank(4608, 2560),
+        w13_weight_scale=bank(4608, 160),
+        w2_weight=bank(5120, 1152),
+        w2_weight_scale=bank(5120, 72),
+    )
+    slots = ref.pack_slots(layer)
+    for k in (3, 6):
+        opts = dict(world=8, top_k=k, hidden=5120, inter=2304)
+        source = moe.fused_ep_expert_weights(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            **opts,
+        )
+        bound = moe.fused_ep_expert_weights(*slots, shuffled=True, **opts)
+        for slot, name in zip(
+            slots, ("w13", "w13_scale", "w2", "w2_scale"), strict=True
+        ):
+            assert slot.data_ptr() == getattr(bound, name).data_ptr()
+            assert torch.equal(slot.flatten(), getattr(source, name).flatten())
+    linear = SimpleNamespace(
+        weight=bank(5120, 2304)[0].view(torch.float8_e4m3fn),
+        weight_scale_inv=bank(5120, 72)[0],
+        quant_method=SimpleNamespace(decode_weight=None),
+    )
+    expected = gemm.preshuffle_mxfp8_weight(linear.weight, linear.weight_scale_inv)
+    for actual, wanted in zip(ref.dense_weight(linear), expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), wanted.view(torch.uint8))
+    for routed in (True, False):
+        pack = ref.MixWeights.prepare(torch.zeros(24, 20480), routed=routed)
+        assert pack.gates.numel() and pack.seam.numel()
+    grouped = ref.grouped_weight(
+        bank(8192, 4096)[0].view(torch.float8_e4m3fn), bank(256, 128)
+    )
+    assert (
+        gemm.mxfp8_grouped_gemm_mxfp8_blocker(
+            torch.empty(6, device="meta"), None, *grouped
+        )
+        is None
+    )
+
+
+def test_reference_decode_delayed_join(monkeypatch):
+    import sys
+
+    ref = v41.reference_decode
+    residual = torch.zeros(6, 4, 5120, dtype=torch.bfloat16)
+    x = residual[:, 0].contiguous()
+    pre, post, comb = torch.zeros(6, 4), torch.ones(6, 4), torch.ones(6, 4, 4)
+    codes = x.to(torch.float8_e4m3fn)
+    scales = torch.zeros(6, 160, dtype=torch.uint8)
+    norm = SimpleNamespace(weight=x[0], variance_epsilon=1e-6)
+    pack = ref.MixWeights(object(), object())
+    routed = torch.ones_like(x)
+    pending = v41.V41HCPost(
+        ref.DecodePost((x, scales), (codes, scales), routed), post, comb, None
+    )
+    updated = torch.ones_like(residual)
+    gates = object()
+
+    def gemm(a, b, w, s, r, p, c, q, fn, *, routed):
+        assert a is codes and b is scales and w is x and s is scales
+        assert r is residual and p is post and c is comb and q is pre
+        assert routed is pending.x.routed and fn is pack.gates
+        return updated, x, gates, None
+
+    def finish(partial, rows, scale, base, weight, **kw):
+        assert partial is gates and rows is x and weight is norm.weight
+        assert kw["quant"] and kw["sinkhorn_repeat"] == 20
+        return post.unsqueeze(-1), comb, x, pre, codes, scales
+
+    def unexpected(*args, **kw):
+        pytest.fail("unexpected unfused join")
+
+    monkeypatch.setitem(
+        sys.modules, "amd_kernels.gemm", SimpleNamespace(mxfp8_postmix_gates_gemm=gemm)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "amd_kernels.norm",
+        SimpleNamespace(
+            mhc_post_pre_rmsnorm_blocker=lambda rows: None,
+            mhc_post_pre_rmsnorm=unexpected,
+            mhc_gate_finish=finish,
+        ),
+    )
+    r, y, mixes, quant = v41._v41_hc_post_pre(
+        residual,
+        pre,
+        pending,
+        hc_weights=(None, None, None),
+        packed_weight=None,
+        norm=norm,
+        hc_norm_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        prefer_overlap=False,
+        quantize_fp8=True,
+        fp8_staging=None,
+        decode_pack=pack,
+    )
+    assert r is updated and y is x
+    assert mixes[0] is pre and torch.equal(mixes[1], post) and mixes[2] is comb
+    assert quant.codes is codes and quant.scales is scales
+
+
+def test_reference_decode_logits_still_masked(monkeypatch):
+    from test.runtime import test_deepseek_v41_model as model
+
+    monkeypatch.setitem(
+        v41.global_server_args_dict, "disable_deepseek_v41_token_blacklist", False
+    )
+    proc = v41._DeepseekV41LogitsProcessor(
+        model._config(), dp_lm_head_tp=False, attn_tp_size=1
+    )
+    x = torch.ones(2, 4)
+    head = torch.nn.Linear(4, 8, bias=False)
+
+    class Head:
+        def blocker(self, rows):
+            return None
+
+        def __call__(self, rows):
+            return rows.new_ones(2, 8)
+
+    proc.decode_head = Head()
+    metadata = SimpleNamespace(
+        forward_mode=v41.ForwardMode.DECODE,
+        all_decode_or_idle=True,
+        global_num_tokens=[120] * 8,
+    )
+    logits, counts, local = proc._compute_logits(
+        x, head, metadata, embedding_bias=None, plan=None
+    )
+    assert counts is local is None
+    assert logits[:, [0, 2]].isneginf().all() and logits[:, [1, 3]].eq(1).all()
+    metadata.all_decode_or_idle = False
+    monkeypatch.setattr(proc, "_project_logits", lambda *args: x)
+    assert (
+        proc._compute_logits(x, head, metadata, embedding_bias=None, plan=None)[0] is x
+    )
+
+
+def test_reference_decode_attention_declines_before_insert(monkeypatch):
+    import sys
+
+    ref = v41.reference_decode
+    events = []
+    attn = SimpleNamespace(
+        sparse_mla_decode_blocker=lambda *a, **kw: None,
+        rope_fp8_kv_insert_blocker=lambda *a: None,
+        rope_fp8_kv_insert=lambda *a: events.append("insert"),
+        sparse_mla_decode=lambda *a: events.append("attention"),
+    )
+    monkeypatch.setitem(sys.modules, "amd_kernels.attention", attn)
+    q = torch.zeros(1, 64, 512, dtype=torch.bfloat16)
+    cache = torch.empty(2, 64, 512, dtype=torch.uint8)
+    slots = torch.zeros(1, 128, dtype=torch.int32)
+    lengths = torch.ones(1, dtype=torch.int32)
+    pos = torch.zeros(1, dtype=torch.int64)
+    kv = torch.ones(1, 512, dtype=torch.bfloat16)
+
+    def run(destinations):
+        return ref.sparse_attention(
+            q,
+            cache,
+            slots,
+            lengths,
+            None,
+            None,
+            None,
+            torch.zeros(64),
+            512**-0.5,
+            pos,
+            torch.zeros(1, 64),
+            True,
+            insert=(kv, destinations),
+        )
+
+    assert run(pos.int()) is None
+    assert events == []
+    assert run(pos)[0].shape == q.shape
+    assert events == ["insert", "attention"]
