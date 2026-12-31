@@ -913,6 +913,33 @@ class DeepseekV4MoE(nn.Module):
         record_expert_load(load, ids)
         return ids
 
+    def forward_reference_mixed(self, mixed, x, image_mask, maximum, inputs):
+        """Join the large-input collective even with no local source rows."""
+        if not len(x):
+            ids = x.new_empty((0, self.experts.top_k), dtype=torch.int32)
+            weights = x.new_empty(ids.shape, dtype=torch.float32)
+            return mixed.routed(x, weights, ids, maximum)
+
+        pad = ~self.eplb_routing[1].rows(len(x))
+        if (
+            len(x) <= reference_decode.CAPACITY
+            and (image_mask is None or self.gate.bias_vl is None)
+            and mixed.router.blocker(x) is None
+        ):
+            weights, logical = mixed.router(
+                x, self.routed_scaling_factor, is_padding=pad
+            )
+        else:
+            topk = self._compute_topk_output(x, image_mask)
+            weights, logical = topk.topk_weights, topk.topk_ids
+        ids = self._live_expert_ids(logical)
+        ids.masked_fill_(pad[:, None], -1)
+        weights.masked_fill_(pad[:, None], 0)
+        routed = mixed.routed(x, weights, ids, maximum)
+        # The served serial path consumes BF16 rows with a separate shared
+        # gate/up, clamped SwiGLU and down projection on the same stream.
+        return routed + self._forward_shared_experts(x, x_quantized=inputs)
+
     def forward_reference_decode(
         self, decode, x, image_mask, maximum, inputs, *, allow_local_post
     ):
