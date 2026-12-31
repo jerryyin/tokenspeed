@@ -1496,6 +1496,20 @@ def _plan_with_one_request(rid: str):
     return scheduler.next_execution_plan()
 
 
+def _launch_data_parallel_forward(plane: HostDataPlane, *, admission_id: int):
+    plane.admit(
+        [("r1", admission_id, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)]
+    )
+    return plane.execute(
+        _plan_with_one_request("r1"),
+        ([3, 0], [1, 0], [1, 0], [], False),
+        None,
+        None,
+        (None, 0),
+        None,
+    )
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_forward_events_follow_the_launched_result(
     executor, tmp_path, monkeypatch, enabled
@@ -1509,15 +1523,7 @@ def test_forward_events_follow_the_launched_result(
         DeviceHandle(executor, fence_l2_transfers_before_forward=False),
         forward_events=events,
     )
-    plane.admit([("r1", 42, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
-    pending = plane.execute(
-        _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], [], False),
-        None,
-        None,
-        (None, 0),
-        None,
-    )
+    pending = _launch_data_parallel_forward(plane, admission_id=42)
     plane.idle_forward(([0, 6], [0, 1], [0, 0], []))
     assert current_forward.get() is None
     completed = plane.complete(pending)
@@ -1567,16 +1573,7 @@ def test_forward_events_expose_an_unfinished_launch_and_do_not_overwrite(
 
 def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
-    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
-
-    pending = plane.execute(
-        _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], [], False),
-        None,
-        None,
-        (None, 0),
-        None,
-    )
+    pending = _launch_data_parallel_forward(plane, admission_id=1)
 
     assert plane.complete(pending)[0] == [100]
     (metadata,) = executor.dp_metadata
