@@ -1084,12 +1084,30 @@ def mixed_source():
     return distribution("amd-mori").locate_file("")
 
 
-def test_reference_mixed_source_runtime(mixed_source, monkeypatch):
+@pytest.mark.parametrize("heap", [None, "64G", "8G"])
+def test_reference_mixed_source_runtime(mixed_source, monkeypatch, heap):
+    import os
+    from unittest.mock import patch
+
     # Exercise the actual imports, stopping at rank validation before MoRI
     # registration, device discovery or symmetric allocation.
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
-    with pytest.raises(ValueError, match="eight local devices"):
+    name = "MORI_SHMEM_HEAP_SIZE"
+    with patch.dict(os.environ):
+        if heap is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = heap
+        with pytest.raises(ValueError, match="eight local devices"):
+            v41.reference_mixed.prepare_runtime(None, (), 40)
+        assert os.environ[name] == ("64G" if heap is None else heap)
+
+
+@pytest.mark.parametrize("heap", ["", "8g", "9G"])
+def test_reference_mixed_rejects_unsupported_heap(mixed_source, monkeypatch, heap):
+    monkeypatch.setenv("MORI_SHMEM_HEAP_SIZE", heap)
+    with pytest.raises(ValueError, match="MORI_SHMEM_HEAP_SIZE"):
         v41.reference_mixed.prepare_runtime(None, (), 40)
 
 

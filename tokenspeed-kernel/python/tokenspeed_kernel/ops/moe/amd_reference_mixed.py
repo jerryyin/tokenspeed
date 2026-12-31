@@ -31,6 +31,8 @@
 
 The target uses the control's 48 local slots, already covered by AITER's
 v41_flash_ep8 profile. The heap lives until exit. No memory saver or graphs.
+For the static heap experiment, set MORI_SHMEM_HEAP_SIZE=8G on every rank
+before startup. The default remains 64G.
 Use compatible wheels or the pinned Python-only AITER overlay alongside
 its MoRI, FlyDSL and amd-kernels packages with AITER_AOT_IMPORT=1.
 """
@@ -243,8 +245,8 @@ def check_packages():
 def prepare_runtime(group, weights, layers):
     """Initialize collectively once, after loading and before KV sizing."""
     check_packages()
-    if os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "64G") != "64G":
-        raise ValueError("Mixed EXPERIMENT requires MORI_SHMEM_HEAP_SIZE=64G")
+    if os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "64G") not in ("64G", "8G"):
+        raise ValueError("Mixed EXPERIMENT requires MORI_SHMEM_HEAP_SIZE=64G or 8G")
     import mori.shmem as ms
     from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
