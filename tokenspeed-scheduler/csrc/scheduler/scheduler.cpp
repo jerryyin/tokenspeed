@@ -180,12 +180,17 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
         next_peer_lease_ = config_.peer_config->incarnation << 32;
     }
 
+    journal_ = CacheJournal::Open(config_);
+    block_pool_.SetJournal(journal_.get());
+
     if (const char* level = std::getenv("SPDLOG_LEVEL")) {
         spdlog::set_level(spdlog::level::from_str(level));
     }
 }
 
 Scheduler::~Scheduler() {
+    // Teardown destroys the index, not a serving-time eviction.
+    block_pool_.SetJournal(nullptr);
     // The sink reads kv_event_boundaries_, which is destroyed before the
     // coordinator and the transfer managers whose in-flight segments release
     // boundary holds (and so report mutations) on their way out.
@@ -405,7 +410,9 @@ bool Scheduler::clearCache(bool include_host) {
                      include_host ? "" : "L1 ", has_pd_transfers, has_tier_transfers, suspended);
         return false;
     }
+    if (journal_) journal_->Record("clear", include_host);
     const bool cleared = include_host ? coordinator_.ClearCache() : coordinator_.ClearDeviceCache();
+    if (journal_) journal_->Record("cleared", cleared);
     if (!cleared) {
         spdlog::info("[Scheduler] flush {}cache rejected: cached blocks are still pinned", include_host ? "" : "L1 ");
         return false;
@@ -514,6 +521,7 @@ void Scheduler::registerUndescribedLowerTierKvEventPages(Request& request, std::
 
 void Scheduler::registerKvEventPublication(Request& request, std::span<const std::string> prefix_hashes,
                                            const CompletedPages& completed) {
+    if (journal_) journal_->Publication(completed, config_.prefix_granularity);
     if (!config_.enable_kv_cache_events) {
         return;
     }
@@ -724,6 +732,24 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     if (!config_.disable_prefix_cache) {
         for (const std::unique_ptr<Request>& request : pending_requests) {
             request->PromptPrefixHashes();
+            CacheJournal::Scope submission{journal_.get(), request->AdmissionId()};
+            if (journal_) {
+                if (request->AdmissionId() == 0) journal_->Fail();
+                journal_->Record("submit", request->PrefillSize(), request->MaxCachedPrefixTokens(),
+                                 cacheablePrefixTokens(*request));
+                std::size_t tokens = 0;
+                const auto hashes = request->PromptPrefixHashes();
+                for (const auto& hash : hashes) {
+                    if (!journal_->Active()) break;
+                    tokens += config_.prefix_granularity;
+                    journal_->Boundary("page", tokens, ContentHash{hash});
+                }
+                if (journal_->Active() && tokens < static_cast<std::size_t>(request->PrefillSize())) {
+                    const auto tail = request->TailPublicationAt(request->PrefillSize(),
+                                                                 hashes.empty() ? std::string{} : hashes.back());
+                    journal_->Boundary("end", request->PrefillSize(), tail->hash);
+                }
+            }
             if (!shared_l2_proxy_ && config_.role != Role::kD) {
                 const std::int32_t max_tokens = cacheablePrefixTokens(*request);
                 if (max_tokens > 0) {
@@ -737,6 +763,7 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
                         .tokens = request->TokenSlice(0, max_tokens),
                         .max_tokens = max_tokens,
                         .prepared_keys = admission->prefix_keys};
+                    if (journal_) journal_->Record("estimate", max_tokens);
                     const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
                     admission->cached_prefix_tokens =
                         std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
@@ -1085,6 +1112,9 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
+    if (journal_)
+        journal_->Record("plan", options.allow_prefill, options.apply_prefill_watermark, options.prefill_token_cap,
+                         req_pool_allocator_.AvailableSlots(), block_pool_.NumEmptyLcmBlocks());
     const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/true);
     // The stream-ordered stores this plan makes (retraction images, eviction
     // write-backs) go out in it; the pinned ones wait in held_write_backs_
@@ -1151,6 +1181,20 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         });
         ForwardBatch batch{std::move(built.forward)};
         batch.capped_prefills = built.capped_prefills;
+        if (journal_ && has_forward) {
+            journal_->Record("batch", batch.request_ids.size(), batch.extend_prefix_lens.size());
+            for (std::size_t i = 0; i < batch.request_ids.size(); ++i) {
+                const auto* request = findRequest(batch.request_ids[i]);
+                if (!request) {
+                    journal_->Fail();
+                    break;
+                }
+                CacheJournal::Scope row{journal_.get(), request->AdmissionId()};
+                const bool extend = i < batch.extend_prefix_lens.size();
+                journal_->Record("row", i, batch.input_lengths[i], extend ? batch.extend_prefix_lens[i] : -1,
+                                 extend ? batch.extend_replay_lens[i] : 0, batch.request_pool_indices[i]);
+            }
+        }
         plan.With(std::move(batch));
     }
     for (auto& [request, grant] : local_candidates) {

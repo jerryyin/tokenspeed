@@ -448,6 +448,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request) {
 
 Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, std::int32_t max_probe_tokens) {
     ProfileSpan profile_span{"Scheduler::matchPrefixAtAdmission"};
+    CacheJournal::Scope lookup{journal_.get(), request->AdmissionId()};
     // Only a first admission probes: a readmission copies the request's own
     // image back and matches nothing.
     _assert(request->Is<fsm::Submitted>(), "the admission probe is for a Submitted request");
@@ -496,6 +497,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
         .max_tokens = max_cacheable_tokens,
         .prepared_keys = prepared_keys,
     };
+    if (journal_) journal_->Record("lookup", max_probe_tokens, max_cacheable_tokens);
     match.probe = probe(prompt);
     // KV a shared L2 pool holds past its last checkpoint is a junction too:
     // the checkpoint cut there is where the next prompt sharing that KV, on
@@ -513,7 +515,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     // Opt-in diagnostics deliberately walk more than matching needs. Emit
     // only a successful first admission, using the pre-admission snapshot.
     static const bool inspect_prefix = std::getenv("TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS") != nullptr;
-    if (inspect_prefix) {
+    if (inspect_prefix && !journal_) {
         const auto boundaries = coordinator_.Prober().InspectPrefixAvailability(prompt);
         std::string rows;
         for (const auto& boundary : boundaries) {
@@ -770,6 +772,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                                                   std::int64_t kv_token_limit,
                                                                   std::int32_t yield_tokens, bool must_complete) {
     ProfileSpan profile_span{"Scheduler::schedulePrefillFirstChunk"};
+    if (journal_)
+        journal_->Record("first", remaining, kv_token_limit, yield_tokens, must_complete,
+                         req_pool_allocator_.AvailableSlots());
     // No admission is possible while slots are full. L3 preparation runs
     // independently before forward scheduling and needs no request slot.
     if (req_pool_allocator_.AvailableSlots() == 0) {
@@ -821,6 +826,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     if (source == fsm::PrefillSource::kLocal && remaining < unyielded_budget) {
         feedback.chunk_gave_way = tokens_this_round < local_chunk(unyielded_budget);
     }
+    if (journal_) journal_->Record("chunk", remaining, tokens_this_round, coordinator_.ReplayTokens(hit_tokens));
     if (tokens_this_round == 0) {
         return FirstChunkOutcome{};
     }
@@ -977,6 +983,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         }
     }
     request->HoldSessionAccess(std::move(admission->session_access));
+    if (journal_)
+        journal_->Record("admit", hit_tokens, coordinator_.ReplayTokens(hit_tokens), tokens_this_round,
+                         admission->access_epoch);
     const bool completes_prefill = tokens_this_round == unscheduled;
     const std::int32_t decode_reserve = completes_prefill ? decode_input_tokens : 0;
     // Every Host hit is an entry the admission acquired in the same step, so
@@ -1234,6 +1243,9 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
 std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request) {
     DecodeSlotIndex decode_slot;
+    CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+    if (journal_)
+        journal_->Record("decode", request->NumComputedTokens(), request->ReserveNumTokensInNextScheduleEvent());
     fsm::ForwardResources& resources = request->ForwardResourcesRef();
     if (config_.role == Role::kD && !resources.decode_slot.valid()) {
         if (decode_slots_.AvailableSlots() == 0) {
@@ -1457,6 +1469,10 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
                                                                     std::vector<LoadBackOperation>& load_backs,
                                                                     std::int32_t kv_page_budget,
                                                                     std::int32_t yield_tokens, bool must_complete) {
+    CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+    if (journal_)
+        journal_->Record("prefill", token_budget, kv_page_budget, decode_reserve, yield_tokens, must_complete,
+                         request->Is<fsm::Submitted>());
     const std::int64_t kv_token_limit = config_.max_kv_page_num == 0 || config_.role == Role::kD
                                             ? std::numeric_limits<std::int64_t>::max()
                                             : static_cast<std::int64_t>(kv_page_budget) * config_.prefix_granularity;
@@ -1586,6 +1602,8 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
 // would publish pages that were never computed). Device-only: the pages reach
 // Host through the image's L2 leg.
 void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& live_state) {
+    CacheJournal::Scope scope{journal_.get(), victim.AdmissionId()};
+    if (journal_) journal_->Record("retract");
     fsm::CacheProgress cache_progress = victim.CacheProgress();
     const std::int32_t num_computed_tokens = victim.NumComputedTokens();
     // Even without SchedulerConfig::PublishesCompletedPages: with a Host cache
@@ -1750,6 +1768,7 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
 std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuild& build,
                                                        std::vector<WriteBackOperation>& write_back_operations) {
     ProfileSpan profile_span{"Scheduler::retractVictim"};
+    CacheJournal::Scope scope{journal_.get(), victim.AdmissionId()};
     if (snapshot_slots_.AvailableSlots() == 0) {
         return ImageShortfall::kBlobSlot;
     }
@@ -2228,6 +2247,8 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
 // mid-prefill. A restore takes no token budget and no batch slot: it is a
 // cache op riding beside the batch, like a remote admission.
 bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, Request* request) {
+    CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+    if (journal_) journal_->Record("restore");
     const fsm::Retracted* retracted = request->GetIf<fsm::Retracted>();
     _assert(retracted != nullptr && retracted->ImageLanded(),
             "a restore resumes a Retracted request whose image landed");

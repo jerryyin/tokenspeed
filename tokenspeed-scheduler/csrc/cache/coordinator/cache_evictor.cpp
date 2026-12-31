@@ -254,6 +254,15 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
                 std::max(write_back_segment->newest_access_epoch, metadata.eviction.last_access_epoch);
         }
     }
+    if (auto* journal = store_.DevicePool().Journal()) {
+        const auto cause = superseded ? &DeviceEvictionStats::request_reclaim : reason;
+        journal->Record("victim", group_id, location.lcm_block_id, location.slot_index,
+                        cause == &DeviceEvictionStats::admission, cause == &DeviceEvictionStats::watermark,
+                        cause == &DeviceEvictionStats::request_reclaim, cause == &DeviceEvictionStats::stranded_suffix,
+                        cause == &DeviceEvictionStats::restore, cause == &DeviceEvictionStats::flush,
+                        cause == &DeviceEvictionStats::tail_cap, cause == &DeviceEvictionStats::dead_entry_collection,
+                        cause == &DeviceEvictionStats::compaction, demoted, superseded);
+    }
     CacheKey removed = index.Evict(std::move(entry));
     const bool run_hook = static_cast<bool>(store_.MutationSink());
     if (run_hook) {

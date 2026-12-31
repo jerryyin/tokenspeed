@@ -182,6 +182,44 @@ dispatch counts or a missing result. No event is required for progress.
   another launch. Compare the trailer's `dispatched` to the complete index
   set. These clocks cannot distinguish device computation from spin.
 
+## Local prefix cache journal
+
+The [opt-in journal](../configuration/observability.md#local-prefix-cache-journal) records Device index and allocator operations in scheduler order. Router KV events describe a prefix-closed view after reconciliation. They can hide a removal and a replacement in the same round, and cannot describe a rejected attempt.
+
+Read newline-terminated space-separated rows as `sequence admission event integers`. Require a single version-1 `empty` at sequence 1, consecutive sequence numbers, complete group metadata and one last `close`. Reject malformed or missing records, unknown versions, absent ranks and ambiguous joins. A byte limit, failed write, missing numeric admission ID or tag failure invalidates the stream by withholding `close`. Teardown of the scheduler itself is outside the observation. Do not treat a missing suffix as an empty cache.
+
+Join by launch and PID to the control file for the rank. Admission is the control `admit.id`, zero for work without an active request scope. It names the operation in progress, which can release another request's blocks. Pair successive `batch` groups with successive **non-idle** control dispatches, retaining their actual `index`. Require exact agreement on row count, number of prompt rows, zero-based positions, IDs, input lengths, prefixes and replay. Check all control and forward integrity rules above. A cache-only plan has no dispatch and an idle participant has no local batch. Never number dispatches by counting plans. Use the client join to distinguish warmup from profile, or cancellation from an ordinary finish.
+
+### Journal records in version 1
+
+Fields below follow the event name. Counts of prompt positions are in tokens. Booleans are 0 or 1. A tag is two unsigned decimal words of a 128-bit HMAC-SHA256 truncation over the native chained digest, with a fresh random key per scheduler kept only in memory. Compare both words only within this file. The key chain uses actual scheduler inputs after formatting. Equal lengths alone establish nothing, and tags carry a small collision risk.
+
+| Event | Fields and meaning |
+| --- | --- |
+| `empty` | Version, PID, byte limit, usable Device parents, prefix page width, minimum recomputed tail setting, batch slots, resident slots, scheduled token budget, KV page limit, decode width, group count, long prefill cap, usable snapshot parents, snapshot slots. Initially no live blocks. |
+| `group` | Zero-based ordinal, kind (0 full, 1 window, 2 state), block width, virtual pages including null, children per parent, shards, window, sink, replayable, checkpoint alignment, separate mapped pool. |
+| `submit` | Prompt length, caller cache cap, initial probe bound. A cleared or missing cache entry does not change the submitted tags. |
+| `page`, `end`, `ready`, `tail`, `diverge` | Boundary length and tag. All full submitted pages, final partial prompt, proposed publication (including generated pages), matching inspected tail, or requested prefix at a divergent tail encountered by the search. A proposal can fail. Only index operations change residency. |
+| `plan` | Prefill allowed, apply watermark, prefill token cap, free request slots, empty parents. |
+| `eligible` | Decision, submitted, prefilling, already scheduled, newcomers sealed, request and batch slots left, token and KV page budgets, active request cap, stopped. Only actual policy checks appear. |
+| `allowed`, `offer` | Prefill permission, or candidate ordinal, quota, capped, yield, must complete. |
+| `prefill`, `first` | Prefill attempt gives budget, KV page budget, decode reserve, yield, must complete, first chunk. First chunk gives budget, KV token limit, yield, must complete, free slots. |
+| `estimate`, `lookup` | Submission estimate gives its bound. Admission or sizing lookup gives probe cap and effective inclusive bound after the caller cap and required prompt tail. |
+| `walk`, `try`, `check` | Closed-group walk gives group, bound and covered block span. Candidate gives boundary. A group check gives ordinal and acceptance. Short circuits can skip groups. |
+| `missing` | High and low inclusive boundaries and missing-group bit mask (bit i names group i). Descend by page width. Matching tails have a single boundary. These are read-only availability checks under the bound, including candidates skipped by the search. Replayable groups never constrain the mask. |
+| `hit`, `chunk`, `fit` | Hit gives common, KV and closed KV reach. Chunk gives remaining budget, initial new work and replay. Each allocation plan gives success, shared and mapped shortfall flags, empty parents, computed frontier (−1 on first admission). Retries remain separate. |
+| `admit`, `scheduled`, `reject` | First admission gives claimed hit, replay, new work and access epoch. Scheduled gives total input, incomplete and yielded. Rejection gives 1 unavailable, 2 capacity blocked or 3 stopped. |
+| `batch`, `row` | Nonempty batch gives rows and prompt rows. Row gives position, input, restart (−1 on decode), replay, request pool slot. On first prefill, restart plus replay is the claimed hit. |
+| `decode`, `result`, `finish`, `abort`, `settle` | Decode gives computed frontier and requested reserve. Result gives outstanding count before landing and token count. Finish and abort give outstanding count. Settlement gives publication permission. |
+| `alloc`, `refs` | Fresh generation, group, parent and slot, initially one owner. Reference changes give generation and new strong count. Zero frees the slot. A published entry is pinned above one. Private blocks can have multiple owners too. |
+| `publish` | Generation, group, within-page block offset, logical block index, access epoch, kind (0 chunk, 1 endpoint), tag. Index by group, tag and offset. |
+| `reuse`, `touch`, `dedup`, `move` | A claimed generation, a generation with new effective epoch and kind, a duplicate and its canonical generation, or old and replacement generations for the same entry. |
+| `victim` | Group, parent, slot, cause flags in order (admission, watermark, request reclaim, stranded suffix, restore, flush, tail cap, dead entry, compaction), demoted, superseded. |
+| `evict`, `remove` | Victim generation and actual index deletion respectively. A deletion can also invalidate a pinned entry. Track allocation lifetime separately. |
+| `clear`, `cleared`, `retract`, `restore` | Clear attempt includes lower tiers flag, then success. Retraction publication and restoration attempts are markers. Snapshot contents and transfers are outside this Device journal. |
+
+For example, two groups with a missing mask of 2 at boundary 4 agree on the first group's availability. The second group prevents a joint hit there. Check whether an earlier request's tag at 4 matches, then locate its publication, any removal and any subsequent replacement **before** this probe. A later publication cannot explain this hit. The file does not observe routing, client rendering, GPU completion or which work would have run under a different schedule.
+
 ## Optional device events for request diagnostics
 
 For a single Linux host with one data-parallel rank per GPU, set

@@ -126,6 +126,8 @@ void Scheduler::handleEvent(const pd::RemotePrefillDoneEvent& event) {
 
 void Scheduler::handleEvent(const forward::Finish& event) {
     if (Request* request = findRequest(event.request_id)) {
+        CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+        if (journal_) journal_->Record("finish", request->ResultsInFlight());
         if (request->Is<fsm::PdTransferring>()) {
             return;  // it ended already; only its transfer is still stopping
         }
@@ -147,6 +149,8 @@ void Scheduler::settleFinishedRequests() {
         if (!request->Is<fsm::Finishing>() || request->ResultsInFlight() > 0) {
             continue;
         }
+        CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+        if (journal_) journal_->Record("settle", request->GetIf<fsm::Finishing>()->publish_completed_pages);
         if (request->GetIf<fsm::Finishing>()->publish_completed_pages) {
             publishCompletedPages(*request);
         }
@@ -444,6 +448,8 @@ void Scheduler::handleEvent(const forward::UpdateReserveNumTokens& event) {
 
 void Scheduler::handleEvent(const forward::ExtendResult& event) {
     if (Request* request = findRequest(event.request_id)) {
+        CacheJournal::Scope scope{journal_.get(), request->AdmissionId()};
+        if (journal_) journal_->Record("result", request->ResultsInFlight(), event.tokens.size());
         // Only a prefill chunk's result is a span: a decode batch would add
         // one per row.
         std::optional<ProfileSpan> profile_span;
@@ -471,6 +477,8 @@ void Scheduler::handleEvent(const forward::Abort& event) {
 }
 
 void Scheduler::abortRequest(Request& request) {
+    CacheJournal::Scope scope{journal_.get(), request.AdmissionId()};
+    if (journal_) journal_->Record("abort", request.ResultsInFlight());
     if (pdTransferInFlight(request)) {
         // The transport stops the transfer; the pages wait for it.
         request.Apply(fsm::StopPdTransferEvent{});

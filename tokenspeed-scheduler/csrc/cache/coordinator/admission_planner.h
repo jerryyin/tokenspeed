@@ -538,6 +538,11 @@ std::optional<AdmissionResult> CacheCoordinator::AdmitWith(PrefixProbe&& prefix,
         /*shapes=*/{},
         /*planned_claim_locations=*/{}, write_back_evictions_,
         progress.completed_pages ? &*progress.completed_pages : nullptr, &last_admission_shortfall_);
+    if (auto* journal = store_.DevicePool().Journal()) {
+        journal->Record("fit", plan.has_value(), last_admission_shortfall_.shared,
+                        last_admission_shortfall_.l1_mapped_host, store_.DevicePool().NumEmptyLcmBlocks(),
+                        progress.num_computed_tokens.value_or(-1));
+    }
     if (!plan) {
         return std::nullopt;
     }

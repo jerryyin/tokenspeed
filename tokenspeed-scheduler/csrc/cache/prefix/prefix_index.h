@@ -484,6 +484,8 @@ public:
             }
             mergeSession(*entry_it, session);
             touchEntry(cache_index, *entry_it, access_epoch);
+            if (auto* journal = pool.Journal())
+                journal->Record("dedup", block_ref->Generation(), entry_it->block_ref->Generation());
             block_ref = entry_it->block_ref;
             return;
         }
@@ -540,6 +542,9 @@ public:
                 });
             }
         }
+        if (auto* journal = pool.Journal())
+            journal->Publish(key, entry.block_ref->Generation(), entry.last_access_epoch, entry.logical_block_index,
+                             static_cast<int>(entry.boundary_kind));
         if (newly_cached != nullptr) {
             newly_cached->emplace_back(key, block_ref);
         }
@@ -1264,6 +1269,8 @@ public:
         const CacheEntry& entry = *evictable.entry_;
         FatalCheck(entry.block_ref.unique(), "an evictable entry stays unpinned until it is evicted");
         CacheKey key = entry.key;
+        if (auto* journal = entry.block_ref->OwnerPool().Journal())
+            journal->Record("evict", entry.block_ref->Generation());
         eraseEntry(*evictable.cache_index_, evictable.entry_);
         evictable.cache_index_ = nullptr;
         return key;
@@ -1334,6 +1341,8 @@ public:
             decDiskCommonParent(*cache_index, from.lcm_block_id);
             incDiskCommonParent(*cache_index, to->Location().lcm_block_id);
         }
+        if (auto* journal = pool.Journal())
+            journal->Record("move", entry_it->block_ref->Generation(), to->Generation());
         entry_it->block_ref = to;
         std::int32_t* parent_pinned_counter = nullptr;
         if (!cache_index->pinned_by_parent.empty()) {
@@ -1414,6 +1423,7 @@ public:
             // The returned RAII owner pins the block. As for Find(), traversal
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
+            if (auto* journal = pool.Journal()) journal->Record("reuse", entry_it->block_ref->Generation());
             if (!entry_it->was_acquired) {
                 entry_it->was_acquired = true;
                 const std::int32_t btokens = entry_it->boundary ? entry_it->boundary.node().boundary_tokens : 0;
@@ -1733,6 +1743,9 @@ private:
             }
         }
         if (entry.session && entry.session->demoted) access_epoch = 0;
+        if (auto* journal = entry.block_ref->OwnerPool().Journal())
+            journal->Record("touch", entry.block_ref->Generation(), access_epoch,
+                            static_cast<int>(entry.boundary_kind));
         const std::uint64_t previous_epoch = entry.last_access_epoch;
         if (previous_epoch == access_epoch) {
             return;
@@ -1866,6 +1879,8 @@ private:
         return cache_index.by_location.Find(location);
     }
     void eraseEntry(CacheEntries& cache_index, CacheEntryIterator entry_it) {
+        if (auto* journal = entry_it->block_ref->OwnerPool().Journal())
+            journal->Record("remove", entry_it->block_ref->Generation());
         if (cache_index.boundary_tree) {
             if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
                 ranker->PushEvent(GdsMutationEvent{

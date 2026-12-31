@@ -359,6 +359,23 @@ The following table defines the fields in `request_stats`:
 | `acc_len` / `acc_rate` | Spec-decode acceptance length and rate (`None` when speculative decoding is off). |
 | `recv_ts` / `commit_ts` / `finish_ts` | Absolute epoch timestamps for request-supplied creation / first dispatch / finish. `recv_ts` is copied from `created_time`, not stamped by the Rust transport. |
 
+## Local prefix cache journal
+
+To distinguish a different prompt prefix from a missing block, use a fresh fused worker per process with Device prefix caching and up to 64 groups. Build the embedded scheduler and engine together. Before starting any workers, choose a new private directory on a local filesystem and set the following environment on every rank.
+
+```bash
+set -euo pipefail
+umask 077
+export TOKENSPEED_REQUEST_EVENTS_DIR="$(mktemp -d)"
+export TOKENSPEED_CACHE_JOURNAL_DIR="$TOKENSPEED_REQUEST_EVENTS_DIR"
+export TOKENSPEED_CACHE_JOURNAL_MAX_BYTES=17179869184
+unset TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS
+```
+
+Unset or empty `TOKENSPEED_CACHE_JOURNAL_DIR` disables the journal. The byte limit above is the default per process, independent of the request files. Each scheduler exclusively creates `cache-PID.log` with mode 0600. A bad limit, file creation failure, legacy raw diagnostics, disabled prefix cache, disaggregation, Host or Disk cache, storage, shared L2 or peers prevent a journal start. No KV event publisher or device timing is required. The extra probes, authentication tags and synchronous buffered writes perturb scheduling. Use a separate diagnostic run.
+
+Keep all ranks from process creation through shutdown, including startup, warmup, cancellations and drain. Retain the original control and forward streams, configuration and group order, client joins, binary revisions and checksums under the same access restrictions. Request files contain wire identifiers. The journal exposes equality and lengths even though it contains no wire IDs, prompt text, token values or stable content hashes. Keep it private, set a deletion date and discard it after validation. Never export the tag key. See the [record layout and rejection rules](../design/tracing.md#local-prefix-cache-journal).
+
 ## KV cache events
 
 KV cache events publish reusable prefix-cache mutations from the live C++

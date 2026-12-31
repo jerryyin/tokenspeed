@@ -72,6 +72,7 @@ public:
         std::uint64_t device_missing{0};
         std::uint64_t host_missing{0};
         std::uint64_t union_missing{0};
+        ContentHash tail_hash{};
     };
     std::vector<PrefixBoundaryAvailability> InspectPrefixAvailability(const PromptPrefix& prompt) const;
     // Full pages only: a probe that enumerates no tails.
@@ -139,7 +140,7 @@ public:
     // published hash); the visitor returns false to stop.
     template <typename Visit>
     void ForEachCandidateBoundary(const PromptPrefix& prompt, std::int32_t floor_tokens, std::int32_t from_tokens,
-                                  const Visit& visit) const;
+                                  const Visit& visit, CacheJournal* journal = nullptr) const;
 
 private:
     std::vector<std::vector<CacheKey>> buildGroupKeys(std::span<const std::string> content_hashes) const;
@@ -183,7 +184,7 @@ private:
 
 template <typename Visit>
 void PrefixProber::ForEachCandidateBoundary(const PromptPrefix& prompt, std::int32_t floor_tokens,
-                                            std::int32_t from_tokens, const Visit& visit) const {
+                                            std::int32_t from_tokens, const Visit& visit, CacheJournal* journal) const {
     // The end of the page containing from_tokens can pass INT32_MAX.
     for (std::int32_t page = from_tokens / store_.PrefixGranularity();
          (std::int64_t{page} + 1) * store_.PrefixGranularity() > floor_tokens; --page) {
@@ -232,6 +233,7 @@ void PrefixProber::ForEachCandidateBoundary(const PromptPrefix& prompt, std::int
                     hashed_tail_tokens = tail.tail_tokens;
                 }
                 if (hash != tail.hash) {
+                    if (journal) journal->Boundary("diverge", boundary, hash);
                     continue;  // published by a prompt whose tokens diverge inside the page
                 }
                 if (!visit(page_tokens, tail.tail_tokens, tail.hash)) {

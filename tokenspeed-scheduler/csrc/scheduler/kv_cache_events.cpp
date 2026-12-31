@@ -20,7 +20,16 @@
 
 #include "scheduler/kv_cache_events.h"
 
+#include <fcntl.h>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -30,7 +39,94 @@
 #include <optional>
 #include <span>
 
+#include "cache/core/cache_journal.h"
+#include "scheduler/types.h"
+
 namespace tokenspeed {
+
+std::unique_ptr<CacheJournal> CacheJournal::Open(const SchedulerConfig& config) {
+    const char* directory = std::getenv("TOKENSPEED_CACHE_JOURNAL_DIR");
+    if (!directory || !*directory) return nullptr;
+    if (config.role != Role::kFused || config.HasHostCache() || config.HasDiskCache() || config.enable_l3_storage ||
+        config.shared_l2_config || config.peer_config || config.disable_prefix_cache ||
+        config.cache_groups.size() > 64 || std::getenv("TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS")) {
+        throw std::invalid_argument("cache journal requires fused Device prefix caching without raw diagnostics");
+    }
+    auto journal = std::unique_ptr<CacheJournal>(new CacheJournal);
+    journal->remaining_ = 16ULL << 30;
+    if (const char* limit = std::getenv("TOKENSPEED_CACHE_JOURNAL_MAX_BYTES")) {
+        const char* end = limit + std::strlen(limit);
+        const auto parsed = std::from_chars(limit, end, journal->remaining_);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !journal->remaining_)
+            throw std::invalid_argument("cache journal byte limit must be a positive integer");
+    }
+    if (RAND_priv_bytes(journal->key_.data(), 32) != 1) throw std::runtime_error("cache journal RNG failed");
+    const auto path = std::string(directory) + "/cache-" + std::to_string(getpid()) + ".log";
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) throw std::runtime_error("cannot create private cache journal");
+    journal->file_ = fdopen(fd, "w");
+    if (!journal->file_) {
+        close(fd);
+        throw std::runtime_error("cannot open cache journal stream");
+    }
+    journal->Record("empty", 1, getpid(), journal->remaining_, config.device_allocator.NumUsableBlocks(),
+                    config.prefix_granularity, config.prefix_replay_tokens, config.max_batch_size,
+                    config.max_resident_requests, config.max_scheduled_tokens, config.max_kv_page_num,
+                    config.decode_input_tokens, config.cache_groups.size(), config.long_prefill_token_threshold,
+                    config.HasSnapshotPool() ? config.snapshot_allocator.NumUsableBlocks() : 0,
+                    config.max_retracted_requests);
+    for (std::size_t i = 0; i < config.cache_groups.size(); ++i) {
+        const auto& group = config.cache_groups[i];
+        journal->Record("group", i, static_cast<int>(group.attn_kind), group.block_granularity, group.total_pages,
+                        group.cache_blocks_per_lcm_block, group.shard_count, group.sliding_window_tokens.value_or(0),
+                        group.sink_tokens, group.replayable, group.checkpoint_granularity, group.l1_mapped_host_pool);
+    }
+    return journal;
+}
+
+CacheJournal::~CacheJournal() {
+    OPENSSL_cleanse(key_.data(), key_.size());
+    if (file_) {
+        if (std::fflush(file_) || std::ferror(file_)) Fail();
+        Record("close");
+        std::fclose(file_);
+    }
+}
+
+std::array<std::uint64_t, 2> CacheJournal::tag(const ContentHash& hash) noexcept {
+    std::array<std::uint64_t, 2> result{};
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    const auto* bytes = hash.digest();
+    if (!bytes || !HMAC(EVP_sha256(), key_.data(), 32, bytes->data(), bytes->size(), digest, nullptr)) {
+        Fail();
+    } else {
+        std::memcpy(result.data(), digest, sizeof(result));
+    }
+    return result;
+}
+
+void CacheJournal::Boundary(std::string_view event, std::size_t tokens, const ContentHash& hash) noexcept {
+    if (failed_) return;
+    const auto id = tag(hash);
+    Record(event, tokens, id[0], id[1]);
+}
+
+void CacheJournal::Publication(const CheckpointPublication& completed, std::int32_t granularity) noexcept {
+    const auto width = static_cast<std::size_t>(granularity);
+    for (std::size_t i = completed.first_new_prefix_page; i < completed.prefix_hashes.size() && Active(); ++i)
+        Boundary("ready", (i + 1) * width, ContentHash{completed.prefix_hashes[i]});
+    if (completed.tail)
+        Boundary("ready", completed.prefix_hashes.size() * width + completed.tail->tail_tokens, completed.tail->hash);
+}
+
+void CacheJournal::Publish(const CacheKey& key, std::uint64_t generation, std::uint64_t epoch, std::int32_t logical,
+                           int kind) noexcept {
+    if (failed_) return;
+    if (key.namespace_id != kDefaultCacheNamespaceId) return Fail();
+    const auto id = tag(key.content_hash);
+    Record("publish", generation, key.group_id, key.page_offset, logical, epoch, kind, id[0], id[1]);
+}
+
 namespace {
 
 constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ull;

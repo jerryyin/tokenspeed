@@ -22,6 +22,12 @@
 // Config: two cache groups (full + sliding-window), no L2/L3.
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <unistd.h>
 #include <array>
 #include <optional>
 #include <set>
@@ -708,4 +714,370 @@ TEST_F(ReplayablePrefillBoundaryTestSuite, PrefixHitPreservesReplayableSparseSuf
     EXPECT_EQ(sched.AvailableLcmBlocks(), idle);
 }
 
+namespace {
+
+class CacheJournalTest : public ReplayablePrefillBoundaryTestSuite {
+protected:
+    static constexpr Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+
+    void SetUp() override {
+        auto name = (std::filesystem::temp_directory_path() / "cache-journal-XXXXXX").string();
+        ASSERT_NE(mkdtemp(name.data()), nullptr);
+        directory = name;
+        file = directory / ("cache-" + std::to_string(getpid()) + ".log");
+        for (const auto* key : {"TOKENSPEED_CACHE_JOURNAL_DIR", "TOKENSPEED_CACHE_JOURNAL_MAX_BYTES",
+                                "TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS"}) {
+            if (const auto* value = std::getenv(key)) saved.emplace(key, value);
+            unsetenv(key);
+        }
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        config_.disable_prefix_cache = false;
+    }
+
+    void TearDown() override {
+        scheduler_.reset();
+        unsetenv("TOKENSPEED_CACHE_JOURNAL_DIR");
+        unsetenv("TOKENSPEED_CACHE_JOURNAL_MAX_BYTES");
+        for (const auto& [key, value] : saved) setenv(key.c_str(), value.c_str(), 1);
+        if (!directory.empty()) std::filesystem::remove_all(directory);
+    }
+
+    void Enable() { ASSERT_EQ(setenv("TOKENSPEED_CACHE_JOURNAL_DIR", directory.c_str(), 1), 0); }
+
+    std::string Read() {
+        std::ifstream stream(file);
+        return {std::istreambuf_iterator<char>{stream}, {}};
+    }
+
+    static bool Complete(const std::string& data) {
+        if (data.empty() || data.back() != '\n') return false;
+        std::istringstream lines(data);
+        std::size_t expected = 1;
+        std::string line;
+        bool closed = false;
+        while (std::getline(lines, line)) {
+            std::istringstream fields(line);
+            std::uint64_t sequence, id;
+            std::string kind;
+            if (closed || !(fields >> sequence >> id >> kind) || sequence != expected++) return false;
+            if (sequence == 1 && (id != 0 || kind != "empty")) return false;
+            closed = kind == "close" && id == 0;
+        }
+        return closed;
+    }
+
+    static std::vector<std::string> Fields(const std::string& data, std::uint64_t id, const std::string& event) {
+        std::vector<std::string> rows;
+        std::istringstream lines(data);
+        std::string line;
+        while (std::getline(lines, line)) {
+            std::istringstream fields(line);
+            std::uint64_t sequence, admission;
+            std::string kind;
+            if (fields >> sequence >> admission >> kind && admission == id && kind == event) {
+                std::string rest;
+                std::getline(fields >> std::ws, rest);
+                rows.push_back(rest);
+            }
+        }
+        return rows;
+    }
+
+    // Model the control projection of the independently observed forwards.
+    // Idle dispatches advance the control index without consuming a batch.
+    static bool Joins(const std::string& data, const std::vector<ForwardBatch>& batches,
+                      std::span<const std::uint64_t> dispatch_ids) {
+        if (!Complete(data)) return false;
+        std::istringstream lines(data);
+        std::string line;
+        std::size_t batch = 0, index = 0;
+        while (std::getline(lines, line)) {
+            std::istringstream fields(line);
+            std::size_t seq, rows, extends;
+            std::uint64_t id;
+            std::string event;
+            if (!(fields >> seq >> id >> event) || event == "row") return false;
+            if (event != "batch") continue;
+            while (index < dispatch_ids.size() && dispatch_ids[index] == 0) ++index;
+            if (batch == batches.size() || index == dispatch_ids.size() || !(fields >> rows >> extends)) return false;
+            const auto& expected = batches[batch++];
+            if (rows != expected.request_ids.size() || extends != expected.NumExtends()) return false;
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (!std::getline(lines, line)) return false;
+                std::istringstream row(line);
+                std::size_t pos;
+                int input, prefix, replay;
+                if (!(row >> seq >> id >> event >> pos >> input >> prefix >> replay) || event != "row" ||
+                    id != dispatch_ids[index] || pos != i || input != expected.input_lengths[i] ||
+                    prefix != (i < extends ? expected.extend_prefix_lens[i] : -1) ||
+                    replay != (i < extends ? expected.extend_replay_lens[i] : 0))
+                    return false;
+            }
+            ++index;
+        }
+        return batch == batches.size() && index == dispatch_ids.size();
+    }
+
+    std::filesystem::path directory, file;
+    std::map<std::string, std::string> saved;
+};
+
+TEST_F(CacheJournalTest, ReplayAndRowsMatchUnobservedBatchesAcrossDecodeAndCancellation) {
+    const auto prompt = MakeTokens(12, 500000);
+    const auto run = [&] {
+        Scheduler scheduler(config_);
+        std::vector<ForwardBatch> batches;
+        const auto step = [&] {
+            const auto plan = scheduler.NextExecutionPlan(options);
+            if (const auto* batch = FindForwardBatch(plan); batch && !batch->empty()) batches.push_back(*batch);
+        };
+        step();
+        scheduler.SubmitRequests({{.request_id = "private-wire", .admission_id = 11, .tokens = prompt}});
+        step();
+        scheduler.Advance(
+            ExecutionEvent{}.With(forward::ExtendResult{.request_id = "private-wire", .tokens = {700001}}));
+        step();
+        scheduler.Advance(
+            ExecutionEvent{}.With(forward::ExtendResult{.request_id = "private-wire", .tokens = {700002}}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "private-wire"}));
+        step();
+        scheduler.SubmitRequests(
+            {{.request_id = "private-wire", .admission_id = 22, .tokens = prompt, .max_cached_prefix_tokens = 4}});
+        step();
+        scheduler.Advance(ExecutionEvent{}.With(forward::Abort{.request_id = "private-wire"}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "private-wire", .tokens = {}}));
+        return batches;
+    };
+    const auto off = run();
+    EXPECT_FALSE(std::filesystem::exists(file));
+    Enable();
+    const auto on = run();
+    ASSERT_EQ(off, on);
+    ASSERT_EQ(on.size(), 3u);
+    EXPECT_EQ(on.back().extend_prefix_lens, std::vector<std::int32_t>{2});
+    EXPECT_EQ(on.back().extend_replay_lens, std::vector<std::int32_t>{2});
+    const auto data = Read();
+    ASSERT_TRUE(Complete(data));
+    EXPECT_EQ(data.find("private-wire"), std::string::npos);
+    EXPECT_EQ(data.find(HashPrefixPage(std::span(prompt).first(4), ContentHash{}).ToString()), std::string::npos);
+    EXPECT_EQ(Fields(data, 0, "batch").size(), on.size());
+    EXPECT_TRUE(Joins(data, off, std::array<std::uint64_t, 5>{0, 11, 11, 0, 22}));
+    EXPECT_FALSE(Joins(data, off, std::array<std::uint64_t, 5>{0, 11, 22, 0, 11}));
+    EXPECT_FALSE(Joins(data, off, std::array<std::uint64_t, 2>{11, 22}));
+    EXPECT_EQ(Fields(data, 11, "page"), Fields(data, 22, "page"));
+    EXPECT_EQ(Fields(data, 11, "page").size(), 3u);
+    const auto pages = Fields(data, 11, "page");
+    const auto publications = Fields(data, 11, "publish");
+    ASSERT_GE(publications.size(), 3u);
+    for (const auto& page : pages) {
+        const auto tag = page.substr(page.find(' '));
+        EXPECT_TRUE(std::ranges::any_of(publications, [&](const auto& row) { return row.ends_with(tag); }));
+    }
+    EXPECT_EQ(Fields(data, 11, "row").size(), 2u);
+    EXPECT_EQ(Fields(data, 22, "row"),
+              std::vector<std::string>{"0 10 2 2 " + std::to_string(on.back().request_pool_indices[0])});
+    EXPECT_EQ(Fields(data, 22, "lookup"), std::vector<std::string>{"2147483647 4"});
+    EXPECT_FALSE(Fields(data, 22, "reuse").empty());
+    EXPECT_FALSE(Fields(data, 22, "touch").empty());
+    EXPECT_FALSE(Fields(data, 22, "abort").empty());
+    EXPECT_LT(data.find(" 11 decode "), data.find(" 11 publish "));
+    EXPECT_LT(data.find(" 11 publish "), data.find(" 22 lookup "));
+}
+
+TEST_F(CacheJournalTest, SameIdentityBeforeAndAfterEvictionAndDifferentIdentityAtSameLength) {
+    Enable();
+    auto cfg = MakeConfig();
+    cfg.disable_prefix_cache = false;
+    cfg.cache_groups[1] = cfg.cache_groups[0];
+    cfg.cache_groups[1].group_id = "other";
+    cfg.cache_groups[1].cache_blocks_per_lcm_block = 2;
+    cfg.cache_groups[1].total_pages *= 2;
+    const auto prompt = MakeTokens(8);
+    const auto hash = HashPrefixPage(std::span(prompt).first(4), ContentHash{});
+    {
+        Scheduler scheduler{WithHostPackingFromDevice(cfg)};
+        auto& pool = SchedulerTestAccess::Pool(scheduler);
+        auto& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+        const auto submit = [&](std::uint64_t id, const auto& tokens) {
+            scheduler.SubmitRequests({{.request_id = std::to_string(id), .admission_id = id, .tokens = tokens}});
+        };
+        submit(1, prompt);
+        for (std::uint32_t i : {0u, 1u}) {
+            auto block = pool.AcquireBlock(i);
+            coordinator.GroupPrefixIndex(i).Register(pool, block, {.group_id = i, .content_hash = hash}, 1, 0,
+                                                     CacheBoundaryKind::kChunk, nullptr, nullptr);
+        }
+        submit(2, prompt);
+        auto& other = coordinator.GroupPrefixIndex(1);
+        // Keep the parent bound to group 1 so its vacated slot can be reused.
+        auto sibling = pool.AcquireBlock(1);
+        ASSERT_TRUE(sibling);
+        const CacheKey key{.group_id = 1, .content_hash = hash};
+        auto pin = other.Find(pool, key);
+        ASSERT_TRUE(pin);
+        const auto location = pin->Location();
+        EXPECT_EQ(other.NumPinnedEntries(pool), 1);
+        EXPECT_FALSE(other.Evict(pool, location));
+        pin.reset();
+        EXPECT_EQ(other.NumPinnedEntries(pool), 0);
+        ASSERT_EQ(other.Evict(pool, location), key);
+        ASSERT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, {.content_hash = hash}));
+        ASSERT_FALSE(other.Contains(pool, key));
+        submit(3, prompt);
+        submit(4, MakeTokens(8, 200));
+        auto replacement = pool.AcquireBlockAt(1, location);
+        ASSERT_TRUE(replacement);
+    }
+    const auto data = Read();
+    ASSERT_TRUE(Complete(data));
+    ASSERT_EQ(Fields(data, 1, "page").size(), 2u);
+    EXPECT_EQ(Fields(data, 1, "page"), Fields(data, 2, "page"));
+    EXPECT_EQ(Fields(data, 2, "page"), Fields(data, 3, "page"));
+    EXPECT_NE(Fields(data, 3, "page"), Fields(data, 4, "page"));
+    EXPECT_EQ(Fields(data, 1, "missing"), std::vector<std::string>{"4 4 3"});
+    EXPECT_EQ(Fields(data, 2, "missing"), std::vector<std::string>{"4 4 0"});
+    EXPECT_EQ(Fields(data, 3, "missing"), std::vector<std::string>{"4 4 2"});
+    EXPECT_EQ(Fields(data, 4, "missing"), std::vector<std::string>{"4 4 3"});
+    EXPECT_EQ(Fields(data, 2, "hit"), std::vector<std::string>{"4 4 4"});
+    EXPECT_EQ(Fields(data, 3, "hit"), std::vector<std::string>{"0 0 0"});
+    EXPECT_LT(data.find(" 1 hit "), data.find(" 0 publish "));
+    EXPECT_LT(data.find(" 0 publish "), data.find(" 2 hit "));
+    EXPECT_LT(data.find(" 2 hit "), data.find(" 0 evict "));
+    EXPECT_LT(data.find(" 0 remove "), data.find(" 3 hit "));
+    EXPECT_LT(data.find(" 0 refs 2 0\n"), data.find(" 0 alloc 4 "));
+    const auto allocations = Fields(data, 0, "alloc");
+    ASSERT_EQ(allocations.size(), 4u);
+    EXPECT_EQ(allocations[1].substr(2), allocations[3].substr(2));
+    EXPECT_NE(allocations[1], allocations[3]);
+    EXPECT_NE(data.find(" 0 refs 2 2\n"), std::string::npos);
+    EXPECT_NE(data.find(" 0 refs 2 1\n"), std::string::npos);
+}
+
+TEST_F(CacheJournalTest, ReplayBudgetRejectsLookupBeforeRetry) {
+    Enable();
+    config_.max_scheduled_tokens = 12;
+    const auto prompt = MakeTokens(8, 250);
+    {
+        Scheduler scheduler(config_);
+        scheduler.SubmitRequests({{.request_id = "seed", .admission_id = 1, .tokens = prompt}});
+        scheduler.NextExecutionPlan(options);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "seed", .tokens = {301}}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "seed"}));
+        scheduler.SubmitRequests({{.request_id = "first", .admission_id = 2, .tokens = MakeTokens(10)},
+                                  {.request_id = "again", .admission_id = 3, .tokens = prompt}});
+        const auto partial = scheduler.NextExecutionPlan(options);
+        const auto* batch = FindForwardBatch(partial);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"first"});
+        EXPECT_EQ(scheduler.WaitingSize(), 1u);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "first", .tokens = {302}}));
+        const auto retry = scheduler.NextExecutionPlan(options);
+        batch = FindForwardBatch(retry);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids.front(), "again");
+        EXPECT_EQ(batch->extend_prefix_lens.front() + batch->extend_replay_lens.front(), 4);
+    }
+    const auto data = Read();
+    ASSERT_TRUE(Complete(data));
+    EXPECT_EQ(Fields(data, 3, "lookup").size(), 2u);
+    EXPECT_EQ(Fields(data, 3, "reject"), std::vector<std::string>{"1"});
+    EXPECT_NE(data.find(" 3 chunk 2 0 2\n"), std::string::npos);
+    EXPECT_LT(data.find(" 3 reject "), data.find(" 3 admit "));
+    EXPECT_EQ(Fields(data, 3, "row").size(), 1u);
+}
+
+TEST_F(CacheJournalTest, GeneratedPageAndPartialTailUseTheSubmittedChain) {
+    Enable();
+    const auto tokens = MakeTokens(10, 350);
+    {
+        Scheduler scheduler(config_);
+        scheduler.SubmitRequests({{.request_id = "seed", .admission_id = 1, .tokens = MakeTokens(7, 350)}});
+        for (int i = 7; i < 10; ++i) {
+            scheduler.NextExecutionPlan(options);
+            scheduler.Advance(
+                ExecutionEvent{}.With(forward::ExtendResult{.request_id = "seed", .tokens = {tokens[i]}}));
+        }
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "seed"}));
+        scheduler.SubmitRequests({{.request_id = "next", .admission_id = 2, .tokens = tokens}});
+        const auto plan = scheduler.NextExecutionPlan(options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->NumExtends(), 1u);
+        EXPECT_GE(batch->extend_prefix_lens[0] + batch->extend_replay_lens[0], 8);
+        auto divergent = tokens;
+        divergent[8] += 1;
+        scheduler.SubmitRequests({{.request_id = "different-tail", .admission_id = 3, .tokens = divergent}});
+    }
+    const auto data = Read();
+    ASSERT_TRUE(Complete(data));
+    const auto ready = Fields(data, 1, "ready");
+    const auto next = Fields(data, 2, "page");
+    ASSERT_EQ(next.size(), 2u);
+    EXPECT_NE(std::ranges::find(ready, next.back()), ready.end());
+    const auto end = Fields(data, 1, "end");
+    ASSERT_EQ(end.size(), 1u);
+    EXPECT_TRUE(end.front().starts_with("7 "));
+    EXPECT_EQ(next, Fields(data, 3, "page"));
+    EXPECT_NE(Fields(data, 2, "end"), Fields(data, 3, "end"));
+    const auto tails = Fields(data, 2, "tail");
+    ASSERT_FALSE(tails.empty());
+    EXPECT_TRUE(tails.front().starts_with("9 "));
+    EXPECT_NE(std::ranges::find(ready, tails.front()), ready.end());
+    const auto divergent = Fields(data, 3, "diverge");
+    ASSERT_FALSE(divergent.empty());
+    EXPECT_TRUE(divergent.front().starts_with("9 "));
+    EXPECT_NE(divergent.front(), tails.front());
+}
+
+TEST_F(CacheJournalTest, RejectsRawDiagnosticsInvalidLimitsAndOverwritingAnExistingStream) {
+    Enable();
+    ASSERT_EQ(setenv("TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS", "1", 1), 0);
+    EXPECT_THROW(CacheJournal::Open(config_), std::invalid_argument);
+    unsetenv("TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS");
+    ASSERT_EQ(setenv("TOKENSPEED_CACHE_JOURNAL_MAX_BYTES", "-1", 1), 0);
+    EXPECT_THROW(CacheJournal::Open(config_), std::invalid_argument);
+    unsetenv("TOKENSPEED_CACHE_JOURNAL_MAX_BYTES");
+    EXPECT_FALSE(std::filesystem::exists(file));
+    { Scheduler scheduler(config_); }
+    const auto original = Read();
+    ASSERT_TRUE(Complete(original));
+    EXPECT_THROW(CacheJournal::Open(config_), std::runtime_error);
+    EXPECT_EQ(original, Read());
+}
+
+TEST_F(CacheJournalTest, WithholdsCloseOnLossAndChangesTagsAcrossLaunches) {
+    Enable();
+    const auto capture = [&] {
+        {
+            Scheduler scheduler(config_);
+            scheduler.SubmitRequests({{.request_id = "same", .admission_id = 9, .tokens = MakeTokens(12)}});
+        }
+        auto data = Read();
+        std::filesystem::remove(file);
+        return data;
+    };
+    const auto first = capture();
+    const auto second = capture();
+    ASSERT_TRUE(Complete(first));
+    ASSERT_TRUE(Complete(second));
+    EXPECT_NE(Fields(first, 9, "page"), Fields(second, 9, "page"));
+    EXPECT_FALSE(Complete(first.substr(first.find('\n') + 1)));
+    EXPECT_FALSE(Complete(first.substr(0, first.size() - 1)));
+    EXPECT_FALSE(Complete(first + first));
+    const auto middle = first.find('\n') + 1;
+    EXPECT_FALSE(Complete(first.substr(0, middle) + first.substr(first.find('\n', middle) + 1)));
+    {
+        Scheduler scheduler(config_);
+        scheduler.SubmitRequests({{.request_id = "unkeyed", .tokens = MakeTokens(12)}});
+    }
+    EXPECT_FALSE(Complete(Read()));
+    std::filesystem::remove(file);
+    ASSERT_EQ(setenv("TOKENSPEED_CACHE_JOURNAL_MAX_BYTES", "128", 1), 0);
+    const auto cut = capture();
+    EXPECT_GT(cut.size(), 0u);
+    EXPECT_LE(cut.size(), 128u);
+    EXPECT_FALSE(Complete(cut));
+}
+
+}  // namespace
 }  // namespace tokenspeed::test

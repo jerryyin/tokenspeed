@@ -1126,6 +1126,7 @@ private:
 
     // Pools outlive every CacheBlockRef stored below, and the coordinator
     // every BlockTable it binds (the requests' tables, in requests_ below).
+    std::unique_ptr<CacheJournal> journal_;
     BlockPool block_pool_;
     BlockPool host_pool_;
     BlockPool snapshot_pool_;

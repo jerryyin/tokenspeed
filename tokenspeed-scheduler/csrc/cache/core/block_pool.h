@@ -37,6 +37,7 @@
 
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_journal.h"
 #include "cache/core/fixed_slot_resource.h"
 #include "cache/core/host_tail_pool.h"
 #include "cache/core/prefetch.h"
@@ -140,6 +141,9 @@ inline std::int64_t ParentsNeededForBucketsAndPairs(const BlockPlacementDemand& 
 // CacheBlock pointer, or ownership count.
 class BlockPool {
 public:
+    void SetJournal(CacheJournal* journal) noexcept { journal_ = journal; }
+    CacheJournal* Journal() const noexcept { return journal_; }
+
     struct ReleaseCounts {
         std::uint64_t child_slots{0};
         std::uint64_t parents{0};
@@ -842,6 +846,7 @@ private:
             ++slots.occupied_count;
             --group.free_slots_by_bucket.front();
             block = CacheBlockRef{*control};
+            if (journal_) journal_->Record("alloc", allocation_generation_, group_id, slots.location_parent, slot);
         }
     }
 
@@ -928,6 +933,8 @@ private:
         // A CacheBlockRef releases its slot on destruction, so occupy it before constructing the ref.
         batch.PrepareForOccupy(location.lcm_block_id);
         occupy(group_id, slots_per_parent, location);
+        if (journal_)
+            journal_->Record("alloc", allocation_generation_, group_id, location.lcm_block_id, location.slot_index);
         return CacheBlockRef{*control};
     }
 
@@ -1038,6 +1045,7 @@ private:
     // Stable slots allocated on demand, independent of physical page IDs.
     // Last-owner release recycles the control only after cancelling observers
     // and releasing its CacheBlock; no stale observer survives slot reuse.
+    CacheJournal* journal_{nullptr};
     std::uint64_t allocation_generation_{0};
     const std::shared_ptr<HostTailPool> tails_;
     mutable FixedSlotResource control_memory_;

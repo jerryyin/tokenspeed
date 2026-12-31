@@ -175,7 +175,8 @@ std::vector<PrefixProber::PrefixBoundaryAvailability> PrefixProber::InspectPrefi
             out.push_back({.tokens = boundary,
                            .device_missing = missing[0],
                            .host_missing = missing[1],
-                           .union_missing = missing[2]});
+                           .union_missing = missing[2],
+                           .tail_hash = hash});
             return true;
         });
     return out;
@@ -349,6 +350,8 @@ PrefixProbe::Tier PrefixProber::probeTierWithKeys(std::span<const std::vector<Ca
             out.per_group[i] = store_.Groups()[i].Matcher().Probe(store_.Groups()[i].Index(), pool, group_keys[i],
                                                                   floor_tokens / group_block_granularity,
                                                                   bound_tokens / group_block_granularity, extra_hits);
+            if (auto* journal = pool.Journal(); journal && num_prefix_pages > 0)
+                journal->Record("walk", i, bound_tokens, out.per_group[i].hits.size());
         },
         [&](std::size_t i) {
             return floor_tokens +
@@ -542,6 +545,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
     std::vector<GroupPrefixProbe> page_hits(store_.Groups().size());
     const auto visit = [&](std::int32_t page_tokens, std::int32_t tail_tokens, const ContentHash& published_hash) {
         const std::int32_t boundary = page_tokens + tail_tokens;
+        if (auto* journal = store_.DevicePool().Journal()) journal->Record("try", boundary);
         // Record the longest KV reach first: the junction still needs it
         // when State is missing. Shorter boundaries can reject State before
         // filling history hit arrays.
@@ -567,6 +571,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
                 /*extra_hits=*/nullptr);
             const bool accepts = probe.accepts;
             tail.per_group[i] = std::move(probe.hits.tail);
+            if (auto* journal = store_.DevicePool().Journal()) journal->Record("check", i, accepts);
             page_hits[i] = std::move(probe.hits.pages);
             // Once KV reach is known, a rejected boundary contributes nothing.
             if (!accepts && kv_settled) {
@@ -618,7 +623,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
             ? prompt.max_tokens
             : static_cast<std::int32_t>(std::min<std::int64_t>(
                   std::int64_t{out.closed_kv_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
-    ForEachCandidateBoundary(prompt, /*floor_tokens=*/0, from_tokens, visit);
+    ForEachCandidateBoundary(prompt, /*floor_tokens=*/0, from_tokens, visit, store_.DevicePool().Journal());
     // A junction cut writes its own missing windows, so with a State group it reaches the closed coverage.
     if (!closed_order.empty() && probesStateGroup(match_order)) {
         out.kv_tokens = std::max(
@@ -925,6 +930,28 @@ PrefixProbe PrefixProber::probePrefixWithOrder(const PromptPrefix& prompt, std::
     PrefixProbe out;
     out.group_keys = ResolvePreparedPrefixKeys(prompt);
     out.device = ProbeTier(prompt, *out.group_keys, match_order, claim_partial);
+    if (auto* journal = store_.DevicePool().Journal(); journal && journal->Active() && !prompt.tokens.empty()) {
+        // Inspect all eligible boundaries, even those the real search skipped
+        // after a closed-group miss. Coalesce adjacent full-page masks.
+        try {
+            const auto rows = InspectPrefixAvailability(prompt);
+            for (std::size_t i = 0; i < rows.size() && journal->Active();) {
+                const auto& row = rows[i++];
+                if (!row.tail_hash.empty()) {
+                    journal->Boundary("tail", row.tokens, row.tail_hash);
+                } else {
+                    while (i < rows.size() && rows[i].device_missing == row.device_missing &&
+                           rows[i].tail_hash.empty() &&
+                           rows[i - 1].tokens - rows[i].tokens == store_.PrefixGranularity())
+                        ++i;
+                }
+                journal->Record("missing", row.tokens, rows[i - 1].tokens, row.device_missing);
+            }
+            journal->Record("hit", out.device.num_common_tokens, out.device.kv_tokens, out.device.closed_kv_tokens);
+        } catch (...) {
+            journal->Fail();
+        }
+    }
     if (store_.HostPool() == nullptr) {
         return out;
     }

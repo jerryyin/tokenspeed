@@ -69,9 +69,17 @@ PrefillBudget Scheduler::PrefillContext::Budget() const {
 }
 
 bool Scheduler::PrefillContext::Eligible(const Request& request) const {
-    if (build_.Scheduled(request)) return false;
-    if (request.Is<fsm::Prefilling>()) return true;
-    return request.Is<fsm::Submitted>() && !new_prompts_sealed_ && Budget().request_slots > 0;
+    const bool eligible = !build_.Scheduled(request) &&
+                          (request.Is<fsm::Prefilling>() ||
+                           (request.Is<fsm::Submitted>() && !new_prompts_sealed_ && Budget().request_slots > 0));
+    if (auto* journal = scheduler_.journal_.get()) {
+        CacheJournal::Scope scope{journal, request.AdmissionId()};
+        const auto budget = Budget();
+        journal->Record("eligible", eligible, request.Is<fsm::Submitted>(), request.Is<fsm::Prefilling>(),
+                        build_.Scheduled(request), new_prompts_sealed_, budget.request_slots, budget.batch_slots,
+                        budget.tokens, budget.kv_pages, budget.request_cap, budget.stopped);
+    }
+    return eligible;
 }
 
 bool Scheduler::PrefillContext::containsCandidate(PrefillCandidate candidate) const {
@@ -80,7 +88,12 @@ bool Scheduler::PrefillContext::containsCandidate(PrefillCandidate candidate) co
 }
 
 bool Scheduler::PrefillContext::PrefillAllowed(const Request& request) const {
-    return scheduler_.prefillAllowed(request, build_);
+    const bool allowed = scheduler_.prefillAllowed(request, build_);
+    if (auto* journal = scheduler_.journal_.get()) {
+        CacheJournal::Scope scope{journal, request.AdmissionId()};
+        journal->Record("allowed", allowed);
+    }
+    return allowed;
 }
 
 std::int32_t Scheduler::PrefillContext::EstimateRemaining(Request& request) {
@@ -114,30 +127,39 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
         allocation.completion != PrefillCompletion::kRequireComplete) {
         throw std::invalid_argument("unknown prefill completion constraint");
     }
-    if (Budget().stopped) return {PrefillAdmissionStatus::kStopped};
+    auto* journal = scheduler_.journal_.get();
+    CacheJournal::Scope scope{journal, allocation.candidate.request->AdmissionId()};
+    if (journal)
+        journal->Record("offer", allocation.candidate.index, allocation.max_tokens, allocation.capped,
+                        allocation.yield_tokens, allocation.completion == PrefillCompletion::kRequireComplete);
+    const auto rejected = [journal](PrefillAdmissionStatus status) {
+        if (journal) journal->Record("reject", static_cast<int>(status));
+        return PrefillAdmission{status};
+    };
+    if (Budget().stopped) return rejected(PrefillAdmissionStatus::kStopped);
     Request& request = *allocation.candidate.request;
-    if (!Eligible(request) || allocation.max_tokens == 0) return {PrefillAdmissionStatus::kUnavailable};
+    if (!Eligible(request) || allocation.max_tokens == 0) return rejected(PrefillAdmissionStatus::kUnavailable);
     const bool first = request.Is<fsm::Submitted>();
     const bool must_complete = allocation.completion == PrefillCompletion::kRequireComplete;
-    if (!first && must_complete) return {PrefillAdmissionStatus::kUnavailable};
+    if (!first && must_complete) return rejected(PrefillAdmissionStatus::kUnavailable);
     // A failed resident owns the capacity priority. A retry of that same
     // request may still proceed without letting another request overtake it.
-    if (blocked_resident_ && blocked_resident_ != &request) return {PrefillAdmissionStatus::kStopped};
+    if (blocked_resident_ && blocked_resident_ != &request) return rejected(PrefillAdmissionStatus::kStopped);
     if (serial_holder_ && !(Config().role == Role::kP && first && must_complete)) {
-        return {PrefillAdmissionStatus::kStopped};
+        return rejected(PrefillAdmissionStatus::kStopped);
     }
-    if (!scheduler_.prefillAllowed(request, build_)) return {PrefillAdmissionStatus::kStopped};
+    if (!PrefillAllowed(request)) return rejected(PrefillAdmissionStatus::kStopped);
     feedback_.admission_failed = false;
     feedback_.chunk_gave_way = false;
     auto operation = scheduler_.schedulePrefillCandidate(build_.plan, feedback_, &request, allocation.max_tokens,
                                                          decode_reserve_, build_.load_backs, build_.kv_page_budget,
                                                          allocation.yield_tokens, must_complete);
     if (!operation) {
-        if (!feedback_.admission_failed) return {PrefillAdmissionStatus::kUnavailable};
+        if (!feedback_.admission_failed) return rejected(PrefillAdmissionStatus::kUnavailable);
         if (!must_complete) spdlog::debug("[Scheduler] prefill {} blocked on capacity", request.Id());
         feedback_.NoteCapacityBlocked(&request);
         if (!first) blocked_resident_ = &request;
-        return {PrefillAdmissionStatus::kCapacityBlocked};
+        return rejected(PrefillAdmissionStatus::kCapacityBlocked);
     }
     if (first) scheduler_.prefill_policy_->FirstAdmissionSucceeded(candidates_, request);
     if (!must_complete) {
@@ -151,6 +173,7 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
         Scheduler::noteCappedPrefill(build_, allocation.max_tokens, result.input_tokens,
                                      result.incomplete ? request.UnscheduledPrefillSize() : 0);
     }
+    if (journal) journal->Record("scheduled", result.input_tokens, result.incomplete, result.chunk_gave_way);
     scheduler_.pushOperation(build_, request, std::move(*operation));
     request.TrackScheduledForward();
     if (result.incomplete) {
