@@ -8370,10 +8370,15 @@ def test_e4m3_rows_config_keeps_the_role(e4m3_config, role):
 
 
 def _decode_with_output_rope(backend, q, swa, sink, out_rope, **kwargs):
-    """forward_v41's paged decode of layer 0 (SWA only) at the refreshed
-    decode metadata, rotated back by ``out_rope``, as the model's decode
-    calls it when wo_a may take MXFP8 input."""
+    """Run paged decode on layer 0 with the current metadata and inverse output RoPE.
+
+    SWA rows are ready to write by default. Pass the SWA rotation table
+    and optional norm to exercise deferred preparation.
+    """
     meta = backend.query_metadata(ForwardMode.DECODE)
+    kwargs.setdefault("swa_rope_cache", None)
+    kwargs.setdefault("swa_norm_weight", None)
+    kwargs.setdefault("swa_norm_eps", 0.0)
     return backend.forward_v41(
         q,
         swa,
@@ -8386,9 +8391,6 @@ def _decode_with_output_rope(backend, q, swa, sink, out_rope, **kwargs):
         attn_sink=sink,
         softmax_scale=512**-0.5,
         index_process_group=None,
-        swa_rope_cache=None,
-        swa_norm_weight=None,
-        swa_norm_eps=0.0,
         out_rope_cache=out_rope,
         fused_decode_groups=None,
         key_rows=None,

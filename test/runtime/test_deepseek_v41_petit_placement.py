@@ -1322,7 +1322,11 @@ def test_reference_decode_logits_still_masked(monkeypatch):
 @pytest.mark.parametrize("rows", [6, 128, 129, 528, 768, 769, 786, 1024])
 @pytest.mark.parametrize("early", [False, True])
 def test_reference_decode_rectangular(monkeypatch, rows, early):
-    """EXPERIMENT: exercise the target backend, replacing only device work."""
+    """EXPERIMENT: check attention dispatch with pending and completed SWA writes.
+
+    The cache marker distinguishes a single write before attention from
+    a missing or repeated write. Device operations return route markers.
+    """
     from dataclasses import replace
     from test.runtime import test_deepseek_v41_cache as cache
 
@@ -1353,7 +1357,6 @@ def test_reference_decode_rectangular(monkeypatch, rows, early):
     recipe = cache._recipe("cpu")
     recipe.attn_config = config
     pool = cache._pool(recipe, "cpu")
-    mode = v41.ForwardMode.DECODE
     q = torch.zeros(rows, 64, 512, dtype=torch.bfloat16)
     kv = torch.ones(rows, 512, dtype=torch.bfloat16)
     rope, inverse = torch.ones(1024, 64), torch.zeros(1024, 64)
@@ -1361,7 +1364,6 @@ def test_reference_decode_rectangular(monkeypatch, rows, early):
     marker = page[1, 0, 0]
 
     def publish():
-        # A second publication or a read before publication changes the result.
         marker.add_(1)
 
     def sparse(query, main, indptr, packed, *args):
@@ -1423,29 +1425,20 @@ def test_reference_decode_rectangular(monkeypatch, rows, early):
                     kv,
                     meta.positions,
                     meta.request_indices,
-                    mode,
+                    v41.ForwardMode.DECODE,
                     swa_rope_cache=rope,
                     swa_norm_weight=None,
                     swa_norm_eps=0.0,
                 )
-            result = backend.forward_v41(
+            result = cache._decode_with_output_rope(
+                backend,
                 q,
                 kv.clone() if wrong_rows else kv,
-                layer_id=0,
-                positions=meta.positions,
-                request_indices=meta.request_indices,
-                forward_mode=mode,
-                index_q=None,
-                index_weights=None,
-                attn_sink=torch.zeros(64),
-                softmax_scale=512**-0.5,
-                index_process_group=None,
+                sink=torch.zeros(64),
+                out_rope=inverse,
                 swa_rope_cache=rope,
                 swa_norm_weight=norm,
                 swa_norm_eps=1e-6,
-                out_rope_cache=inverse,
-                fused_decode_groups=None,
-                key_rows=None,
                 query_rope_cache=query_rope,
                 reference_rope=rope if reference else None,
                 mxfp8_out=True,
