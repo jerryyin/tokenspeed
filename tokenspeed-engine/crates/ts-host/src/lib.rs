@@ -787,6 +787,8 @@ impl HostConfig {
             },
             eager_grammar: config.getattr("eager_grammar")?.extract()?,
             prefill_delay: {
+                let cost_hold = config.hasattr("prefill_cost_hold")?
+                    && config.getattr("prefill_cost_hold")?.extract::<bool>()?;
                 // `HostConfig.prefill_chunk_balance`: `(ALPHA, KEEP)` or
                 // None; a HostConfig from before the option has none.
                 let chunk_balance = if config.hasattr("prefill_chunk_balance")? {
@@ -810,6 +812,11 @@ impl HostConfig {
                     .extract::<Option<(u64, u64, bool)>>()?
                 {
                     None => {
+                        if cost_hold {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "prefill cost hold needs the prefill delay gate",
+                            ));
+                        }
                         if chunk_balance.is_some() {
                             return Err(pyo3::exceptions::PyValueError::new_err(
                                 "prefill chunk balance needs the prefill delay gate",
@@ -835,6 +842,20 @@ impl HostConfig {
                                     "prefill chunk balance needs a finite ALPHA >= 1, got {alpha}"
                                 )));
                             }
+                        }
+                        if cost_hold
+                            && (requires_bootstrap
+                                || single_round
+                                || hold.is_some()
+                                || chunk_balance.is_some()
+                                || config
+                                    .getattr("dp_ranks")?
+                                    .extract::<Option<Vec<usize>>>()?
+                                    .is_none_or(|ranks| ranks.len() < 2))
+                        {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "prefill cost hold needs fused attention DP without other hold options",
+                            ));
                         }
                         let hold = match hold {
                             None => None,
@@ -866,6 +887,7 @@ impl HostConfig {
                             single_round,
                             chunk_balance,
                             hold,
+                            cost_hold,
                         })
                     }
                 }

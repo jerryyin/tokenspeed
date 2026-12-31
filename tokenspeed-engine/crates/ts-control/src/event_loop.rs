@@ -49,6 +49,8 @@
 //! through a same-round gate, so every attention-DP rank runs the same one
 //! in the same round.
 
+mod prefill_hold;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Read,
@@ -758,6 +760,8 @@ pub struct PrefillDelay {
     /// at the count points ([`PrefillHold`]). `None` (the default) keeps
     /// the count points.
     pub hold: Option<PrefillHold>,
+    /// Learn the next release from rank offers and completed forwards.
+    pub cost_hold: bool,
 }
 
 /// `--prefill-hold-ms MS[@FLOOR]`: while some rank would decode, the
@@ -1005,6 +1009,7 @@ struct InFlight<P> {
     input_logprobs: Option<InputLogprobPlan>,
     pending: P,
     prefill: Option<PrefillTiming>,
+    hold_tokens: i64,
 }
 
 /// One rank's scheduling loop.
@@ -1126,6 +1131,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// With `--prefill-hold-ms`, the origin of the clock this rank publishes
     /// in the gathered row (only the first rank's is read).
     hold_epoch: Instant,
+    cost_hold: Option<Box<prefill_hold::Policy>>,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1213,6 +1219,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
         Self {
+            cost_hold: config
+                .prefill_delay
+                .filter(|delay| delay.cost_hold)
+                .map(|_| Box::default()),
             controls: Controls::new(config.controls.clone()),
             batch_logger: BatchLogger::new(config.batch_log.clone()),
             history: config
@@ -2043,11 +2053,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         prefill_token_cap: i32,
     ) -> Result<(bool, usize), LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
-        let plan = self.scheduler.next_execution_plan_capped(
-            allow_prefill,
-            self.config.prefill_delay.is_some(),
-            prefill_token_cap,
-        );
+        let plan = if self.cost_hold.is_some() {
+            self.scheduler.next_execution_plan_cost_hold(allow_prefill)
+        } else {
+            self.scheduler.next_execution_plan_capped(
+                allow_prefill,
+                self.config.prefill_delay.is_some(),
+                prefill_token_cap,
+            )
+        };
         let has_device_copies = plan.has_pages_to_copy();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
@@ -2203,6 +2217,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 0
             };
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
+            let hold_tokens = if self.cost_hold.is_some()
+                && forward.as_ref().is_some_and(|b| b.num_extends > 0)
+            {
+                plan.hold_tokens()
+            } else {
+                0
+            };
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
             {
@@ -2221,6 +2242,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
                 self.in_flight.push_back(InFlight {
+                    hold_tokens,
                     observation_index,
                     batch,
                     input_logprobs,
@@ -4974,6 +4996,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // without --prefill-chunk-balance publishes no ready prompt tokens
         // and never pays that count.
         let (wants_prefill, has_decode_work, prefill_ready) = match &self.config.prefill_delay {
+            Some(delay) if delay.cost_hold => (false, false, 0),
             Some(delay) => {
                 let probe = if delay.chunk_balance.is_some() {
                     self.scheduler.probe_prefill_gate_counting()
@@ -5013,7 +5036,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
-        let row = [
+        let batch_row = [
             num_tokens,
             batch_size,
             num_extends,
@@ -5024,6 +5047,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             prefill_ready,
             hold_clock_us,
         ];
+        let mut extended;
+        let row: &[i64] = if let Some(policy) = &mut self.cost_hold {
+            extended = [0; prefill_hold::WIDTH];
+            extended[..batch_row.len()].copy_from_slice(&batch_row);
+            policy.publish(
+                Instant::now(),
+                self.scheduler.probe_prefill_offer(),
+                batch_size > 0 || !self.in_flight.is_empty(),
+                &mut extended,
+            );
+            &extended
+        } else {
+            &batch_row
+        };
         let begin_ns = self.outputs.events.as_ref().map(|_| request_events::now());
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -5035,10 +5072,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 )
             });
             let mesh = &mut self.ranks.mesh;
-            ArcMutexGuard::unlocked(&mut self.scheduler, || mesh.all_gather_i64(world, &row))?
+            ArcMutexGuard::unlocked(&mut self.scheduler, || mesh.all_gather_i64(world, row))?
         } else {
-            self.ranks.mesh.all_gather_i64(world, &row)?
+            self.ranks.mesh.all_gather_i64(world, row)?
         };
+        if let Some(policy) = &mut self.cost_hold {
+            let decision = policy.update(&rows);
+            tracing::debug!(?decision, "prefill cost hold");
+        }
         *stop = rows.iter().any(|row| row[3] != 0);
         let any_work = rows.iter().any(|row| row[0] > 0);
         if let (Some(events), Some(begin_ns)) = (&mut self.outputs.events, begin_ns) {
@@ -5192,6 +5233,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn prefill_delay_allows_prefill(&self) -> bool {
         if self.config.prefill_delay.is_none() {
             return true;
+        }
+        if let Some(policy) = &self.cost_hold {
+            // Local decode demand can disappear between the gather and
+            // this plan. New arrivals may then run even under an Idle hold.
+            return policy.allows(self.scheduler.probe_prefill_gate().has_decode_work);
         }
         self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
     }
@@ -5415,6 +5461,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
             let InFlight {
+                hold_tokens,
                 observation_index,
                 batch,
                 input_logprobs,
@@ -5433,6 +5480,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            if let Some(policy) = &mut self.cost_hold {
+                policy.finish(hold_tokens);
+            }
             let completion = begin_ns.map(|start| (start, request_events::now()));
             if let Some(estimator) = &mut self.prefill_estimator {
                 let completed_at = Instant::now();
@@ -6054,6 +6104,7 @@ mod tests {
     #[test]
     fn single_round_windows_close_the_round_after_a_prefill_while_ranks_decode() {
         let delay = |single_round| PrefillDelay {
+            cost_hold: false,
             attempt_interval: 3,
             any_interval: 6,
             single_round,
@@ -6167,6 +6218,109 @@ mod tests {
     }
 
     #[test]
+    fn cost_hold_uses_completed_steps_and_the_same_history_on_all_ranks() {
+        use prefill_hold::{Decision::*, Policy, WIDTH};
+        use ts_scheduler::PrefillOffer;
+        let mut ranks: [Policy; 8] = std::array::from_fn(|_| Policy::default());
+        let start = Instant::now();
+        let mut elapsed = 0;
+        // One producer per rank. Different clock origins must cancel before
+        // the gather. A dummy contributes its period but no completed work.
+        let mut step = |ms, done, tokens, decodes, queued, active, want| {
+            elapsed += ms;
+            let rows: Vec<_> = ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(i, p)| {
+                    if let Some(n) = done {
+                        p.finish(n);
+                    }
+                    let mut row = [0; WIDTH];
+                    p.publish(
+                        start + Duration::from_millis(1000 * i as u64 + elapsed),
+                        PrefillOffer {
+                            active,
+                            work: queued > 0,
+                            tokens,
+                            decodes,
+                            queued,
+                            budget: 32768 - 6 * decodes,
+                        },
+                        false,
+                        &mut row,
+                    );
+                    row.to_vec()
+                })
+                .collect();
+            for p in &mut ranks {
+                assert_eq!(p.update(&rows), want);
+                assert_eq!(p.allows(true), !want.holds());
+                assert!(p.allows(false));
+            }
+        };
+        step(0, Some(0), 0, 1, 0, true, Cold);
+        step(10, Some(0), 0, 1, 0, true, Cold);
+        step(200, Some(3000), 0, 1, 0, true, Idle);
+        step(10, None, 5, 1, 1, true, Wait);
+        // A late prompt completion must not spend the hold budget.
+        step(3100, Some(3000), 5, 1, 1, true, Wait);
+        step(3000, None, 5, 1, 1, true, Deadline);
+        step(10, None, 32762, 1, 1, true, Cost);
+        step(10, None, 0, 1, 1, true, Blocked);
+        step(10, None, 0, 0, 0, false, NoDecode);
+        // All-idle reset keeps the trained cost and skips the next sample.
+        step(5000, Some(0), 5, 1, 1, true, Wait);
+    }
+
+    #[test]
+    fn cost_hold_charges_previous_queue_and_exempts_new_local_demand() {
+        use prefill_hold::{Decision::*, Policy, WIDTH};
+        use ts_scheduler::PrefillOffer;
+        let mut p = Policy::default();
+        let mut time = Instant::now();
+        let mut row = |ms, done, decodes, tokens, queued| {
+            time += Duration::from_millis(ms);
+            let mut r = [0; WIDTH];
+            if let Some(n) = done {
+                p.finish(n);
+            }
+            p.publish(
+                time,
+                PrefillOffer {
+                    active: true,
+                    work: tokens > 0,
+                    tokens,
+                    decodes,
+                    queued,
+                    budget: 32768 - decodes * 6,
+                },
+                false,
+                &mut r,
+            );
+            r.to_vec()
+        };
+        let first = row(0, None, 1, 0, 0);
+        let decode = row(10, Some(0), 1, 0, 0);
+        let mixed = row(110, Some(100), 1, 100, 1);
+        let arrived = row(10, None, 0, 100, 1);
+        let dummy = row(10, None, 1, 100, 1);
+        let crowded = row(10, None, 1, 100, 31);
+        let mut policy = Policy::default();
+        assert_eq!(policy.update(&[first.clone(), first]), Cold);
+        assert_eq!(policy.update(&[decode.clone(), decode]), Cold);
+        assert_eq!(policy.update(&[mixed.clone(), mixed]), Wait);
+        assert_eq!(policy.update(&[dummy.clone(), arrived]), NoLocalDecode);
+        assert_eq!(policy.update(&[dummy.clone(), dummy.clone()]), Wait);
+        // 2 * 0.16 * 0.01 already charged. One further step for 62
+        // requests costs 0.0992 s, more in sum than the 0.0997 s waste.
+        assert_eq!(policy.update(&[crowded.clone(), crowded]), Cost);
+        assert_eq!(policy.update(&[dummy.clone(), dummy.clone()]), Wait);
+        assert_eq!(policy.update(&[dummy]), Cold);
+        assert_eq!(policy.update(&[]), Invalid);
+        assert!(policy.allows(true));
+    }
+
+    #[test]
     fn without_a_hold_the_count_gate_decides_exactly_as_before() {
         // Every interval pair, single-round setting, chunk balance, round
         // and probe of three ranks; the hold's time takes values that would
@@ -6177,6 +6331,7 @@ mod tests {
                 for single_round in [false, true] {
                     for chunk_balance in [None, Some((1.3, 0)), Some((1.0, 2))] {
                         let delay = PrefillDelay {
+                            cost_hold: false,
                             attempt_interval,
                             any_interval,
                             single_round,
@@ -6207,6 +6362,7 @@ mod tests {
     #[test]
     fn a_hold_opens_at_the_first_gather_held_long_enough_after_floor_rounds() {
         let delay = |floor, single_round| PrefillDelay {
+            cost_hold: false,
             attempt_interval: 16,
             any_interval: 16,
             single_round,
@@ -6298,6 +6454,7 @@ mod tests {
         // same gathered rows: column 2 (extend rows), 1 (batch rows) and 8
         // (the clock). Every rank reads the first row's clock.
         let delay = PrefillDelay {
+            cost_hold: false,
             attempt_interval: 16,
             any_interval: 16,
             single_round: true,

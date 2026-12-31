@@ -252,3 +252,13 @@ The decision reads only gathered values (`prefill_gate_open`), so every rank
 opens the same rounds. The replay that sized it is the toolkit's
 `batch_log.py itl-budget --hold-replay LABEL=MS[@FLOOR]` (`HOLD_REPLAY_RULE`),
 whose `match` setting is the hold with the count gate's mean spacing.
+
+## Experimental cost-based release
+
+`--prefill-cost-hold` replaces count and clock timing on a fused, mixed FIFO engine with one coordinated worker per attention-DP rank. Set both attempt intervals to 1 and omit single-round, fixed hold and chunk balancing. Every worker must use the same configuration and compiled build. Without this option the gather keeps its nine columns.
+
+The experiment appends eight values to the same gather. Each rank supplies the latest completed forward's prompt inputs (−1 for none), elapsed nanoseconds, whether prompt work exists, offered inputs, decode count, eligible queue length, remaining input budget and whether the rank is active. The next plan uses the decision from those ordered rows. A dummy contributes time without creating a completion. Global idle clears the wait and skips the next timing sample while retaining the fit.
+
+The policy learns the extra time for a mixed step from its peak and total prompt inputs above the decode baseline. It compares avoidable decode delay with the waiting prompts' accumulated and projected delay, weighted by 0.16. A release follows at three seconds of charged wait. Periods with completed prompt work do not count toward that limit, and admission can still wait for slots or cache capacity.
+
+A rank with no remaining decode work can proceed immediately. Otherwise a hold defers resident chunks and allows only fresh one-input hits at the front of the waiting queue, stopping at the first ordinary prompt. The scheduler rechecks the current hit including replay and still enforces its watermark. A one-input resident tail counts as prompt work.

@@ -2663,3 +2663,126 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
 }
+
+#[test]
+fn cost_hold_offers_use_slots_decode_width_and_the_queue_beyond_the_cap() {
+    interpreter();
+    let code = NEW_SCHEDULER.replace(
+        "cfg.max_scheduled_tokens = 512",
+        "cfg.max_scheduled_tokens = 64\ncfg.enable_mixed_prefill_decode = True\ncfg.decode_input_tokens = 6\ncfg.long_prefill_token_threshold = 32",
+    );
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    assert!(!scheduler.probe_prefill_offer().active);
+    scheduler
+        .submit_requests(&[spec("decode", vec![1; 16])])
+        .unwrap();
+    assert_eq!(
+        scheduler.next_execution_plan_cost_hold(true).hold_tokens(),
+        16
+    );
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "decode", vec![42])])
+        .unwrap();
+    scheduler
+        .submit_requests(&[
+            spec("a", vec![2; 96]),
+            spec("b", vec![3; 96]),
+            spec("c", vec![4; 96]),
+        ])
+        .unwrap();
+    let offer = scheduler.probe_prefill_offer();
+    assert!(offer.active && offer.work);
+    assert_eq!(
+        (offer.decodes, offer.budget, offer.tokens, offer.queued),
+        (1, 58, 58, 3)
+    );
+    let held = scheduler.next_execution_plan_cost_hold(false);
+    assert_eq!(held.forward_batches()[0].request_ids, ["decode"]);
+    assert_eq!(held.hold_tokens(), 0);
+    assert_eq!(scheduler.probe_prefill_offer(), offer);
+    let released = scheduler.next_execution_plan_cost_hold(true);
+    let batch = &released.forward_batches()[0];
+    assert_eq!(batch.num_extends, 2);
+    assert_eq!(batch.input_lengths[0], 32);
+    assert_eq!(
+        released.hold_tokens(),
+        i64::from(batch.input_lengths[0] + batch.input_lengths[1])
+    );
+    let resident = scheduler.probe_prefill_offer();
+    assert_eq!((resident.tokens, resident.queued), (58, 3));
+    let held = scheduler.next_execution_plan_cost_hold(false);
+    assert_eq!(held.forward_batches()[0].num_extends, 0);
+}
+
+#[test]
+fn cost_hold_does_not_mistake_a_replay_tail_for_a_full_hit() {
+    interpreter();
+    for replay in [1, 128] {
+        let code = NEW_SCHEDULER.replace(
+            "result = ts.Scheduler(cfg)",
+            &format!("cfg.prefix_replay_tokens = {replay}\ncfg.enable_mixed_prefill_decode = True\nresult = ts.Scheduler(cfg)"),
+        );
+        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        scheduler
+            .submit_requests(&[spec("seed", (0..160).collect())])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "seed", vec![42]),
+                event(ForwardEventKind::Finish, "seed", Vec::new()),
+            ])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .submit_requests(&[
+                spec("fresh", vec![900]),
+                spec("cached", (0..161).collect()),
+                spec("ordinary", vec![1000; 32]),
+                spec("last", vec![901]),
+            ])
+            .unwrap();
+        let offer = scheduler.probe_prefill_offer();
+        assert_eq!(
+            (offer.tokens, offer.queued),
+            if replay == 1 { (32, 1) } else { (161, 2) }
+        );
+        let held = scheduler.next_execution_plan_cost_hold(false);
+        let expected = if replay == 1 {
+            vec!["fresh", "cached"]
+        } else {
+            vec!["fresh"]
+        };
+        assert_eq!(held.forward_batches()[0].request_ids, expected);
+        assert_eq!(held.hold_tokens(), 0);
+    }
+}
+
+#[test]
+fn cost_hold_preserves_blocked_work_and_counts_a_one_input_resident_tail() {
+    interpreter();
+    let code = NEW_SCHEDULER
+        .replace("max_batch_size = 8", "max_batch_size = 1")
+        .replace("max_resident_requests = 8", "max_resident_requests = 1")
+        .replace("max_scheduled_tokens = 512", "max_scheduled_tokens = 32");
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    scheduler
+        .submit_requests(&[spec("resident", vec![1; 33]), spec("blocked", vec![2; 32])])
+        .unwrap();
+    assert_eq!(
+        scheduler.next_execution_plan_cost_hold(true).hold_tokens(),
+        32
+    );
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "resident", vec![])])
+        .unwrap();
+    let offer = scheduler.probe_prefill_offer();
+    assert_eq!((offer.tokens, offer.queued), (1, 1));
+    assert_eq!(
+        scheduler.next_execution_plan_cost_hold(true).hold_tokens(),
+        1
+    );
+    let blocked = scheduler.probe_prefill_offer();
+    assert!(blocked.active && blocked.work);
+    assert_eq!((blocked.tokens, blocked.queued), (0, 0));
+}

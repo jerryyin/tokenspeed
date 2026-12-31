@@ -69,6 +69,7 @@ PrefillBudget Scheduler::PrefillContext::Budget() const {
 }
 
 bool Scheduler::PrefillContext::Eligible(const Request& request) const {
+    if (build_.options.cost_hold && !build_.options.allow_prefill && request.Is<fsm::Prefilling>()) return false;
     const bool eligible = !build_.Scheduled(request) &&
                           (request.Is<fsm::Prefilling>() ||
                            (request.Is<fsm::Submitted>() && !new_prompts_sealed_ && Budget().request_slots > 0));
@@ -88,6 +89,9 @@ bool Scheduler::PrefillContext::containsCandidate(PrefillCandidate candidate) co
 }
 
 bool Scheduler::PrefillContext::PrefillAllowed(const Request& request) const {
+    if (build_.options.cost_hold && !build_.options.allow_prefill) {
+        return request.Is<fsm::Submitted>() && scheduler_.belowPrefillWatermark();
+    }
     const bool allowed = scheduler_.prefillAllowed(request, build_);
     if (auto* journal = scheduler_.journal_.get()) {
         CacheJournal::Scope scope{journal, request.AdmissionId()};
@@ -149,6 +153,11 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
         return rejected(PrefillAdmissionStatus::kStopped);
     }
     if (!PrefillAllowed(request)) return rejected(PrefillAdmissionStatus::kStopped);
+    // Check the current hit including replay, not the submission estimate.
+    // Stop at the first ordinary prompt, even when a hit is waiting behind it.
+    if (build_.options.cost_hold && !build_.options.allow_prefill && EstimateRemaining(request) > 1) {
+        return rejected(PrefillAdmissionStatus::kStopped);
+    }
     feedback_.admission_failed = false;
     feedback_.chunk_gave_way = false;
     auto operation = scheduler_.schedulePrefillCandidate(build_.plan, feedback_, &request, allocation.max_tokens,

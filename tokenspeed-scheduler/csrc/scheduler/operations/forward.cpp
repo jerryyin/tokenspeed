@@ -2450,6 +2450,77 @@ std::int32_t Scheduler::prefillTokenCap(std::int32_t requested) const {
     return cap >= config_.max_scheduled_tokens ? 0 : CheckedInt32(cap);
 }
 
+// Adapted from vLLM contributors' PrefillHold.local_row and _prefill_queue,
+// vllm/v1/core/sched/dp_prefill_hold.py at 124544149d2b97548cbac09ded95dbe51da9255f
+// (Apache-2.0, tokenspeed-engine/crates/ts-control/src/event_loop/LICENSE-vllm).
+Scheduler::PrefillOffer Scheduler::ProbePrefillOffer() const {
+    PrefillOffer offer;
+    if (config_.role != Role::kFused) return offer;
+    std::int32_t residents = 0;
+    for (const auto& request : requests_) {
+        if (request->Is<fsm::Finished>()) continue;
+        offer.active = true;
+        if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) ++offer.decodes;
+        if (request->Is<fsm::Prefilling>()) ++residents;
+    }
+    // TokenSpeed charges the actual verify width against a single input
+    // budget. There are no additional per-request drafting slots here.
+    offer.budget = CheckedInt32(std::max<std::int64_t>(
+        0, config_.max_scheduled_tokens - std::int64_t{offer.decodes} * config_.decode_input_tokens));
+    const auto cap = longPrefillCap();
+    const auto take = [&](std::int32_t remaining) {
+        offer.work = true;
+        if (offer.budget == 0) return;
+        ++offer.queued;  // Even after this round's input budget fills.
+        offer.tokens += std::min(offer.budget - offer.tokens, cap > 0 ? std::min(cap, remaining) : remaining);
+    };
+    std::optional<CapacityModel> capacity;
+    std::int64_t free = 0;
+    if (prefill_kv_stopped_) {
+        capacity.emplace(config_);
+        free = EffectiveAvailableLcmBlocks();
+    }
+    const auto reserve = [&](const Request& request, std::int32_t cached) {
+        if (!capacity || free < 0) return;
+        const auto size = request.PrefillSize();
+        const auto pages = capacity->SingleRequestGroupPages(size);
+        const auto blocks = capacity->LcmBlocksNeededFor(pages);
+        // Split before multiplying. The block count sums all cache groups.
+        const auto length = std::max(size, 1);
+        const auto covered = (blocks / length) * cached + (blocks % length) * cached / length;
+        free -= blocks - covered;
+    };
+    for (const auto& request : requests_) {
+        if (!request->Is<fsm::Prefilling>()) continue;
+        const auto remaining = request->UnscheduledPrefillSize();
+        if (remaining > 0) take(remaining);
+        reserve(*request, request->PrefillSize() - remaining);
+    }
+    auto slots = std::min(req_pool_allocator_.AvailableSlots(), config_.max_batch_size - offer.decodes - residents);
+    std::int32_t scanned = 0;
+    for (const auto& request : requests_) {
+        if (!request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking>()) continue;
+        if (++scanned > 256) break;
+        const auto* waiting = request->GetIf<fsm::Submitted>();
+        if (!waiting ||
+            (shared_l2_proxy_ && waiting->admission.shared_l2_lookup_state != fsm::SharedL2LookupState::kSettled))
+            continue;
+        if (slots-- <= 0 || offer.budget == 0 || !belowPrefillWatermark()) {
+            offer.work = true;
+            break;
+        }
+        const auto hit = waiting->admission.cached_prefix_tokens;
+        reserve(*request, hit);
+        if (capacity && free < 0) {
+            offer.work = true;
+            break;
+        }
+        const auto remaining = request->PrefillSize() - hit + coordinator_.ReplayTokens(hit);
+        if (remaining > 1) take(remaining);
+    }
+    return offer;
+}
+
 std::int32_t Scheduler::prefillTokensReady() const {
     if (config_.role != Role::kFused) return 0;
     std::int64_t decode_rows = 0;
@@ -2713,7 +2784,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     }
 
     const bool prefill_phases_skipped = interval_owes_decodes && build.pushed_decode;
-    if (build.options.allow_prefill && !prefill_phases_skipped) {
+    if ((build.options.allow_prefill || build.options.cost_hold) && !prefill_phases_skipped) {
         // Resident chunks are held back with the fresh prompts: a chunk that
         // keeps extending every round would keep the whole attention-DP group
         // out of its decode path for exactly as long, which is what batching
@@ -2725,6 +2796,12 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
 
     if (!config_.enable_mixed_prefill_decode && !interval_owes_decodes && !build.pushed_prefill) {
         scheduleDecodeBatch(feedback, build, candidates);
+    }
+
+    if (build.options.cost_hold && build.options.allow_prefill) {
+        prefill_kv_stopped_ = std::ranges::any_of(feedback.capacity_blocked, [](const auto& entry) {
+            return entry.request->template IsAnyOf<fsm::Submitted, fsm::Prefilling>();
+        });
     }
 
     // The prompts this round held back, taken before a retraction can make

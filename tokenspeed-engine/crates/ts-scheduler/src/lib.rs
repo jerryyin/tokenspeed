@@ -629,6 +629,23 @@ mod ffi {
         prefill_tokens_ready: i32,
     }
 
+    /// Fused scheduler state for cost-based prefill release.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct PrefillOffer {
+        /// Any unretired request, including a blocked one.
+        active: bool,
+        /// Ordinary prefill demand, including demand with no room.
+        work: bool,
+        /// Inputs offered for the next round.
+        tokens: i32,
+        /// Running decode requests including first decodes.
+        decodes: i32,
+        /// Eligible prompts including those beyond the input budget.
+        queued: i32,
+        /// Remaining input positions after decode.
+        budget: i32,
+    }
+
     /// Bounded historical shared-store publication proof.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct SharedPrefixPublication {
@@ -1024,6 +1041,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
             prefill_token_cap: i32,
+            cost_hold: bool,
         ) -> UniquePtr<ExecutionPlan>;
         fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
@@ -1090,6 +1108,8 @@ mod ffi {
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
+        fn probe_prefill_offer(scheduler: &Scheduler) -> PrefillOffer;
+        fn plan_hold_tokens(plan: &ExecutionPlan) -> i64;
         fn probe_prefill_gate(scheduler: &Scheduler, count_ready: bool) -> PrefillGateProbe;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
@@ -1213,12 +1233,12 @@ pub use ffi::{
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
     KvEventView, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView, PeerLeaseView,
-    PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PrefillGateProbe, PrefixHitView,
-    RequestSpec, SchedulerAbortView, SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView,
-    SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2PoolStatsView,
-    SharedL2ProxyBlockView, SharedL2ReservationView, StorageCancellationView, StorageDoneView,
-    StorageKeyView, StorageOpKind, StorageOpView, StorageStatsView, StorageTickView,
-    TransferBatchView,
+    PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PrefillGateProbe, PrefillOffer,
+    PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes, SharedL2AnswerView,
+    SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
+    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
+    StorageStatsView, StorageTickView, TransferBatchView,
 };
 
 fn record_cache_observation(
@@ -1402,7 +1422,24 @@ impl Scheduler {
             allow_prefill,
             apply_prefill_watermark,
             prefill_token_cap,
+            false,
         ))
+    }
+
+    /// Fused plan under synchronized release. A hold admits only full prefix hits.
+    pub fn next_execution_plan_cost_hold(&mut self, allow_prefill: bool) -> ExecutionPlan {
+        ExecutionPlan(ffi::next_execution_plan(
+            self.pinned(),
+            allow_prefill,
+            true,
+            0,
+            true,
+        ))
+    }
+
+    /// Read this rank's next prompt offer without changing admission.
+    pub fn probe_prefill_offer(&self) -> PrefillOffer {
+        ffi::probe_prefill_offer(self.get())
     }
 
     /// Take the finished requests' writes that can run without waiting for another forward.
@@ -2066,6 +2103,11 @@ pub struct ExecutionPlan(cxx::UniquePtr<ffi::ExecutionPlan>);
 unsafe impl Send for ExecutionPlan {}
 
 impl ExecutionPlan {
+    /// Prompt inputs for the hold estimator, excluding fresh full prefix hits.
+    pub fn hold_tokens(&self) -> i64 {
+        ffi::plan_hold_tokens(&self.0)
+    }
+
     /// The model batches, in plan order.
     pub fn forward_batches(&self) -> Vec<ForwardBatchView> {
         let _span = profile::span("ExecutionPlan::forward_batches");
