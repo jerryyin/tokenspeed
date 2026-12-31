@@ -40,6 +40,7 @@ import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.moe import amd_reference_decode as reference_decode
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from typing_extensions import override
@@ -380,6 +381,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         draft.index_source_layer_ids = []
         draft.compress_ratios = [0] * stages
         super().__init__(draft, mapping, quant_config, prefix, host_table=False)
+        self.decode_main = None
         self.num_stages = stages
         self.block_size = block_size
         self.target_layer_ids = taps
@@ -445,14 +447,13 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             dtype=torch.float32,
         )
 
-    def _main_input(self, captured):
+    def _main_input(self, captured, decode=False):
         if captured.shape[-1] != len(self.target_layer_ids) * self.hidden_size:
             raise ValueError("V4.1 DSpark capture width does not match target taps")
-        projected, _ = self.main_proj(
-            captured.reshape(-1, captured.shape[-1]),
-            block_scale=None,
-            output_dtype=None,
-        )
+        x = captured.reshape(-1, captured.shape[-1])
+        projected = reference_decode.project(x, self.decode_main) if decode else None
+        if projected is None:
+            projected, _ = self.main_proj(x, block_scale=None, output_dtype=None)
         return _norm(projected, self.main_norm)
 
     def _main_kv(self, attention, kv, positions):
@@ -461,7 +462,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             attention.rotary_emb(_norm(kv, attention.kv_norm), positions, False)
         )
 
-    def write_context_kv(self, captured_hidden_states, positions, slots, cache_pool):
+    def write_context_kv(
+        self, captured_hidden_states, positions, slots, cache_pool, *, decode=False
+    ):
         """Write every stage's window row for the target rows at ``slots``.
 
         Rows are position-pure functions of the captured hidden state, so the
@@ -470,7 +473,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """
         if captured_hidden_states.numel() == 0:
             return
-        main_x = self._main_input(captured_hidden_states)
+        main_x = self._main_input(captured_hidden_states, decode)
         kv, _ = self.context_wkv(main_x, block_scale=None, output_dtype=None)
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
@@ -568,6 +571,14 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 **({"gate_rows": gate_rows} if gate_rows is not None else {}),
             )
         if pending_post is not None:
+            if (
+                confidence_hidden_out is None
+                and getattr(layer, "decode_layer", None) is not None
+                and layer._reference_maximum(ctx) is not None
+            ):
+                return reference_decode.tail(
+                    h, pre_mix, pending_post, self.norm
+                ).reshape(batch, block_size, -1)
             h = pending_post.finish(h)
         if confidence_hidden_out is None:
             return _v41_hc_input(h, pre_mix, self.norm).reshape(batch, block_size, -1)
@@ -684,6 +695,11 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
                 for stage in range(self.model.num_stages):
                     targets[f"context_wkv.{stage}.{field}"] = (merged[0], stage)
         return targets
+
+    def post_quant_warmup(self):
+        super().post_quant_warmup()
+        if self.model.layers[0].decode_layer is not None:
+            self.model.decode_main = reference_decode.dense_weight(self.model.main_proj)
 
     def load_weights(self, weights, **kwargs) -> None:
         """Load all local mtp constituents through V4.1's exact FP8/FP4 loader."""

@@ -35,6 +35,9 @@ from tokenspeed_kernel.ops.moe import (
     ExpertDispatch,
     MaskedGateRouting,
     MegaMoEStagingBuffers,
+)
+from tokenspeed_kernel.ops.moe import amd_reference_decode as reference_decode
+from tokenspeed_kernel.ops.moe import (
     dispatch_topk_ids_hashed,
     joint_decode,
     joint_prompt,
@@ -904,6 +907,48 @@ class DeepseekV4MoE(nn.Module):
         """
         return None
 
+    def _live_expert_ids(self, logical_ids):
+        replicas, salt, load = self.eplb_route_hash
+        ids = dispatch_topk_ids_hashed(logical_ids, replicas, salt)
+        record_expert_load(load, ids)
+        return ids
+
+    def forward_reference_decode(
+        self, decode, x, image_mask, maximum, inputs, *, allow_local_post
+    ):
+        """Run one EP8 collective per layer, including on an idle source."""
+        rows = len(x)
+        if not rows:
+            ids = x.new_empty((0, self.experts.top_k), dtype=torch.int32)
+            weights = x.new_empty(ids.shape, dtype=torch.float32)
+            return decode.ep(x, None, decode.weights, weights, ids, rows_hint=maximum)
+
+        if inputs is None:
+            inputs = _quantize_joint_rows(x)
+        activation = (
+            decode.shared_activation(inputs, self.shared_experts.gate_up_proj)
+            if allow_local_post
+            else None
+        )
+        pad = ~self.eplb_routing[1].rows(rows)
+        if image_mask is not None and self.gate.bias_vl is not None:
+            topk = self._compute_topk_output(x, image_mask)
+            weights, logical = topk.topk_weights, topk.topk_ids
+        else:
+            weights, logical = decode.router(
+                x, self.routed_scaling_factor, is_padding=pad
+            )
+        # Hashing clamps invalid IDs. Exclude padding after it, using the
+        # graph's live mask even while recording of expert loads is disabled.
+        ids = self._live_expert_ids(logical)
+        ids.masked_fill_(pad[:, None], -1)
+        weights.masked_fill_(pad[:, None], 0)
+        routed = decode.ep(*inputs, decode.weights, weights, ids, rows_hint=maximum)
+        if activation is not None:
+            return reference_decode.DecodePost(decode.down, activation, routed)
+        # Do not issue gate/up beside the persistent, peer-waiting launch.
+        return routed + self._forward_shared_experts(x, x_quantized=inputs)
+
     def _forward_routed_experts(
         self,
         hidden_states: torch.Tensor,
@@ -926,14 +971,13 @@ class DeepseekV4MoE(nn.Module):
         ``out_addend``.
         """
         routing_prepared = None
-        if (route_hash := getattr(self, "eplb_route_hash", None)) is not None:
+        if getattr(self, "eplb_route_hash", None) is not None:
             # Gluon Petit under online EPLB: one launch clamps the filler rows' ids and gives each route a
             # replica of the live tables by the per-route hash, a second counts
             # the live rows' routes once at their slots.
-            replicas, salt, load = route_hash
-            ids = dispatch_topk_ids_hashed(topk_output.topk_ids, replicas, salt)
-            record_expert_load(load, ids)
-            topk_output = topk_output._replace(topk_ids=ids)
+            topk_output = topk_output._replace(
+                topk_ids=self._live_expert_ids(topk_output.topk_ids)
+            )
         elif self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
             routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])

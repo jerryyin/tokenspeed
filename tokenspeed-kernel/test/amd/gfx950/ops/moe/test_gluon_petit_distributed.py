@@ -381,9 +381,9 @@ def _weights(layer, profile, rank: int, world_size: int, slot_experts=None) -> N
     layer.w2_weight_scale.data.fill_(123)
 
 
-def _route_reference(x, ids, profile):
+def _route_reference(x, ids, profile, *, quantize=_quantized_reference):
     """Each selected expert's BF16 output, ``[tokens, top_k, hidden]`` in FP32."""
-    xq = _quantized_reference(x, input_quantization=True)
+    xq = quantize(x, input_quantization=True)
     inter = profile.logical_intermediate
     channel = torch.arange(inter, device=x.device)
     output_cols = torch.arange(profile.hidden, device=x.device)
@@ -418,7 +418,7 @@ def _route_reference(x, ids, profile):
             )
         else:
             hidden = gate * torch.sigmoid(gate) * up
-        hidden = _quantized_reference(hidden, input_quantization=False)
+        hidden = quantize(hidden, input_quantization=False)
         result = hidden[:, (output_cols * 11 + expert) % inter] * (
             levels[expert % 3] / 16
         )
@@ -495,6 +495,304 @@ def _check_all_ranks(device, check):
     if error is not None:
         raise error
     assert int(flag.item()) == 0, f"{int(flag.item())} other rank(s) failed"
+
+
+_reference_decode_only = pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_DSV41_REFERENCE_DECODE") != "1",
+    reason="reference decode EXPERIMENT requires eight gfx950 GPUs and opt-in",
+)
+
+
+@_reference_decode_only
+@pytest.mark.parametrize(
+    "profile_name,buckets",
+    [
+        ("dsv41_flash", (6, 192, 432, 498, 960)),
+        ("dsv41_flash_dspark", (5, 160, 360, 415, 800)),
+    ],
+)
+@torch.no_grad()
+def test_distributed_reference_decode_ep8(profile_name, buckets):
+    """EXPERIMENT: sparse checkpoint oracle, idle peer and refreshed graph."""
+    from amd_kernels.moe import prepare_router_topk
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8.reference import (
+        dequant_mxfp8,
+        quantize_mxfp8,
+    )
+    from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
+
+    def quantize(value, *, input_quantization):
+        return dequant_mxfp8(*quantize_mxfp8(value))
+
+    rank, device = _rank_device()
+    profile = _PROFILES[profile_name]
+    group = dist.new_group(backend="gloo")
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    ep, packed = ref.prepare_ep(ref.pack_slots(layer), profile.top_k, rank, group, None)
+    gate = torch.eye(profile.experts, profile.hidden, device=device).bfloat16()
+    bias = torch.arange(profile.experts, device=device, dtype=torch.float32) * 1e-5
+    router = prepare_router_topk(gate, bias, profile.top_k)
+    gen = torch.Generator(device=device).manual_seed(1234 + rank)
+
+    for maximum in buckets:
+        n = 0 if rank == 0 and maximum == buckets[0] else maximum
+        x = torch.randn(
+            n, profile.hidden, dtype=torch.bfloat16, device=device, generator=gen
+        )
+        pad = torch.zeros(n, dtype=torch.bool, device=device)
+        ids = torch.empty((0, profile.top_k), device=device, dtype=torch.int32)
+        weights = torch.empty_like(ids, dtype=torch.float32)
+
+        def run():
+            if not n:
+                return (
+                    ep(x, None, packed, weights, ids, rows_hint=maximum),
+                    weights,
+                    ids,
+                )
+            scores, indices = router(x, 1.5, is_padding=pad)
+            out = ep(*quantize_mxfp8(x), packed, scores, indices, rows_hint=maximum)
+            return out, scores, indices
+
+        run()
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for live in (n, max(n - profile.top_k, 0)):
+            x.neg_()
+            pad[live:] = True
+            graph.replay()
+            actual, scores, indices = (t.clone() for t in captured)
+            eager, eager_scores, eager_indices = run()
+
+            def check():
+                assert torch.equal(actual[:live], eager[:live])
+                assert torch.equal(scores, eager_scores)
+                assert torch.equal(indices, eager_indices)
+                assert (indices[live:] == -1).all() and (scores[live:] == 0).all()
+                assert torch.isfinite(actual[:live]).all()
+                if not live:
+                    return
+                # Use the actual selected routes, avoiding any tie-breaking assumption.
+                score = torch.nn.functional.softplus(
+                    x[:live, : profile.experts].float()
+                ).sqrt()
+                picked = (score + bias).gather(1, indices[:live].long())
+                torch.testing.assert_close(
+                    picked,
+                    (score + bias).topk(profile.top_k).values,
+                    atol=2e-6,
+                    rtol=2e-6,
+                )
+                selected = score.gather(1, indices[:live].long())
+                expected = selected * (1.5 / selected.sum(1, keepdim=True))
+                torch.testing.assert_close(
+                    scores[:live], expected, atol=1e-5, rtol=1e-5
+                )
+                routes = _route_reference(
+                    x[:live], indices[:live], profile, quantize=quantize
+                )
+                slots = (routes * scores[:live, :, None]).bfloat16()
+                oracle = slots.float().sum(1).bfloat16()
+                cos = torch.nn.functional.cosine_similarity(
+                    actual[:live].float(), oracle.float()
+                )
+                assert cos.min() >= 0.9999, cos.min()
+
+            _check_all_ranks(device, check)
+    dist.destroy_process_group(group)
+
+
+@_reference_decode_only
+@torch.no_grad()
+def test_distributed_reference_decode_boundaries():
+    """EXPERIMENT: check packed cache reads and the delayed shared projection."""
+    from amd_kernels.attention.rope_fp8_kv_insert_h64_d512_rot64.reference import (
+        rope_fp8_kv_insert_ref,
+    )
+    from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference import (
+        COS_MIN,
+        attention_reference,
+        dequant,
+        epilogue_reference,
+    )
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096 import reference as grouped_ref
+    from amd_kernels.gemm.mxfp8_postmix_add_hc4_n5120_k2304.reference import (
+        postmix_gemm_reference,
+        quantize_mxfp8,
+    )
+    from amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference import (
+        mhc_post_pre_rmsnorm_reference,
+    )
+    from amd_kernels.norm.rmsnorm_dual_mxfp8_q1280_kv512.reference import (
+        dequantize_mxfp8,
+        rmsnorm_dual_mxfp8_reference,
+    )
+    from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
+
+    rank, device = _rank_device()
+    gen = torch.Generator(device=device).manual_seed(333 + rank)
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, generator=gen)
+
+    q = rand(6, 64, 512).bfloat16()
+    main, extra = rand(2, 2, 64, 512).to(torch.float8_e4m3fn).unbind()
+    slots = torch.tensor([[3, -1, 67, 8]] * 6, device=device)
+    lengths = torch.arange(6, device=device) % 4 + 1
+    other = slots.flip(1)
+    positions = torch.arange(6, device=device)
+    angle = rand(6, 32)
+    rope = torch.cat([angle.cos(), angle.sin()], dim=1)
+    sink = rand(64)
+    q_norm = SimpleNamespace(weight=rand(1280).bfloat16(), variance_epsilon=1e-6)
+    kv_norm = SimpleNamespace(weight=rand(512).bfloat16(), variance_epsilon=1e-6)
+    latent, kv = rand(6, 1792).bfloat16().split((1280, 512), dim=1)
+    qc, qs, values = ref.dual_norm(latent, kv, q_norm, kv_norm)
+    ec, es, ev = rmsnorm_dual_mxfp8_reference(
+        latent, kv, q_norm.weight, kv_norm.weight, 1e-6
+    )
+
+    def check_norms():
+        for a, b in (
+            (values, ev),
+            (dequantize_mxfp8(qc, qs), dequantize_mxfp8(ec, es)),
+        ):
+            assert (
+                torch.nn.functional.cosine_similarity(a.float(), b.float()).min()
+                >= 0.9999
+            )
+
+    _check_all_ranks(device, check_norms)
+    destinations = torch.tensor([3, 8, 67, -1, 65, 66], device=device)
+    unit = torch.ones(1, device=device)
+    rotated, published = rope_fp8_kv_insert_ref(
+        q, values, main, destinations, positions, rope, unit, unit
+    )
+    codes, scales = ref.sparse_attention(
+        q,
+        main,
+        slots,
+        lengths,
+        extra,
+        other,
+        lengths,
+        sink,
+        512**-0.5,
+        positions,
+        rope,
+        True,
+        insert=(values, destinations),
+    )
+    _check_all_ranks(
+        device,
+        lambda: torch.testing.assert_close(
+            main.view(torch.uint8), published.view(torch.uint8)
+        ),
+    )
+    expected = attention_reference(
+        rotated,
+        1.0,
+        main,
+        *ref.ragged_slots(slots, lengths),
+        extra,
+        *ref.ragged_slots(other, lengths),
+        1.0,
+        sink,
+        512**-0.5,
+    )
+
+    def check_attention():
+        # Compare at the same rounding boundary, including the MXFP8 epilogue.
+        want = epilogue_reference(expected, positions, rope)
+        cosine = torch.nn.functional.cosine_similarity(
+            dequant(codes.flatten(1), scales), dequant(*want)
+        )
+        assert cosine.min() >= COS_MIN, cosine.min()
+
+    _check_all_ranks(device, check_attention)
+    weight = rand(8192, 4096).to(torch.float8_e4m3fn)
+    exponents = torch.randint(
+        115, 124, (8, 32, 128), dtype=torch.uint8, device=device, generator=gen
+    )
+    grouped = ref.grouped_weight(weight, exponents)
+    projected = ref.project_output(codes, scales, grouped, None)
+    expected_projection = grouped_ref.grouped_gemm_mxfp8_reference(
+        codes.flatten(1), scales, weight, exponents
+    )
+
+    def check_grouped():
+        assert isinstance(projected, tuple)
+        metrics = grouped_ref.compare(
+            grouped_ref.dequantize_mxfp8(*projected),
+            grouped_ref.dequantize_mxfp8(*expected_projection),
+        )
+        assert metrics["cos"] >= grouped_ref.COS_MIN, metrics
+        assert metrics["rel_l2"] <= grouped_ref.QUANT_REL_L2_MAX, metrics
+
+    _check_all_ranks(device, check_grouped)
+
+    weight, weight_scale = quantize_mxfp8(rand(5120, 2304) * 0.02)
+    linear = SimpleNamespace(
+        weight=weight,
+        weight_scale_inv=weight_scale,
+        quant_method=SimpleNamespace(decode_weight=None),
+    )
+    down = ref.dense_weight(linear)
+    fn, scale, base = rand(24, 20480) * 0.003, rand(3), rand(24)
+    pack = ref.MixWeights.prepare(fn, routed=True)
+    norm = SimpleNamespace(weight=rand(5120).bfloat16(), variance_epsilon=1e-6)
+    for m in (6, 192):
+        residual, routed = rand(m, 4, 5120).bfloat16(), rand(m, 5120).bfloat16()
+        activation = quantize_mxfp8(rand(m, 2304))
+        pre, post, comb = (
+            rand(m, 4).sigmoid(),
+            rand(m, 4).sigmoid(),
+            rand(m, 4, 4).softmax(-1),
+        )
+        pending = SimpleNamespace(
+            x=ref.DecodePost(down, activation, routed), post=post, comb=comb
+        )
+        actual = ref.seam(
+            residual, pre, pending, pack, scale, base, norm, 1e-6, 1e-6, 20
+        )
+        updated = postmix_gemm_reference(
+            *activation, weight, weight_scale, residual, routed, post, comb
+        )
+        reference = mhc_post_pre_rmsnorm_reference(
+            updated,
+            fn,
+            scale,
+            base,
+            1e-6,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            pre,
+            None,
+            None,
+            None,
+            norm.weight,
+            1e-6,
+        )
+
+        def check():
+            assert actual is not None
+            for got, want in zip(actual[:5], reference, strict=True):
+                assert got.shape == want.shape and torch.isfinite(got).all()
+                cosine = torch.nn.functional.cosine_similarity(
+                    got.float().flatten(1), want.float().flatten(1)
+                )
+                assert cosine.min() >= 0.9999, cosine.min()
+            assert actual[5].shape == (m, 5120) and actual[6].shape == (m, 160)
+
+        _check_all_ranks(device, check)
 
 
 def _variant_layers(profile, ws, rank, device):

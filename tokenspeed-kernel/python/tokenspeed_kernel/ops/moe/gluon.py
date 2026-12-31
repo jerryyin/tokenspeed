@@ -3543,6 +3543,7 @@ class _GluonPetitState:
     w2_scale: torch.Tensor
     w13_bias: torch.Tensor | None
     w2_bias: torch.Tensor | None
+    decode_slots: tuple[torch.Tensor, ...] = ()
 
     def slot_tensors(self) -> tuple[torch.Tensor, ...]:
         """The repacked tensors an expert rebalance moves, slot-major.
@@ -3558,7 +3559,7 @@ class _GluonPetitState:
         """
         tensors = (self.w13_weight, self.w13_scale, self.w2_weight, self.w2_scale)
         biases = tuple(t for t in (self.w13_bias, self.w2_bias) if t is not None)
-        return tensors + biases
+        return tensors + biases + self.decode_slots
 
 
 def _megamoe_config(
@@ -4038,6 +4039,12 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
     block = petit_kernel.MEGA_MOE_SORTED_TOKEN_BLOCK
     _build_workspace(w.w13_weight.device, profile, -(-max_num_tokens // block) * block)
 
+    decode_slots = ()
+    if plan.get("reference_decode"):
+        from tokenspeed_kernel.ops.moe.amd_reference_decode import pack_slots
+
+        decode_slots = pack_slots(w)
+
     w13 = w.w13_weight.detach().contiguous()
     s13 = w.w13_weight_scale.detach().contiguous()
     if profile.has_bias:
@@ -4098,6 +4105,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         w2_scale=s2.contiguous(),
         w13_bias=None if b13 is None else b13.contiguous(),
         w2_bias=None if b2 is None else b2.contiguous(),
+        decode_slots=decode_slots,
     )
     for name in (
         "w13_weight",
