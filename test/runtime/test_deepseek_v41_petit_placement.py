@@ -1004,6 +1004,95 @@ def test_reference_mixed_rejects_missing_or_foreign_runtime(monkeypatch, wheel):
         v41.reference_mixed.prepare_runtime(None, (), 40)
 
 
+def test_reference_mixed_rejects_unverified_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("AITER_AOT_IMPORT", "1")
+    monkeypatch.delenv("AITER_TRITON_ONLY", raising=False)
+    (tmp_path / "experiment.sha256").write_text("# Unverified package\n")
+    with pytest.raises(RuntimeError, match="verified AITER source manifest"):
+        v41.reference_mixed._verify_source(tmp_path)
+
+
+@pytest.fixture
+def mixed_source():
+    import os
+    from importlib.metadata import distribution
+
+    if os.environ.get("AITER_AOT_REPLAY") != "1":
+        pytest.skip("requires the mixed EXPERIMENT host replay environment")
+    return distribution("amd-mori").locate_file("")
+
+
+def test_reference_mixed_source_runtime(mixed_source, monkeypatch):
+    # Exercise the actual imports, stopping at rank validation before MoRI
+    # registration, device discovery or symmetric allocation.
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
+    with pytest.raises(ValueError, match="eight local devices"):
+        v41.reference_mixed.prepare_runtime(None, (), 40)
+
+
+@pytest.mark.parametrize(
+    "path, reason",
+    [
+        (None, "Missing"),
+        ("aiter/_version.py", "Changed"),
+        ("aiter/ops/flydsl/kernels/mega_moe/mega_moe_v2.py", "Changed"),
+        ("aiter/_version.so", "Unexpected"),
+    ],
+)
+def test_reference_mixed_rejects_altered_source(mixed_source, tmp_path, path, reason):
+    manifest = "experiment.sha256"
+    (tmp_path / manifest).write_bytes((mixed_source / manifest).read_bytes())
+    if path:
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_bytes(b"")
+    with pytest.raises(RuntimeError, match=f"{reason} mixed EXPERIMENT file"):
+        v41.reference_mixed._verify_source(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name", ["aiter._version", "chip_info", "hipify.hipify_python", "libmori_pybinds"]
+)
+def test_reference_mixed_rejects_cached_shadow(mixed_source, monkeypatch, name):
+    import sys
+
+    monkeypatch.setitem(sys.modules, name, torch)
+    with pytest.raises(RuntimeError, match=f"shadowed {name}"):
+        v41.reference_mixed.check_packages()
+
+
+def test_reference_mixed_rejects_source_shadow(mixed_source, tmp_path, monkeypatch):
+    (tmp_path / "aiter.py").write_text("raise AssertionError('shadow imported')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(RuntimeError, match="shadowed aiter"):
+        v41.reference_mixed.check_packages()
+
+
+@pytest.mark.parametrize("name", ["aiter", "mori"])
+def test_reference_mixed_rejects_redirected_package(
+    mixed_source, monkeypatch, tmp_path, name
+):
+    import importlib
+
+    monkeypatch.setattr(importlib.import_module(name), "__path__", [str(tmp_path)])
+    with pytest.raises(RuntimeError, match=f"shadowed {name}"):
+        v41.reference_mixed.check_packages()
+
+
+def test_reference_mixed_rejects_cached_version(mixed_source, monkeypatch):
+    from aiter import _version
+
+    monkeypatch.setattr(_version, "__version__", "0.1.31")
+    with pytest.raises(RuntimeError, match="requires AITER 0.1.31.post1"):
+        v41.reference_mixed.check_packages()
+
+
+def test_reference_mixed_requires_source_mode(mixed_source, monkeypatch):
+    monkeypatch.delenv("AITER_AOT_IMPORT")
+    with pytest.raises(RuntimeError, match="AITER_AOT_IMPORT=1"):
+        v41.reference_mixed.check_packages()
+
+
 def test_reference_mixed_aiter_views():
     pytest.importorskip("aiter.ops.shuffle")
     layer, _ = _reference_checkpoint()
