@@ -50,6 +50,7 @@ _ENABLED = bool(
     os.environ.get("TOKENSPEED_REQUEST_EVENTS_DIR")
     and re.fullmatch("[0-9a-f]{40}", _REVISION)
 )
+CAPACITY_EVENTS = _ENABLED and os.environ.get("TOKENSPEED_CAPACITY_EVENTS") == "1"
 _MAX_PENDING = 8
 _MAX_RANGES = 1024
 
@@ -125,10 +126,94 @@ def _selection(event, dp, rank, peers, query_rows):
 
 
 @dataclass
+class _Widths:
+    pre: torch.Tensor
+    post: torch.Tensor
+    ended: torch.Tensor
+    extends: int
+    prefill_outputs: int
+    width: int
+
+    def read(self, rows):
+        columns = self.pre, self.post, self.ended
+        if any(
+            t.device.type != "cpu" or t.dtype != torch.int32 or t.shape != (rows,)
+            for t in columns
+        ):
+            raise ValueError("invalid host columns")
+        pre, post, ended = (t.tolist() for t in columns)
+        for i, (before, after, end) in enumerate(zip(pre, post, ended, strict=True)):
+            if i < self.extends:
+                if before != int(i < self.prefill_outputs) or before != after:
+                    raise ValueError("invalid prompt width")
+            elif not 1 <= before <= self.width:
+                raise ValueError("invalid decode width")
+            if not (
+                0 <= after <= before and end in (0, 1) and (before == after or end)
+            ):
+                raise ValueError("invalid stop observation")
+        return dict(
+            pre_stop=pre,
+            post_stop=post,
+            ended=ended,
+            extends=self.extends,
+            prefill_outputs=self.prefill_outputs,
+            decode_width=self.width,
+        )
+
+
+class AcceptanceBuffer:
+    """One graph-stable row per execution position, never per request slot."""
+
+    def __init__(self, request_ends):
+        self.values = torch.empty_like(request_ends)
+
+    def begin(self, rows):
+        # A path that skips sampling must never report a previous launch.
+        self.values[:rows].fill_(-1)
+
+    def snapshot(self, lengths):
+        # In a decode graph this copy runs on every replay, before the stop cut.
+        self.values[: lengths.numel()].copy_(lengths, non_blocking=True)
+
+    def stage(self, ids, layout, post, ended):
+        step = _step.get()
+        if step is None or step.error:
+            return
+        if (
+            not step.markers
+            or step.markers[-1] is not None
+            or step.ranges[-1]["name"] != "output_d2h"
+        ):
+            step.fail("missing_copy_marker")
+            return
+        if (
+            tuple(ids) != step.ids
+            or layout.num_extends + layout.num_decodes != len(ids)
+            or step.widths is not None
+        ):
+            step.fail("width_keys")
+            return
+        try:
+            step.widths = _Widths(
+                self.values[: len(ids)].to("cpu", non_blocking=True, copy=True),
+                post,
+                ended,
+                layout.num_extends,
+                layout.num_prefill_outputs,
+                layout.decode_width,
+            )
+        except RuntimeError:
+            step.fail("width_copy")
+
+
+@dataclass
 class _Step:
     index: int
     selection: str
     select_decode: Callable[[int], str]
+    ids: tuple[int, ...] = ()
+    widths: _Widths | None = None
     ranges: list[dict] = field(default_factory=list)
     markers: list[tuple] = field(default_factory=list)
     graphs: dict[int, list] = field(default_factory=dict)
@@ -293,18 +378,24 @@ def observe_call(name, *, layer_input=None):
 class DeviceEvents:
     """One sidecar per rank. The original forward and control schemas stay intact."""
 
-    def __init__(self, file: BinaryIO, rank: int, peers: int):
+    def __init__(self, file: BinaryIO, rank: int, peers: int, role=None, dp_rank=None):
         self.file = file
         self.rank = rank
         self.peers = peers
+        self.dp_rank = dp_rank
         self.seq = self.dropped = 0
         self.pending = deque()
         self.emitted = set()
         self.counts = Counter()
-        self.write("open", engine="tokenspeed", revision=_REVISION, peers=peers)
+        metadata = {}
+        if CAPACITY_EVENTS:
+            metadata.update(capacity=True, role=role, dp_rank=dp_rank)
+        self.write(
+            "open", engine="tokenspeed", revision=_REVISION, peers=peers, **metadata
+        )
 
     @classmethod
-    def configured(cls, directory: str, rank: int, peers: int):
+    def configured(cls, directory: str, rank: int, peers: int, role=None, dp_rank=None):
         if not _ENABLED:
             if _REVISION:
                 logger.error(
@@ -314,7 +405,7 @@ class DeviceEvents:
         path = Path(directory) / "device" / f"device-{rank}-{os.getpid()}.jsonl"
         try:
             path.parent.mkdir(mode=0o700, exist_ok=True)
-            return cls(path.open("xb", buffering=65536), rank, peers)
+            return cls(path.open("xb", buffering=65536), rank, peers, role, dp_rank)
         except OSError:
             logger.exception("Cannot open device events")
             return None
@@ -355,6 +446,17 @@ class DeviceEvents:
             self.finish(step)
 
     def finish(self, step):
+        fields = {}
+        if CAPACITY_EVENTS and step.ids and not step.error:
+            # Successful polling includes the end of output_d2h, after all
+            # three host columns. Never inspect a pending or failed copy.
+            if step.widths is None:
+                step.fail("missing_widths")
+            else:
+                try:
+                    fields["acceptance"] = step.widths.read(len(step.ids))
+                except (RuntimeError, ValueError, TypeError):
+                    step.fail("invalid_widths")
         if step.error:
             self.dropped += 1
         self.write(
@@ -364,16 +466,31 @@ class DeviceEvents:
             ranges=step.ranges,
             last_pending_ns=step.last_pending_ns,
             observed_ns=step.observed_ns,
+            **fields,
         )
 
     @contextmanager
-    def launch(self, event, dp):
+    def launch(self, event, dp, ids=(), execute_ns=None):
         self.poll()
 
         def select(query_rows):
             return _selection(event, dp, self.rank, self.peers, query_rows)
 
         step = _Step(event.index, select(None), select)
+        fields = {}
+        if CAPACITY_EVENTS:
+            step.ids = ids
+            fields.update(admissions=ids, execute_ns=execute_ns)
+            if self.dp_rank != self.rank or not 0 <= self.rank < self.peers:
+                step.fail("rank_keys")
+            if execute_ns is not None and not 0 < execute_ns <= event.mono_ns:
+                step.fail("execute_clock")
+            if (
+                len(ids) != event.rows
+                or any(type(i) is not int or i <= 0 for i in ids)
+                or len(set(ids)) != len(ids)
+            ):
+                step.fail("admission_keys")
         if len(self.pending) >= _MAX_PENDING:
             step.fail("pending_limit")
         before = _anchor()
@@ -387,6 +504,13 @@ class DeviceEvents:
             _step.reset(token)
             after = _anchor()
             selection = step.selection
+            if (
+                step.widths is not None
+                and event.phase == "serve"
+                and selection not in ("missing_peer", "invalid_work")
+                and step.widths.extends != dp[2][self.rank]
+            ):
+                step.fail("extend_keys")
             self.counts[selection] += 1
             for generation, operations in step.graphs.items():
                 if generation not in self.emitted:
@@ -402,6 +526,7 @@ class DeviceEvents:
                 live=event.rows,
                 query_rows=step.query_rows,
                 agreement=dp[:3] if dp is not None else None,
+                **fields,
             )
             if not step.ranges:
                 step.fail("no_markers")

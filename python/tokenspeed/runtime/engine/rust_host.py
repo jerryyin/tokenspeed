@@ -144,6 +144,7 @@ from tokenspeed.runtime.execution.device import (
     build_device_side,
     maybe_control_plane_guard,
 )
+from tokenspeed.runtime.execution.device_events import CAPACITY_EVENTS
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_events import ForwardEvent, ForwardEvents
 from tokenspeed.runtime.execution.types import (
@@ -1047,6 +1048,10 @@ class HostDataPlane:
         nothing. The multimodal frames are a generate request on the wire
         carrying only the request's multimodal inputs, whose features this
         side owns from here on."""
+        if CAPACITY_EVENTS and self._forward_events is not None:
+            self._forward_events.queue(
+                "forward_admit", self._starting, tuple(row[1] for row in requests)
+            )
         # Every non-forward forward-thread task runs behind the pending draft
         # round; the shared-memory exchange below may block in a CPU
         # collective, which must not overlap a draft round whose own
@@ -1133,6 +1138,7 @@ class HostDataPlane:
                 one.
             retirement_id: The host's fence for snapshots and scheduler aborts.
         """
+        execute_ns = time.monotonic_ns() if CAPACITY_EVENTS else None
         dp_metadata = None
         idle_forward = False
         if dp is not None:
@@ -1239,7 +1245,10 @@ class HostDataPlane:
         # prepare their compile variants, as model-only warmup does.
         with kernel_warmup(enabled=self._starting), (
             self._forward_events.launch(
-                self._starting, planned.admission_ids if planned else (), dp
+                self._starting,
+                planned.admission_ids if planned else (),
+                dp,
+                execute_ns=execute_ns,
             )
             if self._forward_events is not None
             and (planned is not None or idle_forward)
@@ -1338,6 +1347,12 @@ class HostDataPlane:
         shared-memory features go behind every forward launched before this,
         the ones that may read them."""
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
+        if CAPACITY_EVENTS and self._forward_events is not None:
+            self._forward_events.queue(
+                "forward_release",
+                self._starting,
+                tuple(req.admission_id for _, req in requests),
+            )
         retirement_slots = []
         if retirement_id is not None:
             retirement_slots = [
@@ -2326,7 +2341,10 @@ class HostBootstrap:
                 ),
                 regions,
                 forward_events=ForwardEvents.configured(
-                    global_rank, mapping.attn.dp_size
+                    global_rank,
+                    mapping.attn.dp_size,
+                    role=server_args.disaggregation_mode,
+                    dp_rank=dp_rank,
                 ),
                 report_compiles=self.config.engine_metrics,
                 max_encoder_tokens=(

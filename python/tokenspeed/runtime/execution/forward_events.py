@@ -73,21 +73,34 @@ class ForwardEvents:
         self.dropped = 0
 
     @classmethod
-    def configured(cls, rank: int, peers: int = 1) -> ForwardEvents | None:
+    def configured(
+        cls, rank: int, peers: int = 1, *, role=None, dp_rank=None
+    ) -> ForwardEvents | None:
         directory = os.environ.get("TOKENSPEED_REQUEST_EVENTS_DIR")
         if not directory:
             return None
         path = Path(directory) / f"forward-{rank}-{os.getpid()}.jsonl"
         try:
             events = cls(path.open("xb", buffering=65536), rank)
-            events.device = DeviceEvents.configured(directory, rank, peers)
+            events.device = DeviceEvents.configured(
+                directory, rank, peers, role, dp_rank
+            )
             return events
         except OSError:
             logger.exception("Cannot open forward events")
             return None
 
+    def queue(self, event: str, starting: bool, ids: tuple[int, ...]) -> None:
+        if self.device is not None:
+            self.device.write(
+                event,
+                phase="startup" if starting else "serve",
+                after_index=self.index,
+                admissions=ids,
+            )
+
     @contextmanager
-    def launch(self, starting: bool, ids: tuple[int, ...], dp=None):
+    def launch(self, starting: bool, ids: tuple[int, ...], dp=None, *, execute_ns=None):
         self.index += 1
         event = ForwardEvent(
             self.index,
@@ -99,7 +112,11 @@ class ForwardEvents:
         )
         token = current_forward.set(event)
         try:
-            with self.device.launch(event, dp) if self.device else nullcontext():
+            with (
+                self.device.launch(event, dp, ids, execute_ns)
+                if self.device
+                else nullcontext()
+            ):
                 try:
                     yield event
                 finally:

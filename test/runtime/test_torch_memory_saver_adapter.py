@@ -4087,3 +4087,26 @@ def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
     }:
         pytest.skip("requires Blackwell selective MQA and CUDA VMM")
     _run_with_cuda_memory_saver(check, timeout=300)
+
+
+def _check_acceptance_buffer_on_cuda():
+    from tokenspeed.runtime.execution.device_events import AcceptanceBuffer
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("runtime_states"):
+        ends = torch.zeros(4, dtype=torch.int32, device="cuda")
+        widths = AcceptanceBuffer(ends)
+    widths.begin(4)
+    widths.snapshot(ends[:2])
+    _assert_weights_release_keeps(saver, [ends, widths.values])
+    ends.fill_(3)
+    widths.snapshot(ends)
+    assert widths.values.tolist() == [3, 3, 3, 3]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_acceptance_buffer_survives_sleep_with_zero_ordinary_bytes():
+    _run_with_cuda_memory_saver(_check_acceptance_buffer_on_cuda)

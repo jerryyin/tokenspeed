@@ -190,9 +190,10 @@ the served commit (40 lowercase hex digits) **before importing the runtime**.
 Check that revision against the launcher. It labels the recording and does
 not verify the installation. Leave the second variable unset for ordinary
 request events. Use only for diagnostics. Stream events, host calls and file
-writes can perturb scheduling. No extra tensor copies or device waits are
-requested. The new files live under `device/device-RANK-PID.jsonl` so the
-existing reader can still require exactly two root files per rank.
+writes can perturb scheduling. With capacity events off, no extra tensor
+copies or device waits are requested. The new files live under
+`device/device-RANK-PID.jsonl` so the existing reader can still require
+exactly two root files per rank.
 
 Each version 1 file contains the following newline-terminated records.
 
@@ -263,7 +264,81 @@ measurements. Require matching tensor layouts, masks, cache views and actual
 routed work for comparisons. Measure instrumentation effects with matched
 inputs and verify outputs independently.
 
+### Optional admission and acceptance records
+
+Also set `TOKENSPEED_CAPACITY_EVENTS=1` before import on every rank to
+extend the same device file. This needs both device-event settings above.
+The default leaves graph contents, host transfers and all schemas unchanged.
+Use a fresh process for each configuration. Check `open.capacity=true`,
+`role` (the literal disaggregation mode, `"null"` for aggregate serving),
+and `dp_rank`. For aggregate replay require one worker per rank, matching
+control `dp`, global rank and peer position. Reject missing or conflicting
+metadata, even when a file exists.
+
+For each launch, PID and rank, use these observations in order:
+
+1. Control `admit` is the local registration point. The rank already owns
+   the request. The control thread has enqueued its data-plane admission,
+   but has yet to submit the batch to the scheduler. Match the wire ID to
+   one client attempt and use the numeric admission thereafter. Neither
+   gateway arrival, the routing decision nor the order seen by the gateway
+   is visible here.
+2. Device `forward_admit` observes the forward thread entering the admission
+   task before settling prior work. `forward_release` observes removal from
+   its live map. Both carry ordered `admissions`, phase and `after_index`
+   (the last local forward launched, zero before the first). Their anchors
+   time the observer on that thread. Registration and execution of the
+   admission task can race. Do not subtract their clocks for queue time.
+3. For the first dispatch containing the admission in its leading prompt
+   rows, local selection has already happened by `agreement.begin_ns`.
+   Count intervening dispatch opportunities from the control sequence.
+   Registration to that agreement bounds the wait from scheduler insertion
+   to first selection from above. It includes other host work, and may
+   include admission gates. Neither exact scheduler instant is sampled.
+   Keep admissions that never run, pending aborts and partial prompts.
+4. Separate agreement return, dispatch, `submit.execute_ns` (monotonic
+   entry to Python plan execution), forward entry and submission. A
+   standalone idle call has no plan entry. Require `submit.admissions` in
+   exact dispatch row order, including an empty vector for idle. Require
+   admission before use and release after last launch in forward-thread
+   order. A result may arrive after release or a later launch.
+5. Join `result.acceptance` to `submit`, control `verify` and `commit`
+   by index, then by zero-based row and admission. Check `extends`,
+   `prefill_outputs`, `decode_width` and every `post_stop` against the
+   returned lengths. The first two counts distinguish prompt requests
+   from the prefix with output storage. Only rows from `extends` onward
+   are decode. Ignore graph padding, never a dispatched trailing row.
+   Idle results carry no acceptance.
+6. `pre_stop` is the width after verification, bootstrap restrictions and
+   draft rewrites, immediately before device stop handling. It includes
+   the target token. It does not expose a random number. `ended` is the
+   device stop word, including a previously stopped row. For example,
+   4 to 1 with a matching length finish loses three at the device. A
+   later 3 to 0 with no new commit for that retired admission is discarded
+   work. For a live return, compare the post-stop width to the output
+   increment from `commit` or matching `finish.from_verify`. Check the
+   verify increment, flags, abort and send separately. A null commit
+   alone does not distinguish terminal work from a discard. Never charge
+   a discarded row again as a terminal cut.
+
+The optional copy into a fixed int32 buffer in the backed `runtime_states`
+region runs inside each decode replay. Each live invocation first clears
+its prefix to an invalid sentinel. Output staging copies that prefix to
+fresh host storage without blocking, alongside the existing returned
+widths and end flags. Only a successful poll including the output staging
+end marker permits reading them. The same eight pending steps bound their
+lifetime. Bad keys, missing staging or sampling, invalid widths, overflow
+and pending tails report errors and drops. Reject a missing result, peer,
+closure or unresolved row. Preserve the observed prefix without inventing
+a terminal time. This option adds work and can change timing. Compare
+clocks on the same host and separate client warmup, sending, grace and
+cancellation from engine startup and unscored probes.
+
 ### Alternatives Considered
+
+A Python read during capture would see no subsequent draws. Reading the
+shared device buffer after a later launch risks attributing the next
+request's width to the previous one. Each launch stages its own snapshot.
 
 Timing events recorded inside a graph can be overwritten by a later replay.
 Waiting before reuse changes overlap. Fresh events outside capture preserve

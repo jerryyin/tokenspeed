@@ -81,7 +81,12 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     ladder_from_plan,
 )
-from tokenspeed.runtime.execution.device_events import device_range, observe_call
+from tokenspeed.runtime.execution.device_events import (
+    CAPACITY_EVENTS,
+    AcceptanceBuffer,
+    device_range,
+    observe_call,
+)
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
     DrafterExtendCapture,
@@ -804,6 +809,9 @@ class ModelExecutor:
             # the control plane's word for publishing a request's state.
             self.request_ends = torch.zeros(
                 max_bs, dtype=torch.int32, device=self.device
+            )
+            self.acceptance_buffer = (
+                AcceptanceBuffer(self.request_ends) if CAPACITY_EVENTS else None
             )
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
@@ -2173,6 +2181,8 @@ class ModelExecutor:
                 )
             ),
         )
+        if CAPACITY_EVENTS:
+            self.acceptance_buffer.snapshot(accept_lengths)
         ib = self.input_buffers
         self.runtime_states.apply_stop_conditions(
             ib.state_write_req_pool_indices_buf[: ctx.bs],
@@ -3627,6 +3637,8 @@ class ModelExecutor:
                         else None
                     ),
                 ):
+                    if CAPACITY_EVENTS:
+                        self.acceptance_buffer.begin(bs)
                     self._log_dp_sampling_route(bs, ctx)
                     forward_step_start = 0.0
                     if timing_enabled:
@@ -3761,6 +3773,13 @@ class ModelExecutor:
                     "cpu", non_blocking=True
                 )
 
+                if CAPACITY_EVENTS and total_tokens:
+                    self.acceptance_buffer.stage(
+                        admission_ids,
+                        ctx.output_layout,
+                        output_lengths,
+                        output_request_ends,
+                    )
                 copy_event = self.device_module.Event()
                 copy_event.record()
                 if timing_enabled:
