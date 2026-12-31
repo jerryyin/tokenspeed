@@ -745,10 +745,11 @@ def test_prefill_hold_ms_is_off_by_default_and_parses_ms_and_floor(value, settin
 
 
 _COORDINATED_DP = [*_DP, "--ep-size", "2", "--moe-tp-size", "1"]
+_MIXED_GATE = [*_COORDINATED_DP, *_GATE, "--enable-mixed-batch"]
 
 
 def test_prefill_cost_hold_is_opt_in_and_replaces_the_fixed_gate():
-    argv = ["--model", "x", *_COORDINATED_DP, *_GATE, "--enable-mixed-batch"]
+    argv = ["--model", "x", *_MIXED_GATE]
     control = prepare_server_args(
         [*argv, "--prefill-single-round", "--prefill-hold-ms", "1069@1"]
     )
@@ -778,27 +779,10 @@ def test_prefill_cost_hold_is_opt_in_and_replaces_the_fixed_gate():
             "--enable-mixed-batch",
         ],
         [*_COORDINATED_DP, *_GATE],
-        [*_COORDINATED_DP, *_GATE, "--enable-mixed-batch", "--prefill-single-round"],
-        [
-            *_COORDINATED_DP,
-            *_GATE,
-            "--enable-mixed-batch",
-            "--prefill-hold-ms",
-            "1069@1",
-        ],
-        [
-            *_COORDINATED_DP,
-            *_GATE,
-            "--enable-mixed-batch",
-            "--prefill-chunk-balance",
-            "1.3",
-        ],
-        [
-            *_COORDINATED_DP,
-            *_GATE,
-            "--enable-mixed-batch",
-            "--enable-short-prefill-first",
-        ],
+        [*_MIXED_GATE, "--prefill-single-round"],
+        [*_MIXED_GATE, "--prefill-hold-ms", "1069@1"],
+        [*_MIXED_GATE, "--prefill-chunk-balance", "1.3"],
+        [*_MIXED_GATE, "--enable-short-prefill-first"],
     ],
 )
 def test_prefill_cost_hold_rejects_incompatible_gates(flags):

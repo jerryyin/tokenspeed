@@ -255,7 +255,7 @@ whose `match` setting is the hold with the count gate's mean spacing.
 
 ## Experimental cost-based release
 
-`--prefill-cost-hold` replaces count and clock timing on a fused, mixed FIFO engine with one coordinated worker per attention-DP rank. Set both attempt intervals to 1 and omit single-round, fixed hold and chunk balancing. Every worker must use the same configuration and compiled build. Without this option the gather keeps its nine columns.
+`--prefill-cost-hold` replaces count and clock timing on a fused, mixed FIFO engine with one coordinated worker per attention-DP rank. Both attempt intervals must be set to enable the gate. Their values do not time a release, so 1 and 1 suffice. Omit single-round, fixed hold and chunk balancing. Every worker must use the same configuration and compiled build. Without this option the gather keeps its nine columns.
 
 The experiment appends eight values to the same gather. Each rank supplies the latest completed forward's prompt inputs (−1 for none), elapsed nanoseconds, whether prompt work exists, offered inputs, decode count, eligible queue length, remaining input budget and whether the rank is active. The next plan uses the decision from those ordered rows. A dummy contributes time without creating a completion. Global idle clears the wait and skips the next timing sample while retaining the fit.
 
