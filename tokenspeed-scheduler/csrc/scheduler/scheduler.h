@@ -163,6 +163,8 @@ public:
         // tokens it leaves stay resident or waiting for the next open round.
         // The P and D roles ignore it.
         std::int32_t prefill_token_cap{0};
+        // A closed cost hold still permits full prefix hits at the waiting head.
+        bool cost_hold{false};
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
     // Take the writes that can run immediately after feedback. The next
@@ -192,6 +194,16 @@ public:
         std::int32_t prefill_tokens_ready{0};
     };
     PrefillGateProbe ProbePrefillGate(bool count_ready = false) const;
+
+    struct PrefillOffer {
+        bool active{false};
+        bool work{false};
+        std::int32_t tokens{0};
+        std::int32_t decodes{0};
+        std::int32_t queued{0};
+        std::int32_t budget{0};
+    };
+    PrefillOffer ProbePrefillOffer() const;
 
     // Above this pressure hold new prompts back when delay is enabled.
     // Resident chunks must be able to consume their own reservations.
@@ -1111,6 +1123,7 @@ private:
     void scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
     SchedulerConfig config_;
+    bool prefill_kv_stopped_{false};
     const CheckpointConfig checkpoints_;
     const std::shared_ptr<CheckpointProductionStats> checkpoint_stats_{std::make_shared<CheckpointProductionStats>()};
     std::unique_ptr<PrefillPolicy> prefill_policy_;

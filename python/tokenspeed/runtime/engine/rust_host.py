@@ -790,6 +790,7 @@ class HostConfig:
             ceil(ALPHA x their mean) in each open round; None plans each open
             round's prefill as without it
             (``ServerArgs.prefill_chunk_balance_setting``).
+        prefill_cost_hold: Learn prompt release from the gathered rank offers.
         prefill_hold: With the gate, ``--prefill-hold-ms``'s (MS, FLOOR):
             the window opens once FLOOR rounds and MS milliseconds of the
             group's time have passed since the last prefill round, instead of
@@ -876,6 +877,7 @@ class HostConfig:
     # ``--prefill-hold-ms``'s (MS, FLOOR), with the gate only. See
     # ``ServerArgs.prefill_hold_setting``.
     prefill_hold: tuple[float, int] | None = None
+    prefill_cost_hold: bool = False
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2285,6 +2287,7 @@ class HostBootstrap:
                 prefill_delay=server_args.prefill_delay,
                 prefill_chunk_balance=server_args.prefill_chunk_balance_setting,
                 prefill_hold=server_args.prefill_hold_setting,
+                prefill_cost_hold=server_args.prefill_cost_hold_enabled,
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,

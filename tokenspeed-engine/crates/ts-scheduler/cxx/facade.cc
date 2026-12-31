@@ -329,11 +329,12 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
                                                             bool apply_prefill_watermark,
-                                                            std::int32_t prefill_token_cap) {
+                                                            std::int32_t prefill_token_cap, bool cost_hold) {
     return std::make_unique<tokenspeed::ExecutionPlan>(
         scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{.allow_prefill = allow_prefill,
                                                                        .apply_prefill_watermark = apply_prefill_watermark,
-                                                                       .prefill_token_cap = prefill_token_cap}));
+                                                                       .prefill_token_cap = prefill_token_cap,
+                                                                       .cost_hold = cost_hold}));
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler) {
@@ -541,6 +542,24 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
+
+PrefillOffer probe_prefill_offer(const tokenspeed::Scheduler& scheduler) {
+    const auto offer = scheduler.ProbePrefillOffer();
+    return PrefillOffer{offer.active, offer.work, offer.tokens, offer.decodes, offer.queued, offer.budget};
+}
+
+std::int64_t plan_hold_tokens(const tokenspeed::ExecutionPlan& plan) {
+    std::int64_t tokens = 0;
+    for (const auto& operation : plan.Operations()) {
+        const auto* batch = std::get_if<tokenspeed::ForwardBatch>(&operation);
+        if (!batch) continue;
+        for (std::size_t i = 0; i < batch->NumExtends(); ++i) {
+            if (batch->execution_slot_fresh[i] && batch->CompletesPrompt(i) && batch->input_lengths[i] == 1) continue;
+            tokens += batch->input_lengths[i];
+        }
+    }
+    return tokens;
+}
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler, bool count_ready) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate(count_ready);

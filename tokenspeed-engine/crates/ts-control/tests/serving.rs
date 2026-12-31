@@ -4717,6 +4717,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                 Setup {
                     device_pages: Some(49),
                     prefill_delay: Some(PrefillDelay {
+                        cost_hold: false,
                         attempt_interval: 2,
                         any_interval: 4,
                         single_round,
@@ -4766,6 +4767,7 @@ fn chunk_balance_caps_the_busy_ranks_chunk_and_every_request_completes() {
             Tiers::DeviceOnly,
             Setup {
                 prefill_delay: Some(PrefillDelay {
+                    cost_hold: false,
                     attempt_interval: 2,
                     any_interval: 4,
                     single_round: false,
@@ -4829,6 +4831,7 @@ fn a_prefill_hold_spaces_the_windows_in_time_and_every_request_completes() {
             Tiers::DeviceOnly,
             Setup {
                 prefill_delay: Some(PrefillDelay {
+                    cost_hold: false,
                     attempt_interval: 2,
                     any_interval: 4,
                     single_round: true,

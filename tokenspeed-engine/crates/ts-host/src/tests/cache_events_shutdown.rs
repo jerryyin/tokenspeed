@@ -243,6 +243,32 @@ def start(outbox, protocol, spans, peer, shared):
     return result
 "#;
 
+#[test]
+fn prefill_cost_hold_reaches_the_native_delay_gate() {
+    interpreter();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        py.run(&CString::new(CPU_BOOTSTRAP).unwrap(), Some(&globals), None)
+            .unwrap();
+        let parse = |options: &str| {
+            let source = format!("CpuConfig('', b'', prefill_delay=(1,1,False), {options})");
+            let config = py
+                .eval(&CString::new(source).unwrap(), Some(&globals), None)
+                .unwrap();
+            crate::HostConfig::from_python(&config, false, crate::Role::Plain, false)
+                .map(|host| host.prefill_delay.unwrap().cost_hold)
+        };
+        assert!(!parse("").unwrap());
+        py.run(c"CpuConfig.prefill_cost_hold = True", Some(&globals), None)
+            .unwrap();
+        assert!(parse("").is_err());
+        assert!(parse("dp_ranks=(0,1)").unwrap());
+        py.run(c"CpuConfig.prefill_hold = (1069,1)", Some(&globals), None)
+            .unwrap();
+        assert!(parse("dp_ranks=(0,1)").is_err());
+    });
+}
+
 fn shutdown_child(test: &str, retain_owner: bool) -> Vec<Value> {
     if std::env::var("TS_HOST_SIGNAL_TEST_CHILD").as_deref() == Ok(test) {
         interpreter();

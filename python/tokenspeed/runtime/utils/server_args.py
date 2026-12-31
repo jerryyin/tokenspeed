@@ -614,6 +614,7 @@ class ServerArgs:
     # attention DP. None (the default) keeps the count points. See
     # prefill_hold_setting.
     prefill_hold_ms: str | None = None
+    prefill_cost_hold: bool = dataclasses.field(default=False, kw_only=True)
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4486,6 +4487,7 @@ class ServerArgs:
         intervals = self.prefill_delay
         _ = self.prefill_chunk_balance_setting  # its value checks
         _ = self.prefill_hold_setting  # its value checks
+        _ = self.prefill_cost_hold_enabled
         if intervals is None:
             return
         attempt, any_attempt, _ = intervals
@@ -4548,6 +4550,40 @@ class ServerArgs:
                 f">= 1 open rounds, got {value!r}"
             )
         return (alpha, keep)
+
+    @property
+    def prefill_cost_hold_enabled(self) -> bool:
+        """Select synchronized cost-based release only on a compatible gate."""
+        if not self.prefill_cost_hold:
+            return False
+        if self.prefill_delay is None or not self.mapping.has_attn_dp:
+            raise ValueError("--prefill-cost-hold needs the attention-DP delay gate")
+        if (
+            not self.mapping.requires_forward_coordination
+            or self.mapping.attn.tp_size != 1
+            or self.mapping.has_pp
+            or self.mapping.attn.has_qcp
+        ):
+            raise ValueError(
+                "--prefill-cost-hold needs one coordinated worker per attention-DP rank"
+            )
+        if (
+            self.prefill_hold_ms is not None
+            or self.prefill_chunk_balance is not None
+            or self.prefill_single_round
+        ):
+            raise ValueError(
+                "--prefill-cost-hold replaces the fixed hold, single-round "
+                "and chunk balance settings"
+            )
+        if (
+            self.disaggregation_mode != "null"
+            or not self.enable_mixed_batch
+            or self.enable_short_prefill_first
+            or self.prefill_scheduling_policy not in (None, "fifo")
+        ):
+            raise ValueError("--prefill-cost-hold needs fused FIFO mixed batches")
+        return True
 
     @property
     def prefill_hold_setting(self) -> tuple[float, int] | None:
@@ -5490,6 +5526,15 @@ class ServerArgs:
             "tokens already held back KEEP open rounds are not held back "
             "again. Off by default. Requires --prefill-attempt-interval and "
             "attention DP (--data-parallel-size > 1).",
+        )
+        parser.add_argument(
+            "--prefill-cost-hold",
+            action="store_true",
+            default=ServerArgs.prefill_cost_hold,
+            help="Experimental synchronized prompt release for fused FIFO mixed "
+            "batches with the attention-DP gate. Replaces both attempt points "
+            "with a learned cost decision (3 s maximum wait, first-token "
+            "weight 0.16). Omit fixed hold, single-round and chunk balance.",
         )
         parser.add_argument(
             "--prefill-hold-ms",

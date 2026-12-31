@@ -744,6 +744,68 @@ def test_prefill_hold_ms_is_off_by_default_and_parses_ms_and_floor(value, settin
     assert args.prefill_chunk_balance_setting is None
 
 
+_COORDINATED_DP = [*_DP, "--ep-size", "2", "--moe-tp-size", "1"]
+
+
+def test_prefill_cost_hold_is_opt_in_and_replaces_the_fixed_gate():
+    argv = ["--model", "x", *_COORDINATED_DP, *_GATE, "--enable-mixed-batch"]
+    control = prepare_server_args(
+        [*argv, "--prefill-single-round", "--prefill-hold-ms", "1069@1"]
+    )
+    assert not control.prefill_cost_hold_enabled
+    assert control.prefill_hold_setting == (1069, 1)
+    candidate = prepare_server_args([*argv, "--prefill-cost-hold"])
+    assert candidate.prefill_cost_hold_enabled
+    assert candidate.prefill_hold_setting is None
+    assert candidate.prefill_delay == (16, 16, False)
+    candidate.prefill_hold_ms = "1069@1"
+    with pytest.raises(ValueError, match="--prefill-cost-hold replaces"):
+        _ = candidate.prefill_cost_hold_enabled
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [*_DP, "--enable-mixed-batch"],
+        [*_GATE, "--enable-mixed-batch"],
+        [*_DP, "--ep-size", "1", "--moe-tp-size", "1", *_GATE, "--enable-mixed-batch"],
+        [
+            "--data-parallel-size",
+            "2",
+            "--attn-tp-size",
+            "2",
+            *_GATE,
+            "--enable-mixed-batch",
+        ],
+        [*_COORDINATED_DP, *_GATE],
+        [*_COORDINATED_DP, *_GATE, "--enable-mixed-batch", "--prefill-single-round"],
+        [
+            *_COORDINATED_DP,
+            *_GATE,
+            "--enable-mixed-batch",
+            "--prefill-hold-ms",
+            "1069@1",
+        ],
+        [
+            *_COORDINATED_DP,
+            *_GATE,
+            "--enable-mixed-batch",
+            "--prefill-chunk-balance",
+            "1.3",
+        ],
+        [
+            *_COORDINATED_DP,
+            *_GATE,
+            "--enable-mixed-batch",
+            "--enable-short-prefill-first",
+        ],
+    ],
+)
+def test_prefill_cost_hold_rejects_incompatible_gates(flags):
+    with pytest.raises(ValueError, match="--prefill-cost-hold"):
+        prepare_server_args(["--model", "x", *flags, "--prefill-cost-hold"])
+
+
 def test_prefill_hold_ms_composes_with_single_round_and_chunk_balance():
     # The served gate (16/16, one round per window, S1's 1.3) with the hold.
     args = prepare_server_args(
@@ -1765,6 +1827,40 @@ _MAIN_DEP8_ENGINE_ARGV = (
     " --enable-prefix-caching --disable-kvstore --kvstore-ratio 0"
     " --reasoning-parser deepseek_v41"
 ).split() + ["--cudagraph-capture-sizes", *map(str, range(1, 161))]
+
+
+def test_prefill_cost_hold_with_the_dep8_mixed_gate():
+    argv = [
+        flag
+        for flag in _MAIN_DEP8_ENGINE_ARGV
+        if flag
+        not in {
+            "--prefill-single-round",
+            "--trust-remote-code",
+            "--engram-host-table",
+            "--engram-host-table-layout",
+            "sharded",
+        }
+    ]
+    for name in ("--prefill-attempt-interval", "--prefill-any-attempt-interval"):
+        argv[argv.index(name) + 1] = "1"
+    args = prepare_server_args(
+        argv
+        + [
+            "--retraction-snapshot-ratio",
+            "0",
+            "--long-prefill-token-threshold",
+            "8192",
+            "--prefill-cost-hold",
+        ]
+    )
+    assert args.prefill_cost_hold_enabled
+    assert args.prefill_delay == (1, 1, False)
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.enable_mixed_prefill_decode
+    assert args.speculative_num_draft_tokens == 6
+    assert cfg.max_scheduled_tokens == 32768
+    assert cfg.long_prefill_token_threshold == 8192
 
 
 def test_the_long_prefill_cap_takes_the_data_parallel_petit_scheduling_flags():
