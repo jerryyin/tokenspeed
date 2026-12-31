@@ -4040,7 +4040,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
     _build_workspace(w.w13_weight.device, profile, -(-max_num_tokens // block) * block)
 
     decode_slots = ()
-    if plan.get("reference_decode"):
+    if plan.get("reference_decode") or plan.get("reference_mixed"):
         from tokenspeed_kernel.ops.moe.amd_reference_decode import pack_slots
 
         decode_slots = pack_slots(w)

@@ -780,8 +780,12 @@ def test_reference_decode_slots_move_with_petit():
     petit = [zeros(1, 1) for _ in range(4)]
     state = _GluonPetitState(None, *petit, None, None, decode_slots=slots)
     assert len(state.slot_tensors()) == 8
+    views = v41.reference_mixed.expert_views(slots)
     for bank in state.slot_tensors():
         bank[0].copy_(bank[1])
+    for view, bank in zip(views, slots, strict=True):
+        assert view.data_ptr() == bank.data_ptr()
+        assert torch.equal(view.view_as(bank)[0], bank[1])
     for bank, offset, value in zip(slots, (40960, 1, 16, 1), (17, 23, 31, 47)):
         assert bank[0].flatten()[offset].item() == value
 
@@ -800,7 +804,8 @@ def test_reference_decode_packed_slots_keep_row_order():
 @pytest.mark.parametrize(
     "switch,local", [(None, False), ("0", False), ("1", False), ("1", True)]
 )
-def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local):
+@pytest.mark.parametrize("mixed", [None, "0", "1"])
+def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mixed):
     from test.runtime import test_deepseek_v41_model as model
 
     mapping = v41.Mapping(
@@ -850,6 +855,11 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local):
         moe_mxfp4_fp8_activation=False,
     ).items():
         monkeypatch.setitem(v4.global_server_args_dict, key, value)
+    name = v41.reference_mixed.REGIONS.switch
+    if mixed is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, mixed)
     name = v41.reference_decode.REGIONS.switch
     if switch is None:
         monkeypatch.delenv(name, raising=False)
@@ -862,6 +872,10 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local):
     assert bool(layer.ffn.experts.plan.get("reference_decode")) == (
         switch == "1" and not local
     )
+    assert bool(layer.ffn.experts.plan.get("reference_mixed")) == (
+        mixed == "1" and experts == 384 and not local
+    )
+    assert layer.mixed_layer is None
     assert layer.decode_layer is None
     if switch == "1" and local:
         wrapper = SimpleNamespace(
@@ -1004,12 +1018,7 @@ def test_reference_decode_ffn_dispatch(force, all_decode, maximum, selected):
     assert result == ("reference" if selected else "petit")
 
 
-def test_reference_decode_checkpoint_layout():
-    """Compare both models' bytes with the pinned library's checkpoint loader."""
-    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
-    from amd_kernels import gemm, moe
-
-    ref = v41.reference_decode
+def _reference_checkpoint():
     generator = torch.Generator().manual_seed(121)
 
     def bank(n, k):
@@ -1022,6 +1031,52 @@ def test_reference_decode_checkpoint_layout():
         w2_weight=bank(5120, 1152),
         w2_weight_scale=bank(5120, 72),
     )
+    return layer, bank
+
+
+@pytest.mark.parametrize("wheel", [None, "cp314-cp314-linux_x86_64"])
+def test_reference_mixed_rejects_missing_or_foreign_runtime(monkeypatch, wheel):
+    from importlib import metadata
+
+    from packaging import tags
+
+    def distribution(name):
+        assert name == "amd-mori"
+        if wheel is None:
+            raise metadata.PackageNotFoundError(name)
+        return SimpleNamespace(version="1.2.4", read_text=lambda path: f"Tag: {wheel}")
+
+    monkeypatch.setattr(metadata, "distribution", distribution)
+    monkeypatch.setattr(tags, "sys_tags", lambda: ["cp312-cp312-linux_x86_64"])
+    with pytest.raises(RuntimeError, match="amd-mori==1.2.4"):
+        v41.reference_mixed.prepare_runtime(None, (), 40)
+
+
+def test_reference_mixed_aiter_views():
+    pytest.importorskip("aiter.ops.shuffle")
+    layer, _ = _reference_checkpoint()
+    slots = v41.reference_decode.pack_slots(layer)
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+    expected = (
+        shuffle_weight_a16w4(layer.w13_weight, 16, True),
+        shuffle_scale_a16w4(layer.w13_weight_scale.flatten(0, 1), 1, True),
+        shuffle_weight_a16w4(layer.w2_weight, 16, False),
+        shuffle_scale_a16w4(layer.w2_weight_scale.flatten(0, 1), 1, False),
+    )
+    for view, oracle in zip(
+        v41.reference_mixed.expert_views(slots), expected, strict=True
+    ):
+        assert torch.equal(view, oracle)
+
+
+def test_reference_decode_checkpoint_layout():
+    """Compare both models' bytes with the pinned library's checkpoint loader."""
+    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
+    from amd_kernels import gemm, moe
+
+    ref = v41.reference_decode
+    layer, bank = _reference_checkpoint()
     slots = ref.pack_slots(layer)
     for k in (3, 6):
         opts = dict(world=8, top_k=k, hidden=5120, inter=2304)
@@ -1201,3 +1256,163 @@ def test_reference_decode_attention_declines_before_insert(monkeypatch):
     assert events == []
     assert run(pos)[0].shape == q.shape
     assert events == ["insert", "attention"]
+
+
+@pytest.mark.parametrize(
+    "maximum,selected",
+    [(1024, False), (1025, True), (32768, True), (32769, False)],
+)
+def test_reference_mixed_group_dispatch(monkeypatch, maximum, selected):
+    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    counts = [0, 6, 12, 6, maximum, 0, 18, 6]
+    ctx = SimpleNamespace(
+        query_shard=None,
+        all_decode_or_idle=False,
+        global_num_tokens=counts,
+        global_num_decodes=[0, 1, 2, 1, 0, 0, 3, 1],
+        collective_num_tokens=None,
+        collective_global_num_tokens=None,
+    )
+
+    class FFN:
+        owns_ep_communication = use_gluon_petit = True
+        use_mega_moe = False
+
+        def forward_reference_mixed(self, mixed, rows, mask, limit, inputs):
+            return ("mixed", limit)
+
+        def __call__(self, rows, mask, total, limit, **kwargs):
+            return ("petit", limit)
+
+    layer.ffn = FFN()
+    layer.decode_layer = object()
+    layer.comm_manager = SimpleNamespace(
+        mapping=v41.Mapping(
+            rank=0,
+            world_size=8,
+            attn_tp_size=1,
+            attn_dp_size=8,
+            dense_tp_size=1,
+            moe_ep_size=8,
+        ),
+        moe_tp_ep_group_scattered_num_tokens=lambda ctx: counts,
+    )
+    for n, mode in zip(
+        counts[:5],
+        [
+            v41.ForwardMode.IDLE,
+            v41.ForwardMode.DECODE,
+            v41.ForwardMode.MIXED,
+            v41.ForwardMode.DECODE,
+            v41.ForwardMode.EXTEND,
+        ],
+        strict=True,
+    ):
+        ctx.forward_mode = mode
+        x = torch.empty(n, 5120, device="meta", dtype=torch.bfloat16)
+
+        def run():
+            return layer._forward_ffn(x, None, ctx, defer_reduce=False, staging=None)
+
+        layer.mixed_layer = None
+        assert run() == ("petit", maximum)
+        layer.mixed_layer = object()
+        assert run() == ("mixed" if selected else "petit", maximum)
+        with monkeypatch.context() as patch:
+            patch.setattr(v41, "is_breakable_capture_active", lambda: True)
+            assert run() == ("petit", maximum)
+        ctx.all_decode_or_idle = True
+        layer.decode_layer = None
+        assert run() == ("petit", maximum)
+        ctx.all_decode_or_idle = False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"all_decode_or_idle": True},
+        {"global_num_tokens": None},
+        {"global_num_tokens": [2048] * 7},
+        {"global_num_tokens": [2048] * 7 + [-1]},
+        {"global_num_decodes": None},
+        {"global_num_decodes": [1] * 7},
+        {"global_num_decodes": [0] * 8},
+        {"global_num_decodes": [1] * 7 + [-1]},
+        {"global_num_decodes": [1] * 7 + [2049]},
+        {"query_shard": object()},
+        {"collective_global_num_tokens": [6] * 8},
+    ],
+)
+def test_reference_mixed_declines_unsupported_rounds(override):
+    decision = v41.reference_mixed.mixed_maximum
+    ctx = SimpleNamespace(
+        query_shard=None,
+        all_decode_or_idle=False,
+        global_num_tokens=[2048] * 8,
+        global_num_decodes=[1] * 8,
+        collective_global_num_tokens=None,
+    )
+    assert decision(ctx, capturing=True) is None
+    assert decision(ctx, capturing=False) == 2048
+    vars(ctx).update(override)
+    assert decision(ctx, capturing=False) is None
+
+
+def test_reference_mixed_live_slots_empty_peer_and_shared(monkeypatch):
+    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED, windowed=True)
+    moe.experts.top_k = 2
+    moe.routed_scaling_factor = 1.5
+    x = torch.ones(4, 256, dtype=torch.bfloat16)
+    logical = torch.arange(8, dtype=torch.int32).view(4, 2) % 4
+
+    class Router:
+        blocked = False
+
+        def blocker(self, rows):
+            return "fallback" if self.blocked else None
+
+        def __call__(self, rows, factor, *, is_padding):
+            return torch.full((len(rows), 2), factor / 2), logical.clone()
+
+    class Exchange:
+        empty_sources = 0
+
+        def bind_layer(self, slot, bank):
+            self.value = bank[slot]
+
+        def forward(self, rows, scores, slots, *, max_tokens):
+            assert max_tokens == 32768
+            assert slots.dtype == torch.int32 and scores.dtype == torch.float32
+            assert slots.shape == scores.shape == (len(rows), 2)
+            if not len(rows):
+                self.empty_sources += 1
+                return rows
+            assert torch.equal(current[0, slots[:2].long()], logical[:2])
+            assert slots[2:].eq(-1).all() and scores[2:].eq(0).all()
+            return rows * scores.sum(1, keepdim=True) * self.value
+
+    router = Router()
+    runtime = Exchange()
+    bank = torch.tensor([2, 4])
+    monkeypatch.setattr(
+        moe, "_forward_shared_experts", lambda rows, *, x_quantized: rows * 3
+    )
+    for index, current in enumerate((_REPLICATED, torch.tensor([[3, 0, 1, 0, 2, 1]]))):
+        mixed = v41.reference_mixed.MixedLayer(runtime, index, (bank,), router)
+        placed.switch_layer(placed.prepare_layers((0,), current), 0)
+        for blocked in (False, True):
+            router.blocked = blocked
+            for recording in (False, True):
+                placed.physical_load.zero_()
+                placed.load_rows.recording_enabled.fill_(recording)
+                with placed.load_rows.local_replay(4, 2):
+                    y = moe.forward_reference_mixed(mixed, x, None, 32768, None)
+                assert y[:2].eq(3 + (1 if router.blocked else 1.5) * bank[index]).all()
+                assert y[2:].eq(3).all()
+                assert int(placed.physical_load.sum()) == (4 if recording else 0)
+        assert moe.forward_reference_mixed(mixed, x[:0], None, 32768, None).shape == (
+            0,
+            256,
+        )
+        assert runtime.empty_sources == index + 1

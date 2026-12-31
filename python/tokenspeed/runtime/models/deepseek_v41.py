@@ -133,6 +133,7 @@ from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
 )
 from tokenspeed_kernel.ops.moe import amd_reference_decode as reference_decode
+from tokenspeed_kernel.ops.moe import amd_reference_mixed as reference_mixed
 from tokenspeed_kernel.ops.moe import (
     mega_gate_warmup_token_counts,
     moe_topk,
@@ -194,6 +195,7 @@ from tokenspeed.runtime.execution.context import (
 )
 from tokenspeed.runtime.execution.device_events import observe_call
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends import base as attention_base
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
@@ -4660,8 +4662,10 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.monokernel: DeepseekV41Monokernel | None = None
         # Attach the experiment to the selected Petit plan before it releases
         # checkpoint weights. All supported layers use live local placement.
+        decode = reference_decode.REGIONS.forced()
+        mixed = reference_mixed.REGIONS.forced() and config.n_routed_experts == 384
         if (
-            reference_decode.REGIONS.forced()
+            (decode or mixed)
             and self.ffn.use_gluon_petit
             and self.ffn.eplb_route_hash is not None
             and self.ffn.eplb_routing[1].local_rows
@@ -4696,9 +4700,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                 mapping.world_size,
             )
         ):
-            self.ffn.experts.plan["reference_decode"] = True
-            self.attn.prepare_reference_output = True
+            if decode:
+                self.ffn.experts.plan["reference_decode"] = True
+                self.attn.prepare_reference_output = True
+            if mixed:
+                self.ffn.experts.plan["reference_mixed"] = True
 
+    mixed_layer: reference_mixed.MixedLayer | None = None
     decode_layer: reference_decode.DecodeLayer | None = None
 
     def _reference_maximum(self, ctx):
@@ -5491,6 +5499,17 @@ class DeepseekV41DecoderLayer(nn.Module):
                     shared_quantized,
                     allow_local_post=allow_local_post,
                 )
+            if self.mixed_layer is not None:
+                limit = reference_mixed.mixed_maximum(
+                    ctx,
+                    capturing=get_is_capture_mode()
+                    or is_breakable_capture_active()
+                    or torch.cuda.is_current_stream_capturing(),
+                )
+                if limit is not None:
+                    return self.ffn.forward_reference_mixed(
+                        self.mixed_layer, x, image_mask, limit, shared_quantized
+                    )
             counts = self.comm_manager.moe_tp_ep_group_scattered_num_tokens(ctx)
             maximum = max(counts)
             bounds = {}
@@ -7703,6 +7722,23 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 "V4.1 EXPERIMENT: fused_ep8 reference decode prepared on %d layers",
                 prepared,
             )
+        if reference_mixed.REGIONS.forced() and self.model is not None:
+            layers = self.model.layers
+            if (
+                layers
+                and all(
+                    layer.ffn.experts.plan.get("reference_mixed") for layer in layers
+                )
+                and layers[0].mixed_layer is None
+            ):
+                ranks = self.mapping.world_group
+                pg_manager.init_process_group(ranks, backend="gloo")
+                group = pg_manager.get_process_group("gloo", ranks)
+                with set_default_torch_dtype(torch.float32):
+                    reference_mixed.prepare_layers(layers, group)
+                logger.info(
+                    f"V4.1 EXPERIMENT: MegaMoEV2 large-input mixed path prepared on {len(layers)} layers"
+                )
         for module in self.modules():
             if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
                 if self.monokernel is None:

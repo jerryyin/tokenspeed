@@ -6986,3 +6986,72 @@ def test_petit_residual_dispatch(monkeypatch, joint_runtime, n, expected):
             )
         assert len(mixes) == 3 and y.shape == quant.codes.shape == x.shape
         assert quant.scales.shape == (n, 160)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8
+    or not is_cdna4()
+    or os.environ.get("TOKENSPEED_DSV41_REFERENCE_MIXED") != "1",
+    reason="reference mixed EXPERIMENT requires eight gfx950 GPUs and opt-in",
+)
+@torch.no_grad()
+def test_distributed_reference_mixed_ep8():
+    """EXPERIMENT: compare large-input dispatch through combine to sparse math."""
+    from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8.reference import (
+        dequant_mxfp8,
+        quantize_mxfp8,
+    )
+    from tokenspeed_kernel.ops.moe import amd_reference_mixed as ref
+
+    def quantize(value, *, input_quantization):
+        return dequant_mxfp8(*quantize_mxfp8(value))
+
+    rank, device = _rank_device()
+    profile = _PROFILES["dsv41_flash"]
+    group = dist.new_group(backend="gloo")
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    plan = _make_plan(profile, 8)
+    plan["reference_mixed"] = True
+    kernel_moe_process_weights(plan, layer)
+    slots = layer._moe_backend_state.decode_slots
+    views = ref.expert_views(slots)
+    runtime = ref.prepare_runtime(group, views, 2)
+    gen = torch.Generator(device=device).manual_seed(1234 + rank)
+    bias = torch.arange(profile.experts, device=device, dtype=torch.float32) * 1e-5
+    for step, maximum in enumerate((1025, 32768, 1025)):
+        # Each rank reverses its local slots in place, then restores them.
+        if step:
+            for bank in layer._moe_backend_state.slot_tensors():
+                bank.copy_(bank.flip(0))
+        n = (0, 6, 192, 1024, maximum, maximum - 1, 0, 1)[rank]
+        x = torch.randn(
+            n, profile.hidden, dtype=torch.bfloat16, device=device, generator=gen
+        )
+        # The gate is a rectangular identity. Use its actual top-k for both paths.
+        score = torch.nn.functional.softplus(x[:, : profile.experts].float()).sqrt()
+        logical = (score + bias).topk(profile.top_k).indices
+        picked = score.gather(1, logical)
+        weights = picked * (1.5 / picked.sum(1, keepdim=True))
+        ids = logical if step != 1 else logical // 48 * 48 + 47 - logical % 48
+        mixed = ref.MixedLayer(runtime, step % 2, views, None)
+        actual = mixed.routed(x, weights, ids, maximum)
+
+        def check():
+            assert actual.shape == x.shape and actual.dtype == torch.bfloat16
+            assert torch.isfinite(actual).all()
+            if not n:
+                return
+            sample = torch.arange(0, n, max(n // 32, 1), device=device)
+            sample[-1] = n - 1
+            routes = _route_reference(
+                x[sample], logical[sample], profile, quantize=quantize
+            )
+            expected = (routes * weights[sample, :, None]).bfloat16().float().sum(1)
+            cosine = torch.nn.functional.cosine_similarity(
+                actual[sample].float(), expected.bfloat16().float()
+            )
+            assert cosine.min() >= 0.9999, cosine.min()
+
+        _check_all_ranks(device, check)
+    dist.destroy_process_group(group)
