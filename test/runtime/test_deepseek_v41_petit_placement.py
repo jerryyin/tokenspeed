@@ -668,6 +668,12 @@ def test_reference_decode_region(monkeypatch):
     monkeypatch.setenv(ref.REGIONS.switch, "yes")
     with pytest.raises(ValueError, match=ref.REGIONS.switch):
         ref.REGIONS.forced()
+    key = ref.RegionKey("gfx950", "v41", "ep8", heads=64)
+    ladder = ref.Span(1, ref.CAPACITY)
+    assert ref.RECTANGULAR.outside_spans(key, within=ladder) == [ladder]
+    monkeypatch.setenv(ref.RECTANGULAR.switch, "yes")
+    with pytest.raises(ValueError, match=ref.RECTANGULAR.switch):
+        ref.RECTANGULAR.forced()
 
 
 @pytest.mark.parametrize(
@@ -1311,6 +1317,170 @@ def test_reference_decode_logits_still_masked(monkeypatch):
     assert (
         proc._compute_logits(x, head, metadata, embedding_bias=None, plan=None)[0] is x
     )
+
+
+@pytest.mark.parametrize("rows", [6, 128, 129, 528, 768, 769, 786, 1024])
+@pytest.mark.parametrize("early", [False, True])
+def test_reference_decode_rectangular(monkeypatch, rows, early):
+    """EXPERIMENT: exercise the target backend, replacing only device work."""
+    from dataclasses import replace
+    from test.runtime import test_deepseek_v41_cache as cache
+
+    from tokenspeed_kernel.ops import quantization
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
+    from amd_kernels import attention
+    from amd_kernels.attention.rope_fp8_kv_insert_h64_d512_rot64 import (
+        host as insert_host,
+    )
+    from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64 import (
+        host as sparse_host,
+    )
+
+    ref = v41.reference_decode
+    config = cache._config("cpu")
+    spec = replace(
+        config.component(cache.DeepseekV41Config),
+        cache_format="v41_e4m3",
+        num_attention_heads=64,
+        max_query_tokens=1024,
+    )
+    config = replace(
+        config, components=(spec,), max_bs=rows, max_resident_requests=rows
+    )
+    recipe = cache._recipe("cpu")
+    recipe.attn_config = config
+    pool = cache._pool(recipe, "cpu")
+    mode = v41.ForwardMode.DECODE
+    q = torch.zeros(rows, 64, 512, dtype=torch.bfloat16)
+    kv = torch.ones(rows, 512, dtype=torch.bfloat16)
+    rope, inverse = torch.ones(1024, 64), torch.zeros(1024, 64)
+    page = pool.swa(0)
+    marker = page[1, 0, 0]
+
+    def publish():
+        # A second publication or a read before publication changes the result.
+        marker.add_(1)
+
+    def sparse(query, main, indptr, packed, *args):
+        assert main.data_ptr() == page.data_ptr()
+        assert indptr[-1] == rows - 1 and packed[0] == 64
+        args[-1].fill_(10 + marker.item())
+
+    monkeypatch.setattr(sparse_host, "_on_gfx950", lambda: True)
+    monkeypatch.setattr(insert_host, "_on_gfx950", lambda: True)
+    monkeypatch.setattr(attention, "rope_fp8_kv_insert", lambda *args: publish())
+    monkeypatch.setattr(attention, "sparse_mla_decode", sparse)
+    monkeypatch.setattr(dsv41, "swa_rope_scatter", lambda *args: publish())
+    monkeypatch.setattr(dsv41, "new_attention_schedule", lambda: None)
+
+    def rectangular(query, main, slots, lengths, *args):
+        assert main.data_ptr() == page.data_ptr()
+        assert slots is meta.swa_read_slots and lengths is meta.swa_read_lens
+        assert args[-3] is meta.positions and args[-2] is inverse
+        assert args[-1] is expected_query_rope
+        if not selected.e4m3_mxfp8_output_served(rows, 64, 128, 0):
+            return None
+        return query, torch.tensor([20 + marker.item()])
+
+    monkeypatch.setattr(dsv41, "selected_attention_rope_mxfp8", rectangular)
+    monkeypatch.setattr(dsv41, "selected_attention_rope", lambda *args: q)
+
+    def quantize(x, **kwargs):
+        assert x.shape == (rows, 32768)
+        assert kwargs == dict(
+            granularity="token_group", group_size=32, scale_encoding="ue8m0"
+        )
+        return x, torch.tensor([30 + marker.item()])
+
+    monkeypatch.setattr(quantization, "quantize_fp8", quantize)
+    for force in (None, "0", "1"):
+        monkeypatch.setenv(ref.REGIONS.switch, "1")
+        if force is None:
+            monkeypatch.delenv(ref.RECTANGULAR.switch, raising=False)
+        else:
+            monkeypatch.setenv(ref.RECTANGULAR.switch, force)
+        backend = v41.DeepseekV41AttentionBackend(config, spec)
+        # A replay must keep the choice made at construction.
+        monkeypatch.setenv(ref.RECTANGULAR.switch, "0" if force == "1" else "1")
+        backend.set_cache_pool(pool)
+        backend.init_cuda_graph_state(
+            rows, max_tokens_per_req=1, overlap_schedule_depth=1
+        )
+        meta = backend.forward_decode_metadata = backend._decode_view(rows)
+        meta.positions[:-1] = torch.arange(rows - 1)
+        meta.swa_write_slots[:-1] = 64
+        meta.swa_read_slots[:-1, 0] = 64
+        meta.swa_read_lens[:-1] = 1
+
+        def run(reference, *, query_rope, norm=None, wrong_rows=False):
+            marker.zero_()
+            if early:
+                assert backend.write_decode_swa(
+                    0,
+                    kv,
+                    meta.positions,
+                    meta.request_indices,
+                    mode,
+                    swa_rope_cache=rope,
+                    swa_norm_weight=None,
+                    swa_norm_eps=0.0,
+                )
+            result = backend.forward_v41(
+                q,
+                kv.clone() if wrong_rows else kv,
+                layer_id=0,
+                positions=meta.positions,
+                request_indices=meta.request_indices,
+                forward_mode=mode,
+                index_q=None,
+                index_weights=None,
+                attn_sink=torch.zeros(64),
+                softmax_scale=512**-0.5,
+                index_process_group=None,
+                swa_rope_cache=rope,
+                swa_norm_weight=norm,
+                swa_norm_eps=1e-6,
+                out_rope_cache=inverse,
+                fused_decode_groups=None,
+                key_rows=None,
+                query_rope_cache=query_rope,
+                reference_rope=rope if reference else None,
+                mxfp8_out=True,
+            )
+            assert marker == 1 and not backend._prepared_swa_writes
+            if isinstance(result, tuple):
+                assert result[0].shape == q.shape
+                return result[1].flatten()[0].item()
+            assert result is q
+            return None
+
+        native = None if rows <= 128 else 21
+        expected_query_rope = None
+        if early:
+            with pytest.raises(RuntimeError, match="wrote other SWA rows"):
+                run(True, query_rope=None, wrong_rows=True)
+        else:
+            # Already rotated without an early write, or still awaiting norm.
+            # Neither is eligible for the reference insert.
+            assert run(True, query_rope=None) == native
+            expected_query_rope = rope
+            assert run(True, query_rope=rope, norm=torch.ones(512)) == native
+        assert run(False, query_rope=expected_query_rope) == native
+        if force == "1":
+            # No sparse probe, insertion or packing, even below the blocker.
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "sparse_mla_decode_blocker", None)
+                patch.setattr(ref, "ragged_slots", None)
+                assert run(True, query_rope=expected_query_rope) == (
+                    31 if rows <= 128 else 21
+                )
+        else:
+            assert run(True, query_rope=expected_query_rope) == (
+                11 if rows <= 768 else 21
+            )
 
 
 def test_reference_decode_attention_declines_before_insert(monkeypatch):

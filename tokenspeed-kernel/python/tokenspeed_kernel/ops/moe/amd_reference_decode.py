@@ -50,6 +50,14 @@ REGIONS = RegionTable(
     rows=(RegionRow("fused_ep8", "gfx950", "*", rows=Span(1, CAPACITY)),),
 )
 
+# No measured region. Only the reference decoder can opt in, at construction.
+RECTANGULAR = RegionTable(
+    name="V4.1 reference decode with rectangular target attention",
+    switch="TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR",
+    rows=(),
+    forced_impl="rectangular",
+)
+
 
 def supported(platform, hidden, inter, experts, top_k, world):
     return (
@@ -204,6 +212,19 @@ def dual_norm(q, kv, q_norm, kv_norm):
         ((len(q) + 31) // 32 * 32, q.shape[1] // 32), dtype=torch.uint8
     )
     return rmsnorm_dual_mxfp8(*args, scale=scales[: len(q)])
+
+
+def quantize_split_attention(out):
+    """Keep the reference wo_a input when rectangular attention splits a row."""
+    from tokenspeed_kernel.ops.quantization import quantize_fp8
+
+    codes, scales = quantize_fp8(
+        out.flatten(1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    return codes.view_as(out), scales
 
 
 def sparse_attention(

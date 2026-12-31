@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
     IndexSelection,
 )
+from tokenspeed_kernel.ops.moe import amd_reference_decode as reference_decode
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -619,6 +620,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # platform tag of the table's key, read at the first mixed call.
         self._mixed_query_rope_forced = MIXED_QUERY_ROPE_REGIONS.forced()
         self._mixed_query_rope_platform: str | None = None
+        self._reference_rectangular = (
+            reference_decode.REGIONS.forced() and reference_decode.RECTANGULAR.forced()
+        )
         # Batch addressing per (SWA plan, compression ratio); cleared with the
         # SWA plans.
         self._prefill_layouts: dict[tuple[int, int], V41PrefillLayout] = {}
@@ -4227,7 +4231,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         BF16 output (group 32) where a kernel's epilogue writes them; callers
         handle both. Over E4M3 cache rows (FP8 attention) the gfx950
         eight-wave kernel writes them where a row runs in one split; other
-        launches return the BF16 output (never a separate quantize).
+        launches return the BF16 output. The opt-in rectangular reference
+        decode experiment quantizes split rows separately to keep the same
+        MXFP8 projection as the sparse decoder.
 
         Prefill and mixed calls take mxfp8_out too (the MXFP8 wo_a at prompt
         rows, WO_A_MXFP8_PROMPT_REGIONS): where ``prefill_mxfp8_served``
@@ -4537,7 +4543,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             written = self._prepared_swa_writes.pop(
                 (layer_id, forward_mode, id(positions), id(request_indices)), None
             )
-            if (
+            reference_candidate = (
                 reference_rope is not None
                 and canonical
                 and mxfp8_out
@@ -4552,12 +4558,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     (written is not None and written[2] is swa_kv)
                     or (written is None and swa_norm_weight is None)
                 )
-            ):
-                from tokenspeed_kernel.ops.moe.amd_reference_decode import (
-                    sparse_attention,
-                )
-
-                quantized = sparse_attention(
+            )
+            if reference_candidate and not self._reference_rectangular:
+                quantized = reference_decode.sparse_attention(
                     q,
                     cache,
                     metadata.swa_read_slots,
@@ -4707,7 +4710,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     )
                     if quantized is not None:
                         return quantized
-                return dsv41.selected_attention_rope(*args)
+                out = dsv41.selected_attention_rope(*args)
+                # A pending sparse insert requires a deferred query. Where
+                # that pair was unavailable the original projection is BF16.
+                if (
+                    reference_candidate
+                    and self._reference_rectangular
+                    and (written is not None or query_rope_cache is not None)
+                ):
+                    return reference_decode.quantize_split_attention(out)
+                return out
             return dsv41.selected_attention(
                 q,
                 cache,

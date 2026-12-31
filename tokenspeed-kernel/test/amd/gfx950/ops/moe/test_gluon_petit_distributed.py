@@ -681,6 +681,185 @@ def test_distributed_reference_decode_ep8(profile_name, buckets):
     dist.destroy_process_group(group)
 
 
+def _listed_slots(slots, lengths):
+    """Build the oracle's lists by indexing each rectangular row directly."""
+    cols = torch.arange(slots.shape[1], device=slots.device)
+    valid = (cols < lengths[:, None]) & (slots >= 0)
+    ends = valid.sum(1).cumsum(0)
+    return torch.cat((ends.new_zeros(1), ends)), slots[valid]
+
+
+@_reference_decode_only
+@pytest.mark.parametrize("rows", [6, 128, 129, 528, 768, 786])
+@pytest.mark.parametrize("combined", [False, True], ids=["window", "combined"])
+@pytest.mark.parametrize("early", [False, True], ids=["pending", "published"])
+@torch.no_grad()
+def test_distributed_reference_decode_rectangular(rows, combined, early):
+    """EXPERIMENT: compare both decoder primitives to the same selected keys."""
+    from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference import (
+        COS_MIN,
+        attention_reference,
+        dequant,
+        epilogue_reference,
+        inverse_rope,
+    )
+    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
+
+    rank, device = _rank_device()
+    gen = torch.Generator(device=device).manual_seed(913 + rank)
+    fp8 = torch.float8_e4m3fn
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, generator=gen)
+
+    def segment(width):
+        # Pages are separated by a poisoned row. Live prefixes have holes,
+        # repeated keys and plausible but excluded keys beyond each length.
+        storage = rand(32, 65, 512).to(fp8).view(torch.uint8)
+        storage[:, 64] = 127
+        slots = torch.randint(
+            64, 1024, (rows, width), generator=gen, device=device, dtype=torch.int32
+        )
+        lengths = torch.arange(rows, device=device, dtype=torch.int32) % width + 1
+        lengths[0] = width
+        lengths[-2:] = 0
+        slots[1:, 1] = -1
+        slots[:, 3] = slots[:, 2]
+        return storage, slots, lengths
+
+    storage, slots, lengths = segment(128)
+    more, other, counts = segment(512) if combined else (None, None, None)
+    extra = more[:, :64] if combined else None
+    original_extra = more.clone() if combined else None
+    if combined:
+        # One row reads global keys only. One reads only the new SWA key.
+        lengths[2] = 0
+        counts[1] = 0
+    destinations = torch.arange(rows, device=device) + 1024
+    destinations[-2:] = -1
+    slots[:, 0] = destinations
+    positions = torch.arange(rows, device=device).flip(0) + 17
+    positions[-2:] = -1
+    # Exact quarter turns vary by position and pair. Both cache writers
+    # must agree byte for byte despite their different BF16 rounding points.
+    signs = rand(rows + 17, 32).sign()
+    rope = torch.cat((torch.zeros_like(signs), signs), 1)
+    inverse = torch.cat((torch.zeros_like(signs), -signs), 1)
+    pos = positions.clamp_min(0)
+    sink = torch.linspace(-3, 3, 64, device=device)
+    q = (rand(rows, 64, 512) * 0.5).bfloat16()
+    values = rand(rows, 512).bfloat16()
+    # Exercise saturating insertion without letting the outlier dominate QK.
+    values[0, 0] = 512
+    q[0, :, 0] = 0
+    rotated = inverse_rope(q, pos, inverse).bfloat16()
+    expected = storage.clone()
+    dest = destinations[:-2]
+    kv = inverse_rope(values[:, None], pos, inverse)[:, 0]
+    expected[dest // 64, dest % 64] = kv[:-2].clamp(-448, 448).to(fp8).view(torch.uint8)
+    lists = _listed_slots(slots, lengths)
+    extras = _listed_slots(other, counts) if combined else (None, None)
+    main = storage[:, :64]
+    before = storage.clone()
+    dsv41.swa_rope_scatter(
+        values, positions, rope, main, destinations, "swa_e4m3", None, None, 0.0
+    )
+    assert torch.equal(storage, expected)
+    # Early publication can come with the Q norm (deferred rotation)
+    # or with the query projection (already rotated).
+    deferred = not early or rank % 2 == 0
+    query = q if deferred else rotated.clone()
+    args = (
+        query,
+        main,
+        slots,
+        lengths,
+        extra,
+        other,
+        counts,
+        sink,
+        512**-0.5,
+        None,
+        positions,
+        inverse,
+        rope if deferred else None,
+    )
+    rectangular = dsv41.selected_attention_rope_mxfp8(*args)
+    if rows <= 128:
+        assert rectangular is None
+        rectangular = ref.quantize_split_attention(dsv41.selected_attention_rope(*args))
+    assert rectangular is not None
+    assert torch.equal(storage, expected)
+
+    if not early:
+        storage.copy_(before)
+    sparse = ref.sparse_attention(
+        query,
+        main,
+        slots,
+        lengths,
+        extra,
+        other,
+        counts,
+        sink,
+        512**-0.5,
+        positions,
+        rope,
+        deferred,
+        insert=None if early else (values, destinations),
+    )
+    assert (sparse is None) == (rows > 768)
+    assert torch.equal(storage, expected if early or sparse is not None else before)
+    if combined:
+        assert torch.equal(more, original_extra)
+
+    # Gather only the independently listed keys from the expected pages.
+    # Attention and sink use FP64, then BF16 and the inverse rotation.
+    exact = attention_reference(
+        rotated.to(fp8),
+        1.0,
+        expected[:, :64].contiguous(),
+        *lists,
+        extra.contiguous() if combined else None,
+        *extras,
+        1.0,
+        sink,
+        512**-0.5,
+    )
+    want = inverse_rope(exact, pos, rope)
+
+    def check():
+        for indices, lens, oracle in ((slots, lengths, lists), (other, counts, extras)):
+            if indices is not None:
+                ptr, packed = ref.ragged_slots(indices, lens)
+                assert torch.equal(ptr, oracle[0])
+                assert torch.equal(packed[: oracle[1].numel()], oracle[1])
+        for result in (rectangular, sparse):
+            if result is None:
+                continue
+            codes, scales = result
+            assert codes.shape == q.shape and codes.dtype == fp8
+            assert scales.shape == (rows, 1024) and scales.dtype == torch.uint8
+            got = dequant(codes.flatten(1), scales).view_as(want)
+            assert torch.isfinite(got).all()
+            assert torch.count_nonzero(got[-2:]) == 0
+            cosine = torch.nn.functional.cosine_similarity(got[:-2], want[:-2], dim=-1)
+            assert cosine.min() >= 0.99, cosine.min()
+            relative = (got - want).norm() / want.norm()
+            assert relative <= 0.1, relative
+        if sparse is not None:
+            # The sparse implementation also has a tighter, post-quantization
+            # contract, measured over all heads of each nonempty token.
+            codes, scales = sparse
+            actual = dequant(codes.flatten(1), scales)
+            target = dequant(*epilogue_reference(exact, pos, rope))
+            cosine = torch.nn.functional.cosine_similarity(actual[:-2], target[:-2])
+            assert cosine.min() >= COS_MIN, cosine.min()
+
+    _check_all_ranks(device, check)
+
+
 @_reference_decode_only
 @torch.no_grad()
 def test_distributed_reference_decode_boundaries():
@@ -772,9 +951,9 @@ def test_distributed_reference_decode_boundaries():
         rotated,
         1.0,
         main,
-        *ref.ragged_slots(slots, lengths),
+        *_listed_slots(slots, lengths),
         extra,
-        *ref.ragged_slots(other, lengths),
+        *_listed_slots(other, lengths),
         1.0,
         sink,
         512**-0.5,
