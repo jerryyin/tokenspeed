@@ -599,23 +599,32 @@ therefore writes the pair only under the first two layouts
 (`mega_moe_stages_whole_batches`); under the others it stays (1, 1) and
 MegaMoE routes every row.
 
-### V4.1 reference decode experiment
+### V4.1 reference expert experiments
 
-`TOKENSPEED_DSV41_REFERENCE_DECODE=1` opts the mirrored gfx950 DP8/EP8
-Gluon Petit build into the AMD fused expert exchange for decode only.
-The group must agree that all ranks decode or idle. The region table in
-`tokenspeed_kernel.ops.moe.amd_reference_decode` uses the largest launched row
-count, including graph padding. Every rank calls the same collective,
-including an empty source. Local residual joins can vary by rank.
+Both switches are off by default. On gfx950 DP8/EP8 Gluon Petit, all
+ranks choose the exchange from the same group counts. Even an empty
+source joins the collective. Both experiments use the live Petit
+placement. The unpadded weights move with the slots. Hashing clamps
+invalid IDs, so both exchanges mask padding **after** the hash and
+load accounting, setting the slot to −1 and the weight to zero even
+when recording is off.
 
-Forcing this path requires an eligible plan on every layer of both models.
-Startup fails before opening a model's IPC pool if any plan is missing.
-The target and DSpark each prepare one IPC pool before graph capture.
-A second, unpadded layout moves with Petit's slots under live balancing.
-Mixed work and steps without an agreed count retain Petit. The experiment
-requires amd-kernels 20261215.1+4e5d7fd, AITER 0.1.31.post1 Python
-helpers, FlyDSL 0.5.5 and a fresh
-worker process. Its IPC allocations last until process exit.
+* `TOKENSPEED_DSV41_REFERENCE_DECODE=1` requires an eligible plan on
+  every layer of both models. Each model prepares one IPC pool before
+  graph capture. All ranks must decode or idle. The largest launched
+  row count, including padding, must be 1 through 1024. Local residual
+  joins can vary by rank.
+* `TOKENSPEED_DSV41_REFERENCE_MIXED=1` enables the target's MegaMoEV2
+  exchange on eligible mixed rounds outside capture. The group needs
+  decode work and a maximum of 1025 through 32768 rows. After local
+  narrowing, use the original collective counts. The mixed exchange
+  reuses the decode router when prepared and the same unpadded weights.
+
+Calls outside both regions retain Petit. Decode uses amd-kernels
+20261215.1+4e5d7fd, AITER 0.1.31.post1 helpers and FlyDSL 0.5.5.
+Mixed also needs MoRI 1.2.4 and the full compatible AITER package or
+verified source overlay. Use a fresh worker without memory saving.
+The IPC pool and MoRI heap live until worker exit.
 
 ### Pointer-stable per-bs views from one builder
 

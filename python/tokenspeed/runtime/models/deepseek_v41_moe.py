@@ -913,6 +913,14 @@ class DeepseekV4MoE(nn.Module):
         record_expert_load(load, ids)
         return ids
 
+    def _reference_routes(self, weights, logical, pad):
+        # Hashing clamps invalid IDs. Exclude padding after it, using the
+        # graph's live mask even while recording of expert loads is disabled.
+        ids = self._live_expert_ids(logical)
+        ids.masked_fill_(pad[:, None], -1)
+        weights.masked_fill_(pad[:, None], 0)
+        return weights, ids
+
     def forward_reference_mixed(self, mixed, x, image_mask, maximum, inputs):
         """Join the large-input collective even with no local source rows."""
         if not len(x):
@@ -932,9 +940,7 @@ class DeepseekV4MoE(nn.Module):
         else:
             topk = self._compute_topk_output(x, image_mask)
             weights, logical = topk.topk_weights, topk.topk_ids
-        ids = self._live_expert_ids(logical)
-        ids.masked_fill_(pad[:, None], -1)
-        weights.masked_fill_(pad[:, None], 0)
+        weights, ids = self._reference_routes(weights, logical, pad)
         routed = mixed.routed(x, weights, ids, maximum)
         # The served serial path consumes BF16 rows with a separate shared
         # gate/up, clamped SwiGLU and down projection on the same stream.
@@ -965,11 +971,7 @@ class DeepseekV4MoE(nn.Module):
             weights, logical = decode.router(
                 x, self.routed_scaling_factor, is_padding=pad
             )
-        # Hashing clamps invalid IDs. Exclude padding after it, using the
-        # graph's live mask even while recording of expert loads is disabled.
-        ids = self._live_expert_ids(logical)
-        ids.masked_fill_(pad[:, None], -1)
-        weights.masked_fill_(pad[:, None], 0)
+        weights, ids = self._reference_routes(weights, logical, pad)
         routed = decode.ep(*inputs, decode.weights, weights, ids, rows_hint=maximum)
         if activation is not None:
             return reference_decode.DecodePost(decode.down, activation, routed)

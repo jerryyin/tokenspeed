@@ -18,12 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepSeek V4.1 serves a static expert placement under Gluon Petit.
+"""Device-free V4.1 expert placement and routing tests.
 
-Device-free: the admission matrix of ``check_v41_expert_placement`` and the
-routes Petit receives under a permutation and under the trivial placement
-load recording builds (the router's logical ids mapped to the placement's
-slots by ``static_dispatch``, and counted).
+Check static and live Petit placement, including load accounting, slot
+movement and padding in the opt-in decode and mixed exchanges.
 """
 
 from __future__ import annotations
@@ -646,6 +644,12 @@ def test_v41_petit_spreads_a_replicated_experts_routes_per_route(monkeypatch, ep
     ]
 
 
+def _bare_decoder_layer():
+    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    return layer
+
+
 def test_reference_decode_region(monkeypatch):
     ref = v41.reference_decode
     monkeypatch.delenv(ref.REGIONS.switch, raising=False)
@@ -681,8 +685,7 @@ def test_reference_decode_region(monkeypatch):
     ],
 )
 def test_reference_decode_collective_choice(counts, expected):
-    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
-    torch.nn.Module.__init__(layer)
+    layer = _bare_decoder_layer()
     ctx = SimpleNamespace(
         forward_mode=v41.ForwardMode.DECODE,
         all_decode_or_idle=True,
@@ -703,13 +706,19 @@ def test_reference_decode_collective_choice(counts, expected):
         assert layer._reference_maximum(ctx) is None
 
 
-def test_reference_decode_live_replay_and_idle(monkeypatch):
+@pytest.fixture
+def reference_replay(monkeypatch):
     moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED, windowed=True)
     moe.experts.top_k = 2
     moe.routed_scaling_factor = 1.5
-    events = []
     logical = torch.arange(8, dtype=torch.int32).view(4, 2) % 4
     x = torch.ones(4, 256, dtype=torch.bfloat16)
+    return moe, placed, logical, x
+
+
+def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay):
+    moe, placed, logical, x = reference_replay
+    events = []
     inputs = (x, x[:, :8])
     weights = object()
 
@@ -978,8 +987,7 @@ def _check_reference_output_first_use(monkeypatch, layer, ep):
     ],
 )
 def test_reference_decode_ffn_dispatch(force, all_decode, maximum, selected):
-    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
-    torch.nn.Module.__init__(layer)
+    layer = _bare_decoder_layer()
     layer.decode_layer = object() if force else None
     counts = [6] * 7 + [maximum]
     ctx = SimpleNamespace(
@@ -1352,8 +1360,7 @@ def test_reference_decode_attention_declines_before_insert(monkeypatch):
     [(1024, False), (1025, True), (32768, True), (32769, False)],
 )
 def test_reference_mixed_group_dispatch(monkeypatch, maximum, selected):
-    layer = v41.DeepseekV41DecoderLayer.__new__(v41.DeepseekV41DecoderLayer)
-    torch.nn.Module.__init__(layer)
+    layer = _bare_decoder_layer()
     counts = [0, 6, 12, 6, maximum, 0, 18, 6]
     ctx = SimpleNamespace(
         query_shard=None,
@@ -1448,12 +1455,10 @@ def test_reference_mixed_declines_unsupported_rounds(override):
     assert decision(ctx, capturing=False) is None
 
 
-def test_reference_mixed_live_slots_empty_peer_and_shared(monkeypatch):
-    moe, placed = _petit_eplb_route_hash_moe(monkeypatch, _REPLICATED, windowed=True)
-    moe.experts.top_k = 2
-    moe.routed_scaling_factor = 1.5
-    x = torch.ones(4, 256, dtype=torch.bfloat16)
-    logical = torch.arange(8, dtype=torch.int32).view(4, 2) % 4
+def test_reference_mixed_live_slots_empty_peer_and_shared(
+    monkeypatch, reference_replay
+):
+    moe, placed, logical, x = reference_replay
 
     class Router:
         blocked = False
