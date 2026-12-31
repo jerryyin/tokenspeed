@@ -199,18 +199,19 @@ GFX950 = SimpleNamespace(
 )
 
 
-def _layer(groups, heads, forced, decode_forced=None):
-    return SimpleNamespace(
-        n_local_groups=groups,
-        n_local_heads=heads,
-        o_lora_rank=1024,
-        head_dim=512,
-        mapping=SimpleNamespace(attn=SimpleNamespace(kvp_size=1)),
-        _wo_a_mxfp8_forced=decode_forced,
-        _wo_a_mxfp8_prompt_forced=forced,
-        wo_a=SimpleNamespace(weight=SimpleNamespace(shape=(8192, 4096))),
-        wo_a_prompt_weight=None,
-    )
+def _layer(groups, heads, forced):
+    layer = model.DeepseekV41Attention.__new__(model.DeepseekV41Attention)
+    torch.nn.Module.__init__(layer)
+    layer.n_local_groups = groups
+    layer.n_local_heads = heads
+    layer.o_lora_rank = 1024
+    layer.head_dim = 512
+    layer.mapping = SimpleNamespace(attn=SimpleNamespace(kvp_size=1, head_tp_size=1))
+    layer._wo_a_mxfp8_forced = None
+    layer._wo_a_mxfp8_prompt_forced = forced
+    layer.wo_a = SimpleNamespace(weight=SimpleNamespace(shape=(8192, 4096)))
+    layer.wo_a_prompt_weight = None
+    return layer
 
 
 @pytest.fixture
@@ -258,12 +259,9 @@ def test_the_layer_reads_the_table_at_eight_groups(
 ):
     _with_rows(monkeypatch, *rows_in_table)
     layer = _layer(groups, heads, forced)
-    attention = model.DeepseekV41Attention
-    assert attention._wo_a_mxfp8_may_run(layer) is (may or groups != 8)
-    assert attention._wo_a_mxfp8_prompt_large_may_run(layer) is large
-    assert {r: attention._wo_a_mxfp8_prompt_impl(layer, r) for r in PROMPT_ROWS} == (
-        expected
-    )
+    assert layer._wo_a_mxfp8_may_run() is (may or groups != 8)
+    assert layer._wo_a_mxfp8_prompt_large_may_run() is large
+    assert {r: layer._wo_a_mxfp8_prompt_impl(r) for r in PROMPT_ROWS} == (expected)
 
 
 def test_a_call_takes_a_gemm_only_where_it_serves_and_holds_its_weight(
@@ -284,18 +282,14 @@ def test_a_call_takes_a_gemm_only_where_it_serves_and_holds_its_weight(
         lambda rows, g, n, k: served["large"] and (g, n, k) == (8, 1024, 4096),
     )
     layer = _layer(8, 64, None)
-    layer._wo_a_mxfp8_prompt_impl = lambda rows: (
-        model.DeepseekV41Attention._wo_a_mxfp8_prompt_impl(layer, rows)
-    )
-    attention = model.DeepseekV41Attention
-    assert attention._wo_a_mxfp8_prompt_served(layer, 8192) == WO_A_MXFP8_PROMPT
-    assert attention._wo_a_mxfp8_prompt_served(layer, 20000) is None
+    assert layer._wo_a_mxfp8_prompt_served(8192) == WO_A_MXFP8_PROMPT
+    assert layer._wo_a_mxfp8_prompt_served(20000) is None
     layer.wo_a_prompt_weight = object()
-    assert attention._wo_a_mxfp8_prompt_served(layer, 20000) == WO_A_MXFP8_PROMPT_LARGE
-    assert attention._wo_a_mxfp8_prompt_served(layer, 40000) is None
+    assert layer._wo_a_mxfp8_prompt_served(20000) == WO_A_MXFP8_PROMPT_LARGE
+    assert layer._wo_a_mxfp8_prompt_served(40000) is None
     served.update(prompt=False, large=False)
-    assert attention._wo_a_mxfp8_prompt_served(layer, 8192) is None
-    assert attention._wo_a_mxfp8_prompt_served(layer, 20000) is None
+    assert layer._wo_a_mxfp8_prompt_served(8192) is None
+    assert layer._wo_a_mxfp8_prompt_served(20000) is None
 
 
 @pytest.mark.parametrize("prompt", [None, WO_A_MXFP8_PROMPT, WO_A_MXFP8_PROMPT_LARGE])
@@ -338,21 +332,13 @@ def test_the_projection_each_choice_runs(monkeypatch, prompt):
     monkeypatch.setattr(model, "grouped_mxfp8_projection_bf16", bf16)
     monkeypatch.setattr(model, "quantize_fp8", quantize)
     wo_b_calls = []
-    layer = SimpleNamespace(
-        n_local_heads=64,
-        n_local_groups=8,
-        head_dim=512,
-        wo_a=SimpleNamespace(weight=torch.zeros(1)),
-        wo_a_decode_weight="preshuffled",
-        wo_a_decode_scales="scales",
-        wo_a_prompt_weight="canonical",
-        mapping=SimpleNamespace(attn=SimpleNamespace(head_tp_size=1)),
-        _output_target=lambda rows, like: None,
-        wo_b=lambda x, scale, out: (wo_b_calls.append((x, scale)) or (x, None)),
-    )
-    model.DeepseekV41Attention._project_output_mxfp8(
-        layer, codes, scales, True, prompt=prompt
-    )
+    layer = _layer(8, 64, None)
+    layer.wo_a.weight = torch.zeros(1)
+    layer.wo_a_decode_weight = "preshuffled"
+    layer.wo_a_decode_scales = "scales"
+    layer.wo_a_prompt_weight = "canonical"
+    layer.wo_b = lambda x, scale, out: (wo_b_calls.append((x, scale)) or (x, None))
+    layer._project_output_mxfp8(codes, scales, True, prompt=prompt)
     names = [c[0] for c in calls]
     if prompt == WO_A_MXFP8_PROMPT_LARGE:
         assert names == ["bf16", "quantize"]
