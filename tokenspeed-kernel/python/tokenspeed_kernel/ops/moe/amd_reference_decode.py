@@ -21,8 +21,10 @@
 # Portions adapted from vllm-project/vllm at
 # 124544149d2b97548cbac09ded95dbe51da9255f, vllm/models/deepseek_v41/amd/
 # akr_experts.py, akr_moe.py, akr_attn.py, akr_mla.py, akr_draft.py and
-# akr_mhc.py. Changed to use native N16
-# weights, TokenSpeed placement, graph masks and delayed residuals.
+# akr_mhc.py. The main query fallback follows rocm.py, akr_routes.py and
+# vllm/model_executor/kernels/linear/mxfp8/{rocm_native,rocm_block32_gemm}.py.
+# Changed to use native N16 weights, TokenSpeed placement, graph masks and
+# delayed residuals, and to reuse the model's existing query weight shuffle.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # See thirdparty/vllm_recoverssm/LICENSE for the Apache license.
@@ -44,7 +46,13 @@ from importlib.resources import files
 from typing import Any
 
 import torch
-from tokenspeed_kernel.regions import RegionKey, RegionRow, RegionTable, Span
+from tokenspeed_kernel.regions import (
+    RegionKey,
+    RegionRow,
+    RegionTable,
+    Span,
+    platform_tag,
+)
 
 # The table describes eligibility. Only an explicit 1 opts in, even inside it.
 CAPACITY = 1024
@@ -60,6 +68,15 @@ RECTANGULAR = RegionTable(
     switch="TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR",
     rows=(),
     forced_impl="rectangular",
+)
+
+
+# Eligibility only. Above this range amd-kernels serves the prequantized
+# projection itself (mxfp8_n32768_k1280/kernel.py, PREQUANT).
+MAIN_QUERY = RegionTable(
+    name="V4.1 rectangular target decode main query",
+    switch="TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY",
+    rows=(RegionRow("flydsl", "gfx950", "*", rows=Span(1, 768), shape=(32768, 1280)),),
 )
 
 
@@ -145,6 +162,14 @@ def project(x, weight, scales=None):
     ):
         return gemm.mxfp8_gemm(x, scales, *weight, torch.bfloat16)
     return None
+
+
+def project_query(codes, scales, weight, *, fallback):
+    """Try the reference prequantized entry first, then its dual-norm fallback."""
+    q = project(codes, weight, scales)
+    if q is None and fallback is not None:
+        return fallback(codes, scales)
+    return q
 
 
 def grouped_weight(weight, scales):
@@ -441,14 +466,14 @@ _SHARED_SHAPES = ((4608, 5120), (5120, 2304))
 
 
 @cache
-def _shared_configs():
-    """Resolve both projections for every actual M before capture."""
+def _flydsl_configs(shapes, span):
+    """Resolve the projection group for each eligible physical row count."""
     path = files("aiter").joinpath(
         "configs",
         "model_configs",
         "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
     )
-    tuned = {shape: {} for shape in _SHARED_SHAPES}
+    tuned = {shape: {} for shape in shapes}
     with path.open() as stream:
         for row in csv.DictReader(stream):
             shape = int(row["N"]), int(row["K"])
@@ -463,6 +488,8 @@ def _shared_configs():
                 if m not in table or float(row["us"]) < float(table[m]["us"]):
                     table[m] = row
 
+    label = "shared expert" if shapes == _SHARED_SHAPES else "main query"
+
     def lookup(table, m):
         power = 1 << (m - 1).bit_length()
         step = 16 if m <= 256 else 32
@@ -475,13 +502,13 @@ def _shared_configs():
                     or row["kernelId"] not in ("bmm", "mxfp8")
                     or not row["kernelName"]
                 ):
-                    raise ValueError(f"Unsupported shared expert tuning: {row}")
+                    raise ValueError(f"Unsupported {label} tuning: {row}")
                 return row["kernelId"], row["kernelName"]
-        raise ValueError(f"Missing shared expert tuning for M={m}")
+        raise ValueError(f"Missing {label} tuning for M={m}")
 
     return {
         m: tuple(lookup(table, m) for table in tuned.values())
-        for m in range(1, CAPACITY + 1)
+        for m in range(span.lo, span.hi + 1)
     }
 
 
@@ -493,8 +520,109 @@ def _compact_shared_scale(scale):
     return compact.view(torch.float8_e8m0fnu)
 
 
+class _FlydslProjection:
+    gemm: Any
+    bmm: Any
+
+    @staticmethod
+    def runners():
+        from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
+        from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
+            run_gemm_a8w8_mxfp8_gfx950,
+        )
+
+        return run_gemm_a8w8_mxfp8_gfx950, run_bmm_a8w8_mxfp8
+
+    def project(self, codes, scales, projection, config):
+        weight, block_scale = projection
+        family, name = config
+        m, k = codes.shape
+        n = len(weight)
+        out = codes.new_empty((m, n), dtype=torch.bfloat16)
+        scales = scales.view(torch.float8_e8m0fnu)
+        if family == "mxfp8":
+            return self.gemm(codes, weight, scales, block_scale, out, name, "32x32")
+        self.bmm(
+            codes.view(m, 1, k),
+            weight.view(1, n, k),
+            scales.view(m, 1, k // 32),
+            block_scale.unsqueeze(0),
+            out.view(m, 1, n),
+            kernel_name=name,
+            x_scale_transposed=False,
+        )
+        return out
+
+
 @dataclass(frozen=True)
-class SerialShared:
+class MainQuery(_FlydslProjection):
+    """EXPERIMENT. AITER fallback for the target dual-norm query only."""
+
+    projection: tuple[torch.Tensor, torch.Tensor]
+    configs: dict
+    gemm: Any
+    bmm: Any
+
+    @classmethod
+    def prepare(cls, top_k, attn):
+        if not (
+            MAIN_QUERY.forced()
+            and REGIONS.forced()
+            and RECTANGULAR.forced()
+            and top_k == 6
+            and attn.indexer is None
+            and (attn.n_local_heads, attn.head_dim) == (64, 512)
+        ):
+            return None
+        weight = attn.decode_q[0]
+        scale = attn.wq_b.weight_scale_inv
+        (region,) = MAIN_QUERY.rows
+        if not (
+            platform_tag() == region.platform
+            and weight.is_cuda
+            and weight.shape == region.shape
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.is_contiguous()
+            and scale.shape == (len(weight), weight.shape[1] // 32)
+            and scale.dtype == torch.uint8
+            and scale.device == weight.device
+            and torch.cuda.get_device_properties(weight.device).multi_processor_count
+            == 256
+        ):
+            return None
+        compact = _compact_shared_scale(scale)
+        if compact is None:
+            logging.getLogger(__name__).warning(
+                "V4.1 EXPERIMENT: keeping the original query projection because "
+                "its scales vary within a 32-row block"
+            )
+            return None
+        return cls(
+            (weight, compact),
+            _flydsl_configs((region.shape,), region.rows),
+            *cls.runners(),
+        )
+
+    def __call__(self, codes, scales):
+        weight, compact = self.projection
+        m = len(codes)
+        config = self.configs.get(m)
+        if not (
+            config is not None
+            and codes.shape == (m, weight.shape[1])
+            and codes.dtype == torch.float8_e4m3fn
+            and scales.shape == (m, compact.shape[1])
+            and scales.dtype == torch.uint8
+            and codes.device == scales.device == weight.device
+            and codes.is_contiguous()
+            and scales.is_contiguous()
+        ):
+            return None
+        return self.project(codes, scales, self.projection, config[0])
+
+
+@dataclass(frozen=True)
+class SerialShared(_FlydslProjection):
     """EXPERIMENT. Reuse dense_weight's 16x16 shuffle, not its N16 scales."""
 
     gate_up: tuple[torch.Tensor, torch.Tensor]
@@ -524,38 +652,13 @@ class SerialShared:
             )
             return None
 
-        from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
-        from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
-            run_gemm_a8w8_mxfp8_gfx950,
-        )
-
+        runners = cls.runners()
         return cls(
             (gate_up, gate_scale),
             (down, down_scale),
-            _shared_configs(),
-            run_gemm_a8w8_mxfp8_gfx950,
-            run_bmm_a8w8_mxfp8,
+            _flydsl_configs(_SHARED_SHAPES, Span(1, CAPACITY)),
+            *runners,
         )
-
-    def project(self, codes, scales, projection, config):
-        weight, block_scale = projection
-        family, name = config
-        m, k = codes.shape
-        n = len(weight)
-        out = codes.new_empty((m, n), dtype=torch.bfloat16)
-        scales = scales.view(torch.float8_e8m0fnu)
-        if family == "mxfp8":
-            return self.gemm(codes, weight, scales, block_scale, out, name, "32x32")
-        self.bmm(
-            codes.view(m, 1, k),
-            weight.view(1, n, k),
-            scales.view(m, 1, k // 32),
-            block_scale.unsqueeze(0),
-            out.view(m, 1, n),
-            kernel_name=name,
-            x_scale_transposed=False,
-        )
-        return out
 
     def __call__(self, codes, scales):
         from tokenspeed_kernel.thirdparty.triton.vllm_shared import silu_and_mul_mxfp8
@@ -618,6 +721,7 @@ class DecodeLayer:
         attn = layer.attn
         attn.decode_qkv = dense_weight(attn.wq_a_wkv)
         attn.decode_q = dense_weight(attn.wq_b)
+        attn.decode_query = MainQuery.prepare(experts.top_k, attn)
         if attn.wo_b.weight.shape == (5120, 8192):
             attn.decode_wo_b = dense_weight(attn.wo_b)
             if attn.decode_wo_a is not None:

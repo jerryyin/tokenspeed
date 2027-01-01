@@ -3,6 +3,12 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
+## V4.1 main query EXPERIMENT
+
+Set `TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY=1` before model load with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1`. The query switch defaults off and is independent of the shared expert. On the 256-CU gfx950 EP8 target, non-indexed layers can use AITER FlyDSL for the 32768 by 1280 main projection after dual norm. The amd-kernels prequantized entry still runs first and serves rows 769 through 1024. For 1 through 768 rows the model tuning CSV selects a batch-one or dense launch on the actual rows. The BF16 result keeps 64 heads of width 512 with rotation deferred to attention.
+
+The forced path needs the same AITER runners and tuning file as the serial shared expert. It reuses the existing 16 by 16 weight shuffle and compacts only identical groups of 32 scale rows after loading. An incompatible layout keeps the usual projection. Restart the reference decoder to change weights or switches, since captured graphs retain these addresses.
+
 ## V4.1 serial shared expert experiment
 
 Set `TOKENSPEED_DSV41_REFERENCE_DECODE_SHARED=1` together with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1` before model load to use AITER FlyDSL for the target shared expert on 256-CU gfx950. The default is off. The EP8 reference plan excludes memory saver and weight replacement. The draft, mixed rounds, fused local post and Petit overlap keep their original paths.

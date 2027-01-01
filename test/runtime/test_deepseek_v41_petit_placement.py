@@ -957,6 +957,14 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mix
     assert layer.attn.decode_q[0].shape == (32768, 1280)
     assert layer.attn.decode_qkv[0].shape == (1792, 5120)
     assert layer.attn.decode_wo_b[0].shape == (5120, 8192)
+    # A loaded plan retains the query shuffle and derived scales for graph replay.
+    layer.decode_layer = bound
+    wrapper = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    for distributed in (False, True):
+        reason = v41.DeepseekV41ForCausalLM.weight_update_rejection(
+            wrapper, distributed=distributed
+        )
+        assert "Restart the reference decode experiment" in reason
 
 
 def _check_reference_output_first_use(monkeypatch, layer, ep):

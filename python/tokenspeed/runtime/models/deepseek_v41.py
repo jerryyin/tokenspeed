@@ -1781,6 +1781,7 @@ class DeepseekV41Attention(nn.Module):
         self.n_kernel_heads = 64 if self.n_local_heads <= 64 else 128
         self.n_local_groups = config.o_groups // mapping.attn.head_tp_size
         self.prepare_reference_output = False
+        self.decode_query: reference_decode.MainQuery | None = None
         self.o_lora_rank = config.o_lora_rank
         self.compress_ratio = config.compress_ratios[layer_id]
         self.is_kv_source = layer_id in config.kv_source_layer_ids
@@ -3623,7 +3624,14 @@ class DeepseekV41Attention(nn.Module):
                         and scale_layout == "canonical"
                         and q_scale is not None
                     ):
-                        q = reference_decode.project(q_input, self.decode_q, q_scale)
+                        # Dual norm alone produces the input for the prepared
+                        # AITER fallback ahead of the regular wq_b registry.
+                        q = reference_decode.project_query(
+                            q_input,
+                            q_scale,
+                            self.decode_q,
+                            fallback=self.decode_query if dual is not None else None,
+                        )
                     if q is None:
                         q, _ = self.wq_b(
                             q_input,
