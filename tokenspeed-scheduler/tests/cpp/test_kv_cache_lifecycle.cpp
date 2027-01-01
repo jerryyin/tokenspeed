@@ -716,6 +716,47 @@ TEST_F(ReplayablePrefillBoundaryTestSuite, PrefixHitPreservesReplayableSparseSuf
 
 namespace {
 
+// The first journal line holding `first` precedes the first holding `second` by sequence number, and both exist.
+// EXPECT_LT on two raw find()s also passes when the later event is missing, since npos is the largest position
+// (r8-observer of run 20261230T144710Z-f9355b889c found eight such comparisons).
+::testing::AssertionResult Before(const std::string& data, const std::string& first, const std::string& second) {
+    const auto sequence = [&data](const std::string& needle) -> std::optional<std::uint64_t> {
+        const auto at = data.find(needle);
+        if (at == std::string::npos) {
+            return std::nullopt;
+        }
+        const auto start = data.rfind('\n', at);
+        std::istringstream line(data.substr(start == std::string::npos ? 0 : start + 1));
+        std::uint64_t value;
+        if (!(line >> value)) {
+            return std::nullopt;
+        }
+        return value;
+    };
+    const auto a = sequence(first);
+    const auto b = sequence(second);
+    if (!a) {
+        return ::testing::AssertionFailure() << "no journal line holds '" << first << "'";
+    }
+    if (!b) {
+        return ::testing::AssertionFailure() << "no journal line holds '" << second << "'";
+    }
+    if (*a >= *b) {
+        return ::testing::AssertionFailure()
+               << "'" << first << "' (sequence " << *a << ") is not before '" << second << "' (sequence " << *b << ")";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(CacheJournalOrder, AMissingOrReversedEventFails) {
+    const std::string data = "1 11 decode 0\n2 11 publish 0\n3 22 lookup 4\n";
+    EXPECT_TRUE(Before(data, " 11 decode ", " 11 publish "));
+    EXPECT_TRUE(Before(data, " 11 publish ", " 22 lookup "));
+    EXPECT_FALSE(Before(data, " 11 publish ", " 11 decode "));
+    EXPECT_FALSE(Before(data, " 11 decode ", " 11 evict "));
+    EXPECT_FALSE(Before(data, " 11 evict ", " 11 decode "));
+}
+
 class CacheJournalTest : public ReplayablePrefillBoundaryTestSuite {
 protected:
     static constexpr Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
@@ -880,8 +921,8 @@ TEST_F(CacheJournalTest, ReplayAndRowsMatchUnobservedBatchesAcrossDecodeAndCance
     EXPECT_FALSE(Fields(data, 22, "reuse").empty());
     EXPECT_FALSE(Fields(data, 22, "touch").empty());
     EXPECT_FALSE(Fields(data, 22, "abort").empty());
-    EXPECT_LT(data.find(" 11 decode "), data.find(" 11 publish "));
-    EXPECT_LT(data.find(" 11 publish "), data.find(" 22 lookup "));
+    EXPECT_TRUE(Before(data, " 11 decode ", " 11 publish "));
+    EXPECT_TRUE(Before(data, " 11 publish ", " 22 lookup "));
 }
 
 TEST_F(CacheJournalTest, SameIdentityBeforeAndAfterEvictionAndDifferentIdentityAtSameLength) {
@@ -940,11 +981,11 @@ TEST_F(CacheJournalTest, SameIdentityBeforeAndAfterEvictionAndDifferentIdentityA
     EXPECT_EQ(Fields(data, 4, "missing"), std::vector<std::string>{"4 4 3"});
     EXPECT_EQ(Fields(data, 2, "hit"), std::vector<std::string>{"4 4 4"});
     EXPECT_EQ(Fields(data, 3, "hit"), std::vector<std::string>{"0 0 0"});
-    EXPECT_LT(data.find(" 1 hit "), data.find(" 0 publish "));
-    EXPECT_LT(data.find(" 0 publish "), data.find(" 2 hit "));
-    EXPECT_LT(data.find(" 2 hit "), data.find(" 0 evict "));
-    EXPECT_LT(data.find(" 0 remove "), data.find(" 3 hit "));
-    EXPECT_LT(data.find(" 0 refs 2 0\n"), data.find(" 0 alloc 4 "));
+    EXPECT_TRUE(Before(data, " 1 hit ", " 0 publish "));
+    EXPECT_TRUE(Before(data, " 0 publish ", " 2 hit "));
+    EXPECT_TRUE(Before(data, " 2 hit ", " 0 evict "));
+    EXPECT_TRUE(Before(data, " 0 remove ", " 3 hit "));
+    EXPECT_TRUE(Before(data, " 0 refs 2 0\n", " 0 alloc 4 "));
     const auto allocations = Fields(data, 0, "alloc");
     ASSERT_EQ(allocations.size(), 4u);
     EXPECT_EQ(allocations[1].substr(2), allocations[3].substr(2));
@@ -982,7 +1023,7 @@ TEST_F(CacheJournalTest, ReplayBudgetRejectsLookupBeforeRetry) {
     EXPECT_EQ(Fields(data, 3, "lookup").size(), 2u);
     EXPECT_EQ(Fields(data, 3, "reject"), std::vector<std::string>{"1"});
     EXPECT_NE(data.find(" 3 chunk 2 0 2\n"), std::string::npos);
-    EXPECT_LT(data.find(" 3 reject "), data.find(" 3 admit "));
+    EXPECT_TRUE(Before(data, " 3 reject ", " 3 admit "));
     EXPECT_EQ(Fields(data, 3, "row").size(), 1u);
 }
 
