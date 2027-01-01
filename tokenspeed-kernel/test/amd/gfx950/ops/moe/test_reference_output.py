@@ -21,14 +21,18 @@
 
 """EXPERIMENT. V4.1 wo_b after the quantizing grouped attention projection."""
 
-import csv
 from bisect import bisect_left
 from dataclasses import replace
-from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
 import torch
+from reference_projection_helpers import (
+    DeviceWeight,
+    attention_entries,
+    random_device_weight,
+    set_compute_units,
+)
 from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
 from utils import is_cdna4
 
@@ -122,12 +126,6 @@ _ROWS = sorted(
 )
 
 
-class _DeviceWeight(torch.Tensor):
-    @property
-    def is_cuda(self):
-        return True
-
-
 def _attention(weight, scale, decode):
     linear = SimpleNamespace(
         weight=weight,
@@ -159,20 +157,12 @@ def test_output_region(monkeypatch):
     scale = torch.zeros(5120, 256, dtype=torch.uint8)
     attn = _attention(weight, scale, weight)
     assert prepare(6, attn) is None
-    weight = weight.as_subclass(_DeviceWeight)
+    weight = weight.as_subclass(DeviceWeight)
     attn.decode_wo_b = weight, None
     monkeypatch.setattr(ref, "platform_tag", lambda: "gfx950")
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: SimpleNamespace(multi_processor_count=128),
-    )
+    set_compute_units(monkeypatch, 128)
     assert prepare(6, attn) is None
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: SimpleNamespace(multi_processor_count=256),
-    )
+    set_compute_units(monkeypatch, 256)
     for field, value in (
         ("n_local_heads", 32),
         ("head_dim", 256),
@@ -208,35 +198,14 @@ def test_output_dispatch(monkeypatch):
     from aiter.ops.shuffle import shuffle_weight
     from amd_kernels.gemm.mxfp8_n5120_k8192.host import serves_after_wo_a
 
-    path = files("aiter").joinpath(
-        "configs",
-        "model_configs",
-        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
-    )
-    with path.open() as stream:
-        entries = {
-            int(r["M"]): (r["kernelId"], r["kernelName"])
-            for r in csv.DictReader(stream)
-            if (r["gfx"], r["cu_num"], r["w_scale_block"], r["N"], r["K"])
-            == ("gfx950", "256", "32x32", "5120", "8192")
-        }
+    entries = attention_entries(5120, 8192)
     sizes = sorted(entries)
-    raw = torch.randint(
-        256,
-        (5120, 8192),
-        dtype=torch.uint8,
-        generator=torch.Generator().manual_seed(23),
-    )
-    weight = raw.view(torch.float8_e4m3fn).as_subclass(_DeviceWeight)
+    weight = random_device_weight(5120, 8192, seed=23)
     compact = torch.arange(160 * 256, dtype=torch.uint8).view(160, 256)
     # Distinguish output blocks even though each contains 256 bytes.
     compact[:, 0] = torch.arange(160, dtype=torch.uint8)
     attn = _attention(weight, compact.repeat_interleave(32, 0), None)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: SimpleNamespace(multi_processor_count=256),
-    )
+    set_compute_units(monkeypatch, 256)
     plan = ref.AttentionOutput.prepare(6, attn)
     assert plan is not None and plan.projection[0] is attn.decode_wo_b[0]
     assert torch.equal(

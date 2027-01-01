@@ -3,23 +3,25 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
-## V4.1 attention output EXPERIMENT
+## V4.1 rectangular EP8 decode
 
-Set `TOKENSPEED_DSV41_REFERENCE_DECODE_OUTPUT=1` before loading with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1`. The output switch defaults off and works independently of the query and shared expert switches. The 256-CU gfx950 EP8 target uses the AITER runners and tuning file described below for wo_b after quantized grouped wo_a. Rows 1 through 64 keep deferred postmix. Rows 65 through 768 use the actual row count for the dense or batch-one launch, including graph padding. The BF16 pair keeps rows 769 through 1024.
+Both paths default off. Set switches before loading and restart to change them or replace checkpoint weights. The plans retain weight addresses for graph replay and exclude memory saver and DP-local graphs. Decode requires all eight ranks to decode or idle, no query sharding and a group maximum of 1 through 1024 rows.
 
-The plan shares the shuffled 5120 by 8192 weight and compacts its scales only if every block of 32 rows agrees. Unsupported layouts keep the original projection. Restart the reference decoder to change weights or switches.
+### Single-bank candidate
 
-## V4.1 main query EXPERIMENT
+Use `TOKENSPEED_DSV41_EP8_DECODE=1` alone on MI355X (gfx950, 256 compute units). For eligible Flash (384 experts, top 6) and DSpark (128 experts, top 3) layers, rectangular decode and Petit read the same live N16 expert slots. Mixed rounds use Petit. Both shared projections reuse their preshuffled parameters. The target can run the serial shared expert described below. The candidate leaves the query and output experiments disabled.
 
-Set `TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY=1` before model load with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1`. The query switch defaults off and is independent of the shared expert. On the 256-CU gfx950 EP8 target, non-indexed layers can use AITER FlyDSL for the 32768 by 1280 main projection after dual norm. The amd-kernels prequantized entry still runs first and serves rows 769 through 1024. For 1 through 768 rows the model tuning CSV selects a batch-one or dense launch on the actual rows. The BF16 result keeps 64 heads of width 512 with rotation deferred to attention.
+The ROCm extra `tokenspeed_kernel[ep8-decode]` pins amd-kernels, amd-aiter and FlyDSL in [rocm-ep8-decode.txt](../../../requirements/rocm-ep8-decode.txt). Before converting weights, the loader checks installed versions, wheel compatibility, import locations, AITER file hashes, callable kernels and shared tuning coverage. A failed dependency check logs a warning and keeps ordinary Petit. Forcing reference decode or `TOKENSPEED_DSV41_REFERENCE_MIXED=1` alongside the candidate on supported hardware and geometry raises an error.
 
-The forced path needs the same AITER runners and tuning file as the serial shared expert. It reuses the existing 16 by 16 weight shuffle and compacts only identical groups of 32 scale rows after loading. An incompatible layout keeps the usual projection. Restart the reference decoder to change weights or switches, since captured graphs retain these addresses.
+### Legacy projection controls (EXPERIMENT)
 
-## V4.1 serial shared expert experiment
+Set `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1` together. This path retains a second bank of expert weights. An ineligible forced reference plan fails at load. Each target projection below defaults off and can be enabled independently on 256-CU gfx950.
 
-Set `TOKENSPEED_DSV41_REFERENCE_DECODE_SHARED=1` together with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1` before model load to use AITER FlyDSL for the target shared expert on 256-CU gfx950. The default is off. The EP8 reference plan excludes memory saver and weight replacement. The draft, mixed rounds, fused local post and Petit overlap keep their original paths.
+All three use AITER's gfx950 MXFP8 dense and batch-one FlyDSL runners and V4.1 tuning CSV. Missing runners or tuning can fail a forced EXPERIMENT. The lookup may round the row count, but the launch uses the actual rows including graph padding. Each projection reuses the 16 × 16 weight shuffle and compacts scales only when each group of 32 output rows agrees. Incompatible layouts keep the original projection.
 
-The experiment needs AITER's gfx950 MXFP8 and batched runners and its V4.1 model tuning CSV. Loading checks that each group of 32 output rows shares a scale, keeps the existing preshuffled weights, and resolves both launches for each decode row count. Only the lookup rounds the row count. After the routed launch, gate/up produces BF16, clamped SwiGLU rounds through BF16 before group-32 quantization, and down produces BF16 for the local sum. Missing kernels or tuning fail the forced run.
+- `TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY=1` enables the non-indexed main query (32768 × 1280) after dual norm for rows 1–768. The amd-kernels prequantized entry runs first and serves rows 769–1024. The BF16 result keeps 64 heads of width 512 with rotation deferred to attention.
+- `TOKENSPEED_DSV41_REFERENCE_DECODE_OUTPUT=1` enables wo_b (5120 × 8192) after quantized grouped wo_a for rows 65–768. Rows 1–64 keep deferred postmix and rows 769–1024 keep the BF16 pair.
+- `TOKENSPEED_DSV41_REFERENCE_DECODE_SHARED=1` enables the serial shared expert after the routed launch. Gate/up produces BF16, clamped SwiGLU rounds through BF16 before group-32 quantization, and down produces BF16 for the local sum. The draft, mixed rounds, fused local post and Petit overlap keep their original paths.
 
 ## Squared-ReLU expert routes
 
