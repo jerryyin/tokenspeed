@@ -21,10 +21,11 @@
 # Portions adapted from vllm-project/vllm at
 # 124544149d2b97548cbac09ded95dbe51da9255f, vllm/models/deepseek_v41/amd/
 # akr_experts.py, akr_moe.py, akr_attn.py, akr_mla.py, akr_draft.py and
-# akr_mhc.py. The main query fallback follows rocm.py, akr_routes.py and
+# akr_mhc.py. Query and output fallbacks follow rocm.py, akr_routes.py,
+# vllm/models/deepseek_v41/attention.py and
 # vllm/model_executor/kernels/linear/mxfp8/{rocm_native,rocm_block32_gemm}.py.
 # Changed to use native N16 weights, TokenSpeed placement, graph masks and
-# delayed residuals, and to reuse the model's existing query weight shuffle.
+# delayed residuals, and to reuse the model's existing query and output weight shuffles.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # See thirdparty/vllm_recoverssm/LICENSE for the Apache license.
@@ -77,6 +78,23 @@ MAIN_QUERY = RegionTable(
     name="V4.1 rectangular target decode main query",
     switch="TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY",
     rows=(RegionRow("flydsl", "gfx950", "*", rows=Span(1, 768), shape=(32768, 1280)),),
+)
+
+
+# Deferred postmix owns 1..64. The BF16 wo_a + wo_b pair starts at 769.
+_WO_B_BF16_MIN_ROWS = 769
+ATTENTION_OUTPUT = RegionTable(
+    name="V4.1 rectangular target decode attention output",
+    switch="TOKENSPEED_DSV41_REFERENCE_DECODE_OUTPUT",
+    rows=(
+        RegionRow(
+            "flydsl",
+            "gfx950",
+            "*",
+            rows=Span(65, _WO_B_BF16_MIN_ROWS - 1),
+            shape=(5120, 8192),
+        ),
+    ),
 )
 
 
@@ -204,7 +222,7 @@ def project_output(x, scales, grouped, down):
     if gemm.mxfp8_grouped_gemm_mxfp8_blocker(x, scales, *grouped) is not None:
         return None
     if (
-        len(x) >= 769
+        len(x) >= _WO_B_BF16_MIN_ROWS
         and gemm.mxfp8_grouped_gemm_blocker(x, scales, *grouped) is None
         and gemm.mxfp8_linear_blocker(x, *down) is None
     ):
@@ -488,7 +506,7 @@ def _flydsl_configs(shapes, span):
                 if m not in table or float(row["us"]) < float(table[m]["us"]):
                     table[m] = row
 
-    label = "shared expert" if shapes == _SHARED_SHAPES else "main query"
+    label = "shared expert" if shapes == _SHARED_SHAPES else f"attention {shapes[0]}"
 
     def lookup(table, m):
         power = 1 << (m - 1).bit_length()
@@ -555,8 +573,8 @@ class _FlydslProjection:
 
 
 @dataclass(frozen=True)
-class MainQuery(_FlydslProjection):
-    """EXPERIMENT. AITER fallback for the target dual-norm query only."""
+class _AttentionProjection(_FlydslProjection):
+    """A single prequantized GEMM using an existing decode weight."""
 
     projection: tuple[torch.Tensor, torch.Tensor]
     configs: dict
@@ -564,19 +582,8 @@ class MainQuery(_FlydslProjection):
     bmm: Any
 
     @classmethod
-    def prepare(cls, top_k, attn):
-        if not (
-            MAIN_QUERY.forced()
-            and REGIONS.forced()
-            and RECTANGULAR.forced()
-            and top_k == 6
-            and attn.indexer is None
-            and (attn.n_local_heads, attn.head_dim) == (64, 512)
-        ):
-            return None
-        weight = attn.decode_q[0]
-        scale = attn.wq_b.weight_scale_inv
-        (region,) = MAIN_QUERY.rows
+    def _bind(cls, table, weight, scale):
+        (region,) = table.rows
         if not (
             platform_tag() == region.platform
             and weight.is_cuda
@@ -593,7 +600,7 @@ class MainQuery(_FlydslProjection):
         compact = _compact_shared_scale(scale)
         if compact is None:
             logging.getLogger(__name__).warning(
-                "V4.1 EXPERIMENT: keeping the original query projection because "
+                f"V4.1 EXPERIMENT: keeping the original {region.shape} projection because "
                 "its scales vary within a 32-row block"
             )
             return None
@@ -619,6 +626,41 @@ class MainQuery(_FlydslProjection):
         ):
             return None
         return self.project(codes, scales, self.projection, config[0])
+
+
+class MainQuery(_AttentionProjection):
+    """EXPERIMENT. AITER fallback for the target dual-norm query only."""
+
+    @classmethod
+    def prepare(cls, top_k, attn):
+        if not (
+            MAIN_QUERY.forced()
+            and REGIONS.forced()
+            and RECTANGULAR.forced()
+            and top_k == 6
+            and attn.indexer is None
+            and (attn.n_local_heads, attn.head_dim) == (64, 512)
+        ):
+            return None
+        return cls._bind(MAIN_QUERY, attn.decode_q[0], attn.wq_b.weight_scale_inv)
+
+
+class AttentionOutput(_AttentionProjection):
+    """EXPERIMENT. AITER wo_b on the quantized grouped target output."""
+
+    @classmethod
+    def prepare(cls, top_k, attn):
+        if not (
+            ATTENTION_OUTPUT.forced()
+            and REGIONS.forced()
+            and RECTANGULAR.forced()
+            and top_k == 6
+            and (attn.n_local_heads, attn.head_dim, attn.n_local_groups) == (64, 512, 8)
+        ):
+            return None
+        return cls._bind(
+            ATTENTION_OUTPUT, attn.decode_wo_b[0], attn.wo_b.weight_scale_inv
+        )
 
 
 @dataclass(frozen=True)
@@ -726,6 +768,7 @@ class DecodeLayer:
             attn.decode_wo_b = dense_weight(attn.wo_b)
             if attn.decode_wo_a is not None:
                 warmup_output(attn.decode_wo_a, attn.decode_wo_b)
+                attn.decode_output = AttentionOutput.prepare(experts.top_k, attn)
         shared = moe.shared_experts
         gate_up = dense_weight(shared.gate_up_proj)
         down = dense_weight(shared.down_proj)

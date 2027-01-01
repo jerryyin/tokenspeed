@@ -957,7 +957,8 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mix
     assert layer.attn.decode_q[0].shape == (32768, 1280)
     assert layer.attn.decode_qkv[0].shape == (1792, 5120)
     assert layer.attn.decode_wo_b[0].shape == (5120, 8192)
-    # A loaded plan retains the query shuffle and derived scales for graph replay.
+    assert layer.attn.decode_output is None  # meta weights
+    # A loaded plan retains the projection shuffles and scales for graph replay.
     layer.decode_layer = bound
     wrapper = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
     for distributed in (False, True):
@@ -1013,6 +1014,83 @@ def _check_reference_output_first_use(monkeypatch, layer, ep):
     for entry in (grouped.grouped_gemm, grouped.grouped_gemm_mxfp8, down.mxfp8_linear):
         assert (entry.entry.name, ()) in ready
     return bound
+
+
+def test_reference_output_handoff(monkeypatch):
+    """Only the reference grouped codes can reach the prepared wo_b runner."""
+    pytest.importorskip("amd_kernels", minversion="20261215.1+4e5d7fd")
+    from amd_kernels import gemm
+
+    ref = v41.reference_decode
+    monkeypatch.setenv(ref.REGIONS.switch, "1")
+    layer = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
+    torch.nn.Module.__init__(layer)
+    layer.mapping = v41.Mapping(rank=0, world_size=8, attn_dp_size=8, moe_ep_size=8)
+    layer.n_local_heads, layer.n_local_groups, layer.head_dim = 64, 8, 512
+    layer.wo_a = torch.nn.Linear(1, 1)
+    layer.wo_a_decode_weight = layer.wo_a_decode_scales = None
+    layer.decode_wo_a = (
+        torch.empty(8192, 4096, device="meta"),
+        torch.empty(8, 32, 128, device="meta"),
+    )
+    layer.decode_wo_b = (torch.empty(5120, 8192, device="meta"), None)
+    layer.wo_b = lambda x, scale, out: ("original", None)
+    codes = torch.empty(769, 8192, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(769, 256, dtype=torch.uint8)
+    x = torch.empty(769, 64, 512, dtype=torch.float8_e4m3fn)
+    xs = torch.empty(769, 1024, dtype=torch.uint8)
+    large = torch.empty(769, 5120, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        gemm,
+        "mxfp8_grouped_gemm_mxfp8",
+        lambda x, *args: (codes[: len(x)], scales[: len(x)]),
+    )
+    monkeypatch.setattr(gemm, "mxfp8_grouped_gemm", lambda x, *args: large)
+    monkeypatch.setattr(gemm, "mxfp8_linear", lambda z, *args: z)
+    monkeypatch.setattr(
+        v41,
+        "grouped_mxfp8_projection_quantize_fp8",
+        lambda x, *args, **kw: (codes[: len(x)], scales[: len(x)]),
+    )
+
+    def run(
+        m, *, mode=v41.ForwardMode.DECODE, all_decode=True, shard=None, maximum=None
+    ):
+        ctx = v41.ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=94,
+            num_extends=0,
+            input_num_tokens=m,
+            forward_mode=mode,
+            output_layout=None,
+            all_decode_or_idle=all_decode,
+            query_shard=shard,
+            global_num_tokens=[0] * 7 + [maximum or m],
+        )
+        return layer._project_output_mxfp8(x[:m], xs[:m], True, decode_ctx=ctx)
+
+    def project(z, s):
+        assert z.data_ptr() == codes.data_ptr() and s.data_ptr() == scales.data_ptr()
+        return ("prepared", len(z))
+
+    layer.decode_output = None
+    assert run(564) == "original"
+    layer.decode_output = project
+    assert isinstance(run(64), ref.DecodePost)
+    for rows in (65, 564, 768):
+        assert run(rows) == ("prepared", rows)
+    assert run(769) is large
+    assert run(564, all_decode=False) == "original"
+    assert run(564, mode=v41.ForwardMode.MIXED) == "original"
+    assert run(564, mode=v41.ForwardMode.EXTEND) == "original"
+    assert run(564, shard=object()) == "original"
+    assert run(564, maximum=1025) == "original"
+    layer.decode_output = lambda z, s: None
+    assert run(564) == "original"
+    layer.decode_output = project
+    layer.decode_wo_a = None
+    assert run(564) == "original"
 
 
 @pytest.mark.parametrize(

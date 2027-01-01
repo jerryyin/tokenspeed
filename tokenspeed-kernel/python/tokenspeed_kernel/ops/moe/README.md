@@ -3,6 +3,12 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
+## V4.1 attention output EXPERIMENT
+
+Set `TOKENSPEED_DSV41_REFERENCE_DECODE_OUTPUT=1` before loading with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1`. The output switch defaults off and works independently of the query and shared expert switches. The 256-CU gfx950 EP8 target uses the AITER runners and tuning file described below for wo_b after quantized grouped wo_a. Rows 1 through 64 keep deferred postmix. Rows 65 through 768 use the actual row count for the dense or batch-one launch, including graph padding. The BF16 pair keeps rows 769 through 1024.
+
+The plan shares the shuffled 5120 by 8192 weight and compacts its scales only if every block of 32 rows agrees. Unsupported layouts keep the original projection. Restart the reference decoder to change weights or switches.
+
 ## V4.1 main query EXPERIMENT
 
 Set `TOKENSPEED_DSV41_REFERENCE_DECODE_QUERY=1` before model load with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1`. The query switch defaults off and is independent of the shared expert. On the 256-CU gfx950 EP8 target, non-indexed layers can use AITER FlyDSL for the 32768 by 1280 main projection after dual norm. The amd-kernels prequantized entry still runs first and serves rows 769 through 1024. For 1 through 768 rows the model tuning CSV selects a batch-one or dense launch on the actual rows. The BF16 result keeps 64 heads of width 512 with rotation deferred to attention.

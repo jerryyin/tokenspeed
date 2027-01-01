@@ -1782,6 +1782,7 @@ class DeepseekV41Attention(nn.Module):
         self.n_local_groups = config.o_groups // mapping.attn.head_tp_size
         self.prepare_reference_output = False
         self.decode_query: reference_decode.MainQuery | None = None
+        self.decode_output: reference_decode.AttentionOutput | None = None
         self.o_lora_rank = config.o_lora_rank
         self.compress_ratio = config.compress_ratios[layer_id]
         self.is_kv_source = layer_id in config.kv_source_layer_ids
@@ -3054,6 +3055,12 @@ class DeepseekV41Attention(nn.Module):
             codes, scales, self.decode_wo_b, routed=False
         ):
             return reference_decode.DecodePost(self.decode_wo_b, (codes, scales), None)
+        # Only the reference grouped producer feeds the prepared AITER
+        # projection. Deferred postmix and the BF16 pair take precedence.
+        if result is not None and self.decode_output is not None and target is None:
+            out = self.decode_output(codes, scales)
+            if out is not None:
+                return out
         out, _ = self.wo_b(codes, scale=scales, out=target)
         if self.mapping.attn.head_tp_size > 1 and reduce_output:
             out = all_reduce(
