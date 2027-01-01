@@ -8,4 +8,4 @@ name = "tokenspeed_kernel"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
-dynamic = ["version", "dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]

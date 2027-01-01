@@ -195,24 +195,42 @@ def MegaMoe(
         CheckTensor(tensor, torch.uint8, device, name)
     _check(0 <= num_tokens <= info.max_tokens_per_rank, "invalid MegaMoE token count")
     local_experts = info.num_experts // info.num_ranks
-    _check(
-        w13.ndim == 3
-        and w2.ndim == 3
-        and w13.shape[0] == local_experts
-        and w2.shape[0] == local_experts,
-        "weights must contain the rank-local experts",
-    )
-    inter_dim = w2.shape[2] * 2
-    _check(inter_dim % 512 == 0, "intermediate dimension must be 512-aligned")
-    _check(
-        0 <= logical_inter_dim <= inter_dim,
-        "logical intermediate dimension must be at most the weights' width",
-    )
-    _check(
-        w2.shape[1] == info.compute_hidden_size
-        and w13.shape[1:] == (2 * inter_dim, info.compute_hidden_size // 2),
-        "invalid MegaMoE weight shapes",
-    )
+    if w13.ndim == 6:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
+            n16_mxfp4_shape,
+        )
+
+        geometry = n16_mxfp4_shape(w13, scales_w13, w2, scales_w2)
+        _check(
+            info.num_ranks == 8
+            and (info.num_experts, info.topk) in ((384, 6), (128, 3))
+            and info.hidden_size == 5120
+            and geometry == (local_experts, 5120, 2304)
+            and logical_inter_dim == 2304
+            and w13_bias is None
+            and w2_bias is None,
+            "N16 requires bias-free Flash or DSpark EP8 weights",
+        )
+        inter_dim = logical_inter_dim
+    else:
+        _check(
+            w13.ndim == 3
+            and w2.ndim == 3
+            and w13.shape[0] == local_experts
+            and w2.shape[0] == local_experts,
+            "weights must contain the rank-local experts",
+        )
+        inter_dim = w2.shape[2] * 2
+        _check(inter_dim % 512 == 0, "intermediate dimension must be 512-aligned")
+        _check(
+            0 <= logical_inter_dim <= inter_dim,
+            "logical intermediate dimension must be at most the weights' width",
+        )
+        _check(
+            w2.shape[1] == info.compute_hidden_size
+            and w13.shape[1:] == (2 * inter_dim, info.compute_hidden_size // 2),
+            "invalid MegaMoE weight shapes",
+        )
     _check(
         not heap.allocate(WorkspaceLayout(info)),
         "request MegaMoE input views before launch",

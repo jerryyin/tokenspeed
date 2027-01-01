@@ -1040,6 +1040,7 @@ class MegaMoESolutionAdapter:
         ready_tiles=False,
         fused_prompt=False,
         prompt_prologue=False,
+        n16=False,
     ):
         # early_stage2 = (K, P) (the prompt rows' early stage two, with w8
         # and without fuse_stage2): the stage-1 kernel runs stage-two tickets
@@ -1067,9 +1068,12 @@ class MegaMoESolutionAdapter:
         # the fused stage two's tickets share W2 across two blocks.
         # compute_inter (logical width): stage one and two
         # compute that many intermediate columns; the combine is unchanged.
-        Config = (
-            self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
-        )
+        if n16:
+            Config = MegaMoEConfigSelector(self.Config.kSolution, n16=True)
+        else:
+            Config = (
+                self.ComputeInterConfig(compute_inter) if compute_inter else self.Config
+            )
         if fused_prompt:
             if not (route_i8 and route_i8_capable and w8) or (
                 input_bf16
@@ -1573,6 +1577,7 @@ class MegaMoESolutionAdapter:
         collective and may run on one rank alone.
         """
         C, p = self.Config, params
+        n16 = p.inter_dim == p.logical_inter_dim == 2304 and C.kInterDim == 2560
         external_input_count = sum(
             x is not None
             for x in (p.input_tokens, p.input_topk_ids, p.input_topk_weights)
@@ -1584,7 +1589,7 @@ class MegaMoESolutionAdapter:
             )
             or p.hidden_size != C.kComputeHiddenSize
             or p.output_row_stride not in (C.kHiddenSize, C.kComputeHiddenSize)
-            or p.inter_dim != C.kInterDim
+            or (p.inter_dim != C.kInterDim and not n16)
             or not 0 <= p.logical_inter_dim <= C.kInterDim
             or external_input_count not in (0, 3)
             or (p.round_rows is not None and 0 <= p.round_rows < p.num_tokens)
@@ -1662,7 +1667,9 @@ class MegaMoESolutionAdapter:
         compute_inter = self._ComputeWidth(
             p.num_tokens, p.logical_inter_dim, fused_prompt
         )
-        if compute_inter:
+        if n16:
+            stage2_kw["n16"] = True
+        elif compute_inter:
             stage2_kw["compute_inter"] = compute_inter
         if p.input_bf16:
             if external_input_count != 3:

@@ -18,7 +18,9 @@ class MxFp4ConfigWeightLayouts:
 class MxFp4WeightConfig:
     def __init__(self, Config):
         self.Layouts = MxFp4ConfigWeightLayouts(Config)
-        self.W13 = MxFp4WeightLayout(Config.kNumWarps, self.Layouts.kW13)
+        self.W13 = MxFp4WeightLayout(
+            Config.kNumWarps, self.Layouts.kW13, interleaved=Config.kN16
+        )
         self.W2 = MxFp4WeightLayout(Config.kNumWarps, self.Layouts.kW2)
         self.kScaleGroupK, self.kScaleGroupN, self.kWeightVecSize = 128, 64, 32
         self.kW13ScaleGroupsPerOutputTile = self.W13.kGroupN // self.kScaleGroupN
@@ -47,12 +49,16 @@ class MxFp4W13(DeviceTemplate):
         ):
             setattr(self, field, getattr(self.Traits, field))
         self.kScaleGroupsPerOutputTile = self.Traits.kW13ScaleGroupsPerOutputTile
+        self.kWeightInterDim = Config.kWeightInterDim
 
     @device_method
     def Initialize(self, w13_base, scales_w13, expert_id, tile_k, dim, inter_dim):
         kRowGroupSize: l.constexpr = self.W13.kRowGroupSize
         # Match the native unsigned parameters, including uint32 wraparound.
         expert_id, tile_k = l.cast(expert_id, l.uint32), l.cast(tile_k, l.uint32)
+        if self.W13.kInterleaved:
+            inter_dim = self.kWeightInterDim
+            tile_k = tile_k * 2
         dim, inter_dim = l.cast(dim, l.uint32), l.cast(inter_dim, l.uint32)
         # Each native uint4 pointer addition scales its unsigned index at pointer width.
         w1_ptr = (
@@ -78,6 +84,9 @@ class MxFp4W13(DeviceTemplate):
         w13_combined_scale_range = (
             self.W13.ScaleProjectionOffsetBytes(dim, inter_dim) + w13_scale_range
         )
+        if self.W13.kInterleaved:
+            w13_combined_value_range = 2 * w13_value_range
+            w13_combined_scale_range = 2 * w13_scale_range
         return W13State(
             self.W13.Initialize(
                 w1_ptr,
@@ -101,7 +110,7 @@ class MxFp4W2(DeviceTemplate):
     def Initialize(self, w2, scales_w2, expert_id, tile_n, tile_k):
         kRowGroupSize: l.constexpr = self.W2.kRowGroupSize
         kDim: l.constexpr = self.Config.kDim
-        kInterDim: l.constexpr = self.Config.kInterDim
+        kInterDim: l.constexpr = self.Config.kWeightInterDim
         expert_id = l.cast(expert_id, l.uint32)
         tile_n, tile_k = l.cast(tile_n, l.uint32), l.cast(tile_k, l.uint32)
         value_bytes_per_expert = kDim * kInterDim // 2

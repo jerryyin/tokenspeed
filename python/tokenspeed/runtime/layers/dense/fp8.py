@@ -311,6 +311,9 @@ class Fp8LinearMethod(LinearMethodBase):
             self.shuffled_weight_scales,
             prepare_shuffled_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
         )
+        if self.decode_weight is layer.weight:
+            # EP8 shared experts already own a single packed parameter.
+            return
         self.decode_weight = _refresh_weight_scales(
             self.decode_weight,
             prepare_mxfp8_decode_weight(layer.weight, layer.weight_scale_inv),

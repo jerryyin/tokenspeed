@@ -2031,7 +2031,9 @@ def test_distributed_petit_persistent_output_rows_follow_each_replays_pair(
     assert pair.tolist() == [1, 1]
 
 
-def _decode_combine_apply(plan, layer, x, ids, weights, counts, rows, finalize=True):
+def _decode_combine_apply(
+    plan, layer, x, ids, weights, counts, rows, finalize=True, overlap=None
+):
     """One Petit call of ``rows`` rows a rank, as the decode-combine tests run it."""
     out = kernel_moe_apply(
         plan,
@@ -2044,7 +2046,7 @@ def _decode_combine_apply(plan, layer, x, ids, weights, counts, rows, finalize=T
         max_num_tokens_per_gpu=max(counts),
         do_finalize=finalize,
         low_latency=None,
-        overlap_fn=None,
+        overlap_fn=overlap,
         shared_input=None,
         shared_weight=None,
         shared_out=None,
@@ -2846,7 +2848,17 @@ class _PetitExperts(torch.nn.Module):
 
 
 def _placed_petit_layer(
-    rt, profile, routed, slot_experts, rank, ws, device, rows, *, capacity=None
+    rt,
+    profile,
+    routed,
+    slot_experts,
+    rank,
+    ws,
+    device,
+    rows,
+    *,
+    capacity=None,
+    storage=None,
 ):
     """A DeepSeek V4.1 MoE layer on Gluon Petit under online EPLB.
 
@@ -2874,6 +2886,8 @@ def _placed_petit_layer(
     layer = _TestMoeLayer(profile, ws, device)
     _weights(layer, profile, rank, ws, slot_experts=slot_experts)
     plan = _make_plan(profile, ws, capacity=capacity)
+    if storage:
+        plan.update(storage)
     kernel_moe_process_weights(plan, layer)
     moe = rt.v4.DeepseekV4MoE.__new__(rt.v4.DeepseekV4MoE)
     torch.nn.Module.__init__(moe)
@@ -2924,10 +2938,19 @@ def test_distributed_petit_rebalance_replays_as_the_new_placement(profile_name):
     spreads their routes over both copies and the plan A -> B has
     free-riders. The in-place switch must reach the captured hash launch.
     """
-    _check_rebalance_replay(profile_name, ready_tiles=False)
+    _check_rebalance_replay(profile_name, ready_tiles=False, n16=False)
 
 
-def _check_rebalance_replay(profile_name, *, ready_tiles):
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(), reason="requires eight gfx950 GPUs"
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+@torch.no_grad()
+def test_distributed_petit_n16_rebalance(profile_name):
+    _check_rebalance_replay(profile_name, ready_tiles=False, n16=True)
+
+
+def _check_rebalance_replay(profile_name, *, ready_tiles, n16):
     rt = _rebalance_runtime()
     profile = _PROFILES[profile_name]
     ws = _WORLD_SIZE
@@ -2959,7 +2982,15 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
         counts_by_case = {"below_512": [468] * ws, "above_512": [636] * ws}
     rows = max(max(counts) for counts in counts_by_case.values())
     moving, placed = _placed_petit_layer(
-        rt, profile, routed, maps[0], rank, ws, device, rows
+        rt,
+        profile,
+        routed,
+        maps[0],
+        rank,
+        ws,
+        device,
+        rows,
+        storage={"ep8_decode": True} if n16 else None,
     )
     fixed = [
         _placed_petit_layer(rt, profile, routed, m, rank, ws, device, rows)
@@ -2978,6 +3009,18 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
     updater.prewarm()
     state = moving.experts.layer._moe_backend_state
     slot_ptrs = [tensor.data_ptr() for tensor in state.slot_tensors()]
+    if n16:
+        from amd_kernels.moe import fused_ep_expert_weights
+
+        options = dict(
+            world=ws,
+            top_k=profile.top_k,
+            hidden=profile.hidden,
+            inter=profile.logical_intermediate,
+        )
+        bound = fused_ep_expert_weights(*state.decode_slots, shuffled=True, **options)
+        views = (bound.w13, bound.w13_scale, bound.w2, bound.w2_scale)
+        assert len(slot_ptrs) == 4 and slot_ptrs == [t.data_ptr() for t in views]
     module = _petit_launch_module()
     config = petit._get_workspace(device, state.profile).config
     if profile_name == "dsv41_flash_r32" and module.kShareInputForced:
@@ -3073,6 +3116,26 @@ def _check_rebalance_replay(profile_name, *, ready_tiles):
             assert int(moved[2]) >= 2, "the replicated plan has no free-rider"
         assert slot_ptrs == [tensor.data_ptr() for tensor in state.slot_tensors()]
         assert torch.equal(placed.physical_to_logical_map_cpu[0], maps[target])
+        if n16:
+            # Check the views bound before capture against a fresh checkpoint
+            # at the destination placement, including unused slots and scales.
+            checkpoint = _TestMoeLayer(profile, ws, device)
+            _weights(checkpoint, profile, rank, ws, slot_experts=maps[target])
+            fresh = fused_ep_expert_weights(
+                checkpoint.w13_weight,
+                checkpoint.w13_weight_scale,
+                checkpoint.w2_weight,
+                checkpoint.w2_weight_scale,
+                **options,
+            )
+
+            def verify_slots():
+                expected = (fresh.w13, fresh.w13_scale, fresh.w2, fresh.w2_scale)
+                for a, b in zip(views, expected, strict=True):
+                    assert torch.equal(a.flatten(), b.flatten())
+
+            _check_all_ranks(device, verify_slots)
+            del fresh, checkpoint
         reference_moe, reference_placement = fixed[target]
         for step in (0, 1, 2):
             refresh(step)
@@ -5333,7 +5396,7 @@ def test_distributed_petit_ready_tiles_decode(monkeypatch):
 
 @_ready_tiles_devices
 def test_distributed_petit_ready_tiles_movement():
-    _check_rebalance_replay("dsv41_flash_r32", ready_tiles=True)
+    _check_rebalance_replay("dsv41_flash_r32", ready_tiles=True, n16=False)
 
 
 @pytest.mark.skipif(
@@ -7401,3 +7464,73 @@ def test_distributed_reference_mixed_ep8():
 
         _check_all_ranks(device, check)
     dist.destroy_process_group(group)
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 8 or not is_cdna4(), reason="requires eight gfx950 GPUs"
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+@torch.no_grad()
+def test_distributed_petit_n16_ep8(profile_name):
+    """Mixed, idle and fallback calls must match the displaced padded kernels."""
+    rank, device = _rank_device()
+    profile = _PROFILES[profile_name]
+    plan = _make_plan(profile, 8)
+    layers = []
+    for n16 in (False, True):
+        layer = _TestMoeLayer(profile, 8, device)
+        _dense_weights(layer, rank)
+        kernel_moe_process_weights(dict(plan, ep8_decode=n16), layer)
+        state = layer._moe_backend_state
+        assert len(state.slot_tensors()) == 4
+        assert bool(state.decode_slots) == n16
+        layers.append(layer)
+    for counts in ([1, 33, 64, 65, 0, 97, 466, 1100], [640] * 8, [4096] * 8):
+        n = counts[rank]
+        x = _decode_combine_rows(n, rank, profile, device)
+        ids, weights = _served_decode_routing(n, rank, profile, device, 0)
+
+        def run(layer):
+            return _decode_combine_apply(
+                plan, layer, x, ids, weights, counts, n
+            ).clone()
+
+        def compare(actual, expected):
+            assert torch.isfinite(actual).all()
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        expected, actual = map(run, layers)
+        _check_all_ranks(device, lambda: compare(actual, expected))
+        if n == 640:
+            visits = torch.zeros((), device=device)
+            for finalize in (False, True):
+
+                def overlap(layer):
+                    return _decode_combine_apply(
+                        plan,
+                        layer,
+                        x,
+                        ids,
+                        weights,
+                        counts,
+                        n,
+                        finalize,
+                        lambda: visits.add_(1),
+                    ).clone()
+
+                original, packed = map(overlap, layers)
+                _check_all_ranks(device, lambda: compare(packed, original))
+            assert visits.item() == 4
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(layers[1])
+        for _ in range(2):
+            for layer in layers:
+                for bank in layer._moe_backend_state.slot_tensors():
+                    bank.copy_(bank.roll(1, 0))
+            x.neg_()
+            expected = run(layers[0])
+            graph.replay()
+            _check_all_ranks(device, lambda: compare(captured, expected))

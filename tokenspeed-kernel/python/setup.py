@@ -1086,6 +1086,11 @@ setup(
     name="tokenspeed_kernel",
     version=_package_version(),
     install_requires=_selected_install_requires(),
+    extras_require=(
+        {"ep8-decode": _read_requirements(REQUIREMENTS_DIR / "rocm-ep8-decode.txt")}
+        if _selected_backend() == "rocm"
+        else {}
+    ),
     packages=find_packages(),
     package_data={
         "tokenspeed_kernel.ops.communication": [

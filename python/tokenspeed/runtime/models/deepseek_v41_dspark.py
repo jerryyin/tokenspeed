@@ -699,7 +699,9 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     def post_quant_warmup(self):
         super().post_quant_warmup()
         if self.model.layers[0].decode_layer is not None:
-            self.model.decode_main = reference_decode.dense_weight(self.model.main_proj)
+            self.model.decode_main = reference_decode.dense_weight(
+                self.model.main_proj, reuse_only=self.model.layers[0].attn.ep8_decode
+            )
 
     def load_weights(self, weights, **kwargs) -> None:
         """Load all local mtp constituents through V4.1's exact FP8/FP4 loader."""

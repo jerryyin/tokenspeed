@@ -1610,6 +1610,7 @@ if platform.is_amd:
             block_size=block_size,
             out=out,
             shuffled_B_scales=shuffled_B_scales,
+            **({"packed_only": True} if B_preshuffled is B else {}),
         )
 
     @register_kernel(

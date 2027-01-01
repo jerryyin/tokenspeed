@@ -1071,8 +1071,24 @@ def gluon_mm_mxfp8_gfx950(
         bs_pair_rows = offs_copy_scale_pair_row
         b_right_delta = (BLOCK_N // 2) * stride_bn
         bs_right_delta = (BLOCK_N // 2) * stride_bsn
-    b_off_left = offs_bk[:, None] * stride_bk + b_cols_left[None, :] * stride_bn
-    b_off_right = offs_bk[:, None] * stride_bk + b_cols_right[None, :] * stride_bn
+    if stride_bk is None:
+        # A 16x16 block occupies 256 consecutive bytes. All pipeline
+        # advances, including split starts, move by whole K blocks.
+        stride_bk = 16
+        tile_k = ((offs_bk // 16) * 256 + offs_bk % 16)[:, None]
+        b_off_left = (
+            tile_k
+            + ((b_cols_left // 16) * stride_bn * 16 + (b_cols_left % 16) * 16)[None, :]
+        )
+        b_off_right = (
+            tile_k
+            + ((b_cols_right // 16) * stride_bn * 16 + (b_cols_right % 16) * 16)[
+                None, :
+            ]
+        )
+    else:
+        b_off_left = offs_bk[:, None] * stride_bk + b_cols_left[None, :] * stride_bn
+        b_off_right = offs_bk[:, None] * stride_bk + b_cols_right[None, :] * stride_bn
     b_base = b_ptr + n_start * stride_bn + (k_tile0 * BLOCK_K - shift) * stride_bk
     if FP32_SCALES:
         if UNIFORM_FP32_B_SCALE:
@@ -3099,6 +3115,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     block_size: list[int],
     out: torch.Tensor | None,
     shuffled_B_scales: torch.Tensor | None = None,
+    packed_only: bool = False,
 ) -> torch.Tensor:
     """Compute an E4M3 ``A @ B.T`` projection with either scale contract.
 
@@ -3254,6 +3271,7 @@ def launch_gluon_mm_mxfp8_gfx950(
         ),
         channel_scales=False,
         shuffled_b_scales=shuffled_b_scales,
+        packed_only=packed_only,
         launch_options=_large_tile_launch_options(m, n, k)
         | _nt_store_launch_option(m, n, k, splits, fp32_scales),
     )
@@ -3304,6 +3322,7 @@ def _launch_pipeline_fp32_or_native(
     *,
     channel_scales: bool,
     shuffled_b_scales: bool,
+    packed_only: bool = False,
     launch_options: dict[str, bool] = _MAIN_LARGE_TILE_OPTIONS,
     group_n: int = 0,
     stride_ag: int = 0,
@@ -3323,7 +3342,7 @@ def _launch_pipeline_fp32_or_native(
         A.stride(0),
         A.stride(1),
         B.stride(0),
-        B.stride(1),
+        None if packed_only else B.stride(1),
         A_scales.stride(0),
         A_scales.stride(1),
         B_scales.stride(0),

@@ -894,3 +894,35 @@ def test_startup_compiles_the_decode_modes_inputs_where_they_run(decode_modes) -
         assert bf16["inputs"].tokens.dtype == torch.bfloat16
         assert bf16["inputs"].tokens.shape == (4, profile.model_dim)
         assert bf16["inputs"].scales is None
+
+
+@pytest.mark.parametrize(
+    "profile", [_DSV41_FLASH_PROFILE, _DSV41_FLASH_DSPARK_PROFILE], ids=lambda p: p.name
+)
+def test_n16_petit_single_bank(monkeypatch, profile):
+    from tokenspeed_kernel.ops.moe import gluon
+
+    monkeypatch.setattr(gluon, "_build_workspace", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    layer = torch.nn.Module()
+    vars(layer).update(vars(_dsv41_layer(profile)))
+    n = layer.num_local_experts
+    shapes = {
+        "w13_weight": (4608, 2560),
+        "w2_weight": (5120, 1152),
+        "w13_weight_scale": (4608, 160),
+        "w2_weight_scale": (5120, 72),
+    }
+    for name, shape in shapes.items():
+        t = torch.empty(n, *shape, device="meta", dtype=torch.uint8)
+        layer.register_parameter(name, torch.nn.Parameter(t, requires_grad=False))
+    gluon_petit_mxfp4_megamoe_weights(
+        dict(ep8_decode=True, persistent_max_num_tokens_per_gpu=4096), layer
+    )
+    state = layer._moe_backend_state
+    assert all(getattr(layer, name) is None for name in shapes)
+    assert len(state.slot_tensors()) == 4
+    assert all(
+        x is y for x, y in zip(state.slot_tensors(), state.decode_slots, strict=True)
+    )
+    assert sum(x.nbytes for x in state.slot_tensors()) == n * 18800640

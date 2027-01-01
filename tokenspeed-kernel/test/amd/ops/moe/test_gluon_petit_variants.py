@@ -3965,3 +3965,99 @@ def test_joint_prompt_dense_boundaries():
     for rows in (26934, 26935, 32767, 32768):
         for n, k in ((4608, 5120), (5120, 2304)):
             assert tuple(_native_launch_config(rows, n, k)) == (256, 256, 1)
+
+
+@pytest.mark.parametrize("experts,top_k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("rows", [16, 640, 2048])
+def test_n16_tiles(experts, top_k, rows):
+    import torch
+    from tokenspeed_kernel.ops.moe.amd_reference_decode import pack_slots
+
+    module = _launch_module()
+    config = _config(8, experts, top_k, 4096, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(rows))
+    tile = adapter.Stage1Tile(rows)
+    native = adapter.Kernels(True, *tile, True)
+    first, second, _ = adapter.Kernels(True, *tile, True, n16=True)
+    assert first.cache_key != native[0].cache_key
+    assert second.cache_key != native[1].cache_key
+    assert first.kStage1TileCount == second.kK256Tiles == 9
+    assert second.Config.kInterDim == 2560
+    assert second.Config.kWeightInterDim == 2304
+    gen = torch.Generator().manual_seed(487)
+
+    def bank(n, k):
+        return torch.randint(256, (1, n, k), dtype=torch.uint8, generator=gen)
+
+    layer = SimpleNamespace(
+        num_local_experts=1,
+        w13_weight=bank(4608, 2560),
+        w13_weight_scale=bank(4608, 160),
+        w2_weight=bank(5120, 1152),
+        w2_weight_scale=bank(5120, 72),
+    )
+    w13, s13, w2, s2 = pack_slots(layer)
+    layout = pk.MoeKernelLayout.native_mxfp4
+    expected, scale = pk.repack_moe_kernel_layout(
+        layer.w13_weight, layer.w13_weight_scale, layout=layout
+    )
+    down, ds = pk.repack_moe_kernel_layout(
+        layer.w2_weight, layer.w2_weight_scale, layout=layout
+    )
+    assert torch.equal(w2.flatten(), down.flatten())
+    assert torch.equal(s2.flatten(), ds.flatten())
+    # Reconstruct every native tile from the interleaved storage. One
+    # 32-bit scale word spans two 16-row groups and two K groups.
+    up = first.Config.W13
+    words = s13.view(torch.int32).reshape(-1, 2, 1280)
+    for projection in (0, 1):
+        delta = projection * up.ValueProjectionOffsetBytes(5120, 2560)
+        blocks = w13.view(-1, 2, 40960)[:, delta // 40960]
+        assert torch.equal(blocks.flatten(), expected.view(2, -1)[projection])
+        byte = projection * up.ScaleProjectionOffsetBytes(5120, 2560)
+        got = up.PairScales(words[:, 0].long(), words[:, 1].long(), byte)
+        assert torch.equal(
+            got.int().view(torch.uint8).flatten(), scale.view(2, -1)[projection]
+        )
+
+
+@pytest.mark.parametrize(
+    "rows,experts,top_k,reduce",
+    [
+        (16, 384, 6, True),
+        (640, 128, 3, True),
+        (4096, 384, 6, True),
+        (640, 384, 6, False),
+        (0, 128, 3, True),
+    ],
+)
+def test_n16_compile(monkeypatch, rows, experts, top_k, reduce):
+    import contextlib
+
+    import lib.streams
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 only")
+    module = _launch_module()
+    config = _config(8, experts, top_k, 4096, logical_inter_dim=2304)
+    adapter = module._MegaMoESolution(config._solution_id_for_tokens(rows))
+    params = _launch_params(
+        module, adapter.Config, rows, reduce_routes=reduce, round_rows=max(640, rows)
+    )
+    params.inter_dim = params.logical_inter_dim = 2304
+    params.w13 = params.w2 = params.scales_w13 = params.scales_w2 = torch.empty(
+        64, dtype=torch.uint8
+    )
+    params.workspace = params.input_tokens = params.w13
+    params.input_topk_ids = torch.empty(64, dtype=torch.int32)
+    params.input_topk_weights = torch.empty(64, dtype=torch.float32)
+    params.out = torch.empty(64, dtype=torch.bfloat16)
+    monkeypatch.setattr(module, "MegaMoELiveRows", lambda device: params.input_topk_ids)
+    monkeypatch.setattr(lib.streams, "native_stream", lambda stream, device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    monkeypatch.setattr(module, "kDecodeModesForced", None)
+    monkeypatch.setattr(module, "kFusedPromptForced", None)
+    monkeypatch.setattr(module, "kPromptRouteI8Forced", None)
+    assert adapter.Invoke(params, compile_only=True) == 0

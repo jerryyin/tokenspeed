@@ -239,6 +239,7 @@ def _issue_stage(
     # runtime K loop adds nothing per lane and keeps no extra offset vectors.
     GROUP_SIZE: gl.constexpr = 128 if FP32_SCALES else SCALE_GROUP
     kg = k0 // GROUP_SIZE
+    b_offsets, b_step = b_offsets
     if B_PRESHUFFLED:
         # The split prologue or chunk copies supply both scales in LDS.
         a_s = k0
@@ -302,7 +303,7 @@ def _issue_stage(
         )
         smem_b.store(
             cdna4.buffer_load(
-                b_ptr + k0,
+                b_ptr + k0 * b_step,
                 b_offsets,
                 mask=(b_k_offs + k0 < K)[:, None],
                 other=0.0,
@@ -318,11 +319,11 @@ def _issue_stage(
             mask=a_row_mask & (a_k_offs + k0 < K)[None, :],
         )
         async_copy.buffer_load_to_shared(
-            smem_b, b_ptr + k0, b_offsets, mask=(b_k_offs + k0 < K)[:, None]
+            smem_b, b_ptr + k0 * b_step, b_offsets, mask=(b_k_offs + k0 < K)[:, None]
         )
     else:
         async_copy.buffer_load_to_shared(smem_a, a_ptr + k0, a_offsets, mask=a_row_mask)
-        async_copy.buffer_load_to_shared(smem_b, b_ptr + k0, b_offsets)
+        async_copy.buffer_load_to_shared(smem_b, b_ptr + k0 * b_step, b_offsets)
     async_copy.commit_group()
     return a_s, b_s, b_v
 
@@ -1161,9 +1162,14 @@ def _decode_tile(
         b_rows = _swiglu_weight_rows(pid_n, offs_bn, BLOCK_N, INTER)
     else:
         b_rows = gl.minimum(pid_n * BLOCK_N + offs_bn, N - 1)
-    b_offsets = b_rows[None, :] * stride_bn + (k_begin + b_k_offs)[:, None]
-    if ALIGNED_VALUES:
-        b_offsets = gl.max_contiguous(gl.multiple_of(b_offsets, [16, 1]), [16, 1])
+    if stride_bn is None:
+        # Single packed bank. Keep the selected LDS pipeline and scale loads.
+        b_offsets = (_preshuffled_offsets(b_rows, k_begin + b_k_offs, K), 16)
+    else:
+        offsets = b_rows[None, :] * stride_bn + (k_begin + b_k_offs)[:, None]
+        if ALIGNED_VALUES:
+            offsets = gl.max_contiguous(gl.multiple_of(offsets, [16, 1]), [16, 1])
+        b_offsets = (offsets, 1)
     if K_TAIL or not ALIGNED_VALUES:
         a_k_offs = a_k_offs + k_begin
         b_k_offs = b_k_offs + k_begin
@@ -1901,6 +1907,7 @@ def _launch(
     group_n=0,
     quant=None,
     grouped_chunk=None,
+    packed_only=False,
 ):
     """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue, else None.
 
@@ -1953,7 +1960,7 @@ def _launch(
         N,
         K,
         A.stride(0),
-        B.stride(0),
+        None if packed_only else B.stride(0),
         A_scales.stride(0),
         B_scales.stride(0),
         C.stride(0),
@@ -2441,6 +2448,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
                 "gfx950 MXFP8 decode out must have matching shape/device/dtype "
                 "and unit inner stride"
             )
+    packed_only = B_preshuffled is B
     config = None
     if B_preshuffled is not None and not fp32_scales:
         if B_preshuffled.shape != B.shape or not B_preshuffled.is_contiguous():
@@ -2473,6 +2481,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
         counters,
         None,
         B_preshuffled,
+        packed_only=packed_only and B_preshuffled is None,
     )
     if alpha is not None:
         output.mul_(alpha.to(device=output.device, dtype=output.dtype))
@@ -2605,6 +2614,7 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
     scales = torch.empty(
         (M, N // 2 // MXFP8_SCALE_GROUP), dtype=torch.uint8, device=A.device
     )
+    packed_only = B_preshuffled is B
     config = None
     if B_preshuffled is not None:
         if B_preshuffled.shape != B.shape or not B_preshuffled.is_contiguous():
@@ -2629,6 +2639,7 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
         counters,
         (codes, scales, limit),
         B_preshuffled,
+        packed_only=packed_only and B_preshuffled is None,
     )
     return codes, scales
 

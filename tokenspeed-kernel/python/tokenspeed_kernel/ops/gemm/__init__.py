@@ -1017,7 +1017,9 @@ def mm(
         shuffled_B_scales: Optional ``prepare_shuffled_mxfp8_weight_scales``
             copy of the canonical ``B_scales``. The native gfx950 MXFP8 GEMM
             reads it instead; other kernels ignore it.
-        decode_B: Optional ``prepare_mxfp8_decode_weight`` copy of ``B``. The
+        decode_B: Passing the same tensor as B declares a single packed
+            weight for both gfx950 pipelines. Otherwise this is an optional
+            ``prepare_mxfp8_decode_weight`` copy of ``B``. The
             gfx950 decode MXFP8 GEMM reads it at the row counts it has
             preshuffled configs for; other kernels ignore it.
     """
@@ -1296,6 +1298,11 @@ def mm(
         kernel_kwargs["enable_pdl"] = enable_pdl
     if shuffled_B_scales is not None and kernel.name == "gluon_mm_mxfp8_gfx950":
         kernel_kwargs["shuffled_B_scales"] = shuffled_B_scales
+    if decode_B is B and kernel.name not in (
+        "gluon_mm_mxfp8_decode_gfx950",
+        "gluon_mm_mxfp8_gfx950",
+    ):
+        raise ValueError(f"{kernel.name} cannot read packed-only MXFP8 weights")
     if decode_B is not None and kernel.name in (
         "gluon_mm_mxfp8_decode_gfx950",
         "gluon_mm_mxfp8_gfx950",

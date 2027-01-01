@@ -2957,6 +2957,7 @@ class DeepseekV41Attention(nn.Module):
             (rows, self.wo_b.output_size), like, self.mapping.attn.head_tp_group
         )
 
+    ep8_decode = False
     decode_wo_b = None
     decode_wo_a = None
     decode_qkv = None
@@ -2964,7 +2965,7 @@ class DeepseekV41Attention(nn.Module):
 
     def _reference_attention(self, ctx):
         return (
-            self.decode_wo_b is not None
+            (self.ep8_decode or self.decode_wo_b is not None)
             and ctx is not None
             and ctx.forward_mode.is_decode()
             and ctx.query_shard is None
@@ -3051,8 +3052,12 @@ class DeepseekV41Attention(nn.Module):
                 self.wo_a_decode_scales,
                 global_decode_graph_rows=graph_rows,
             )
-        if use_reference and reference_decode.post_supported(
-            codes, scales, self.decode_wo_b, routed=False
+        if (
+            use_reference
+            and self.decode_wo_b is not None
+            and reference_decode.post_supported(
+                codes, scales, self.decode_wo_b, routed=False
+            )
         ):
             return reference_decode.DecodePost(self.decode_wo_b, (codes, scales), None)
         # Only the reference grouped producer feeds the prepared AITER
@@ -4675,12 +4680,21 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.register_buffer("hc_ffn_shifted_weight", None, persistent=False)
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
-        # Attach the experiment to the selected Petit plan before it releases
-        # checkpoint weights. All supported layers use live local placement.
+        # Resolve storage before Petit releases the checkpoint parameters.
         decode = reference_decode.REGIONS.forced()
         mixed = reference_mixed.REGIONS.forced() and config.n_routed_experts == 384
+        single = (
+            reference_decode.EP8_DECODE.forced()
+            and reference_decode.ep8_supported(
+                current_platform(), config, mapping.world_size
+            )
+        )
+        if single and (decode or reference_mixed.REGIONS.forced()):
+            raise ValueError(
+                "EP8 decode cannot be combined with the reference decode or mixed experiment"
+            )
         if (
-            (decode or mixed)
+            (decode or mixed or single)
             and self.ffn.use_gluon_petit
             and self.ffn.eplb_route_hash is not None
             and self.ffn.eplb_routing[1].local_rows
@@ -4706,15 +4720,24 @@ class DeepseekV41DecoderLayer(nn.Module):
             and self.ffn.experts.num_experts == config.n_routed_experts
             and self.ffn.experts.plan["apply_kernel_name"]
             == "gluon_petit_mxfp4_megamoe_apply"
-            and reference_decode.supported(
-                platform_tag(),
-                config.hidden_size,
-                config.moe_intermediate_size,
-                config.n_routed_experts,
-                config.num_experts_per_tok,
-                mapping.world_size,
+            and (
+                single
+                or reference_decode.supported(
+                    platform_tag(),
+                    config.hidden_size,
+                    config.moe_intermediate_size,
+                    config.n_routed_experts,
+                    config.num_experts_per_tok,
+                    mapping.world_size,
+                )
             )
         ):
+            if (
+                single
+                and reference_decode.shared_layout(self.ffn.shared_experts)
+                and reference_decode.ep8_dependencies()
+            ):
+                self.ffn.experts.plan["ep8_decode"] = True
             if decode:
                 self.ffn.experts.plan["reference_decode"] = True
                 self.attn.prepare_reference_output = True
@@ -7695,12 +7718,20 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
-        if reference_decode.REGIONS.forced():
+        layers = self.model.layers if self.model is not None else ()
+        single = (
+            reference_decode.EP8_DECODE.forced()
+            and bool(layers)
+            and all(layer.ffn.experts.plan.get("ep8_decode") for layer in layers)
+        )
+        if single or reference_decode.REGIONS.forced():
             # IPC setup and warmup are collective. Bind views after every layer
             # has processed its weights, sharing one pool across the model.
-            layers = self.model.layers if self.model is not None else ()
-            if not layers or not all(
-                layer.ffn.experts.plan.get("reference_decode") for layer in layers
+            if not single and (
+                not layers
+                or not all(
+                    layer.ffn.experts.plan.get("reference_decode") for layer in layers
+                )
             ):
                 raise RuntimeError(
                     "Forced reference decode requires an eligible EP8 plan on every layer"
@@ -7733,10 +7764,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     logger.warning("V4.1 EXPERIMENT: reference head disabled: %s", head)
                 else:
                     self.logits_processor.decode_head = head
-            logger.info(
-                "V4.1 EXPERIMENT: fused_ep8 reference decode prepared on %d layers",
-                prepared,
-            )
+            mode = "EP8 rectangular" if single else "EXPERIMENT: fused_ep8 reference"
+            logger.info(f"V4.1 {mode} decode prepared on {prepared} layers")
         if reference_mixed.REGIONS.forced() and self.model is not None:
             layers = self.model.layers
             if (

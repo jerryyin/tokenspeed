@@ -3543,7 +3543,14 @@ class _GluonPetitState:
     w2_scale: torch.Tensor
     w13_bias: torch.Tensor | None
     w2_bias: torch.Tensor | None
-    decode_slots: tuple[torch.Tensor, ...] = ()
+    extra_slots: tuple[torch.Tensor, ...] = ()
+
+    @property
+    def decode_slots(self) -> tuple[torch.Tensor, ...]:
+        # The N16 plan has only one bank. Legacy experiments use a second one.
+        if self.w13_weight.ndim == 6:
+            return self.slot_tensors()
+        return self.extra_slots
 
     def slot_tensors(self) -> tuple[torch.Tensor, ...]:
         """The repacked tensors an expert rebalance moves, slot-major.
@@ -3559,7 +3566,7 @@ class _GluonPetitState:
         """
         tensors = (self.w13_weight, self.w13_scale, self.w2_weight, self.w2_scale)
         biases = tuple(t for t in (self.w13_bias, self.w2_bias) if t is not None)
-        return tensors + biases + self.decode_slots
+        return tensors + biases + self.extra_slots
 
 
 def _megamoe_config(
@@ -4039,6 +4046,31 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
     block = petit_kernel.MEGA_MOE_SORTED_TOKEN_BLOCK
     _build_workspace(w.w13_weight.device, profile, -(-max_num_tokens // block) * block)
 
+    if plan.get("ep8_decode"):
+        from tokenspeed_kernel.ops.moe.amd_reference_decode import pack_slots
+
+        if w.ep_size != 8 or profile not in (
+            _DSV41_FLASH_PROFILE,
+            _DSV41_FLASH_DSPARK_PROFILE,
+        ):
+            raise ValueError("N16 Petit weights require Flash or DSpark at EP8")
+        w13, s13, w2, s2 = pack_slots(w)
+        w._moe_backend_state = _GluonPetitState(profile, w13, w2, s13, s2, None, None)
+    else:
+        w._moe_backend_state = _padded_petit_weights(plan, w, profile, petit_kernel)
+    for name in (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale",
+        "w2_weight_scale",
+        "w13_weight_bias",
+        "w2_weight_bias",
+    ):
+        _release_parameter(w, name)
+    torch.cuda.empty_cache()
+
+
+def _padded_petit_weights(plan, w, profile, petit_kernel):
     decode_slots = ()
     if plan.get("reference_decode") or plan.get("reference_mixed"):
         from tokenspeed_kernel.ops.moe.amd_reference_decode import pack_slots
@@ -4097,7 +4129,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
             petit_format=True,
         )
 
-    w._moe_backend_state = _GluonPetitState(
+    return _GluonPetitState(
         profile=profile,
         w13_weight=w13.contiguous(),
         w2_weight=w2.contiguous(),
@@ -4105,18 +4137,8 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         w2_scale=s2.contiguous(),
         w13_bias=None if b13 is None else b13.contiguous(),
         w2_bias=None if b2 is None else b2.contiguous(),
-        decode_slots=decode_slots,
+        extra_slots=decode_slots,
     )
-    for name in (
-        "w13_weight",
-        "w2_weight",
-        "w13_weight_scale",
-        "w2_weight_scale",
-        "w13_weight_bias",
-        "w2_weight_bias",
-    ):
-        _release_parameter(w, name)
-    torch.cuda.empty_cache()
 
 
 @register_kernel(

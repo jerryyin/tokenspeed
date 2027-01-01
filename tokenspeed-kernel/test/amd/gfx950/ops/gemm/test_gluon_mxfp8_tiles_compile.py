@@ -56,7 +56,17 @@ def _value(constant):
     return getattr(constant, "value", constant)
 
 
-def _compile(monkeypatch, m, n, k, block_m, block_n, splits, launch_options=True):
+def _compile(
+    monkeypatch,
+    m,
+    n,
+    k,
+    block_m,
+    block_n,
+    splits,
+    launch_options=True,
+    packed_only=False,
+):
     """Compile the launch of one tile; ``launch_options`` False launches it
     with main's K walk and store (outside the DEP8 launch options' rows)."""
     kernel = mm.gluon_mm_mxfp8_gfx950
@@ -107,6 +117,7 @@ def _compile(monkeypatch, m, n, k, block_m, block_n, splits, launch_options=True
         alpha=None,
         block_size=[1, 32],
         out=None,
+        packed_only=packed_only,
     )
     return compiled["kernel"], compiled["kwargs"]
 
@@ -315,7 +326,7 @@ def test_grouped_scale_compile(monkeypatch, rows, graph_rows, prompt, forced, ch
     assert _facts(compiled["kernel"].asm["amdgcn"])["spills"] == 0
 
 
-def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
+def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False, packed_only=False):
     """Compile one decode launch; ``preshuffled`` passes B as the preshuffled
     weight (B_PRESHUFFLED: B straight to registers)."""
     compiled = _record_decode_compile(monkeypatch)
@@ -338,6 +349,7 @@ def _compile_decode(monkeypatch, m, n, k, config, preshuffled=False):
         tensor((4096,), torch.int32),  # split-K arrival counters
         None,
         tensor((n, k), torch.float8_e4m3fn) if preshuffled else None,
+        packed_only=packed_only,
     )
     return compiled["kernel"], compiled["kwargs"]
 
@@ -540,3 +552,24 @@ def test_nt_store_leaves_split_k_launches_cached(monkeypatch):
     monkeypatch.setattr(dep8_regions, "NT_STORE_FORCED", True)
     _, kwargs = _compile(monkeypatch, 2048, 5120, 8192, 256, 256, 2)
     assert "NT_STORE_ALLOWED" not in kwargs
+
+
+@pytest.mark.parametrize("n,k", [(4608, 5120), (5120, 2304)])
+@pytest.mark.parametrize("rows", [16, 160, 640, 2048])
+def test_shared_packed_compile(monkeypatch, rows, n, k):
+    if rows < 512:
+        config = decode._choose_config(rows, n, k, False)
+        compiled, _ = _compile_decode(monkeypatch, rows, n, k, config, packed_only=True)
+    else:
+        compiled, _ = _compile(
+            monkeypatch,
+            rows,
+            n,
+            k,
+            128 if rows == 640 else 256,
+            256,
+            1,
+            packed_only=True,
+        )
+    tile = "16x16x128" if rows < 512 else "32x32x64"
+    assert f"v_mfma_scale_f32_{tile}_f8f6f4" in compiled.asm["amdgcn"]

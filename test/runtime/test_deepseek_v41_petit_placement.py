@@ -796,7 +796,8 @@ def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay, se
     assert y.shape == (0, 256) and events == ["routed"]
 
 
-def test_reference_decode_slots_move_with_petit():
+@pytest.mark.parametrize("single", [False, True])
+def test_reference_decode_slots_move_with_petit(single):
     from tokenspeed_kernel.ops.moe.gluon import _GluonPetitState
 
     def zeros(n, k):
@@ -817,8 +818,16 @@ def test_reference_decode_slots_move_with_petit():
     layer.w2_weight_scale[1, 16, 0] = 47
     slots = v41.reference_decode.pack_slots(layer)
     petit = [zeros(1, 1) for _ in range(4)]
-    state = _GluonPetitState(None, *petit, None, None, decode_slots=slots)
-    assert len(state.slot_tensors()) == 8
+    if single:
+        state = _GluonPetitState(
+            None, slots[0], slots[2], slots[1], slots[3], None, None
+        )
+        assert len(state.slot_tensors()) == 4
+        assert sum(t[0].nbytes for t in state.slot_tensors()) == 18800640
+        assert all(a is b for a, b in zip(state.decode_slots, slots, strict=True))
+    else:
+        state = _GluonPetitState(None, *petit, None, None, extra_slots=slots)
+        assert len(state.slot_tensors()) == 8
     views = v41.reference_mixed.expert_views(slots)
     for bank in state.slot_tensors():
         bank[0].copy_(bank[1])
@@ -845,6 +854,11 @@ def test_reference_decode_packed_slots_keep_row_order():
 )
 @pytest.mark.parametrize("mixed", [None, "0", "1"])
 def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mixed):
+    layer = _decode_model_layer(monkeypatch, experts, k, switch, local, mixed)
+    _check_reference_plan(monkeypatch, layer, experts, k, switch, local, mixed)
+
+
+def _decode_model_layer(monkeypatch, experts, k, switch, local, mixed):
     from test.runtime import test_deepseek_v41_model as model
 
     mapping = v41.Mapping(
@@ -908,6 +922,10 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mix
         layer = v41.DeepseekV41DecoderLayer(
             cfg, mapping, 0, 20, model._quant(), "model.layers.0", None, None, None
         )
+    return layer
+
+
+def _check_reference_plan(monkeypatch, layer, experts, k, switch, local, mixed):
     assert bool(layer.ffn.experts.plan.get("reference_decode")) == (
         switch == "1" and not local
     )
@@ -966,6 +984,60 @@ def test_reference_decode_model_plan(monkeypatch, experts, k, switch, local, mix
             wrapper, distributed=distributed
         )
         assert "Restart the reference decode experiment" in reason
+
+
+@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize(
+    "switch,available,local",
+    [
+        (None, True, False),
+        ("0", True, False),
+        ("1", False, False),
+        ("1", True, True),
+        ("1", True, False),
+    ],
+)
+def test_ep8_decode_plan(monkeypatch, experts, k, switch, available, local):
+    from dataclasses import replace
+
+    ref = v41.reference_decode
+    if switch is None:
+        monkeypatch.delenv(ref.EP8_DECODE.switch, raising=False)
+    else:
+        monkeypatch.setenv(ref.EP8_DECODE.switch, switch)
+    hardware = replace(
+        v41.current_platform(), device_name="AMD Instinct MI355X", sm_count=256
+    )
+    monkeypatch.setattr(v41, "current_platform", lambda: hardware)
+    calls = []
+    monkeypatch.setattr(
+        ref, "ep8_dependencies", lambda: calls.append(True) or available
+    )
+    layer = _decode_model_layer(monkeypatch, experts, k, None, local, None)
+    enabled = switch == "1" and not local
+    assert bool(calls) == enabled
+    assert bool(layer.ffn.experts.plan.get("ep8_decode")) == (enabled and available)
+    assert not layer.ffn.experts.plan.get("reference_decode")
+    assert not layer.attn.prepare_reference_output
+    if not enabled or not available:
+        return
+    pytest.importorskip("amd_kernels")
+    from amd_kernels import moe, norm
+
+    monkeypatch.setattr(moe, "warmup_router_topk", lambda *args: None)
+    monkeypatch.setattr(norm, "warmup_mhc_post_collapse_rmsnorm", lambda *args: None)
+    monkeypatch.setattr(ref, "prepare_ep", lambda *args: ("ep", "views"))
+    monkeypatch.setattr(ref.SerialShared, "prepare", lambda *args, ep8: ep8)
+    layer.ffn.experts._moe_backend_state = SimpleNamespace(decode_slots=())
+    with torch.device("meta"):
+        bound = ref.DecodeLayer.prepare(layer, None, None)
+    assert bound.ep == "ep" and bound.serial_shared
+    assert layer.attn.ep8_decode
+    assert layer.attn.decode_output is layer.attn.decode_query is None
+    assert bound.attn_pack is bound.ffn_pack is None
+    shared = layer.ffn.shared_experts
+    for linear in (shared.gate_up_proj, shared.down_proj):
+        assert linear.weight is linear.quant_method.decode_weight
 
 
 def _check_reference_output_first_use(monkeypatch, layer, ep):
@@ -1533,13 +1605,19 @@ def test_reference_decode_rectangular(monkeypatch, rows, early):
         return x, torch.tensor([30 + marker.item()])
 
     monkeypatch.setattr(quantization, "quantize_fp8", quantize)
-    for force in (None, "0", "1"):
-        monkeypatch.setenv(ref.REGIONS.switch, "1")
+    for force in (None, "0", "1", "product"):
+        monkeypatch.setenv(ref.REGIONS.switch, "0" if force == "product" else "1")
+        monkeypatch.setenv(ref.EP8_DECODE.switch, "1" if force == "product" else "0")
+        if force == "product":
+            force = "1"
         if force is None:
             monkeypatch.delenv(ref.RECTANGULAR.switch, raising=False)
         else:
             monkeypatch.setenv(ref.RECTANGULAR.switch, force)
+        if ref.EP8_DECODE.forced():
+            monkeypatch.delenv(ref.RECTANGULAR.switch, raising=False)
         backend = v41.DeepseekV41AttentionBackend(config, spec)
+        monkeypatch.setenv(ref.EP8_DECODE.switch, "0")
         # A replay must keep the choice made at construction.
         monkeypatch.setenv(ref.RECTANGULAR.switch, "0" if force == "1" else "1")
         backend.set_cache_pool(pool)

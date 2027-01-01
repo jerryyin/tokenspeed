@@ -345,8 +345,8 @@ class W2Layout(MatrixLayout):
 
 
 class MxFp4WeightLayout:
-    def __new__(cls, kNumWarps=4, kLayout=0):
-        return _MxFp4WeightLayoutSpecialization(kNumWarps, kLayout)
+    def __new__(cls, kNumWarps=4, kLayout=0, *, interleaved=False):
+        return _MxFp4WeightLayoutSpecialization(kNumWarps, kLayout, interleaved)
 
     __triton_builtin__ = True
     kGroupM = 128
@@ -610,8 +610,11 @@ class MxFp4WeightLayoutSelector(DeviceTemplate):
 class _MxFp4WeightLayoutSpecialization(DeviceTemplate):
     State = _MxFp4State
 
-    def __init__(self, kNumWarps, kLayout):
+    def __init__(self, kNumWarps, kLayout, interleaved):
         self._key = (kNumWarps, int(kLayout))
+        self.kInterleaved = interleaved
+        if interleaved:
+            self._key += ("n16",)
         self.kLayout = int(kLayout)
         self.LayoutSelector = MxFp4WeightLayoutSelector(kLayout, kNumWarps)
         self.kNumWarps, self.kThreads = kNumWarps, kNumWarps * 64
@@ -623,11 +626,23 @@ class _MxFp4WeightLayoutSpecialization(DeviceTemplate):
 
     @host_device
     def ValueProjectionOffsetBytes(self, dim, inter_dim):
+        if self.kInterleaved:
+            return 16 * dim // 2
         return dim * inter_dim // 2
 
     @host_device
     def ScaleProjectionOffsetBytes(self, dim, inter_dim):
-        return dim * inter_dim // self.kRowGroupSize
+        if self.kInterleaved:
+            return 1
+        else:
+            return dim * inter_dim // self.kRowGroupSize
+
+    @host_device
+    def PairScales(self, first, second, projection):
+        # Each word holds gate, up, gate+4, up+4. Petit needs the
+        # same projection from two consecutive groups of 16 rows.
+        shift = projection * 8
+        return ((first >> shift) & 0x00FF00FF) | (((second >> shift) & 0x00FF00FF) << 8)
 
     @device_method
     def Initialize(self, value_ptr, value_range, scale_ptr, scale_range, stride_n):
@@ -668,6 +683,7 @@ class _MxFp4WeightLayoutSpecialization(DeviceTemplate):
         for fragment in l.static_range(self.kLoadGlobal):
             voffset = (
                 self.LayoutSelector.ValueOffsetBytes(wid, fragment, state.stride_n_)
+                * (2 if self.kInterleaved else 1)
                 + lane_k_offset
                 + k_offset
                 + value_offset
@@ -680,6 +696,19 @@ class _MxFp4WeightLayoutSpecialization(DeviceTemplate):
 
     @device_method
     def LoadScale(self, state, wid, wtid, n32_pair, scale_offset=0):
+        if self.kInterleaved:
+            n32 = self.LayoutSelector.N32Offset(wid, n32_pair)
+            off = 2 * n32 * state.stride_n_ + wtid * 4
+            first = BufferResource.LoadU32(
+                state.scales_, off, state.s_offset_, BufferResource.kNone
+            )
+            second = BufferResource.LoadU32(
+                state.scales_,
+                off + state.stride_n_,
+                state.s_offset_,
+                BufferResource.kNone,
+            )
+            return self.PairScales(first, second, scale_offset)
         if self.kLayout == 1:
             off = wid * state.stride_n_ + wtid * 4 + scale_offset
             return BufferResource.LoadU32(

@@ -40,10 +40,14 @@ pool lives until worker exit. Never prepare it in a memory-saver worker.
 from __future__ import annotations
 
 import csv
+import hashlib
+import importlib.metadata
 import logging
+import sysconfig
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -57,11 +61,162 @@ from tokenspeed_kernel.regions import (
 
 # The table describes eligibility. Only an explicit 1 opts in, even inside it.
 CAPACITY = 1024
+_DECODE_ROWS = Span(1, CAPACITY)
 REGIONS = RegionTable(
     name="V4.1 reference decode",
     switch="TOKENSPEED_DSV41_REFERENCE_DECODE",
-    rows=(RegionRow("fused_ep8", "gfx950", "*", rows=Span(1, CAPACITY)),),
+    rows=(RegionRow("fused_ep8", "gfx950", "*", rows=_DECODE_ROWS),),
 )
+
+# Candidate only. Recheck on the single-bank layout before enabling by default.
+EP8_DECODE = RegionTable(
+    name="V4.1 Flash and DSpark EP8 rectangular decode",
+    switch="TOKENSPEED_DSV41_EP8_DECODE",
+    rows=tuple(
+        RegionRow(
+            "rectangular_shared",
+            "gfx950",
+            "v41",
+            "ep8",
+            heads=Span(64, 64),
+            rows=_DECODE_ROWS,
+            shape=(8, 256, 5120, 2304, experts, k, 512, 64, 1280, 8, 1024),
+        )
+        for experts, k in ((384, 6), (128, 3))
+    ),
+)
+
+
+def ep8_supported(platform, config, world):
+    if "MI355X" not in platform.device_name:
+        return False
+    key = RegionKey(
+        platform_tag(platform),
+        "v41",
+        "ep8",
+        heads=config.num_attention_heads,
+        rows=1,
+        shape=(
+            world,
+            platform.sm_count,
+            config.hidden_size,
+            config.moe_intermediate_size,
+            config.n_routed_experts,
+            config.num_experts_per_tok,
+            config.head_dim,
+            config.qk_rope_head_dim,
+            config.q_lora_rank,
+            config.o_groups,
+            config.o_lora_rank,
+        ),
+    )
+    return EP8_DECODE.lookup(key) == "rectangular_shared"
+
+
+_PACKAGE_VERSIONS = {
+    "amd-kernels": ("amd_kernels", "20261215.1+4e5d7fd"),
+    "amd-aiter": ("aiter", "0.1.31.post1"),
+    "flydsl": ("flydsl", "0.5.5"),
+}
+_TUNING = (
+    "configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+)
+_AITER_FILES = {
+    _TUNING: "eed858e8ad8839d5ddb1fa90624ce9c13f7180dfdf41573b3742409d5de65db0",
+    "ops/flydsl/mxscale_preshuffle_kernels.py": "39cc7e1fb8c9b6623f5ff1d0d2a76f474d4eed82b9b80dae9e5f28bcbb865619",
+    "ops/flydsl/batched_gemm_a8w8.py": "4e61d8c918534758e4245f76997703e3c5bf0ad8e5e6dfa1eb10836c2e5e196b",
+    "ops/flydsl/batched_gemm_a8w8_gfx950.py": "89a8e6749a575345d889c3b8f5318c4f9c955dd9b6984845c00a9ac7e2e88788",
+}
+
+
+@cache
+def ep8_dependencies():
+    """Check the installed distributions before changing any layer's layout."""
+    from packaging.tags import sys_tags
+    from tokenspeed_kernel.ops.moe.amd_reference_mixed import _check_origins
+
+    try:
+        tags = {str(tag) for tag in sys_tags()}
+        sites = {
+            Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")
+        }
+        roots = {}
+        for name, (module, version) in _PACKAGE_VERSIONS.items():
+            dist = importlib.metadata.distribution(name)
+            root = Path(dist.locate_file("")).resolve()
+            wheel = dist.read_text("WHEEL") or ""
+            if (
+                root not in sites
+                or dist.version != version
+                or not any(
+                    line.removeprefix("Tag: ") in tags
+                    for line in wheel.splitlines()
+                    if line.startswith("Tag: ")
+                )
+            ):
+                raise ValueError(
+                    f"expected a compatible system installation of {name}=={version}"
+                )
+            roots[module] = root
+        _check_origins(roots, source=False)
+        for path, digest in _AITER_FILES.items():
+            if (
+                hashlib.sha256(files("aiter").joinpath(path).read_bytes()).hexdigest()
+                != digest
+            ):
+                raise ValueError(f"unexpected aiter/{path}")
+        from amd_kernels import activation, gemm, moe, norm
+
+        for owner, names in (
+            (activation, ("clamp_silu_mul_mxfp8",)),
+            (
+                gemm,
+                (
+                    "prepare_bf16_gemm",
+                    "mxfp8_linear",
+                    "mxfp8_linear_blocker",
+                    "mxfp8_gemm",
+                    "mxfp8_gemm_blocker",
+                    "mxfp8_postmix_gemm",
+                    "mxfp8_postmix_gemm_blocker",
+                    "mxfp8_gate_up_swiglu_mxfp8_prequant",
+                    "mxfp8_gate_up_swiglu_mxfp8_prequant_blocker",
+                ),
+            ),
+            (
+                moe,
+                (
+                    "fused_ep_expert_weights",
+                    "prepare_expert_parallel",
+                    "router_topk",
+                    "warmup_router_topk",
+                ),
+            ),
+            (
+                norm,
+                (
+                    "mhc_post_collapse_rmsnorm",
+                    "warmup_mhc_post_collapse_rmsnorm",
+                    "warmup_mhc_post_pre_rmsnorm",
+                    "rmsnorm_dual_mxfp8",
+                    "rmsnorm_dual_mxfp8_blocker",
+                ),
+            ),
+        ):
+            for name in names:
+                if not callable(getattr(owner, name)):
+                    raise ValueError(name)
+        if not all(callable(runner) for runner in SerialShared.runners()):
+            raise ValueError("missing FlyDSL GEMM or BMM")
+        _flydsl_configs(_SHARED_SHAPES, _DECODE_ROWS)
+        _check_origins(roots, source=False)
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            f"V4.1 EP8 decode unavailable, keeping Petit: {exc}"
+        )
+        return False
+    return True
+
 
 # No measured region. Only the reference decoder can opt in, at construction.
 RECTANGULAR = RegionTable(
@@ -119,8 +274,7 @@ def decode_maximum(all_decode_or_idle, counts):
     if not all_decode_or_idle or counts is None or len(counts) != 8 or min(counts) < 0:
         return None
     maximum = max(counts)
-    key = RegionKey("gfx950", "v41", "ep8", rows=maximum)
-    return maximum if REGIONS.lookup(key) == "fused_ep8" else None
+    return maximum if maximum in _DECODE_ROWS else None
 
 
 def pack_slots(layer):
@@ -148,7 +302,7 @@ def prepare_head(weight):
     return prepare_bf16_gemm(weight.detach(), shuffle=False)
 
 
-def dense_weight(linear):
+def dense_weight(linear, *, reuse_only=False):
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         preshuffle_mxfp8_decode_weight,
     )
@@ -156,6 +310,8 @@ def dense_weight(linear):
 
     # The stock dense scale shuffle differs from the N16 scale words.
     weight = linear.quant_method.decode_weight
+    if weight is None and reuse_only:
+        return None
     if weight is None:
         weight = preshuffle_mxfp8_decode_weight(linear.weight.detach())
     scale = linear.weight_scale_inv.detach().view(torch.uint8)
@@ -486,11 +642,7 @@ _SHARED_SHAPES = ((4608, 5120), (5120, 2304))
 @cache
 def _flydsl_configs(shapes, span):
     """Resolve the projection group for each eligible physical row count."""
-    path = files("aiter").joinpath(
-        "configs",
-        "model_configs",
-        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
-    )
+    path = files("aiter").joinpath(_TUNING)
     tuned = {shape: {} for shape in shapes}
     with path.open() as stream:
         for row in csv.DictReader(stream):
@@ -528,6 +680,19 @@ def _flydsl_configs(shapes, span):
         m: tuple(lookup(table, m) for table in tuned.values())
         for m in range(span.lo, span.hi + 1)
     }
+
+
+def shared_layout(shared):
+    projections = shared.gate_up_proj, shared.down_proj
+    return all(
+        linear.weight.shape == shape
+        and linear.weight.is_contiguous()
+        and linear.weight_scale_inv.is_contiguous()
+        and linear.weight.device
+        == linear.weight_scale_inv.device
+        == shared.gate_up_proj.weight.device
+        for linear, shape in zip(projections, _SHARED_SHAPES, strict=True)
+    )
 
 
 def _compact_shared_scale(scale):
@@ -665,7 +830,7 @@ class AttentionOutput(_AttentionProjection):
 
 @dataclass(frozen=True)
 class SerialShared(_FlydslProjection):
-    """EXPERIMENT. Reuse dense_weight's 16x16 shuffle, not its N16 scales."""
+    """Read shared weights in 16x16 order with compact 32x32 scales."""
 
     gate_up: tuple[torch.Tensor, torch.Tensor]
     down: tuple[torch.Tensor, torch.Tensor]
@@ -674,13 +839,28 @@ class SerialShared(_FlydslProjection):
     bmm: Any
 
     @classmethod
-    def prepare(cls, top_k, gate_up, down, gate_scale, down_scale):
+    def prepare(cls, top_k, gate_up, down, gate_scale, down_scale, *, ep8=False):
         if not (
             top_k == 6
-            and SERIAL_SHARED.forced()
-            and REGIONS.forced()
-            and RECTANGULAR.forced()
+            and (
+                ep8
+                or (
+                    SERIAL_SHARED.forced() and REGIONS.forced() and RECTANGULAR.forced()
+                )
+            )
             and (gate_up.shape, down.shape) == _SHARED_SHAPES
+            and (
+                not ep8
+                or all(
+                    w.dtype == torch.float8_e4m3fn
+                    and w.is_contiguous()
+                    and w.device == s.device == gate_up.device
+                    and s.dtype == torch.uint8
+                    and s.is_contiguous()
+                    and s.shape == (len(w), w.shape[1] // 32)
+                    for w, s in ((gate_up, gate_scale), (down, down_scale))
+                )
+            )
             and torch.cuda.get_device_properties(gate_up.device).multi_processor_count
             == 256
         ):
@@ -698,7 +878,7 @@ class SerialShared(_FlydslProjection):
         return cls(
             (gate_up, gate_scale),
             (down, down_scale),
-            _flydsl_configs(_SHARED_SHAPES, Span(1, CAPACITY)),
+            _flydsl_configs(_SHARED_SHAPES, _DECODE_ROWS),
             *runners,
         )
 
@@ -707,7 +887,8 @@ class SerialShared(_FlydslProjection):
 
         m = len(codes)
         if not (
-            1 <= m <= CAPACITY
+            m in _DECODE_ROWS
+            and codes.device == scales.device == self.gate_up[0].device
             and codes.shape == (m, 5120)
             and codes.dtype == torch.float8_e4m3fn
             and scales.shape == (m, 160)
@@ -728,13 +909,13 @@ class DecodeLayer:
     router: Any
     gate_up: tuple[torch.Tensor, torch.Tensor]
     down: tuple[torch.Tensor, torch.Tensor]
-    attn_pack: MixWeights
-    ffn_pack: MixWeights
+    attn_pack: MixWeights | None
+    ffn_pack: MixWeights | None
     serial_shared: SerialShared | None
 
     @classmethod
     def prepare(cls, layer, group, ep):
-        from amd_kernels.moe import prepare_router_topk
+        from amd_kernels.moe import prepare_router_topk, router_topk, warmup_router_topk
         from amd_kernels.norm import (
             warmup_mhc_post_collapse_rmsnorm,
             warmup_mhc_post_pre_rmsnorm,
@@ -742,9 +923,11 @@ class DecodeLayer:
 
         moe = layer.ffn
         experts = moe.experts
+        single = experts.plan.get("ep8_decode", False)
         if ep is None:
             device = moe.gate.weight.device
-            warmup_mhc_post_pre_rmsnorm(4, 5120, device)
+            if not single:
+                warmup_mhc_post_pre_rmsnorm(4, 5120, device)
             warmup_mhc_post_collapse_rmsnorm(4, 5120, device)
         ep, weights = prepare_ep(
             experts._moe_backend_state.decode_slots,
@@ -753,39 +936,72 @@ class DecodeLayer:
             group,
             ep,
         )
-        router = prepare_router_topk(
-            moe.gate.weight.detach(),
-            moe.gate.e_score_correction_bias.detach(),
-            experts.top_k,
-        )
-        if isinstance(router, str):
-            raise RuntimeError(router)
+        gate = moe.gate.weight.detach()
+        bias = moe.gate.e_score_correction_bias.detach()
+        if single:
+            warmup_router_topk(gate.shape[1], len(gate), experts.top_k, gate.device)
+
+            def router(x, scaling, *, is_padding):
+                return router_topk(
+                    x,
+                    gate,
+                    bias,
+                    experts.top_k,
+                    scaling,
+                    is_padding=is_padding,
+                    weight_shuffled=False,
+                )
+
+        else:
+            router = prepare_router_topk(gate, bias, experts.top_k)
+            if isinstance(router, str):
+                raise RuntimeError(router)
         attn = layer.attn
-        attn.decode_qkv = dense_weight(attn.wq_a_wkv)
-        attn.decode_q = dense_weight(attn.wq_b)
-        attn.decode_query = MainQuery.prepare(experts.top_k, attn)
+        attn.decode_qkv = dense_weight(attn.wq_a_wkv, reuse_only=single)
+        attn.decode_q = dense_weight(attn.wq_b, reuse_only=single)
+        attn.ep8_decode = single
+        if not single:
+            attn.decode_query = MainQuery.prepare(experts.top_k, attn)
         if attn.wo_b.weight.shape == (5120, 8192):
-            attn.decode_wo_b = dense_weight(attn.wo_b)
-            if attn.decode_wo_a is not None:
+            attn.decode_wo_b = dense_weight(attn.wo_b, reuse_only=single)
+            if not single and attn.decode_wo_a is not None:
                 warmup_output(attn.decode_wo_a, attn.decode_wo_b)
                 attn.decode_output = AttentionOutput.prepare(experts.top_k, attn)
         shared = moe.shared_experts
         gate_up = dense_weight(shared.gate_up_proj)
         down = dense_weight(shared.down_proj)
+        if single:
+            # The same Parameter is passed as both B and decode_B. The
+            # ordinary shared kernels then read the packed values too.
+            for linear, packed in (
+                (shared.gate_up_proj, gate_up),
+                (shared.down_proj, down),
+            ):
+                linear.weight.data = packed[0]
+                linear.quant_method.decode_weight = linear.weight
         return cls(
             ep,
             weights,
             router,
             gate_up,
             down,
-            MixWeights.prepare(layer.hc_attn_fn.detach(), routed=True),
-            MixWeights.prepare(layer.hc_ffn_fn.detach(), routed=False),
+            (
+                None
+                if single
+                else MixWeights.prepare(layer.hc_attn_fn.detach(), routed=True)
+            ),
+            (
+                None
+                if single
+                else MixWeights.prepare(layer.hc_ffn_fn.detach(), routed=False)
+            ),
             SerialShared.prepare(
                 experts.top_k,
                 gate_up[0],
                 down[0],
                 shared.gate_up_proj.weight_scale_inv,
                 shared.down_proj.weight_scale_inv,
+                ep8=single,
             ),
         )
 

@@ -91,8 +91,12 @@ def test_shared_scale():
 
 
 @_EXPERIMENT
-def test_shared_dispatch(monkeypatch):
+@pytest.mark.parametrize("ep8", [False, True])
+def test_shared_dispatch(monkeypatch, ep8):
     """Use the image table. Only the two unavailable runners and activation are stand-ins."""
+    if ep8:
+        for table in (ref.REGIONS, ref.RECTANGULAR, ref.SERIAL_SHARED):
+            monkeypatch.delenv(table.switch, raising=False)
     path = files("aiter").joinpath(
         "configs",
         "model_configs",
@@ -163,13 +167,31 @@ def test_shared_dispatch(monkeypatch):
         codes.new_empty((5120, 2304)),
         scales.new_zeros((4608, 160)),
         scales.new_zeros((5120, 72)),
+        ep8=ep8,
     )
     assert plan is not None
+    if ep8:
+        for w, s in (
+            (plan.gate_up[0].float(), scales.new_zeros((4608, 160))),
+            (plan.gate_up[0], scales.new_zeros((4608, 159))),
+            (plan.gate_up[0], scales.new_zeros((160, 4608)).T),
+        ):
+            assert (
+                ref.SerialShared.prepare(
+                    6, w, plan.down[0], s, scales.new_zeros((5120, 72)), ep8=True
+                )
+                is None
+            )
     bad = scales.new_zeros((5120, 72))
     bad[-1, -1] = 1
     assert (
         ref.SerialShared.prepare(
-            6, plan.gate_up[0], plan.down[0], scales.new_zeros((4608, 160)), bad
+            6,
+            plan.gate_up[0],
+            plan.down[0],
+            scales.new_zeros((4608, 160)),
+            bad,
+            ep8=ep8,
         )
         is None
     )
@@ -235,7 +257,10 @@ def _agree(actual, expected, limit):
     assert cosine >= 0.99999 and error <= limit, (cosine, error)
 
 
-@_EXPERIMENT
+@pytest.mark.skipif(
+    not (ref.EP8_DECODE.forced() or ref.SERIAL_SHARED.forced()),
+    reason="requires shared expert opt-in",
+)
 @pytest.mark.parametrize("rows", [256, 257])
 def test_shared_device_activation(rows):
     """Exact clamp, tiny, tie, zero group and row-tail fixtures on both tiles."""
@@ -257,7 +282,10 @@ def test_shared_device_activation(rows):
     assert torch.equal(q.view(torch.uint8), eq.view(torch.uint8))
 
 
-@_EXPERIMENT
+@pytest.mark.skipif(
+    not (ref.EP8_DECODE.forced() or ref.SERIAL_SHARED.forced()),
+    reason="requires shared expert opt-in",
+)
 @pytest.mark.parametrize("rows", _ROWS)
 @torch.no_grad()
 def test_shared_device_chain(rows):
@@ -299,7 +327,10 @@ def test_shared_device_chain(rows):
 
     w1, s1, p1, d1 = weight(4608, 5120)
     w2, s2, p2, d2 = weight(5120, 2304)
-    plan = ref.SerialShared.prepare(6, p1, p2, s1, s2)
+    single = bool(ref.EP8_DECODE.forced())
+    if single:
+        assert ref.ep8_dependencies()
+    plan = ref.SerialShared.prepare(6, p1, p2, s1, s2, ep8=single)
     assert plan is not None
     for (packed, compact), original, scale in (
         (plan.gate_up, p1, s1),
@@ -353,6 +384,17 @@ def test_shared_device_chain(rows):
                 base_mm(x, xs, w1, s1, d1), 10.0
             )
         _agree(shared, base_mm(*original, w2, s2, d2), 0.005)
+        if single:
+            packed = gemm.mm_mxfp8_swiglu_quantize_fp8(x, xs, p1, s1, 10.0, p1)
+            if packed is None:
+                packed = silu_and_mul_quantize_fp8_group32(
+                    base_mm(x, xs, p1, s1, p1), 10.0
+                )
+            for a, b in zip(original, packed, strict=True):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            assert torch.equal(
+                base_mm(*original, w2, s2, d2), base_mm(*packed, p2, s2, p2)
+            )
 
     first = run()
     check(*first)
@@ -372,3 +414,151 @@ def test_shared_device_chain(rows):
             assert torch.equal(out, wanted)
         if change:
             check(*captured)
+
+
+def test_ep8_region(monkeypatch):
+    table = ref.EP8_DECODE
+    for key, expected in table.boundary_probes():
+        assert table.lookup(key) == expected
+    for row in table.rows:
+        key = ref.RegionKey("gfx950", "v41", "ep8", heads=64, shape=row.shape)
+        assert table.outside_spans(key, within=ref.Span(0, 1025)) == [
+            ref.Span(0, 0),
+            ref.Span(1025, 1025),
+        ]
+        for dim in range(len(row.shape)):
+            shape = list(row.shape)
+            shape[dim] += 1
+            assert (
+                table.lookup(
+                    ref.RegionKey(
+                        "gfx950", "v41", "ep8", heads=64, rows=1, shape=tuple(shape)
+                    )
+                )
+                == "main"
+            )
+    monkeypatch.setenv(table.switch, "1")
+    cfg = SimpleNamespace(
+        num_attention_heads=64,
+        hidden_size=5120,
+        moe_intermediate_size=2304,
+        n_routed_experts=384,
+        num_experts_per_tok=6,
+        head_dim=512,
+        qk_rope_head_dim=64,
+        q_lora_rank=1280,
+        o_groups=8,
+        o_lora_rank=1024,
+    )
+    hw = SimpleNamespace(
+        device_name="AMD Instinct MI355X",
+        vendor="amd",
+        arch_version=SimpleNamespace(major=9, minor=5),
+        sm_count=256,
+    )
+    assert ref.ep8_supported(hw, cfg, 8)
+    hw.device_name = "AMD Instinct MI350X"
+    assert not ref.ep8_supported(hw, cfg, 8)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["missing", "version", "abi", "overlay", "shadow", "modified", "incomplete", "ok"],
+)
+def test_ep8_dependencies(monkeypatch, tmp_path, mode):
+    import hashlib
+
+    from tokenspeed_kernel.ops.moe import amd_reference_mixed as mixed
+
+    def distribution(name):
+        if mode == "missing":
+            raise ImportError(name)
+        return SimpleNamespace(
+            version="wrong" if mode == "version" else ref._PACKAGE_VERSIONS[name][1],
+            locate_file=lambda path: tmp_path,
+            read_text=lambda file: (
+                "Tag: cp314-cp314-fake" if mode == "abi" else "Tag: py3-none-any"
+            ),
+        )
+
+    def origins(roots, source):
+        assert not source and set(roots) == {"amd_kernels", "aiter", "flydsl"}
+        if mode == "shadow":
+            raise RuntimeError("shadowed aiter")
+
+    monkeypatch.setattr(
+        ref,
+        "importlib",
+        SimpleNamespace(metadata=SimpleNamespace(distribution=distribution)),
+    )
+    monkeypatch.setattr(
+        ref,
+        "sysconfig",
+        SimpleNamespace(
+            get_path=lambda name: tmp_path.parent if mode == "overlay" else tmp_path
+        ),
+    )
+    monkeypatch.setattr(mixed, "_check_origins", origins)
+    monkeypatch.setattr(ref, "files", lambda name: tmp_path)
+    monkeypatch.setattr(
+        ref, "_AITER_FILES", {"file": hashlib.sha256(b"good").hexdigest()}
+    )
+    (tmp_path / "file").write_bytes(b"bad" if mode == "modified" else b"good")
+
+    from unittest.mock import Mock
+
+    kernels = Mock()
+    if mode == "incomplete":
+        kernels.moe.prepare_expert_parallel = None
+    monkeypatch.setitem(sys.modules, "amd_kernels", kernels)
+    monkeypatch.setattr(ref.SerialShared, "runners", lambda: (Mock(), Mock()))
+    monkeypatch.setattr(ref, "_flydsl_configs", Mock())
+    assert ref.ep8_dependencies.__wrapped__() == (mode == "ok")
+
+
+@pytest.mark.skipif(not ref.EP8_DECODE.forced(), reason="requires EP8 decode opt-in")
+@pytest.mark.parametrize("rows", [1, 16, 128, 129, 480, 513, 1024, 1025, 4096])
+@pytest.mark.parametrize("n,k", [(4608, 5120), (5120, 2304)])
+@torch.no_grad()
+def test_shared_device_mixed(rows, n, k):
+    """Compare the displaced and packed shared projections outside serial decode."""
+    from tokenspeed_kernel.ops import gemm
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        preshuffle_mxfp8_decode_weight,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(430 + rows)
+
+    def operand(count):
+        return (
+            torch.randn(count, k, generator=gen, device="cuda").to(torch.float8_e4m3fn),
+            torch.randint(
+                121,
+                126,
+                (count, k // 32),
+                dtype=torch.uint8,
+                generator=gen,
+                device="cuda",
+            ),
+        )
+
+    x, xs = operand(rows)
+    w, ws = operand(n)
+    packed = preshuffle_mxfp8_decode_weight(w)
+
+    def run(weight, decode):
+        return gemm.mm(
+            x,
+            weight,
+            A_scales=xs,
+            B_scales=ws,
+            quant="mxfp8",
+            out_dtype=torch.bfloat16,
+            block_size=[1, 32],
+            decode_B=decode,
+            shuffled_B_scales=gemm.prepare_shuffled_mxfp8_weight_scales(weight, ws),
+        )
+
+    expected = run(w, gemm.prepare_mxfp8_decode_weight(w, ws))
+    assert torch.isfinite(expected).all()
+    assert torch.equal(run(packed, packed), expected)

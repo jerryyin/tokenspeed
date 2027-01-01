@@ -621,7 +621,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._mixed_query_rope_forced = MIXED_QUERY_ROPE_REGIONS.forced()
         self._mixed_query_rope_platform: str | None = None
         self._reference_rectangular = (
-            reference_decode.REGIONS.forced() and reference_decode.RECTANGULAR.forced()
+            reference_decode.RECTANGULAR.forced()
+            if reference_decode.REGIONS.forced()
+            else reference_decode.EP8_DECODE.forced()
         )
         # Batch addressing per (SWA plan, compression ratio); cleared with the
         # SWA plans.

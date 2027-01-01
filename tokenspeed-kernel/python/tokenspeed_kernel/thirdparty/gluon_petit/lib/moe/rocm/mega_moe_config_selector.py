@@ -83,7 +83,7 @@ from lib.tal.device import DeviceTemplate
 
 
 class MegaMoEConfigSelector(DeviceTemplate):
-    def __init__(self, Solution):
+    def __init__(self, Solution, *, n16=False):
         self._key = Solution.Repr()
         self.kSolution = Solution
         self.kGroupM, self.kStage1GroupN = 32, 256
@@ -113,6 +113,18 @@ class MegaMoEConfigSelector(DeviceTemplate):
             self.kComputeHiddenSize,
             Solution.MegaInterDimDiv64() * 64,
         )
+        # The IPC pool still strides over 2560 columns. N16 stores and
+        # computes only the nine real 256-column tiles, even on mixed calls.
+        self.kWeightInterDim = self.kInterDim
+        self.kN16 = n16
+        if n16:
+            assert self.kInterDim == 2560 and self.kDim == 5120
+            assert self.kNumRanks == 8 and (self.kNumExperts, self.kTopK) in (
+                (384, 6),
+                (128, 3),
+            )
+            self._key = (self._key, "n16")
+            self.kComputeInterDim = self.kWeightInterDim = 2304
         self.kProducerBlocks = min(Solution.ProducerBlocks(), self.kNumExperts)
         self.kMaxTokensPerRank, self.kSortedTokenBlock, self.kWeightScaleBlockSize = (
             Solution.MaxTokensPerRank(),
