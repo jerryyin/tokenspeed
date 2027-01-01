@@ -689,14 +689,31 @@ def _listed_slots(slots, lengths):
     return torch.cat((ends.new_zeros(1), ends)), slots[valid]
 
 
+def _decode_attention_matrix(test):
+    test = pytest.mark.parametrize(
+        "early", [False, True], ids=["pending", "published"]
+    )(test)
+    test = pytest.mark.parametrize(
+        "combined", [False, True], ids=["window", "combined"]
+    )(test)
+    return pytest.mark.parametrize("rows", [6, 128, 129, 528, 768, 786])(test)
+
+
 @_reference_decode_only
-@pytest.mark.parametrize("rows", [6, 128, 129, 528, 768, 786])
-@pytest.mark.parametrize("combined", [False, True], ids=["window", "combined"])
-@pytest.mark.parametrize("early", [False, True], ids=["pending", "published"])
+@_decode_attention_matrix
+@torch.no_grad()
+def test_distributed_reference_decode_agreement(rows, combined, early, capsys):
+    """EXPERIMENT: check the replacement independently of sparse conformance."""
+    with capsys.disabled():
+        _check_decode_attention(rows, combined, early, mode="agreement")
+
+
+@_reference_decode_only
+@_decode_attention_matrix
 @torch.no_grad()
 def test_distributed_reference_decode_rectangular(rows, combined, early):
     """EXPERIMENT: compare both decoder primitives to the same selected keys."""
-    _check_decode_attention(rows, combined, early, sparse_only=False)
+    _check_decode_attention(rows, combined, early, mode="conformance")
 
 
 @_reference_decode_only
@@ -708,10 +725,10 @@ def test_distributed_reference_decode_sparse_only(rows, early, capsys):
     # Preserve each rank's diagnostics even if torchrun stops a peer during
     # pytest's failure summary.
     with capsys.disabled():
-        _check_decode_attention(rows, False, early, sparse_only=True)
+        _check_decode_attention(rows, False, early, mode="sparse_only")
 
 
-def _check_decode_attention(rows, combined, early, *, sparse_only):
+def _check_decode_attention(rows, combined, early, *, mode):
     from amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference import (
         COS_MIN,
         attention_reference,
@@ -723,6 +740,7 @@ def _check_decode_attention(rows, combined, early, *, sparse_only):
     from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
 
     rank, device = _rank_device()
+    sparse_only = mode == "sparse_only"
     gen = torch.Generator(device=device).manual_seed(913 + rank)
     fp8 = torch.float8_e4m3fn
 
@@ -813,6 +831,12 @@ def _check_decode_attention(rows, combined, early, *, sparse_only):
         assert rectangular is not None
         assert torch.equal(storage, expected)
 
+    if mode == "agreement":
+        # The sparse call reuses the same pages. Verify that it leaves both
+        # the candidate's codes and its scales untouched, including padding.
+        snapshot = [x.view(torch.uint8).clone() for x in rectangular]
+        if combined:
+            assert torch.equal(more, original_extra)
     if not early and not sparse_only:
         storage.copy_(before)
     assert torch.equal(storage, expected if early else before)
@@ -851,13 +875,30 @@ def _check_decode_attention(rows, combined, early, *, sparse_only):
     )
     want = inverse_rope(exact, pos, rope)
 
+    def compare(name, got, target):
+        cosine = torch.nn.functional.cosine_similarity(got[:-2], target[:-2], dim=-1)
+        relative = (got - target).norm() / target.norm()
+        if mode == "agreement":
+            print(
+                f"EXPERIMENT agreement rank={rank} rows={rows} combined={combined} "
+                f"early={early} deferred={deferred} comparison={name} "
+                f"cosine={cosine.min().item()} relative={relative.item()}",
+                flush=True,
+            )
+        assert cosine.min() >= 0.99, cosine.min()
+        assert relative <= 0.1, relative
+        return relative
+
     def check():
         for indices, lens, oracle in ((slots, lengths, lists), (other, counts, extras)):
             if indices is not None:
                 ptr, packed = ref.ragged_slots(indices, lens)
                 assert torch.equal(ptr, oracle[0])
                 assert torch.equal(packed[: oracle[1].numel()], oracle[1])
-        for result in (rectangular, sparse):
+        if mode == "agreement":
+            for output, saved in zip(rectangular, snapshot, strict=True):
+                assert torch.equal(output.view(torch.uint8), saved)
+        for name, result in (("rectangular", rectangular), ("sparse", sparse)):
             if result is None:
                 continue
             codes, scales = result
@@ -866,11 +907,13 @@ def _check_decode_attention(rows, combined, early, *, sparse_only):
             got = dequant(codes.flatten(1), scales).view_as(want)
             assert torch.isfinite(got).all()
             assert torch.count_nonzero(got[-2:]) == 0
-            cosine = torch.nn.functional.cosine_similarity(got[:-2], want[:-2], dim=-1)
-            assert cosine.min() >= 0.99, cosine.min()
-            relative = (got - want).norm() / want.norm()
-            assert relative <= 0.1, relative
-        if sparse is not None:
+            relative = compare(name, got, want)
+            if mode == "agreement":
+                if name == "rectangular":
+                    candidate = got
+                else:
+                    compare("direct", candidate, got)
+        if sparse is not None and mode != "agreement":
             # The sparse implementation also has a tighter, post-quantization
             # contract, measured over all heads of each nonempty token.
             codes, scales = sparse
