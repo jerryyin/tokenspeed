@@ -20,14 +20,13 @@
 
 """EXPERIMENT. V4.1 shared expert on the rectangular target decode path."""
 
-import csv
 import sys
 from bisect import bisect_left
-from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
 import torch
+from reference_projection_helpers import set_compute_units, tuning_rows
 from tokenspeed_kernel.ops.moe import amd_reference_decode as ref
 from tokenspeed_kernel.thirdparty.triton import vllm_shared
 from utils import assert_no_triton_compile, is_cdna4
@@ -72,11 +71,7 @@ def test_shared_region(monkeypatch):
         assert prepare(6) is None
         monkeypatch.setenv(table.switch, "1")
     assert prepare(3) is None
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: SimpleNamespace(multi_processor_count=128),
-    )
+    set_compute_units(monkeypatch, 128)
     assert prepare(6) is None
 
 
@@ -97,17 +92,7 @@ def test_shared_dispatch(monkeypatch, ep8):
     if ep8:
         for table in (ref.REGIONS, ref.RECTANGULAR, ref.SERIAL_SHARED):
             monkeypatch.delenv(table.switch, raising=False)
-    path = files("aiter").joinpath(
-        "configs",
-        "model_configs",
-        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
-    )
-    with path.open() as stream:
-        rows = [
-            r
-            for r in csv.DictReader(stream)
-            if (r["gfx"], r["cu_num"], r["w_scale_block"]) == ("gfx950", "256", "32x32")
-        ]
+    rows = list(tuning_rows())
     expected = {}
     for n, k in ((4608, 5120), (5120, 2304)):
         entries = {
@@ -143,11 +128,7 @@ def test_shared_dispatch(monkeypatch, ep8):
         assert y.shape == (m, 4608) and y.eq(1).all()
         return codes.new_empty((m, 2304)), scales.new_empty((m, 72))
 
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: SimpleNamespace(multi_processor_count=256),
-    )
+    set_compute_units(monkeypatch, 256)
     monkeypatch.setitem(
         sys.modules,
         "aiter.ops.flydsl.mxscale_preshuffle_kernels",
