@@ -3,6 +3,12 @@
 This reference covers mixture-of-experts (MoE) operations and their
 backend-specific contracts.
 
+## V4.1 serial shared expert experiment
+
+Set `TOKENSPEED_DSV41_REFERENCE_DECODE_SHARED=1` together with `TOKENSPEED_DSV41_REFERENCE_DECODE=1` and `TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR=1` before model load to use AITER FlyDSL for the target shared expert on 256-CU gfx950. The default is off. The EP8 reference plan excludes memory saver and weight replacement. The draft, mixed rounds, fused local post and Petit overlap keep their original paths.
+
+The experiment needs AITER's gfx950 MXFP8 and batched runners and its V4.1 model tuning CSV. Loading checks that each group of 32 output rows shares a scale, keeps the existing preshuffled weights, and resolves both launches for each decode row count. Only the lookup rounds the row count. After the routed launch, gate/up produces BF16, clamped SwiGLU rounds through BF16 before group-32 quantization, and down produces BF16 for the local sum. Missing kernels or tuning fail the forced run.
+
 ## Squared-ReLU expert routes
 
 `relu2_moe_routes` applies two expert projections to BF16 activations. It

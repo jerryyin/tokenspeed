@@ -36,7 +36,11 @@ pool lives until worker exit. Never prepare it in a memory-saver worker.
 
 from __future__ import annotations
 
+import csv
+import logging
 from dataclasses import dataclass
+from functools import cache
+from importlib.resources import files
 from typing import Any
 
 import torch
@@ -56,6 +60,14 @@ RECTANGULAR = RegionTable(
     switch="TOKENSPEED_DSV41_REFERENCE_DECODE_RECTANGULAR",
     rows=(),
     forced_impl="rectangular",
+)
+
+
+SERIAL_SHARED = RegionTable(
+    name="V4.1 rectangular target decode serial shared expert",
+    switch="TOKENSPEED_DSV41_REFERENCE_DECODE_SHARED",
+    rows=(),
+    forced_impl="flydsl",
 )
 
 
@@ -422,6 +434,148 @@ class DecodePost:
         )
 
 
+# Adapted from ROCm/aiter 0.1.31.post1, ops/gemm_op_a8w8.py and
+# csrc/py_itfs_cu/gemm_common.cu. Copyright (C) 2024-2026, Advanced Micro
+# Devices, Inc. All rights reserved. MIT license as above.
+_SHARED_SHAPES = ((4608, 5120), (5120, 2304))
+
+
+@cache
+def _shared_configs():
+    """Resolve both projections for every actual M before capture."""
+    path = files("aiter").joinpath(
+        "configs",
+        "model_configs",
+        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
+    )
+    tuned = {shape: {} for shape in _SHARED_SHAPES}
+    with path.open() as stream:
+        for row in csv.DictReader(stream):
+            shape = int(row["N"]), int(row["K"])
+            if (
+                shape in tuned
+                and row["gfx"] == "gfx950"
+                and row["cu_num"] == "256"
+                and row["w_scale_block"] == "32x32"
+            ):
+                table = tuned[shape]
+                m = int(row["M"])
+                if m not in table or float(row["us"]) < float(table[m]["us"]):
+                    table[m] = row
+
+    def lookup(table, m):
+        power = 1 << (m - 1).bit_length()
+        step = 16 if m <= 256 else 32
+        fine = power if m < 16 else (m + step - 1) // step * step
+        for rows in (m, fine, power):
+            if rows in table:
+                row = table[rows]
+                if (
+                    row["libtype"] != "flydsl"
+                    or row["kernelId"] not in ("bmm", "mxfp8")
+                    or not row["kernelName"]
+                ):
+                    raise ValueError(f"Unsupported shared expert tuning: {row}")
+                return row["kernelId"], row["kernelName"]
+        raise ValueError(f"Missing shared expert tuning for M={m}")
+
+    return {
+        m: tuple(lookup(table, m) for table in tuned.values())
+        for m in range(1, CAPACITY + 1)
+    }
+
+
+def _compact_shared_scale(scale):
+    blocks = scale.detach().unflatten(0, (-1, 32))
+    compact = blocks[:, 0].contiguous()
+    if not torch.equal(blocks, compact[:, None].expand_as(blocks)):
+        return None
+    return compact.view(torch.float8_e8m0fnu)
+
+
+@dataclass(frozen=True)
+class SerialShared:
+    """EXPERIMENT. Reuse dense_weight's 16x16 shuffle, not its N16 scales."""
+
+    gate_up: tuple[torch.Tensor, torch.Tensor]
+    down: tuple[torch.Tensor, torch.Tensor]
+    configs: dict
+    gemm: Any
+    bmm: Any
+
+    @classmethod
+    def prepare(cls, top_k, gate_up, down, gate_scale, down_scale):
+        if not (
+            top_k == 6
+            and SERIAL_SHARED.forced()
+            and REGIONS.forced()
+            and RECTANGULAR.forced()
+            and (gate_up.shape, down.shape) == _SHARED_SHAPES
+            and torch.cuda.get_device_properties(gate_up.device).multi_processor_count
+            == 256
+        ):
+            return None
+        gate_scale = _compact_shared_scale(gate_scale)
+        down_scale = _compact_shared_scale(down_scale)
+        if gate_scale is None or down_scale is None:
+            logging.getLogger(__name__).warning(
+                "V4.1 EXPERIMENT: keeping the original shared expert because "
+                "its scales vary within a 32-row block"
+            )
+            return None
+
+        from aiter.ops.flydsl.batched_gemm_a8w8 import run_bmm_a8w8_mxfp8
+        from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
+            run_gemm_a8w8_mxfp8_gfx950,
+        )
+
+        return cls(
+            (gate_up, gate_scale),
+            (down, down_scale),
+            _shared_configs(),
+            run_gemm_a8w8_mxfp8_gfx950,
+            run_bmm_a8w8_mxfp8,
+        )
+
+    def project(self, codes, scales, projection, config):
+        weight, block_scale = projection
+        family, name = config
+        m, k = codes.shape
+        n = len(weight)
+        out = codes.new_empty((m, n), dtype=torch.bfloat16)
+        scales = scales.view(torch.float8_e8m0fnu)
+        if family == "mxfp8":
+            return self.gemm(codes, weight, scales, block_scale, out, name, "32x32")
+        self.bmm(
+            codes.view(m, 1, k),
+            weight.view(1, n, k),
+            scales.view(m, 1, k // 32),
+            block_scale.unsqueeze(0),
+            out.view(m, 1, n),
+            kernel_name=name,
+            x_scale_transposed=False,
+        )
+        return out
+
+    def __call__(self, codes, scales):
+        from tokenspeed_kernel.thirdparty.triton.vllm_shared import silu_and_mul_mxfp8
+
+        m = len(codes)
+        if not (
+            1 <= m <= CAPACITY
+            and codes.shape == (m, 5120)
+            and codes.dtype == torch.float8_e4m3fn
+            and scales.shape == (m, 160)
+            and scales.dtype == torch.uint8
+            and codes.is_contiguous()
+            and scales.is_contiguous()
+        ):
+            return None
+        gate, down = self.configs[m]
+        y = self.project(codes, scales, self.gate_up, gate)
+        return self.project(*silu_and_mul_mxfp8(y), self.down, down)
+
+
 @dataclass(frozen=True)
 class DecodeLayer:
     ep: Any
@@ -431,6 +585,7 @@ class DecodeLayer:
     down: tuple[torch.Tensor, torch.Tensor]
     attn_pack: MixWeights
     ffn_pack: MixWeights
+    serial_shared: SerialShared | None
 
     @classmethod
     def prepare(cls, layer, group, ep):
@@ -467,14 +622,24 @@ class DecodeLayer:
             attn.decode_wo_b = dense_weight(attn.wo_b)
             if attn.decode_wo_a is not None:
                 warmup_output(attn.decode_wo_a, attn.decode_wo_b)
+        shared = moe.shared_experts
+        gate_up = dense_weight(shared.gate_up_proj)
+        down = dense_weight(shared.down_proj)
         return cls(
             ep,
             weights,
             router,
-            dense_weight(moe.shared_experts.gate_up_proj),
-            dense_weight(moe.shared_experts.down_proj),
+            gate_up,
+            down,
             MixWeights.prepare(layer.hc_attn_fn.detach(), routed=True),
             MixWeights.prepare(layer.hc_ffn_fn.detach(), routed=False),
+            SerialShared.prepare(
+                experts.top_k,
+                gate_up[0],
+                down[0],
+                shared.gate_up_proj.weight_scale_inv,
+                shared.down_proj.weight_scale_inv,
+            ),
         )
 
     def shared_activation(self, inputs, gate_up_proj):

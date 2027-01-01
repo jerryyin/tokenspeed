@@ -976,6 +976,10 @@ class DeepseekV4MoE(nn.Module):
         if activation is not None:
             return reference_decode.DecodePost(decode.down, activation, routed)
         # Do not issue gate/up beside the persistent, peer-waiting launch.
+        if decode.serial_shared is not None:
+            shared = decode.serial_shared(*inputs)
+            if shared is not None:
+                return routed + shared
         return routed + self._forward_shared_experts(x, x_quantized=inputs)
 
     def _forward_routed_experts(

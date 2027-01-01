@@ -722,7 +722,8 @@ def reference_replay(monkeypatch):
     return moe, placed, logical, x
 
 
-def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay):
+@pytest.mark.parametrize("serial", [False, True])
+def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay, serial):
     moe, placed, logical, x = reference_replay
     events = []
     inputs = (x, x[:, :8])
@@ -751,7 +752,18 @@ def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay):
         return x * 3
 
     monkeypatch.setattr(moe, "_forward_shared_experts", shared)
-    decode = SimpleNamespace(ep=ep, router=router, weights=weights)
+
+    def serial_shared(codes, scales):
+        assert codes is x and scales is inputs[1]
+        events.append("serial")
+        return x * 4
+
+    decode = SimpleNamespace(
+        ep=ep,
+        router=router,
+        weights=weights,
+        serial_shared=serial_shared if serial else None,
+    )
     for current in (_REPLICATED, torch.tensor([[3, 0, 1, 0, 2, 1]])):
         placed.switch_layer(placed.prepare_layers((0,), current), 0)
         placed.physical_load.zero_()
@@ -762,9 +774,21 @@ def test_reference_decode_live_replay_and_idle(monkeypatch, reference_replay):
                 y = moe.forward_reference_decode(
                     decode, x, None, 498, inputs, allow_local_post=False
                 )
-            assert events == ["router", "routed", "shared"]
-            assert torch.equal(y, x * 5)
+            assert events == ["router", "routed", "serial" if serial else "shared"]
+            assert torch.equal(y, x * (6 if serial else 5))
             assert int(placed.physical_load.sum()) == (4 if recording else 0)
+    # A supported local post still owns both the down projection and the add.
+    events.clear()
+    moe.shared_experts = SimpleNamespace(gate_up_proj=object())
+    decode.shared_activation = lambda pair, proj: pair
+    decode.down = object()
+    with placed.load_rows.local_replay(4, 2):
+        post = moe.forward_reference_decode(
+            decode, x, None, 498, inputs, allow_local_post=True
+        )
+    assert isinstance(post, v41.reference_decode.DecodePost)
+    assert post.activation is inputs and post.down is decode.down
+    assert torch.equal(post.routed, x * 2) and events == ["router", "routed"]
     events.clear()
     y = moe.forward_reference_decode(
         decode, x[:0], None, 498, None, allow_local_post=True
