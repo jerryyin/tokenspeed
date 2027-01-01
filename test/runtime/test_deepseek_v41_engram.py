@@ -979,6 +979,20 @@ def test_host_table_prepare_mxfp8_rows_canonicalizes_in_place(monkeypatch):
     assert model.embed.prepare_mxfp8_rows(device=torch.device("cpu"), sync=False)
     assert model.embed._mxfp8_canonical
 
+    # The log names the table it rewrote: GPU-sharded Iris memory shares the
+    # registration flag with host tables, and was reported as a host table.
+    messages = []
+    monkeypatch.setattr(engram.logger, "info", lambda message: messages.append(message))
+    for iris, table in (
+        (None, "GiB host table in place"),
+        (object(), "GiB GPU-sharded Iris table in place"),
+    ):
+        model.embed.weight_loader(model.embed.weight, codes)
+        model.embed.iris = iris
+        assert model.embed.prepare_mxfp8_rows(device=torch.device("cpu"), sync=False)
+        assert table in messages[-1], messages
+    model.embed.iris = None
+
     class _DummySlice:
         """Slice placeholder; a follower's load_sharded never reads it."""
 

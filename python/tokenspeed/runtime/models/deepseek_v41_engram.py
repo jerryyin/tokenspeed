@@ -1409,9 +1409,12 @@ class RowShardedEngramEmbedding(nn.Module):
             elapsed = time.perf_counter() - t0
             nbytes = local_rows * self.packed.shape[1]
             bw_gbs = (2.0 * nbytes / elapsed / 1e9) if elapsed > 0 else 0.0
+            # Iris shards share the registration flag with host tables but live
+            # in GPU memory: name which one was rewritten.
+            table = "GPU-sharded Iris table" if self.iris is not None else "host table"
             logger.info(
                 f"Engram layer {self.layer_id}: canonicalized "
-                f"{nbytes / 2**30:.2f} GiB host table in place on "
+                f"{nbytes / 2**30:.2f} GiB {table} in place on "
                 f"{exec_device} in {elapsed:.2f}s ({bw_gbs:.1f} GB/s R+W)"
             )
         if (
