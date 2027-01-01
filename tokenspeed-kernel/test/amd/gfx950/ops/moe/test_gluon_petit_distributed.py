@@ -924,7 +924,13 @@ def _check_decode_attention(rows, combined, early, *, mode):
             native_failure = None
             if sparse_only:
                 native_failure = diagnose(cosine, actual, target, reference, relative)
-            assert cosine.min() >= COS_MIN, cosine.min()
+            # Full precision and where: a rounded tensor printed "tensor(0.9999) >=
+            # 0.9999" for 0.99989195 (r17-rect of run 20261230T144710Z-f9355b889c).
+            assert cosine.min() >= COS_MIN, (
+                f"sparse post-quantization cosine {cosine.min().item()!r} < {COS_MIN} "
+                f"at row {cosine.argmin().item()} of {cosine.numel()} on rank {rank} "
+                f"(rows={rows} early={early} deferred={deferred})"
+            )
             if native_failure is not None:
                 raise native_failure
 
